@@ -89,6 +89,8 @@ source "${script_dir}/lib/nginx-pid"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/nginx-sandbox-binds
 source "${script_dir}/lib/nginx-sandbox-binds"
+# shellcheck source=lib/web-ui-config
+source "${script_dir}/lib/web-ui-config"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/nginx-socket-listens
 source "${script_dir}/lib/nginx-socket-listens"
@@ -458,54 +460,6 @@ is_valid_fqdn() {
   [[ "${fqdn}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
 }
 
-# web_ui_fqdn — the fqdn set in config.toml. A file that does not exist, or one that does not parse, is "unset" (empty
-# output, status 0), as app/home_warden_config.load_config treats them, and the value is read with tomllib exactly as
-# load_config does (a top-level string, stripped; anything else counts as unset), so this script and the backend never
-# disagree about whether the web UI is enabled. What is an error (status 1, nothing changed) is anything that stops this
-# script from knowing: a file that exists but cannot be read, a path that is not a regular file, or no python3 3.11+.
-# Reading any of those as "unset" would disable and stop a web UI that the operator turned on.
-web_ui_fqdn() {
-  # Only a path that is genuinely absent is "unset". Any other failure to look at it (a directory this user cannot
-  # search, say) is an error: reading it as unset would disable a web UI that the operator turned on.
-  local stat_err
-  if ! stat_err="$(LC_ALL=C stat -L -- "${home_warden_config_path}" 2>&1 >/dev/null)"; then
-    if [[ "${stat_err}" == *"No such file or directory"* ]]; then
-      return 0
-    fi
-    echo "ERROR: cannot look at ${home_warden_config_path}: ${stat_err}" >&2
-    return 1
-  fi
-  if [[ ! -f "${home_warden_config_path}" || ! -r "${home_warden_config_path}" ]]; then
-    echo "ERROR: ${home_warden_config_path} exists but is not a readable file" >&2
-    return 1
-  fi
-  if ! command -v python3 >/dev/null 2>&1; then
-    echo "ERROR: python3 not found; it is needed to read ${home_warden_config_path}" >&2
-    return 1
-  fi
-  python3 - "${home_warden_config_path}" <<'PYEOF'
-import sys
-
-try:
-    import tomllib
-except ImportError:
-    sys.stderr.write("ERROR: python3 3.11 or newer (tomllib) is needed to read the web UI config\n")
-    sys.exit(1)
-
-try:
-    with open(sys.argv[1], "rb") as handle:
-        data = tomllib.load(handle)
-except (tomllib.TOMLDecodeError, UnicodeDecodeError):
-    sys.exit(0)
-except OSError as exc:
-    sys.stderr.write(f"ERROR: cannot read {sys.argv[1]}: {exc}\n")
-    sys.exit(1)
-fqdn = data.get("fqdn", "") if isinstance(data, dict) else ""
-if isinstance(fqdn, str):
-    sys.stdout.write(fqdn.strip())
-PYEOF
-}
-
 write_home_warden_config() {
   local -r fqdn="${1:-}"
   run mkdir -p "${home_warden_config_dir}"
@@ -734,13 +688,6 @@ check_prerequisites() {
     done
     if [[ ! -x "${repo_dir}/scripts/catalog-health-server" ]]; then
       echo "ERROR: scripts/catalog-health-server missing or not executable" >&2
-      missing=1
-    fi
-    if [[ ! -s "${repo_dir}/app/api/static/dist/main.js" ]]; then
-      # gitignored and built, not checked in: without it the UI is a blank page behind a working login
-      echo "ERROR: the web UI bundle ${repo_dir}/app/api/static/dist/main.js is missing;" \
-        "build it, then rerun this script:" >&2
-      echo "  cd ${repo_dir}/web && pnpm install --frozen-lockfile && pnpm run build" >&2
       missing=1
     fi
     if [[ ! -x "${HOME}/.local/bin/uv" ]] && ! PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" command -v uv >/dev/null 2>&1; then
@@ -1521,7 +1468,7 @@ main() {
   fi
 
   maybe_create_web_ui_config
-  if ! web_ui_fqdn_value="$(web_ui_fqdn)"; then
+  if ! web_ui_fqdn_value="$(hw_web_ui_fqdn "${home_warden_config_path}")"; then
     echo "ERROR: cannot tell whether the web UI is enabled (the reason is above); nothing was changed" >&2
     exit 1
   fi
@@ -1549,6 +1496,14 @@ main() {
   # errexit and turn its "no change" return 1 into a silent exit here.
   local on_deploy_rc=0
   run_on_deploy || on_deploy_rc=$?
+  if ((web_ui_enabled)) && hw_web_ui_bundle_stale "${repo_dir}"; then
+    # on-deploy builds the bundle (gitignored, not checked in); without it the UI is a blank page behind a working
+    # login, so nothing is installed or started until it exists and is current.
+    echo "ERROR: the web UI bundle ${repo_dir}/app/api/static/dist/main.js is missing or older than web/" \
+      "after on-deploy; build it by hand and rerun:" >&2
+    echo "  cd ${repo_dir}/web && pnpm install --frozen-lockfile && pnpm run build" >&2
+    exit 1
+  fi
 
   grant_service_access
 

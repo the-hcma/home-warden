@@ -31,13 +31,31 @@ CONFIGS = [
 ]
 
 
+LIB = Path(__file__).resolve().parents[2] / "scripts" / "lib" / "web-ui-config"
+
+
+ON_DEPLOY = Path(__file__).resolve().parents[2] / "scripts" / "on-deploy"
+
+
 REPO = Path(__file__).resolve().parents[2]
 
 
-SETUP = REPO / "scripts" / "setup-service"
+SETUP = Path(__file__).resolve().parents[2] / "scripts" / "setup-service"
 
 
-UNIT = REPO / "etc" / "systemd" / "home-warden-web.service"
+UNIT = Path(__file__).resolve().parents[2] / "etc" / "systemd" / "home-warden-web.service"
+
+
+def test_a_bundle_newer_than_every_input_is_current(tmp_path: Path) -> None:
+    _web_tree(tmp_path)
+    assert not _stale(tmp_path)
+
+
+@pytest.mark.parametrize("changed", ["web/src/app.ts", "web/build.mjs", "web/package.json", "web/pnpm-lock.yaml"])
+def test_a_bundle_older_than_any_input_is_stale(tmp_path: Path, changed: str) -> None:
+    _web_tree(tmp_path)
+    os.utime(tmp_path / changed, (3_000_000, 3_000_000))
+    assert _stale(tmp_path)
 
 
 def test_a_config_in_a_directory_that_cannot_be_searched_is_an_error_not_an_unset_fqdn(tmp_path: Path) -> None:
@@ -97,13 +115,20 @@ def test_a_missing_interpreter_is_an_error_not_an_unset_fqdn(tmp_path: Path) -> 
     assert "python3 not found" in result.stderr and "3.11" not in result.stderr
 
 
+def test_a_missing_or_empty_bundle_is_stale(tmp_path: Path) -> None:
+    assert _stale(tmp_path)
+    bundle = _web_tree(tmp_path)
+    bundle.write_text("")
+    assert _stale(tmp_path)
+
+
 def test_a_python_without_tomllib_names_that_cause(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
     config.write_text('fqdn = "warden.example.com"\n')
     shim = tmp_path / "shim"
     shim.mkdir()
     (shim / "tomllib.py").write_text('raise ImportError("no tomllib here")\n')
-    script = f'home_warden_config_path="{config}"\n{_bash_function("web_ui_fqdn")}\nweb_ui_fqdn\n'
+    script = f'{_bash_function("hw_web_ui_fqdn")}\nhw_web_ui_fqdn "{config}"\n'
     bash = shutil.which("bash")
     assert bash
     env = {"PATH": f"{_python3_dir(tmp_path)}{os.pathsep}/usr/bin:/bin", "HOME": str(tmp_path), "PYTHONPATH": str(shim)}
@@ -127,6 +152,22 @@ def test_every_path_valued_environment_assignment_in_the_unit_is_quoted() -> Non
     assert path_valued
     for line in path_valued:
         assert re.fullmatch(r'Environment="[A-Z_]+=[^"]*"', line), line
+
+
+def test_on_deploy_builds_the_bundle_only_when_the_web_ui_is_enabled_and_loads_the_shared_library_lazily() -> None:
+    text = ON_DEPLOY.read_text()
+    build = text[text.index("build_web_ui_bundle() {") : text.index("main() {")]
+    assert 'hw_web_ui_fqdn "${config_path}"' in build
+    assert "hw_web_ui_bundle_stale" in build
+    assert build.index("load_shared_deps || return 2") > build.index("hw_web_ui_bundle_stale")
+    assert "on_deploy_deps_install_pnpm_frozen" in build and "pnpm run build" in build
+    assert "on_deploy_deps_load_library" not in text[: text.index("load_shared_deps() {")]
+
+
+def test_on_deploy_counts_a_rebuilt_bundle_as_a_change_even_at_an_unchanged_commit() -> None:
+    text = ON_DEPLOY.read_text()
+    assert re.search(r'\[\[ "\$\{deployed_sha\}" == "\$\{current_sha\}" \]\] && \(\(web_ui_built == 0\)\)', text)
+    assert "0) web_ui_built=1 ;;" in text
 
 
 @pytest.mark.parametrize(
@@ -171,13 +212,16 @@ def test_setup_service_reads_the_fqdn_exactly_as_the_backend_does(text: str, tmp
     assert _script_fqdn(config) == load_config(config).fqdn
 
 
-def test_setup_service_refuses_to_enable_the_unit_until_the_ui_bundle_is_built() -> None:
+def test_setup_service_refuses_to_install_the_unit_until_the_bundle_is_current_after_on_deploy() -> None:
     text = SETUP.read_text()
-    assert re.search(
-        r'if \[\[ ! -s "\$\{repo_dir\}/app/api/static/dist/main\.js" \]\]; then\n(?:.*\n){1,4}?\s+missing=1\n',
-        text,
+    after_hook = text[text.index("run_on_deploy || on_deploy_rc=$?") :]
+    assert re.search(r'if \(\(web_ui_enabled\)\) && hw_web_ui_bundle_stale "\$\{repo_dir\}"; then\n', after_hook)
+    assert "cd ${repo_dir}/web && pnpm install --frozen-lockfile && pnpm run build" in after_hook
+    assert after_hook.index("hw_web_ui_bundle_stale") < after_hook.index("expand_unit")
+    assert (
+        "app/api/static/dist/main.js"
+        not in text[: text.index("run_on_deploy || on_deploy_rc=$?")].split("check_prerequisites() {")[1]
     )
-    assert "cd ${repo_dir}/web && pnpm install --frozen-lockfile && pnpm run build" in text
 
 
 def test_setup_service_refuses_to_install_the_web_unit_with_an_unsafe_path_before_changing_anything() -> None:
@@ -200,7 +244,10 @@ def test_setup_service_refuses_to_install_the_web_unit_with_an_unsafe_path_befor
 
 def test_setup_service_stops_instead_of_disabling_the_web_ui_when_it_cannot_read_the_config() -> None:
     text = SETUP.read_text()
-    assert re.search(r"if ! web_ui_fqdn_value=\"\$\(web_ui_fqdn\)\"; then\n\s+echo .*\n\s+exit 1", text)
+    pattern = (
+        r'if ! web_ui_fqdn_value="\$\(hw_web_ui_fqdn "\$\{home_warden_config_path\}"\)"; then\n\s+echo .*\n\s+exit 1'
+    )
+    assert re.search(pattern, text)
 
 
 def test_the_executable_path_is_quoted_so_a_directory_with_a_space_still_starts() -> None:
@@ -249,8 +296,8 @@ def test_the_unit_runs_the_loopback_backend_as_the_owner() -> None:
 
 
 def _bash_function(name: str) -> str:
-    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", SETUP.read_text(), re.S | re.M)
-    assert match, f"{name} not found in setup-service"
+    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", LIB.read_text(), re.S | re.M)
+    assert match, f"{name} not found in scripts/lib/web-ui-config"
     return match.group(0)
 
 
@@ -273,7 +320,7 @@ def _python3_dir(tmp_path: Path) -> Path:
 
 
 def _run_fqdn(config: Path, path: str) -> subprocess.CompletedProcess[str]:
-    script = f'home_warden_config_path="{config}"\n{_bash_function("web_ui_fqdn")}\nweb_ui_fqdn\n'
+    script = f'{_bash_function("hw_web_ui_fqdn")}\nhw_web_ui_fqdn "{config}"\n'
     env = {"PATH": path, "HOME": str(config.parent)}
     bash = shutil.which("bash")  # resolved before PATH is narrowed to the test's own directories
     assert bash
@@ -290,3 +337,23 @@ def _setup_function(name: str) -> str:
     match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", SETUP.read_text(), re.S | re.M)
     assert match, f"{name} not found in setup-service"
     return match.group(0)
+
+
+def _stale(repo: Path) -> bool:
+    script = f'{_bash_function("hw_web_ui_bundle_stale")}\nhw_web_ui_bundle_stale "{repo}"\n'
+    bash = shutil.which("bash")
+    assert bash
+    return subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=20, check=False).returncode == 0
+
+
+def _web_tree(repo: Path) -> Path:
+    for rel in ("web/src/app.ts", "web/build.mjs", "web/package.json", "web/pnpm-lock.yaml"):
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x\n")
+        os.utime(path, (1_000_000, 1_000_000))
+    bundle = repo / "app" / "api" / "static" / "dist" / "main.js"
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    bundle.write_text("bundle\n")
+    os.utime(bundle, (2_000_000, 2_000_000))
+    return bundle
