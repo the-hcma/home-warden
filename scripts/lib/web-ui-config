@@ -62,7 +62,11 @@ hw_web_ui_bundle_stale() {
   local -r bundle="${repo_dir}/app/api/static/dist/main.js"
   local newer
   [[ -s "${bundle}" ]] || return 0
-  newer="$(find "${repo_dir}/web/src" "${repo_dir}/web/build.mjs" "${repo_dir}/web/package.json" \
-    "${repo_dir}/web/pnpm-lock.yaml" -type f -newer "${bundle}" -print -quit 2>/dev/null || true)"
+  # A find that fails (an input missing or a directory that cannot be searched) has not shown the bundle to be current:
+  # report it stale, so the worst case is a rebuild.
+  if ! newer="$(find "${repo_dir}/web/src" "${repo_dir}/web/build.mjs" "${repo_dir}/web/package.json" \
+    "${repo_dir}/web/pnpm-lock.yaml" -type f -newer "${bundle}" -print -quit 2>/dev/null)"; then
+    return 0
+  fi
   [[ -n "${newer}" ]]
 }

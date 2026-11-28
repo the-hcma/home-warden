@@ -46,6 +46,24 @@ SETUP = Path(__file__).resolve().parents[2] / "scripts" / "setup-service"
 UNIT = Path(__file__).resolve().parents[2] / "etc" / "systemd" / "home-warden-web.service"
 
 
+def test_a_bundle_is_stale_when_an_input_cannot_be_inspected(tmp_path: Path) -> None:
+    _web_tree(tmp_path)
+    src = tmp_path / "web" / "src"
+    src.chmod(0)
+    try:
+        if os.access(src, os.R_OK):
+            pytest.skip("running as a user that can read a mode 0 directory")
+        assert _stale(tmp_path)
+    finally:
+        src.chmod(0o755)
+
+
+def test_a_bundle_is_stale_when_an_input_is_missing(tmp_path: Path) -> None:
+    _web_tree(tmp_path)
+    (tmp_path / "web" / "pnpm-lock.yaml").unlink()
+    assert _stale(tmp_path)
+
+
 def test_a_bundle_newer_than_every_input_is_current(tmp_path: Path) -> None:
     _web_tree(tmp_path)
     assert not _stale(tmp_path)
