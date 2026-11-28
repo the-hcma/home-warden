@@ -89,6 +89,7 @@ source "${script_dir}/lib/nginx-pid"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/nginx-sandbox-binds
 source "${script_dir}/lib/nginx-sandbox-binds"
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/web-ui-config
 source "${script_dir}/lib/web-ui-config"
 # shellcheck source-path=SCRIPTDIR
