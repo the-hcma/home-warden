@@ -1496,7 +1496,10 @@ main() {
   # errexit and turn its "no change" return 1 into a silent exit here.
   local on_deploy_rc=0
   run_on_deploy || on_deploy_rc=$?
-  if ((web_ui_enabled)) && hw_web_ui_bundle_stale "${repo_dir}"; then
+  if ((web_ui_enabled)) && ((dry_run)); then
+    # a dry run prints the on-deploy command without running it, so the bundle cannot have been built
+    echo "DRY-RUN: would check that the web UI bundle is current after on-deploy"
+  elif ((web_ui_enabled)) && hw_web_ui_bundle_stale "${repo_dir}"; then
     # on-deploy builds the bundle (gitignored, not checked in); without it the UI is a blank page behind a working
     # login, so nothing is installed or started until it exists and is current.
     echo "ERROR: the web UI bundle ${repo_dir}/app/api/static/dist/main.js is missing or older than web/" \

@@ -129,6 +129,12 @@ load_shared_deps() {
   on_deploy_deps_load_library "${repo_dir}"
 }
 
+# deploy_is_unchanged <deployed sha> <current sha> <web ui built: 0 or 1> — status 0 when there is nothing to deploy: the
+# commit is the one already deployed and no web UI bundle was rebuilt (a rebuild is a change even at the same commit).
+deploy_is_unchanged() {
+  [[ -n "${1:-}" && "${1:-}" == "${2:-}" ]] && (("${3:-0}" == 0))
+}
+
 # build_web_ui_bundle — status 0 when the bundle was (re)built, 1 when there was nothing to do (web UI off, no web/
 # project, or the bundle is current), 2+ on failure.
 build_web_ui_bundle() {
@@ -186,7 +192,7 @@ main() {
   if [[ -f "${sha_file}" ]]; then
     local deployed_sha=""
     deployed_sha="$(tr -d '[:space:]' <"${sha_file}")"
-    if [[ "${deployed_sha}" == "${current_sha}" ]] && ((web_ui_built == 0)); then
+    if deploy_is_unchanged "${deployed_sha}" "${current_sha}" "${web_ui_built}"; then
       echo "Already deployed at ${current_sha:0:7} — no change."
       echo "Logs:"
       echo "  tail --follow=name --retry ${service_log}"
