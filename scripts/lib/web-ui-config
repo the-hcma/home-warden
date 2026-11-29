@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# scripts/lib/web-ui-config — read the web UI setting and tell whether its bundle is up to date.
+#
+# Shared by scripts/setup-service (installs the web UI unit) and scripts/on-deploy (builds the bundle), so the two read
+# `fqdn` in config.toml identically, and identically to the backend (app/home_warden_config.load_config).
+
+# hw_web_ui_fqdn <config.toml> — the fqdn set in the file. A file that does not exist, or one that does not
+# parse, is "unset" (empty output, status 0), as app/home_warden_config.load_config treats them, and the value
+# is read with tomllib exactly as load_config does (a top-level string, stripped; anything else counts as
+# unset), so the callers and the backend never disagree about whether the web UI is enabled. What is an error
+# (status 1, nothing changed) is anything that stops the caller from knowing: a file that exists but cannot be
+# looked at or read, a path that is not a regular file, or no python3 3.11+. Reading any of those as "unset"
+# would disable and stop a web UI that the operator turned on.
+hw_web_ui_fqdn() {
+  local -r config_path="${1:?hw_web_ui_fqdn needs the config.toml path}"
+  # Only a path that is genuinely absent is "unset". Any other failure to look at it (a directory this user cannot
+  # search, say) is an error: reading it as unset would disable a web UI that the operator turned on.
+  local stat_err
+  if ! stat_err="$(LC_ALL=C stat -L -- "${config_path}" 2>&1 >/dev/null)"; then
+    if [[ "${stat_err}" == *"No such file or directory"* ]]; then
+      return 0
+    fi
+    echo "ERROR: cannot look at ${config_path}: ${stat_err}" >&2
+    return 1
+  fi
+  if [[ ! -f "${config_path}" || ! -r "${config_path}" ]]; then
+    echo "ERROR: ${config_path} exists but is not a readable file" >&2
+    return 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 not found; it is needed to read ${config_path}" >&2
+    return 1
+  fi
+  python3 - "${config_path}" <<'PYEOF'
+import sys
+
+try:
+    import tomllib
+except ImportError:
+    sys.stderr.write("ERROR: python3 3.11 or newer (tomllib) is needed to read the web UI config\n")
+    sys.exit(1)
+
+try:
+    with open(sys.argv[1], "rb") as handle:
+        data = tomllib.load(handle)
+except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+    sys.exit(0)
+except OSError as exc:
+    sys.stderr.write(f"ERROR: cannot read {sys.argv[1]}: {exc}\n")
+    sys.exit(1)
+fqdn = data.get("fqdn", "") if isinstance(data, dict) else ""
+if isinstance(fqdn, str):
+    sys.stdout.write(fqdn.strip())
+PYEOF
+}
+
+# hw_web_ui_bundle_stale <repo_dir> — status 0 when app/api/static/dist/main.js is missing, empty or older than
+# the web/ inputs it is built from (web/src, web/build.mjs, web/package.json, web/pnpm-lock.yaml); status 1 when
+# it is current.
+hw_web_ui_bundle_stale() {
+  local -r repo_dir="${1:?hw_web_ui_bundle_stale needs the repository directory}"
+  local -r bundle="${repo_dir}/app/api/static/dist/main.js"
+  local newer
+  [[ -s "${bundle}" ]] || return 0
+  # A find that fails (an input missing or a directory that cannot be searched) has not shown the bundle to be current:
+  # report it stale, so the worst case is a rebuild.
+  if ! newer="$(find "${repo_dir}/web/src" "${repo_dir}/web/build.mjs" "${repo_dir}/web/package.json" \
+    "${repo_dir}/web/pnpm-lock.yaml" -type f -newer "${bundle}" -print -quit 2>/dev/null)"; then
+    return 0
+  fi
+  [[ -n "${newer}" ]]
+}

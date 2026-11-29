@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # scripts/on-deploy — deploy hook called by scripts/setup-service.
 #
-# home-warden has no build step. This hook:
+# This hook:
 #   1. Ensures scratch layout + durable conf/certs dirs + modules symlink + empty log files
 #   2. Optionally validates nginx config (sudo nginx -t when passwordless sudo works)
-#   3. Records the deployed git SHA under ~/scratch/home-warden/on-deploy-sha
+#   3. Builds the web UI bundle (web/, esbuild) when the web UI is enabled (fqdn in config.toml) and the bundle is
+#      missing or older than its sources; a host without the web UI needs neither node nor repository-helpers
+#   4. Records the deployed git SHA under ~/scratch/home-warden/on-deploy-sha
 #
 # Exit code contract (consumed by scripts/setup-service):
 #   0  — deploy state updated; setup-service should (re)start/reload units
@@ -34,6 +36,8 @@ fi
 source "${script_dir}/lib/nginx-pid"
 # shellcheck source=scripts/lib/service-group
 source "${script_dir}/lib/service-group"
+# shellcheck source=scripts/lib/web-ui-config
+source "${script_dir}/lib/web-ui-config"
 
 owner="${OWNER:-$(id -un)}"
 service_group="$(hw_service_group "${owner}")"
@@ -103,6 +107,64 @@ validate_nginx_conf() {
   return 0
 }
 
+# load_shared_deps — load repository-helpers' on-deploy-deps library (pnpm helpers shared with the other services).
+# Called only when a build is needed, so a host without the web UI does not depend on repository-helpers.
+load_shared_deps() {
+  local bootstrap=""
+  if [[ -n "${REPOSITORY_HELPERS_DIR:-}" && -f "${REPOSITORY_HELPERS_DIR}/scripts/lib/on-deploy-deps-bootstrap" ]]; then
+    bootstrap="${REPOSITORY_HELPERS_DIR}/scripts/lib/on-deploy-deps-bootstrap"
+  elif [[ -f "${repo_dir}/../repository-helpers/scripts/lib/on-deploy-deps-bootstrap" ]]; then
+    bootstrap="$(cd "${repo_dir}/../repository-helpers" && pwd)/scripts/lib/on-deploy-deps-bootstrap"
+  elif [[ -f "${HOME:-}/work/ai/repository-helpers/scripts/lib/on-deploy-deps-bootstrap" ]]; then
+    bootstrap="${HOME}/work/ai/repository-helpers/scripts/lib/on-deploy-deps-bootstrap"
+  fi
+  if [[ -z "${bootstrap}" ]]; then
+    echo "on-deploy: repository-helpers scripts/lib/on-deploy-deps-bootstrap not found" >&2
+    echo "  Clone repository-helpers as a sibling, set REPOSITORY_HELPERS_DIR, or install it at" >&2
+    echo "  ~/work/ai/repository-helpers (the web UI bundle is built with its pnpm helpers)." >&2
+    return 2
+  fi
+  # shellcheck source=/dev/null
+  source "${bootstrap}"
+  on_deploy_deps_load_library "${repo_dir}"
+}
+
+# deploy_is_unchanged <deployed sha> <current sha> <web ui built: 0 or 1> — status 0 when there is nothing to deploy: the
+# commit is the one already deployed and no web UI bundle was rebuilt (a rebuild is a change even at the same commit).
+deploy_is_unchanged() {
+  [[ -n "${1:-}" && "${1:-}" == "${2:-}" ]] && (("${3:-0}" == 0))
+}
+
+# build_web_ui_bundle — status 0 when the bundle was (re)built, 1 when there was nothing to do (web UI off, no web/
+# project, or the bundle is current), 2+ on failure.
+build_web_ui_bundle() {
+  local config_path="${XDG_CONFIG_HOME:-${HOME}/.config}/home-warden/config.toml"
+  local fqdn
+  if ! fqdn="$(hw_web_ui_fqdn "${config_path}")"; then
+    return 2
+  fi
+  if [[ -z "${fqdn}" || ! -f "${repo_dir}/web/package.json" ]]; then
+    return 1
+  fi
+  if ! hw_web_ui_bundle_stale "${repo_dir}"; then
+    return 1
+  fi
+  load_shared_deps || return 2
+  if on_deploy_deps_pnpm_modules_stale "${repo_dir}" web; then
+    on_deploy_deps_install_pnpm_frozen "${repo_dir}" web || return 2
+  fi
+  echo "  pnpm run build (web/)"
+  if ! (cd "${repo_dir}/web" && pnpm run build); then
+    echo "on-deploy: the web UI build failed" >&2
+    return 2
+  fi
+  if hw_web_ui_bundle_stale "${repo_dir}"; then
+    echo "on-deploy: the web UI build ran but app/api/static/dist/main.js is still missing or old" >&2
+    return 2
+  fi
+  return 0
+}
+
 main() {
   if ! home_nginx_conf="$(resolve_home_nginx_conf)"; then
     echo "on-deploy: set HOME_NGINX_CONF to thehcma/home nginx/conf/nginx.conf" >&2
@@ -111,6 +173,14 @@ main() {
 
   prepare_scratch
   validate_nginx_conf "${home_nginx_conf}"
+
+  local built_rc=0 web_ui_built=0
+  build_web_ui_bundle || built_rc=$?
+  case "${built_rc}" in
+    0) web_ui_built=1 ;;
+    1) ;;
+    *) exit 2 ;;
+  esac
 
   local current_sha=""
   current_sha="$(git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || true)"
@@ -122,7 +192,7 @@ main() {
   if [[ -f "${sha_file}" ]]; then
     local deployed_sha=""
     deployed_sha="$(tr -d '[:space:]' <"${sha_file}")"
-    if [[ "${deployed_sha}" == "${current_sha}" ]]; then
+    if deploy_is_unchanged "${deployed_sha}" "${current_sha}" "${web_ui_built}"; then
       echo "Already deployed at ${current_sha:0:7} — no change."
       echo "Logs:"
       echo "  tail --follow=name --retry ${service_log}"
