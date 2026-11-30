@@ -1754,7 +1754,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       const serviceCell = document.createElement("td");
       const statusCell = document.createElement("td");
 
-      detailCell.textContent = check.detail;
+      detailCell.textContent = localizeTimestamps(check.detail);
       domainCell.append(renderDomainLink(extractCertDomain(check), "Unavailable from current API response"));
       renewalCell.textContent = inferRenewalState(check);
       serviceCell.textContent = check.service;
