@@ -213,7 +213,19 @@ def test_a_second_address_is_tried_when_the_first_does_not_answer() -> None:
     assert result.suggestion is not None and result.suggestion.port == 25
 
 
-@pytest.mark.parametrize("greeting", [b"2200 not smtp\r\n", b"220x\r\n", b"2201\r\n", b"HTTP/1.1 220 OK\r\n"])
+@pytest.mark.parametrize(
+    "greeting",
+    [
+        b"2200 not smtp\r\n",
+        b"220x\r\n",
+        b"2201\r\n",
+        b"HTTP/1.1 220 OK\r\n",
+        b" 220 mail.example.com ESMTP\r\n",  # a stray prefix is not a greeting
+        b"220-mail.example.com ESMTP\r\n",  # a continuation that never gets its final `220 ` line
+        b"220-mail.example.com\r\n220 final",  # the final line is not terminated
+        b"220 mail.example.com ESMTP",  # no newline at all
+    ],
+)
 def test_a_reply_that_is_not_a_220_greeting_is_not_offered(greeting: bytes) -> None:
     connect = _connector({("192.0.2.25", 25): greeting})
     with (

@@ -33,9 +33,6 @@ SMTP_IMPLICIT_TLS_PORT = 465
 # place of the full Public Suffix List, so a parent walk never offers `smtp.co.uk` and `home-warden@co.uk`.
 _SECOND_LEVEL_SUFFIX_LABELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "net", "or", "org"})
 
-# An SMTP "service ready" reply: the code, then a space (last line) or a hyphen (more lines follow).
-_GREETING = re.compile(r"^220[ -]|^220$")
-
 _HOSTNAME_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
@@ -169,20 +166,37 @@ def _probe_port(host: str, addresses: list[str], port: int, timeout: float, dead
     return None
 
 
-def _read_line(sock: socket.socket | ssl.SSLSocket, end: float) -> bytes:
-    """The first line the server sends (a greeting may arrive in more than one segment), at most
-    MAX_GREETING_BYTES, within the time left until `end`."""
+def _read_reply(sock: socket.socket | ssl.SSLSocket, end: float) -> bytes:
+    """The server's greeting, read until its final `220 ` line arrives (a `220-` greeting spans several lines),
+    at most MAX_GREETING_BYTES and no later than `end`. A drip-fed reply does not get more time than that."""
     data = b""
-    while b"\n" not in data and len(data) < MAX_GREETING_BYTES:
+    while not _has_final_line(data) and len(data) < MAX_GREETING_BYTES:
         left = end - time.monotonic()
         if left <= 0:
-            break  # a drip-fed greeting does not get more time than the probe's bound
+            break
         sock.settimeout(left)
         chunk = sock.recv(MAX_GREETING_BYTES - len(data))
         if not chunk:
             break
         data += chunk
     return data
+
+
+def _has_final_line(data: bytes) -> bool:
+    # Only a newline-terminated line counts: a partial one may still turn into something else.
+    return any(line.startswith(b"220 ") for line in data.split(b"\n")[:-1])
+
+
+def _greeting_banner(reply: bytes) -> str | None:
+    """The first line of a complete SMTP greeting, or None: every line but the last is `220-`, the last is
+    `220 `, and the whole reply ends with a newline. Anything else (a stray prefix, an unterminated line, another
+    protocol's reply) is not an SMTP server."""
+    if not reply.endswith(b"\n"):
+        return None
+    lines = reply.decode("utf-8", errors="replace").splitlines()
+    if not lines or any(not line.startswith("220-") for line in lines[:-1]) or not lines[-1].startswith("220 "):
+        return None
+    return lines[0].rstrip()
 
 
 def _probe_address(host: str, address: str, port: int, timeout: float) -> str | None:
@@ -198,10 +212,9 @@ def _probe_address(host: str, address: str, port: int, timeout: float) -> str | 
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
                 with context.wrap_socket(raw, server_hostname=host) as tls:
-                    greeting = _read_line(tls, end)
+                    reply = _read_reply(tls, end)
             else:
-                greeting = _read_line(raw, end)
+                reply = _read_reply(raw, end)
     except OSError:
         return None
-    line = greeting.decode("utf-8", errors="replace").splitlines()[0].strip() if greeting else ""
-    return line if _GREETING.match(line) else None
+    return _greeting_banner(reply)
