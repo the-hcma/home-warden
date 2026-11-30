@@ -173,6 +173,13 @@ def test_load_catalog_rejects_a_malformed_stream(tmp_path: Path, streams: str, m
         load_catalog(path)
 
 
+def test_load_catalog_rejects_a_stream_that_would_share_a_service_s_reported_name(tmp_path: Path) -> None:
+    path = tmp_path / "services.json"
+    path.write_text('{"services": [{"name": "stream:smtp"}], "streams": [{"name": "smtp"}]}')
+    with pytest.raises(ValueError, match="under a service's name"):
+        load_catalog(path)
+
+
 def test_load_catalog_accepts_well_formed_streams(tmp_path: Path) -> None:
     path = tmp_path / "services.json"
     path.write_text('{"services": [], "streams": [{"name": "smtp", "upstream": {"host": "mail", "port": 25}}]}')
