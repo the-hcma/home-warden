@@ -1,7 +1,7 @@
 """Suggest an SMTP relay when none is configured: look for `smtp.<domain>` (#292).
 
 The domain comes from the configured `fqdn` (`warden.example.com` -> `example.com`; a longer name also tries each
-parent, down to two labels, at most MAX_CANDIDATE_DOMAINS of them: the nearest ones, then the last, two-label one). For
+parent, down to two labels, at most MAX_CANDIDATE_DOMAINS of them: the nearest ones, then the last parent). For
 each candidate the host must resolve (one bounded lookup, whose addresses are then connected to directly) and accept
 a connection on 25, 587 or 465 and greet with `220`. The probe only connects and reads that greeting: it never
 authenticates and never sends mail, and it never saves anything -- the operator still has to send a successful test
@@ -64,7 +64,7 @@ def candidate_domains(fqdn: str) -> list[str]:
         return [name]  # example.co.uk is itself the registrable domain
     parents = [".".join(labels[start:]) for start in range(1, len(labels) - 1) if not _is_public_suffix(labels[start:])]
     if len(parents) > MAX_CANDIDATE_DOMAINS:
-        # Keep the nearest parents and the last, two-label one (usually the registrable domain).
+        # Keep the nearest parents and the last one (usually the registrable domain).
         parents = [*parents[: MAX_CANDIDATE_DOMAINS - 1], parents[-1]]
     return parents
 
@@ -81,8 +81,13 @@ def suggest_smtp_config(
     deadline = time.monotonic() + total_timeout
     domains = candidate_domains(fqdn)
     if not domains:
+        reason = (
+            f"The fqdn {fqdn.strip()!r} in config.toml has no domain to look for smtp.<domain> under."
+            if fqdn.strip()
+            else "No fqdn is set in config.toml, so there is no domain to look for smtp.<domain> under."
+        )
         return SmtpSuggestionResult(
-            reason="No fqdn is set in config.toml, so there is no domain to look for smtp.<domain> under.",
+            reason=reason,
             suggestion=None,
             tried=(),
         )
@@ -166,7 +171,10 @@ def _read_line(sock: socket.socket | ssl.SSLSocket, end: float) -> bytes:
     MAX_GREETING_BYTES, within the time left until `end`."""
     data = b""
     while b"\n" not in data and len(data) < MAX_GREETING_BYTES:
-        sock.settimeout(max(end - time.monotonic(), MIN_STEP_SECONDS))
+        left = end - time.monotonic()
+        if left <= 0:
+            break  # a drip-fed greeting does not get more time than the probe's bound
+        sock.settimeout(left)
         chunk = sock.recv(MAX_GREETING_BYTES - len(data))
         if not chunk:
             break

@@ -289,6 +289,13 @@ def test_no_fqdn_explains_why_there_is_no_suggestion() -> None:
     assert "No fqdn is set" in result.reason
 
 
+def test_an_fqdn_with_no_usable_domain_says_so() -> None:
+    result = suggest_smtp_config("co.uk")
+
+    assert result.suggestion is None
+    assert "'co.uk'" in result.reason and "No fqdn is set" not in result.reason
+
+
 # --- GET /settings/smtp/suggestion ------------------------------------------
 
 

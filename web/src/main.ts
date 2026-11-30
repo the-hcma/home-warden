@@ -2851,7 +2851,9 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       const login = username ? ` as ${username}` : " without a login";
       currentHost.textContent =
         `Current setting: ${host}:${port}${login}, sending from ${from}. ` +
-        (ready ? "Alert mail can be sent." : "Not enough to send mail yet: a username needs its password.");
+        (ready
+          ? "Alert mail can be sent."
+          : "Not enough to send mail yet: it needs a host, a from address and a mail domain, and a password when a username is set.");
       return;
     }
     const notEmailed = "No SMTP settings are saved, so alerts are not emailed (they go to stderr). ";
