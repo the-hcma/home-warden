@@ -12,7 +12,8 @@
 hw_format_timestamp() {
   local epoch="${1:-now}"
   if [[ "${epoch}" == "now" ]]; then
-    epoch=-1 # printf's %()T reads -1 as "now"
+    # Read the clock once: both fields below must describe the same instant, even across a second boundary.
+    printf -v epoch '%(%s)T' -1
   fi
   local local_part
   local utc_part
