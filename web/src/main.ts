@@ -2676,6 +2676,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
           return;
         }
         state.existing = null;
+        state.existingUnknown = false;
         applyConfigToInputs(null);
         state.testPassed = false;
         state.message = "Deleted SMTP settings.";
@@ -2774,6 +2775,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
           return;
         }
         state.existing = saved;
+        state.existingUnknown = false;
         applyConfigToInputs(saved);
         state.message = `Saved SMTP settings for ${saved.host}:${saved.port}.`;
       })
