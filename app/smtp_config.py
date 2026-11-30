@@ -129,7 +129,9 @@ def smtp_send_ready(config: SmtpConfig | None) -> bool:
     if not config.host.strip() or not config.from_address.strip() or not config.mail_domain.strip():
         return False
     if not config.username.strip():
-        return True
+        # No login is attempted only when both are empty (smtp_service._maybe_login); a password with no username
+        # would still be sent as a login and fail.
+        return not config.password
     return bool(config.password.strip())
 
 

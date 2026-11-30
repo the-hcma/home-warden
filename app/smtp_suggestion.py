@@ -22,8 +22,8 @@ from dataclasses import dataclass
 MAX_ADDRESSES_PER_HOST = 2
 MAX_CANDIDATE_DOMAINS = 3
 MAX_GREETING_BYTES = 512
-_CONTINUATION_REPLY_LINE = re.compile(rb"^220-[^\r\n]*$")
-_FINAL_REPLY_LINE = re.compile(rb"^220(?: [^\r\n]*)?$")
+_CONTINUATION_REPLY_LINE = re.compile(rb"^220-[^\r\n]*\Z")
+_FINAL_REPLY_LINE = re.compile(rb"^220(?: [^\r\n]*)?\Z")
 MIN_STEP_SECONDS = 0.05
 PROBE_PORTS = (25, 587, 465)
 PROBE_TIMEOUT_SECONDS = 3.0

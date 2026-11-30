@@ -226,6 +226,7 @@ def test_a_second_address_is_tried_when_the_first_does_not_answer() -> None:
         b"220 mail.example.com ESMTP",  # no newline at all
         b"220 mail.example.com ESMTP\n",  # a bare LF is not a CRLF line (RFC 5321)
         b"220-mail.example.com\n220 final\r\n",  # a bare LF inside a multi-line greeting
+        b"220 ready\n\r\n",  # a trailing LF before the CRLF is not a CRLF line
     ],
 )
 def test_a_reply_that_is_not_a_220_greeting_is_not_offered(greeting: bytes) -> None:

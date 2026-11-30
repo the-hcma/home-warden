@@ -153,6 +153,17 @@ def test_smtp_send_ready_requires_host_domain_and_from_address() -> None:
     assert smtp_send_ready(SmtpConfig()) is False
     assert smtp_send_ready(SmtpConfig(from_address="a@b.com", host="smtp.example.com", mail_domain="b.com")) is True
 
+    def ready(username: str, password: str) -> bool:
+        config = SmtpConfig(
+            from_address="a@b.com", host="smtp.example.com", mail_domain="b.com", username=username, password=password
+        )
+        return smtp_send_ready(config)
+
+    assert ready("", "secret") is False  # a password with no username is still a login attempt
+    assert ready("alerts", "") is False
+    assert ready("alerts", "secret") is True
+    assert ready("", "") is True
+
 
 def test_load_smtp_config_gracefully_degrades_on_malformed_file(tmp_path: Path) -> None:
     # Reads stay lenient (matches home_warden_config.load_config's own
