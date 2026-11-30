@@ -1745,6 +1745,7 @@ def test_stream_hostname_lookup_script_applies_no_addrconfig_filter(capsys: pyte
     infos = [
         (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 0, 0, 0)),
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1234", 0, 0, 2)),
     ]
     with (
         patch("socket.getaddrinfo", return_value=infos) as lookup,
@@ -1752,7 +1753,8 @@ def test_stream_hostname_lookup_script_applies_no_addrconfig_filter(capsys: pyte
     ):
         exec(compile(_RESOLVE_SCRIPT, "<resolve>", "exec"), {})
 
-    assert capsys.readouterr().out.split() == ["::1", "127.0.0.1"]
+    # The link-local address keeps its interface (scope id 2), which Python reports outside the address string.
+    assert capsys.readouterr().out.split() == ["::1", "127.0.0.1", "fe80::1234%2"]
     assert lookup.call_args.args[0] == "localhost"
     # getaddrinfo's `flags` defaults to 0: AI_ADDRCONFIG, which would drop ::1 on an IPv4-only host, is never passed.
     assert lookup.call_args.kwargs.get("flags", 0) == 0

@@ -659,10 +659,12 @@ def check_stream_upstream(name: str, stream: dict, timeout: float) -> CheckResul
 # Run in a child process so the lookup can be killed at its timeout (socket.getaddrinfo has none of its own). It
 # passes no flags: `getent ahosts` applies AI_ADDRCONFIG, which drops every address family this host does not
 # configure -- loopback does not count -- so an IPv6-only upstream would be reported down on an IPv4-only host.
+# A link-local IPv6 address keeps its interface outside the address string, so it is appended as `%<scope id>`.
 _RESOLVE_SCRIPT = (
     "import socket, sys\n"
-    "for info in socket.getaddrinfo(sys.argv[1], None, type=socket.SOCK_STREAM):\n"
-    "    print(info[4][0])\n"
+    "for family, _, _, _, sockaddr in socket.getaddrinfo(sys.argv[1], None, type=socket.SOCK_STREAM):\n"
+    "    scope = sockaddr[3] if family == socket.AF_INET6 and len(sockaddr) > 3 else 0\n"
+    "    print(f'{sockaddr[0]}%{scope}' if scope else sockaddr[0])\n"
 )
 
 
