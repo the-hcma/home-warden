@@ -218,3 +218,28 @@ if __name__ == "__main__":
     import pytest
 
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_cli_heals_the_catalog_including_the_web_ui_service(monkeypatch, tmp_path: Path) -> None:
+    config_dir = tmp_path / "xdg" / "home-warden"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text('fqdn = "warden.example.com"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    catalog_path = _write_catalog(tmp_path)
+    creds = _write_credentials(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["catalog-heal", "--services-json", str(catalog_path), "--cloudflare-credentials", str(creds)],
+    )
+    monkeypatch.setattr("app.catalog_heal_cli.enforce_host_guard", lambda caller: True)
+    seen: list[dict] = []
+
+    def _fake_heal(catalog: dict, **kwargs: object) -> list[HealStepResult]:
+        seen.append(catalog)
+        return []
+
+    monkeypatch.setattr("app.catalog_heal_cli.heal_catalog", _fake_heal)
+
+    assert main() == 0
+    assert "home-warden-web-ui" in [s["name"] for s in seen[0]["services"]]

@@ -50,6 +50,8 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
+from app.home_warden_config import catalog_with_web_ui_service, config_path, load_config
+
 CF_API_BASE = "https://api.cloudflare.com/client/v4"
 
 _PEM_CRL_RE = re.compile(rb"-----BEGIN X509 CRL-----.+?-----END X509 CRL-----", re.DOTALL)
@@ -106,6 +108,19 @@ def load_catalog(path: Path) -> dict:
         if upstream is not None and not isinstance(upstream, dict):
             raise ValueError(f"{path}: services[{i}].upstream must be an object, got {type(upstream).__name__}")
     return data
+
+
+def load_served_catalog(path: Path, config_file: Path | None = None) -> dict:
+    """The catalog nginx actually serves: `load_catalog` plus the home-warden
+    web UI's own vhost when `fqdn` is set in config.toml (#289).
+
+    Every health surface (the API route, `catalog-health-check`,
+    `catalog-heal`) loads through here so home-warden itself is checked like
+    any other service, and the three cannot drift apart. Raises like
+    `load_catalog`, plus ValueError when the catalog already claims the web
+    UI's reserved name or server_name -- the same failure rendering gives.
+    """
+    return catalog_with_web_ui_service(load_catalog(path), load_config(config_path(config_file)))
 
 
 def parse_cloudflare_credentials(path: Path) -> dict[str, str] | None:
@@ -569,6 +584,23 @@ def check_local_dns(name: str, service: dict, *, local_dns_port: int, timeout: f
     return CheckResult(name, "local_dns", "ok", f"A/AAAA={', '.join(answers)}")
 
 
+def check_stream_upstream(name: str, stream: dict, timeout: float) -> CheckResult:
+    """A `streams[]` entry is raw TCP passthrough, so unlike `check_upstream`
+    there is no HTTP request to make: the backend either accepts a
+    connection or it does not (#289)."""
+    upstream = stream.get("upstream") or {}
+    host = upstream.get("host")
+    port = upstream.get("port")
+    if not host or not port:
+        return CheckResult(name, "upstream", "fail", "upstream.host/port missing from catalog entry")
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            pass
+    except OSError as e:
+        return CheckResult(name, "upstream", "fail", f"TCP connect to {host}:{port} failed: {e}")
+    return CheckResult(name, "upstream", "ok", f"TCP connect to {host}:{port} succeeded")
+
+
 def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
     if service.get("kind") != "proxy":
         return CheckResult(name, "upstream", "skip", f"kind={service.get('kind')!r}, no upstream to probe")
@@ -678,7 +710,7 @@ def run_all(
     skip_local_dns: bool = False,
     skip_upstream: bool = False,
 ) -> list[CheckResult]:
-    """Run the requested dimensions for every service in the catalog.
+    """Run the requested dimensions for every service (and stream) in the catalog.
 
     Validates `timeout`/`alert_days`/`local_dns_port` here -- the one
     choke point both the CLI and the route funnel through -- rather than
@@ -722,6 +754,16 @@ def run_all(
                     name, service, ca_alert_days=client_ca_alert_days, crl_alert_days=client_crl_alert_days
                 )
             )
+    # Streams are TCP passthrough with no server_name, TLS or client_cert of their own,
+    # so only the upstream-facing dimensions apply (#289).
+    for stream in catalog.get("streams") or []:
+        name = f"stream:{stream.get('name', '<unnamed>')}"
+        if not skip_local_dns:
+            results.append(
+                check_local_dns(name, {**stream, "kind": "proxy"}, local_dns_port=local_dns_port, timeout=timeout)
+            )
+        if not skip_upstream:
+            results.append(check_stream_upstream(name, stream, timeout))
     return results
 
 

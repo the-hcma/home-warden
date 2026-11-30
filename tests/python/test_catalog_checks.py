@@ -34,9 +34,11 @@ from app.catalog_checks import (
     check_cert,
     check_dns,
     check_local_dns,
+    check_stream_upstream,
     check_upstream,
     list_cloudflare_records,
     load_catalog,
+    load_served_catalog,
     parse_cloudflare_credentials,
     run_all,
     sync_dns_record,
@@ -1507,3 +1509,148 @@ def test_sync_dns_record_hostname_target_selects_cname_type() -> None:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+# --- served catalog (home-warden itself) and streams (#289) ---------------------
+
+
+def _stub_local_dns(name: str, service: dict, **kwargs: object) -> CheckResult:
+    return CheckResult(name, "local_dns", "skip", "stub")
+
+
+def _write_config(tmp_path: Path, text: str) -> Path:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(text)
+    return config_file
+
+
+def test_load_served_catalog_adds_web_ui_when_fqdn_set(tmp_path: Path) -> None:
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text('{"services": [{"name": "svc", "kind": "static"}]}')
+    config_file = _write_config(tmp_path, 'fqdn = "warden.example.com"\n')
+
+    catalog = load_served_catalog(catalog_path, config_file)
+
+    assert [s["name"] for s in catalog["services"]] == ["svc", "home-warden-web-ui"]
+    assert catalog["services"][1]["server_name"] == "warden.example.com"
+
+
+def test_load_served_catalog_unchanged_without_fqdn(tmp_path: Path) -> None:
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text('{"services": [{"name": "svc", "kind": "static"}]}')
+
+    catalog = load_served_catalog(catalog_path, tmp_path / "no-config.toml")
+
+    assert [s["name"] for s in catalog["services"]] == ["svc"]
+
+
+def test_load_served_catalog_rejects_reserved_server_name(tmp_path: Path) -> None:
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text('{"services": [{"name": "svc", "kind": "static", "server_name": "warden.example.com"}]}')
+    config_file = _write_config(tmp_path, 'fqdn = "warden.example.com"\n')
+
+    with pytest.raises(ValueError, match="reserved for the web UI"):
+        load_served_catalog(catalog_path, config_file)
+
+
+def test_load_served_catalog_reads_xdg_config_home_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_dir = tmp_path / "xdg" / "home-warden"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text('fqdn = "warden.example.com"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text('{"services": []}')
+
+    catalog = load_served_catalog(catalog_path)
+
+    assert [s["name"] for s in catalog["services"]] == ["home-warden-web-ui"]
+
+
+def test_run_all_checks_every_dimension_for_the_web_ui_service(tmp_path: Path) -> None:
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text('{"services": []}')
+    config_file = _write_config(tmp_path, 'fqdn = "warden.example.com"\n')
+    catalog = load_served_catalog(catalog_path, config_file)
+
+    with (
+        patch("app.catalog_checks.check_local_dns", side_effect=_stub_local_dns),
+        patch("socket.create_connection", side_effect=OSError("refused")),
+    ):
+        results = run_all(
+            catalog,
+            certs_live_dir=tmp_path / "certs",
+            alert_days=10,
+            cf_headers=None,
+            local_dns_port=853,
+            timeout=1,
+            max_retries=0,
+        )
+
+    assert {r.service for r in results} == {"home-warden-web-ui"}
+    assert {r.dimension for r in results} == {"cert", "client_cert", "dns", "local_dns", "upstream"}
+
+
+def test_check_stream_upstream_ok() -> None:
+    stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "10.0.0.5", "port": 8883}}
+    with patch("socket.create_connection") as mock_connect:
+        mock_connect.return_value.__enter__ = lambda self: self
+        mock_connect.return_value.__exit__ = lambda self, *exc: False
+        result = check_stream_upstream("stream:mqtt", stream, timeout=2)
+
+    assert (result.dimension, result.status) == ("upstream", "ok")
+    mock_connect.assert_called_once_with(("10.0.0.5", 8883), timeout=2)
+
+
+def test_check_stream_upstream_connect_failure() -> None:
+    stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "10.0.0.5", "port": 8883}}
+    with patch("socket.create_connection", side_effect=OSError("refused")):
+        result = check_stream_upstream("stream:mqtt", stream, timeout=2)
+
+    assert result.status == "fail"
+    assert "TCP connect to 10.0.0.5:8883 failed" in result.detail
+
+
+def test_check_stream_upstream_missing_host_port() -> None:
+    result = check_stream_upstream("stream:mqtt", {"name": "mqtt", "upstream": {}}, timeout=2)
+
+    assert result.status == "fail"
+    assert "missing" in result.detail
+
+
+def test_run_all_includes_streams_with_applicable_dimensions(tmp_path: Path) -> None:
+    catalog = {"services": [], "streams": [{"name": "mqtt", "listen_port": 8883, "upstream": {"host": "h", "port": 1}}]}
+
+    with (
+        patch("app.catalog_checks.check_local_dns", side_effect=_stub_local_dns) as dns,
+        patch("socket.create_connection", side_effect=OSError("refused")),
+    ):
+        results = run_all(
+            catalog,
+            certs_live_dir=tmp_path,
+            alert_days=10,
+            cf_headers=None,
+            local_dns_port=853,
+            timeout=1,
+            max_retries=0,
+        )
+
+    assert [(r.service, r.dimension) for r in results] == [("stream:mqtt", "local_dns"), ("stream:mqtt", "upstream")]
+    assert dns.call_args.args[1]["kind"] == "proxy"
+
+
+def test_run_all_stream_respects_skip_flags(tmp_path: Path) -> None:
+    catalog = {"services": [], "streams": [{"name": "mqtt", "listen_port": 8883, "upstream": {"host": "h", "port": 1}}]}
+
+    results = run_all(
+        catalog,
+        certs_live_dir=tmp_path,
+        alert_days=10,
+        cf_headers=None,
+        local_dns_port=853,
+        timeout=1,
+        max_retries=0,
+        skip_local_dns=True,
+        skip_upstream=True,
+    )
+
+    assert results == []

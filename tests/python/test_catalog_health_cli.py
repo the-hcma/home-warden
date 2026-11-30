@@ -124,3 +124,25 @@ def test_cli_malformed_env_knob_exits_2_not_traceback(monkeypatch, capsys) -> No
     monkeypatch.setattr(sys, "argv", ["catalog-health-check"])
     assert main() == 2
     assert "ten" in capsys.readouterr().err
+
+
+def test_cli_checks_the_web_ui_service_when_fqdn_set(monkeypatch, tmp_path: Path, capsys) -> None:
+    config_dir = tmp_path / "xdg" / "home-warden"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text('fqdn = "warden.example.com"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text(json.dumps({"services": []}))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["catalog-health-check", "--services-json", str(catalog_path), "--skip-dns", "--skip-upstream"]
+        + ["--skip-local-dns", "--skip-client-cert", "--certs-live-dir", str(tmp_path / "no-certs")],
+    )
+    monkeypatch.setattr("app.catalog_health_cli.enforce_host_guard", lambda caller: True)
+
+    exit_code = main()
+    out = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 1
+    assert [(r["service"], r["dimension"]) for r in out] == [("home-warden-web-ui", "cert")]

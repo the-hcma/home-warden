@@ -12,7 +12,7 @@ from dataclasses import asdict
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.catalog_checks import load_catalog, parse_cloudflare_credentials, run_all
+from app.catalog_checks import load_served_catalog, parse_cloudflare_credentials, run_all
 from app.catalog_health_settings import (
     alert_days,
     certs_live_dir,
@@ -50,7 +50,7 @@ def get_catalog_health(
     # 404/500 contract is decided once for this route, not re-litigated
     # call-by-call as new config inputs are added.
     try:
-        catalog = load_catalog(services_json_path())
+        catalog = load_served_catalog(services_json_path())
         cf_headers = None
         if not skip_dns:
             cf_headers = parse_cloudflare_credentials(cloudflare_credentials_path())
