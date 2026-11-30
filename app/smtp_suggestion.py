@@ -16,13 +16,21 @@ import re
 import socket
 import ssl
 import subprocess
+import time
 from dataclasses import dataclass
 
 MAX_ADDRESSES_PER_HOST = 2
 MAX_CANDIDATE_DOMAINS = 3
+MIN_STEP_SECONDS = 0.05
 PROBE_PORTS = (25, 587, 465)
 PROBE_TIMEOUT_SECONDS = 3.0
+# The whole search, however many candidates, addresses and ports: the settings page waits on it.
+TOTAL_TIMEOUT_SECONDS = 10.0
 SMTP_IMPLICIT_TLS_PORT = 465
+
+# Second-level labels that make `<label>.<2-letter ccTLD>` a public suffix (co.uk, com.au, ac.jp, ...): a heuristic in
+# place of the full Public Suffix List, so a parent walk never offers `smtp.co.uk` and `home-warden@co.uk`.
+_SECOND_LEVEL_SUFFIX_LABELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "net", "or", "org"})
 
 _HOSTNAME_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -50,15 +58,26 @@ def candidate_domains(fqdn: str) -> list[str]:
     if len(labels) < 2 or not all(_HOSTNAME_LABEL.match(label) for label in labels):
         return []
     if len(labels) == 2:
-        return [name]
-    parents = [".".join(labels[start:]) for start in range(1, len(labels) - 1)]
+        return [] if _is_public_suffix(labels) else [name]
+    if len(labels) == 3 and _is_public_suffix(labels[1:]):
+        return [name]  # example.co.uk is itself the registrable domain
+    parents = [".".join(labels[start:]) for start in range(1, len(labels) - 1) if not _is_public_suffix(labels[start:])]
     if len(parents) > MAX_CANDIDATE_DOMAINS:
         # Keep the nearest parents, but never drop the registrable domain (the last, two-label one).
         parents = [*parents[: MAX_CANDIDATE_DOMAINS - 1], parents[-1]]
     return parents
 
 
-def suggest_smtp_config(fqdn: str, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> SmtpSuggestionResult:
+def _is_public_suffix(labels: list[str]) -> bool:
+    return len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _SECOND_LEVEL_SUFFIX_LABELS
+
+
+def suggest_smtp_config(
+    fqdn: str, *, timeout: float = PROBE_TIMEOUT_SECONDS, total_timeout: float = TOTAL_TIMEOUT_SECONDS
+) -> SmtpSuggestionResult:
+    """`timeout` bounds each lookup and each connect-and-greet; `total_timeout` bounds the whole search (it can
+    be overshot by at most one `timeout`, the step in flight when it runs out)."""
+    deadline = time.monotonic() + total_timeout
     domains = candidate_domains(fqdn)
     if not domains:
         return SmtpSuggestionResult(
@@ -70,10 +89,14 @@ def suggest_smtp_config(fqdn: str, *, timeout: float = PROBE_TIMEOUT_SECONDS) ->
     tried: list[str] = []
     for domain in domains:
         host = f"smtp.{domain}"
+        if _remaining(deadline) <= 0:
+            break
         tried.append(host)
-        addresses = _resolve_addresses(host, timeout)
+        addresses = _resolve_addresses(host, min(timeout, _remaining(deadline)))
         for port in PROBE_PORTS:
-            banner = _probe_port(host, addresses, port, timeout)
+            if _remaining(deadline) <= 0:
+                break
+            banner = _probe_port(host, addresses, port, min(timeout, _remaining(deadline)), deadline)
             if banner is not None:
                 return SmtpSuggestionResult(
                     reason=f"{host} answered on port {port}: {banner}",
@@ -86,11 +109,16 @@ def suggest_smtp_config(fqdn: str, *, timeout: float = PROBE_TIMEOUT_SECONDS) ->
                     ),
                     tried=tuple(tried),
                 )
+    out_of_time = " (stopped early: the search ran out of time)" if _remaining(deadline) <= 0 else ""
     return SmtpSuggestionResult(
-        reason=f"No SMTP server answered at {', '.join(tried)}.",
+        reason=f"No SMTP server answered at {', '.join(tried) or 'any candidate'}{out_of_time}.",
         suggestion=None,
         tried=tuple(tried),
     )
+
+
+def _remaining(deadline: float) -> float:
+    return deadline - time.monotonic()
 
 
 def _resolve_addresses(host: str, timeout: float) -> list[str]:
@@ -114,20 +142,24 @@ def _resolve_addresses(host: str, timeout: float) -> list[str]:
     return addresses[:MAX_ADDRESSES_PER_HOST]
 
 
-def _probe_port(host: str, addresses: list[str], port: int, timeout: float) -> str | None:
-    """The first server `220` greeting line across `addresses` (connected to by address, each bounded by
-    `timeout`), or None when none connects and greets in time."""
+def _probe_port(host: str, addresses: list[str], port: int, timeout: float, deadline: float) -> str | None:
+    """The first server `220` greeting line across `addresses` (connected to by address, each connect-and-greet
+    bounded by `timeout`), or None when none connects and greets in time or the search deadline passes."""
     for address in addresses:
-        banner = _probe_address(host, address, port, timeout)
+        if _remaining(deadline) <= 0:
+            return None
+        banner = _probe_address(host, address, port, min(timeout, _remaining(deadline)))
         if banner is not None:
             return banner
     return None
 
 
 def _probe_address(host: str, address: str, port: int, timeout: float) -> str | None:
+    """One address: connect, (TLS handshake,) and read the greeting, all within `timeout` in total."""
+    end = time.monotonic() + timeout
     try:
         with socket.create_connection((address, port), timeout=timeout) as raw:
-            raw.settimeout(timeout)
+            raw.settimeout(max(end - time.monotonic(), MIN_STEP_SECONDS))
             if port == SMTP_IMPLICIT_TLS_PORT:
                 # A read-only probe of "is a mail server here": an internal relay's certificate is often
                 # private, and nothing is sent that a wrong peer could misuse.
@@ -135,6 +167,7 @@ def _probe_address(host: str, address: str, port: int, timeout: float) -> str | 
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
                 with context.wrap_socket(raw, server_hostname=host) as tls:
+                    tls.settimeout(max(end - time.monotonic(), MIN_STEP_SECONDS))
                     greeting = tls.recv(512)
             else:
                 greeting = raw.recv(512)

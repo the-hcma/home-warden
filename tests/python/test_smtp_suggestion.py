@@ -212,6 +212,31 @@ def test_a_second_address_is_tried_when_the_first_does_not_answer() -> None:
     assert result.suggestion is not None and result.suggestion.port == 25
 
 
+def test_candidate_domains_never_offer_a_public_suffix() -> None:
+    assert candidate_domains("warden.example.co.uk") == ["example.co.uk"]
+    assert candidate_domains("a.b.example.com.au") == ["b.example.com.au", "example.com.au"]
+    assert candidate_domains("example.co.uk") == ["example.co.uk"]
+    assert candidate_domains("co.uk") == []
+    assert candidate_domains("com.au") == []
+    # Not a public suffix: a real two-letter-TLD domain whose first label just looks short.
+    assert candidate_domains("warden.co.example.io") == ["co.example.io", "example.io"]
+
+
+def test_the_whole_search_stops_at_the_total_budget() -> None:
+    clock = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 99.0, 99.0, 99.0, 99.0, 99.0, 99.0])
+    connect = _connector({})
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
+        patch("socket.create_connection", connect),
+        patch("time.monotonic", side_effect=lambda: next(clock)),
+    ):
+        result = suggest_smtp_config("a.b.example.com", timeout=3.0, total_timeout=10.0)
+
+    assert result.suggestion is None
+    assert result.tried == ("smtp.b.example.com",)
+    assert "ran out of time" in result.reason
+
+
 def test_no_fqdn_explains_why_there_is_no_suggestion() -> None:
     result = suggest_smtp_config("")
 
