@@ -2418,9 +2418,10 @@ function formatPkiDays(days: null | number | undefined): string {
 // value in the parentheses, so the dashboard agrees with every other timestamp on it.
 function localizeTimestamps(detail: string): string {
   // One pass, so a timestamp this just printed is never matched again: `key=<local> (<UTC>)` becomes
-  // `key=<local>`, and a bare UTC timestamp (tiny-pki's `revoked on 2026-...Z` reasons) becomes its local form.
+  // `key=<local>`, and a bare UTC timestamp (tiny-pki's `revoked on 2026-...+00:00` reasons, from Python's
+  // isoformat(), or `...Z`) becomes its local form.
   return detail.replace(
-    /(?:(\w+)=\d{4}-\d{2}-\d{2} [^()]+ \((\d{4}-\d{2}-\d{2}T[\d:.]+Z)\))|\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/g,
+    /(?:(\w+)=\d{4}-\d{2}-\d{2} [^()]+ \((\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|\+00:00))\))|\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00))\b/g,
     (_match, key: string | undefined, paired: string | undefined, bare: string | undefined) =>
       key ? `${key}=${formatTimestamp(paired)}` : formatTimestamp(bare),
   );
