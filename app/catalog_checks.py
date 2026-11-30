@@ -52,6 +52,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
 from app.home_warden_config import catalog_with_web_ui_service, config_path, load_config
+from app.timefmt import format_timestamp, to_utc_iso
 
 CF_API_BASE = "https://api.cloudflare.com/client/v4"
 
@@ -64,6 +65,9 @@ class CheckResult:
     dimension: str  # "cert" | "client_cert" | "dns" | "local_dns" | "upstream"
     status: str  # "ok" | "fail" | "skip"
     detail: str
+    # The certificate's expiry as UTC ISO-8601 (cert dimension), so a consumer
+    # formats it itself instead of parsing it back out of `detail` (#290).
+    not_after: str | None = None
 
 
 @dataclass
@@ -434,8 +438,20 @@ def check_cert(name: str, service: dict, certs_live_dir: Path, alert_days: int) 
     not_after = cert.not_valid_after_utc
     seconds_left = (not_after - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
     if seconds_left < alert_days * 86400:
-        return CheckResult(name, "cert", "fail", f"expires within {alert_days}d (notAfter={not_after.isoformat()})")
-    return CheckResult(name, "cert", "ok", f"notAfter={not_after.isoformat()}; SANs cover {domain}")
+        return CheckResult(
+            name,
+            "cert",
+            "fail",
+            f"expires within {alert_days}d, notAfter={format_timestamp(not_after)}",
+            not_after=to_utc_iso(not_after),
+        )
+    return CheckResult(
+        name,
+        "cert",
+        "ok",
+        f"notAfter={format_timestamp(not_after)}; SANs cover {domain}",
+        not_after=to_utc_iso(not_after),
+    )
 
 
 def check_client_cert(name: str, service: dict, *, ca_alert_days: int, crl_alert_days: int) -> CheckResult:
@@ -463,9 +479,9 @@ def check_client_cert(name: str, service: dict, *, ca_alert_days: int, crl_alert
         subject = ca.subject.rfc4514_string()
         not_after = ca.not_valid_after_utc
         if not_after <= now:
-            problems.append(f"CA {subject} expired (notAfter={not_after.isoformat()})")
+            problems.append(f"CA {subject} expired, notAfter={format_timestamp(not_after)}")
         elif not_after - now < datetime.timedelta(days=ca_alert_days):
-            problems.append(f"CA {subject} expires within {ca_alert_days}d (notAfter={not_after.isoformat()})")
+            problems.append(f"CA {subject} expires within {ca_alert_days}d, notAfter={format_timestamp(not_after)}")
 
     crl_path = client_cert.get("crl")
     if not crl_path:
@@ -488,10 +504,10 @@ def check_client_cert(name: str, service: dict, *, ca_alert_days: int, crl_alert
         if next_update is None:
             problems.append(f"CRL from {issuer} has no nextUpdate")
         elif next_update <= now:
-            problems.append(f"CRL from {issuer} expired (nextUpdate={next_update.isoformat()})")
+            problems.append(f"CRL from {issuer} expired, nextUpdate={format_timestamp(next_update)}")
         elif next_update - now < datetime.timedelta(days=crl_alert_days):
             problems.append(
-                f"CRL from {issuer} expires within {crl_alert_days}d (nextUpdate={next_update.isoformat()})"
+                f"CRL from {issuer} expires within {crl_alert_days}d, nextUpdate={format_timestamp(next_update)}"
             )
 
     if problems:

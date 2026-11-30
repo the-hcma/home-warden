@@ -37,6 +37,8 @@ readonly script_dir
 
 # shellcheck source=scripts/lib/host-guard
 source "${script_dir}/lib/host-guard"
+# shellcheck source=scripts/lib/timestamp
+source "${script_dir}/lib/timestamp"
 
 scratch_dir="${SCRATCH_DIR:-${HOME}/scratch/home-warden}"
 email_to="${HEALTHCHECK_EMAIL_TO:-}"
@@ -104,7 +106,7 @@ mkdir -p "${scratch_dir}"
 log_out() {
   local msg=$1
   local ts
-  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ) ($(date '+%-I:%M:%S %p %Z'))"
+  ts="$(hw_format_timestamp now)"
   if [[ -n "${INVOCATION_ID:-}" ]]; then
     printf '%s %s\n' "${ts}" "${msg}"
   elif ((verbose)); then
@@ -114,14 +116,9 @@ log_out() {
   fi
 }
 
-# "7:12 AM EST, Nov 28 (12:12 UTC Nov 28)": local time first, UTC in parentheses.
+# Local time first, UTC in parentheses: "2026-11-28 07:12:00 EST (2026-11-28T12:12:00Z)".
 fmt_time() {
-  local epoch=$1
-  local local_fmt='+%-I:%M %p %Z, %b %-d'
-  local utc_fmt='+%H:%M UTC %b %-d'
-  printf '%s (%s)' \
-    "$(date -d "@${epoch}" "${local_fmt}" 2>/dev/null || date -r "${epoch}" "${local_fmt}")" \
-    "$(date -u -d "@${epoch}" "${utc_fmt}" 2>/dev/null || date -u -r "${epoch}" "${utc_fmt}")"
+  hw_format_timestamp "$1"
 }
 
 fmt_duration() {

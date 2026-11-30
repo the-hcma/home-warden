@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# scripts/lib/timestamp — display timestamps: local time zone first, UTC in parentheses (#290).
+#
+#   2026-11-30 09:17:42 EST (2026-11-30T14:17:42Z)
+#
+# Every human-facing timestamp in the operator scripts (log lines, check output) goes through
+# hw_format_timestamp. Machine-readable stamps (state files, snapshot and backup names) stay UTC
+# ISO-8601 and do not use it. The local zone is the host's (TZ or the system zone). The Python and
+# web UI formatters with the same shape are app/timefmt.py and formatTimestamp in web/src/main.ts.
+
+# hw_format_timestamp <epoch|now> — prints the timestamp for the given epoch seconds, or for now.
+hw_format_timestamp() {
+  local epoch="${1:-now}"
+  if [[ "${epoch}" == "now" ]]; then
+    epoch=-1 # printf's %()T reads -1 as "now"
+  fi
+  local local_part
+  local utc_part
+  printf -v local_part '%(%Y-%m-%d %H:%M:%S %Z)T' "${epoch}"
+  TZ=UTC printf -v utc_part '%(%Y-%m-%dT%H:%M:%SZ)T' "${epoch}"
+  printf '%s (%s)' "${local_part}" "${utc_part}"
+}

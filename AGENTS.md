@@ -51,6 +51,7 @@ Systemd-managed **nginx** reverse proxy + certbot runner for home services.
 - Indentation: **2 spaces**. Never tabs.
 - Line length: soft limit of **100 characters**; hard limit of **120**. Comments may exceed only when a long URL would otherwise be broken.
 - **Markdown** (`*.md`): no hard wraps. Each paragraph, list item, or blockquote is a single line, and line breaks only separate blocks (a blank line between paragraphs, one line per list item). The line-length limits above apply to code, not Markdown prose; code fences and tables keep their own line structure. The rule files under `.agents/rules/` and `.cursor/rules/` follow their repository-helpers templates instead.
+- **Timestamps**: every human-facing timestamp (log lines, check details, mail and CLI text, web UI) is the local time zone with UTC in parentheses, e.g. `2026-11-30 09:17:42 EST (2026-11-30T14:17:42Z)` ([#290](https://github.com/the-hcma/home-warden/issues/290)). Use the one formatter per language: `app.timefmt.format_timestamp`, `hw_format_timestamp` in `scripts/lib/timestamp`, `formatTimestamp` in `web/src/main.ts`. Machine-readable values (API JSON fields such as `not_after`, state files, snapshot and backup file names) stay UTC ISO-8601 and are not display text.
 - Function definitions use the `name() {` form (no `function` keyword).
 - Opening `{` stays on the same line as the function name or control keyword.
 - Always quote variable expansions: `"$var"`, `"${array[@]}"`.

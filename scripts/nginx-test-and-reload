@@ -39,6 +39,8 @@ source "${script_dir}/lib/nginx-pid"
 source "${script_dir}/lib/service-group"
 # shellcheck source=scripts/lib/config-fingerprint
 source "${script_dir}/lib/config-fingerprint"
+# shellcheck source=scripts/lib/timestamp
+source "${script_dir}/lib/timestamp"
 
 scratch_dir="${SCRATCH_DIR:-${HOME}/scratch/home-warden}"
 home_nginx_conf="${HOME_NGINX_CONF:-}"
@@ -48,7 +50,7 @@ service_group="$(hw_service_group "${owner}")"
 log() {
   local msg=$1
   local ts
-  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  ts="$(hw_format_timestamp now)"
   mkdir -p "${scratch_dir}"
   printf '%s %s\n' "${ts}" "${msg}"
 }

@@ -167,6 +167,7 @@ type DashboardState = {
 type HealthCheck = {
   detail: string;
   dimension: "cert" | "client_cert" | "dns" | "local_dns" | "upstream";
+  not_after: null | string;
   service: string;
   status: "fail" | "ok" | "skip";
 };
@@ -599,7 +600,7 @@ function inferRenewalState(check: HealthCheck): string {
     return "Not configured";
   }
 
-  const expiry = parseExpiryDate(check.detail);
+  const expiry = parseExpiryDate(check);
   if (check.status === "ok") {
     if (!expiry) {
       return "Healthy";
@@ -1638,7 +1639,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       }
       state.data = data;
       state.error = null;
-      state.lastUpdatedLabel = new Date().toLocaleString();
+      state.lastUpdatedLabel = formatTimestamp(new Date());
     } catch (error: unknown) {
       if (disposed || currentRequest !== requestVersion) {
         return;
@@ -2306,15 +2307,15 @@ function mountPkiView(root: HTMLElement): () => void {
         "CA",
         data.ca?.cn ?? "(unknown)",
         data.ca?.status ?? "unknown",
-        `expires ${formatPkiDate(data.ca?.expires)}`,
+        `expires ${formatTimestamp(data.ca?.expires)}`,
         data.ca?.days_remaining,
         data.ca?.reasons,
       ),
       pkiRow(
         "CRL",
-        `last refreshed ${formatPkiDate(data.crl?.this_update)}`,
+        `last refreshed ${formatTimestamp(data.crl?.this_update)}`,
         data.crl?.status ?? "missing",
-        `next update ${formatPkiDate(data.crl?.next_update)}`,
+        `next update ${formatTimestamp(data.crl?.next_update)}`,
         data.crl?.days_remaining,
         data.crl?.reasons,
       ),
@@ -2350,7 +2351,7 @@ function mountPkiView(root: HTMLElement): () => void {
 
       badge.title = [
         ...certificate.reasons,
-        certificate.revoked_at ? `revoked ${formatPkiDate(certificate.revoked_at)}` : "",
+        certificate.revoked_at ? `revoked ${formatTimestamp(certificate.revoked_at)}` : "",
         certificate.superseded_by ? `superseded by ${certificate.superseded_by}` : "",
       ]
         .filter(Boolean)
@@ -2361,7 +2362,7 @@ function mountPkiView(root: HTMLElement): () => void {
         pkiCell(certificate.cn ?? "(unknown)"),
         pkiCell(certificate.kind ?? ""),
         statusCell,
-        pkiCell(`${formatPkiDate(certificate.expires)}${formatPkiDays(active ? certificate.days_remaining : null)}`),
+        pkiCell(`${formatTimestamp(certificate.expires)}${formatPkiDays(active ? certificate.days_remaining : null)}`),
         pkiCell((certificate.serial ?? "").slice(0, 16)),
       );
       row.lastElementChild?.setAttribute("title", certificate.serial ?? "");
@@ -2406,16 +2407,33 @@ function mountPkiView(root: HTMLElement): () => void {
   }
 }
 
-function formatPkiDate(iso: null | string | undefined): string {
-  if (!iso) {
-    return "(unknown)";
-  }
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleDateString();
-}
-
 function formatPkiDays(days: null | number | undefined): string {
   return typeof days === "number" ? ` (${days} days)` : "";
+}
+
+// Every displayed timestamp is the browser's local time zone with UTC in parentheses, for example
+// "2026-11-30 09:17:42 EST (2026-11-30T14:17:42Z)" (#290). Machine-readable values stay UTC ISO-8601.
+function formatTimestamp(value: Date | null | string | undefined): string {
+  if (value === null || value === undefined || value === "") {
+    return "(unknown)";
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return String(value);
+  }
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+    minute: "2-digit",
+    month: "2-digit",
+    second: "2-digit",
+    timeZoneName: "short",
+    year: "numeric",
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes): string => parts.find((entry) => entry.type === type)?.value ?? "";
+  const local = `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
+  return `${local} ${part("timeZoneName")} (${date.toISOString().slice(0, 19)}Z)`;
 }
 
 function mountSettingsPanel(root: HTMLElement): () => void {
@@ -2707,14 +2725,13 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   }
 }
 
-function parseExpiryDate(detail: string): Date | null {
-  const match = /notAfter=([^); ]+)/u.exec(detail);
-
-  if (!match?.[1]) {
+function parseExpiryDate(check: HealthCheck): Date | null {
+  // The structured UTC field, not the human-readable `detail`, which is formatted for display (#290).
+  if (!check.not_after) {
     return null;
   }
 
-  const expiry = new Date(match[1]);
+  const expiry = new Date(check.not_after);
   return Number.isNaN(expiry.getTime()) ? null : expiry;
 }
 

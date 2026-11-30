@@ -13,9 +13,11 @@ from __future__ import annotations
 import datetime
 import email.message
 import ipaddress
+import re
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -301,6 +303,28 @@ def test_check_cert_valid(tmp_path: Path) -> None:
     result = check_cert("svc", {"server_name": domain}, tmp_path, alert_days=10)
     assert result.status == "ok"
     assert "notAfter=" in result.detail
+
+
+def test_check_cert_reports_expiry_local_first_with_utc_and_a_structured_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        domain = "app.example.com"
+        make_self_signed_cert(tmp_path, domain, days=365)
+        result = check_cert("svc", {"server_name": domain}, tmp_path, alert_days=10)
+        expiring = check_cert("svc", {"server_name": domain}, tmp_path, alert_days=400)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert re.search(
+        r"notAfter=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} E[SD]T \(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\);", result.detail
+    )
+    assert result.not_after is not None and result.not_after.endswith("Z")
+    assert result.not_after in result.detail
+    assert expiring.not_after == result.not_after
+    assert "expires within 400d, notAfter=" in expiring.detail
 
 
 def test_check_cert_expiring_soon(tmp_path: Path) -> None:
