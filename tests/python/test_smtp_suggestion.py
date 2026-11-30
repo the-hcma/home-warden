@@ -213,6 +213,27 @@ def test_a_second_address_is_tried_when_the_first_does_not_answer() -> None:
     assert result.suggestion is not None and result.suggestion.port == 25
 
 
+@pytest.mark.parametrize("greeting", [b"2200 not smtp\r\n", b"220x\r\n", b"2201\r\n", b"HTTP/1.1 220 OK\r\n"])
+def test_a_reply_that_is_not_a_220_greeting_is_not_offered(greeting: bytes) -> None:
+    connect = _connector({("192.0.2.25", 25): greeting})
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
+        patch("socket.create_connection", connect),
+    ):
+        assert suggest_smtp_config("warden.example.com").suggestion is None
+
+
+def test_a_multiline_220_greeting_is_accepted() -> None:
+    connect = _connector({("192.0.2.25", 25): b"220-mail.example.com ESMTP\r\n220 more\r\n"})
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
+        patch("socket.create_connection", connect),
+    ):
+        result = suggest_smtp_config("warden.example.com")
+
+    assert result.suggestion is not None and result.suggestion.banner == "220-mail.example.com ESMTP"
+
+
 def test_a_greeting_split_across_segments_is_read_whole() -> None:
     class Fragmented(_FakeSocket):
         def __init__(self) -> None:

@@ -33,6 +33,9 @@ SMTP_IMPLICIT_TLS_PORT = 465
 # place of the full Public Suffix List, so a parent walk never offers `smtp.co.uk` and `home-warden@co.uk`.
 _SECOND_LEVEL_SUFFIX_LABELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "net", "or", "org"})
 
+# An SMTP "service ready" reply: the code, then a space (last line) or a hyphen (more lines follow).
+_GREETING = re.compile(r"^220[ -]|^220$")
+
 _HOSTNAME_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
@@ -201,4 +204,4 @@ def _probe_address(host: str, address: str, port: int, timeout: float) -> str | 
     except OSError:
         return None
     line = greeting.decode("utf-8", errors="replace").splitlines()[0].strip() if greeting else ""
-    return line if line.startswith("220") else None
+    return line if _GREETING.match(line) else None
