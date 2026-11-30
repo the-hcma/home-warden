@@ -16,7 +16,7 @@ import ipaddress
 import subprocess
 import urllib.error
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from cryptography import x509
@@ -1664,6 +1664,33 @@ def test_check_stream_upstream_ok() -> None:
 
     assert (result.dimension, result.status) == ("upstream", "ok")
     mock_connect.assert_called_once_with(("10.0.0.5", 8883), timeout=2)
+
+
+def test_check_stream_upstream_hostname_is_resolved_under_the_timeout() -> None:
+    stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "mqtt.example.com", "port": 8883}}
+    with (
+        patch("app.catalog_checks.subprocess.run", return_value=MagicMock(returncode=0, stdout="10.0.0.9 STREAM\n")),
+        patch("socket.create_connection") as mock_connect,
+    ):
+        mock_connect.return_value.__enter__ = lambda self: self
+        mock_connect.return_value.__exit__ = lambda self, *exc: False
+        result = check_stream_upstream("stream:mqtt", stream, timeout=2)
+
+    assert result.status == "ok"
+    # The connect is to the resolved address, not the name, so nothing unbounded resolves the name again.
+    mock_connect.assert_called_once_with(("10.0.0.9", 8883), timeout=2)
+
+
+def test_check_stream_upstream_unresolvable_name_fails_without_connecting() -> None:
+    stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "nope.example.com", "port": 8883}}
+    with (
+        patch("app.catalog_checks.subprocess.run", return_value=MagicMock(returncode=2, stdout="")),
+        patch("socket.create_connection") as mock_connect,
+    ):
+        result = check_stream_upstream("stream:mqtt", stream, timeout=2)
+
+    assert result.status == "fail" and "does not resolve" in result.detail
+    mock_connect.assert_not_called()
 
 
 def test_check_stream_upstream_connect_failure() -> None:

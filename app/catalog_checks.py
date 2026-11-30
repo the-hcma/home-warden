@@ -638,12 +638,43 @@ def check_stream_upstream(name: str, stream: dict, timeout: float) -> CheckResul
     port = upstream.get("port")
     if not host or not port:
         return CheckResult(name, "upstream", "fail", "upstream.host/port missing from catalog entry")
+    # The name is resolved here, under `timeout` (socket.create_connection would look it up with no bound), and
+    # each address is then connected to directly.
+    addresses = _addresses_to_connect(host, timeout)
+    if not addresses:
+        return CheckResult(name, "upstream", "fail", f"{host} does not resolve within {timeout:g}s")
+    error: OSError | None = None
+    for address in addresses:
+        try:
+            with socket.create_connection((address, port), timeout=timeout):
+                pass
+        except OSError as e:
+            error = e
+            continue
+        return CheckResult(name, "upstream", "ok", f"TCP connect to {host}:{port} succeeded")
+    return CheckResult(name, "upstream", "fail", f"TCP connect to {host}:{port} failed: {error}")
+
+
+def _addresses_to_connect(host: str, timeout: float) -> list[str]:
+    """`host` itself when it is an IP literal; otherwise up to two addresses from this host's resolver
+    (`getent ahosts`, bounded by `timeout`); [] when it does not resolve or the lookup outlasts `timeout`."""
     try:
-        with socket.create_connection((host, port), timeout=timeout):
-            pass
-    except OSError as e:
-        return CheckResult(name, "upstream", "fail", f"TCP connect to {host}:{port} failed: {e}")
-    return CheckResult(name, "upstream", "ok", f"TCP connect to {host}:{port} succeeded")
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
+        pass
+    try:
+        proc = subprocess.run(["getent", "ahosts", host], capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    addresses: list[str] = []
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0] not in addresses:
+            addresses.append(fields[0])
+    return addresses[:2]
 
 
 def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
