@@ -153,6 +153,32 @@ def test_load_catalog_flattened_upstream_string(tmp_path: Path) -> None:
         load_catalog(path)
 
 
+@pytest.mark.parametrize(
+    ("streams", "message"),
+    [
+        ('"nope"', r"'streams' must be a list"),
+        ('["x"]', r"streams\[0\] must be an object"),
+        ('[{"upstream": "10.0.0.1:25"}]', r"streams\[0\]\.upstream must be an object"),
+        ('[{"upstream": {"host": 5, "port": 25}}]', r"streams\[0\]\.upstream\.host must be a string"),
+        ('[{"upstream": {"host": "h", "port": "25"}}]', r"upstream\.port must be an integer from 1 to 65535"),
+        ('[{"upstream": {"host": "h", "port": 70000}}]', r"upstream\.port must be an integer from 1 to 65535"),
+        ('[{"upstream": {"host": "h", "port": true}}]', r"upstream\.port must be an integer from 1 to 65535"),
+    ],
+)
+def test_load_catalog_rejects_a_malformed_stream(tmp_path: Path, streams: str, message: str) -> None:
+    # run_all probes streams[] too (#289): a bad entry must fail here, not escape as AttributeError/TypeError.
+    path = tmp_path / "services.json"
+    path.write_text('{"services": [], "streams": ' + streams + "}")
+    with pytest.raises(ValueError, match=message):
+        load_catalog(path)
+
+
+def test_load_catalog_accepts_well_formed_streams(tmp_path: Path) -> None:
+    path = tmp_path / "services.json"
+    path.write_text('{"services": [], "streams": [{"name": "smtp", "upstream": {"host": "mail", "port": 25}}]}')
+    assert load_catalog(path)["streams"][0]["name"] == "smtp"
+
+
 # --- parse_cloudflare_credentials ---------------------------------------
 
 

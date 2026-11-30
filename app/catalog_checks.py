@@ -107,7 +107,30 @@ def load_catalog(path: Path) -> dict:
         upstream = entry.get("upstream")
         if upstream is not None and not isinstance(upstream, dict):
             raise ValueError(f"{path}: services[{i}].upstream must be an object, got {type(upstream).__name__}")
+    _validate_streams(path, data.get("streams"))
     return data
+
+
+def _validate_streams(path: Path, streams: object) -> None:
+    """`streams[]` is probed too (#289), so a malformed entry must fail here, loudly, rather than escape
+    `run_all` as an AttributeError/TypeError mid-report."""
+    if streams is None:
+        return
+    if not isinstance(streams, list):
+        raise ValueError(f"{path}: 'streams' must be a list, got {type(streams).__name__}")
+    for i, entry in enumerate(streams):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: streams[{i}] must be an object, got {type(entry).__name__}")
+        upstream = entry.get("upstream")
+        if upstream is None:
+            continue
+        if not isinstance(upstream, dict):
+            raise ValueError(f"{path}: streams[{i}].upstream must be an object, got {type(upstream).__name__}")
+        host, port = upstream.get("host"), upstream.get("port")
+        if host is not None and not isinstance(host, str):
+            raise ValueError(f"{path}: streams[{i}].upstream.host must be a string, got {type(host).__name__}")
+        if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536):
+            raise ValueError(f"{path}: streams[{i}].upstream.port must be an integer from 1 to 65535, got {port!r}")
 
 
 def load_served_catalog(path: Path, config_file: Path | None = None) -> dict:
