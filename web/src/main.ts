@@ -1624,16 +1624,12 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     );
 
     try {
+      // The catalog is shown as soon as it arrives; a slow certificate list does not hold it back.
       const data = await readCatalogHealth();
-      const certificatesResult = await certificatesRequest;
       if (disposed || currentRequest !== requestVersion) {
         return;
       }
       state.data = data;
-      if (certificatesResult.certificates) {
-        state.certificates = certificatesResult.certificates;
-      }
-      state.certificatesError = certificatesResult.error;
       state.error = null;
       state.lastUpdatedLabel = formatTimestamp(new Date());
     } catch (error: unknown) {
@@ -1653,6 +1649,16 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     }
     state.loading = false;
     state.refreshing = false;
+    safeRender();
+
+    const certificatesResult = await certificatesRequest;
+    if (disposed || currentRequest !== requestVersion) {
+      return;
+    }
+    if (certificatesResult.certificates) {
+      state.certificates = certificatesResult.certificates;
+    }
+    state.certificatesError = certificatesResult.error;
     safeRender();
   }
 
@@ -1839,9 +1845,12 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     const totals = document.createElement("p");
 
     // The certificate inventory is its own request: a failed certificate, or no answer at all, is not "healthy".
+    const certificatesPending = certificates === null && certificatesError === null;
     const certificatesHealthy = certificates !== null && certificates.healthy && certificatesError === null;
     heading.textContent =
-      data.healthy && certificatesHealthy ? "Overall status: healthy" : "Overall status: attention needed";
+      data.healthy && (certificatesHealthy || certificatesPending)
+        ? "Overall status: healthy"
+        : "Overall status: attention needed";
     summary.textContent =
       groups.length > 0
         ? `${healthyServices}/${groups.length} services and streams have no failing checks.`
@@ -1852,7 +1861,11 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     totals.textContent = `${okCount} ok, ${failCount} fail, ${skipCount} skip across ${data.checks.length} checks.`;
 
     section.append(heading, summary, totals);
-    if (!certificatesHealthy) {
+    if (certificatesPending) {
+      const pendingNote = document.createElement("p");
+      pendingNote.textContent = "Certificates are still loading.";
+      section.append(pendingNote);
+    } else if (!certificatesHealthy) {
       const certNote = document.createElement("p");
       const failing = certificates?.certificates.filter((certificate) => certificate.status === "fail").length ?? 0;
       certNote.textContent =
