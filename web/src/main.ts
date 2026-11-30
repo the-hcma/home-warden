@@ -2417,9 +2417,12 @@ function formatPkiDays(days: null | number | undefined): string {
 // `notAfter=... (2027-02-28T16:11:37Z)` or `nextUpdate=...`. Show each in the viewer's own zone, from the UTC
 // value in the parentheses, so the dashboard agrees with every other timestamp on it.
 function localizeTimestamps(detail: string): string {
+  // One pass, so a timestamp this just printed is never matched again: `key=<local> (<UTC>)` becomes
+  // `key=<local>`, and a bare UTC timestamp (tiny-pki's `revoked on 2026-...Z` reasons) becomes its local form.
   return detail.replace(
-    /(\w+)=\d{4}-\d{2}-\d{2} [^()]+ \((\d{4}-\d{2}-\d{2}T[\d:.]+Z)\)/g,
-    (_match, key: string, utc: string) => `${key}=${formatTimestamp(utc)}`,
+    /(?:(\w+)=\d{4}-\d{2}-\d{2} [^()]+ \((\d{4}-\d{2}-\d{2}T[\d:.]+Z)\))|\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/g,
+    (_match, key: string | undefined, paired: string | undefined, bare: string | undefined) =>
+      key ? `${key}=${formatTimestamp(paired)}` : formatTimestamp(bare),
   );
 }
 
