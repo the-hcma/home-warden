@@ -1,4 +1,4 @@
-"""GET /health/catalog -- on-demand cert/DNS/internal-upstream validation.
+"""GET /health/catalog (on-demand cert/DNS/internal-upstream validation) and GET /health/certificates (#291).
 
 For the future web UI (the-hcma/home-warden#55) and ad-hoc querying;
 scripts/catalog-health-check (app.catalog_health_cli) is the one-shot/timer
@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Query
 from app.catalog_checks import load_served_catalog, parse_cloudflare_credentials, run_all
 from app.catalog_health_settings import (
     alert_days,
+    certbot_domains_path,
     certs_live_dir,
     client_ca_alert_days,
     client_crl_alert_days,
@@ -25,8 +26,40 @@ from app.catalog_health_settings import (
     services_json_path,
     timeout_seconds,
 )
+from app.cert_inventory import list_managed_certificates, read_certbot_domains
 
 router = APIRouter(prefix="/health", tags=["health"])
+
+
+@router.get("/certificates")
+def get_managed_certificates() -> dict:
+    """Every certificate home-warden manages (#291): the union of certbot-domains, the served catalog and
+    the live directory, with what is out of step between them. Read-only."""
+    if not enforce_host_guard("certificates-api"):
+        raise HTTPException(
+            status_code=503,
+            detail="this host is not the designated home-warden host (see scripts/lib/host-guard)",
+        )
+
+    try:
+        catalog = load_served_catalog(services_json_path())
+        domains = read_certbot_domains(certbot_domains_path())
+        rows = list_managed_certificates(
+            catalog=catalog,
+            certbot_domains=domains,
+            certs_live_dir=certs_live_dir(),
+            alert_days=alert_days(),
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+    return {
+        "certbot_domains_configured": domains is not None,
+        "certificates": [asdict(row) for row in rows],
+        "healthy": not any(row.status == "fail" for row in rows),
+    }
 
 
 @router.get("/catalog")

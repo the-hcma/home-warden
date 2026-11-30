@@ -157,7 +157,25 @@ type CatalogState = {
   streamForm: StreamFormState;
   streams: StreamEntry[];
 };
+type CertificateEntry = {
+  days_left: null | number;
+  detail: string;
+  findings: string[];
+  name: string;
+  not_after: null | string;
+  sans: string[];
+  services: string[];
+  sources: string[];
+  status: "fail" | "ok";
+};
+type CertificatesResponse = {
+  certbot_domains_configured: boolean;
+  certificates: CertificateEntry[];
+  healthy: boolean;
+};
 type DashboardState = {
+  certificates: CertificatesResponse | null;
+  certificatesError: null | string;
   data: HealthResponse | null;
   error: string | null;
   lastUpdatedLabel: string | null;
@@ -540,26 +558,6 @@ async function errorMessage(response: Response): Promise<string> {
   return response.statusText || "Request failed";
 }
 
-function extractCertDomain(check: HealthCheck): string | null {
-  const coverPrefix = "SANs cover ";
-  const coverIndex = check.detail.indexOf(coverPrefix);
-  if (coverIndex >= 0) {
-    return check.detail.slice(coverIndex + coverPrefix.length).trim() || null;
-  }
-
-  const missingPathMatch = /\/live\/([^/]+)\/fullchain\.pem/u.exec(check.detail);
-  if (missingPathMatch?.[1]) {
-    return missingPathMatch[1];
-  }
-
-  const sanFailureMatch = /^([^ ]+) not covered by cert SANs/u.exec(check.detail);
-  if (sanFailureMatch?.[1]) {
-    return sanFailureMatch[1];
-  }
-
-  return null;
-}
-
 async function fetchJson<T>(path: string, init: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -593,31 +591,6 @@ function groupHealthChecks(checks: HealthCheck[]): HealthGroup[] {
   }
 
   return Array.from(groups.values()).sort((left, right) => left.service.localeCompare(right.service));
-}
-
-function inferRenewalState(check: HealthCheck): string {
-  if (check.status === "skip") {
-    return "Not configured";
-  }
-
-  const expiry = parseExpiryDate(check);
-  if (check.status === "ok") {
-    if (!expiry) {
-      return "Healthy";
-    }
-    const daysLeft = Math.ceil((expiry.getTime() - Date.now()) / 86_400_000);
-    return daysLeft >= 0 ? `Healthy (${daysLeft}d left)` : `Expired ${Math.abs(daysLeft)}d ago`;
-  }
-
-  if (check.detail.startsWith("expires within ")) {
-    if (!expiry) {
-      return "Renewal due soon";
-    }
-    const daysLeft = Math.ceil((expiry.getTime() - Date.now()) / 86_400_000);
-    return daysLeft >= 0 ? `Renew soon (${daysLeft}d left)` : `Expired ${Math.abs(daysLeft)}d ago`;
-  }
-
-  return "Action needed";
 }
 
 async function login(username: string, password: string): Promise<void> {
@@ -1588,6 +1561,8 @@ function mountCatalogManager(root: HTMLElement): () => void {
 
 function mountHealthDashboard(root: HTMLElement): () => void {
   const state: DashboardState = {
+    certificates: null,
+    certificatesError: null,
     data: null,
     error: null,
     lastUpdatedLabel: null,
@@ -1632,12 +1607,26 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     state.refreshing = hasData;
     safeRender();
 
+    // The certificate list is its own request: a failure there must not blank the rest of the dashboard.
+    const certificatesRequest = readManagedCertificates().then(
+      (certificates) => ({ certificates, error: null }),
+      (error: unknown) => ({
+        certificates: null,
+        error: error instanceof Error ? error.message : "Failed to load certificates",
+      }),
+    );
+
     try {
       const data = await readCatalogHealth();
+      const certificatesResult = await certificatesRequest;
       if (disposed || currentRequest !== requestVersion) {
         return;
       }
       state.data = data;
+      if (certificatesResult.certificates) {
+        state.certificates = certificatesResult.certificates;
+      }
+      state.certificatesError = certificatesResult.error;
       state.error = null;
       state.lastUpdatedLabel = formatTimestamp(new Date());
     } catch (error: unknown) {
@@ -1711,15 +1700,12 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       controls,
       renderHealthSummary(state.data),
       renderServiceDashboard(state.data),
-      renderCertificatePanel(state.data),
+      renderCertificatePanel(state.certificates, state.certificatesError),
     );
     root.replaceChildren(container);
   }
 
-  function renderCertificatePanel(data: HealthResponse): HTMLElement {
-    const certChecks = data.checks
-      .filter((check) => check.dimension === "cert")
-      .sort((left, right) => left.service.localeCompare(right.service));
+  function renderCertificatePanel(certificates: CertificatesResponse | null, error: null | string): HTMLElement {
     const section = document.createElement("section");
     const heading = document.createElement("h3");
 
@@ -1727,18 +1713,32 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     section.append(heading);
     styleSection(section);
 
-    if (certChecks.length === 0) {
+    if (error) {
+      const errorNode = document.createElement("p");
+      errorNode.classList.add("error-banner");
+      errorNode.textContent = certificates ? `${error}. Showing last successful response.` : error;
+      section.append(errorNode);
+    }
+
+    if (!certificates || certificates.certificates.length === 0) {
       const empty = document.createElement("p");
-      empty.textContent = "No server-certificate checks were returned.";
+      empty.textContent = certificates ? "No managed certificates were found." : "Certificate data is not available yet.";
       section.append(empty, renderClientCertPlaceholder());
       return section;
+    }
+
+    if (!certificates.certbot_domains_configured) {
+      const note = document.createElement("p");
+      note.classList.add("message");
+      note.textContent = "No certbot-domains file on this host, so renewal membership is not checked.";
+      section.append(note);
     }
 
     const table = document.createElement("table");
     const headerRow = document.createElement("tr");
 
     styleTable(table);
-    for (const title of ["Service", "Domain", "Status", "Renewal", "Detail"]) {
+    for (const title of ["Certificate", "Status", "Expires", "Days left", "Services", "Known to", "Detail"]) {
       const cell = document.createElement("th");
       cell.textContent = title;
       styleTableCell(cell, true);
@@ -1746,26 +1746,37 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     }
     table.append(headerRow);
 
-    for (const check of certChecks) {
-      const detailCell = document.createElement("td");
-      const domainCell = document.createElement("td");
-      const renewalCell = document.createElement("td");
+    for (const certificate of certificates.certificates) {
       const row = document.createElement("tr");
-      const serviceCell = document.createElement("td");
-      const statusCell = document.createElement("td");
+      const cells = [
+        document.createElement("td"),
+        document.createElement("td"),
+        document.createElement("td"),
+        document.createElement("td"),
+        document.createElement("td"),
+        document.createElement("td"),
+        document.createElement("td"),
+      ] as const;
+      const [nameCell, statusCell, expiresCell, daysCell, servicesCell, sourcesCell, detailCell] = cells;
 
-      detailCell.textContent = localizeTimestamps(check.detail);
-      domainCell.append(renderDomainLink(extractCertDomain(check), "Unavailable from current API response"));
-      renewalCell.textContent = inferRenewalState(check);
-      serviceCell.textContent = check.service;
-      statusCell.append(buildStatusBadge(check.status));
-      styleTableCell(detailCell);
-      styleTableCell(domainCell);
-      styleTableCell(renewalCell);
-      styleTableCell(serviceCell);
-      styleTableCell(statusCell);
+      nameCell.append(renderDomainLink(certificate.name, certificate.name));
+      statusCell.append(buildStatusBadge(certificate.status));
+      expiresCell.textContent = certificate.not_after ? formatTimestamp(certificate.not_after) : "—";
+      daysCell.textContent = certificate.days_left === null ? "—" : String(certificate.days_left);
+      servicesCell.textContent = certificate.services.join(", ") || "—";
+      sourcesCell.textContent = certificate.sources.join(", ");
+      detailCell.append(certificate.detail);
+      for (const finding of certificate.findings) {
+        const note = document.createElement("p");
+        note.classList.add("check-detail");
+        note.textContent = finding;
+        detailCell.append(note);
+      }
+      for (const cell of cells) {
+        styleTableCell(cell);
+      }
 
-      row.append(serviceCell, domainCell, statusCell, renewalCell, detailCell);
+      row.append(...cells);
       table.append(row);
     }
 
@@ -2739,16 +2750,6 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   }
 }
 
-function parseExpiryDate(check: HealthCheck): Date | null {
-  // The structured UTC field, not the human-readable `detail`, which is formatted for display (#290).
-  if (!check.not_after) {
-    return null;
-  }
-
-  const expiry = new Date(check.not_after);
-  return Number.isNaN(expiry.getTime()) ? null : expiry;
-}
-
 function parseListField(value: string): string[] {
   return value
     .split(/[\n,]/u)
@@ -2761,6 +2762,12 @@ async function previewCatalogMutation(request: CatalogMutationRequest): Promise<
     body: JSON.stringify(request),
     headers: { "Content-Type": "application/json" },
     method: "POST",
+  });
+}
+
+async function readManagedCertificates(): Promise<CertificatesResponse> {
+  return fetchJson<CertificatesResponse>("/health/certificates", {
+    method: "GET",
   });
 }
 
