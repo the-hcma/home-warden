@@ -1773,14 +1773,14 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     return section;
   }
 
-  // The server words `notAfter=<its local zone> (<UTC>)` into the detail; show the viewer's own zone instead,
-  // from the structured `not_after`, so the dashboard agrees with every other timestamp in it.
-  function localizeNotAfter(check: HealthCheck): string {
-    if (!check.not_after) {
-      return check.detail;
-    }
-    const notAfter = formatTimestamp(check.not_after);
-    return check.detail.replace(/notAfter=\d{4}-\d{2}-\d{2} \S+ \S+ \([^)]*\)/, () => `notAfter=${notAfter}`);
+  // The server words every timestamp in a detail as `key=<its local zone> (<UTC ISO>)` (app/timefmt.py), e.g.
+  // `notAfter=... (2027-02-28T16:11:37Z)` or `nextUpdate=...`. Show each in the viewer's own zone, from the UTC
+  // value in the parentheses, so the dashboard agrees with every other timestamp on it.
+  function localizeTimestamps(detail: string): string {
+    return detail.replace(
+      /(\w+)=\d{4}-\d{2}-\d{2} [^()]+ \((\d{4}-\d{2}-\d{2}T[\d:.]+Z)\)/g,
+      (_match, key: string, utc: string) => `${key}=${formatTimestamp(utc)}`,
+    );
   }
 
   function renderCheckCell(check: HealthCheck | null): HTMLElement {
@@ -1792,7 +1792,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     }
 
     const detail = document.createElement("p");
-    detail.textContent = localizeNotAfter(check);
+    detail.textContent = localizeTimestamps(check.detail);
     detail.classList.add("check-detail");
 
     wrapper.append(buildStatusBadge(check.status), detail);
