@@ -1773,16 +1773,6 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     return section;
   }
 
-  // The server words every timestamp in a detail as `key=<its local zone> (<UTC ISO>)` (app/timefmt.py), e.g.
-  // `notAfter=... (2027-02-28T16:11:37Z)` or `nextUpdate=...`. Show each in the viewer's own zone, from the UTC
-  // value in the parentheses, so the dashboard agrees with every other timestamp on it.
-  function localizeTimestamps(detail: string): string {
-    return detail.replace(
-      /(\w+)=\d{4}-\d{2}-\d{2} [^()]+ \((\d{4}-\d{2}-\d{2}T[\d:.]+Z)\)/g,
-      (_match, key: string, utc: string) => `${key}=${formatTimestamp(utc)}`,
-    );
-  }
-
   function renderCheckCell(check: HealthCheck | null): HTMLElement {
     const wrapper = document.createElement("div");
 
@@ -2360,7 +2350,7 @@ function mountPkiView(root: HTMLElement): () => void {
         : pkiBadge(certificate.state ?? "unknown", "badge--skip");
 
       badge.title = [
-        ...certificate.reasons,
+        ...certificate.reasons.map(localizeTimestamps),
         certificate.revoked_at ? `revoked ${formatTimestamp(certificate.revoked_at)}` : "",
         certificate.superseded_by ? `superseded by ${certificate.superseded_by}` : "",
       ]
@@ -2423,6 +2413,16 @@ function formatPkiDays(days: null | number | undefined): string {
 
 // Every displayed timestamp is the browser's local time zone with UTC in parentheses, for example
 // "2026-11-30 09:17:42 EST (2026-11-30T14:17:42Z)" (#290). Machine-readable values stay UTC ISO-8601.
+// The server words every timestamp in a detail as `key=<its local zone> (<UTC ISO>)` (app/timefmt.py), e.g.
+// `notAfter=... (2027-02-28T16:11:37Z)` or `nextUpdate=...`. Show each in the viewer's own zone, from the UTC
+// value in the parentheses, so the dashboard agrees with every other timestamp on it.
+function localizeTimestamps(detail: string): string {
+  return detail.replace(
+    /(\w+)=\d{4}-\d{2}-\d{2} [^()]+ \((\d{4}-\d{2}-\d{2}T[\d:.]+Z)\)/g,
+    (_match, key: string, utc: string) => `${key}=${formatTimestamp(utc)}`,
+  );
+}
+
 function formatTimestamp(value: Date | null | string | undefined): string {
   if (value === null || value === undefined || value === "") {
     return "(unknown)";
@@ -3086,7 +3086,8 @@ function pkiRow(
   const statusCell = document.createElement("td");
   const badge = pkiStatusBadge(status);
 
-  badge.title = (reasons ?? []).join("; ");
+  // tiny-pki's reasons can carry a timestamp too: show it in the viewer's own zone, like every other one.
+  badge.title = (reasons ?? []).map(localizeTimestamps).join("; ");
   styleTableCell(statusCell);
   statusCell.append(badge);
   row.append(pkiCell(label), pkiCell(subject), statusCell, pkiCell(`${when}${formatPkiDays(days)}`));
