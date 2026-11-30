@@ -1851,7 +1851,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       const certNote = document.createElement("p");
       const failing = certificates?.certificates.filter((certificate) => certificate.status === "fail").length ?? 0;
       certNote.textContent =
-        certificates === null
+        certificates === null || certificatesError !== null
           ? `Certificates could not be listed: ${certificatesError ?? "no data yet"}.`
           : `${failing} managed certificate${failing === 1 ? "" : "s"} failing (see Certificates below).`;
       section.append(certNote);
