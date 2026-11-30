@@ -656,8 +656,9 @@ def check_stream_upstream(name: str, stream: dict, timeout: float) -> CheckResul
 
 
 def _addresses_to_connect(host: str, timeout: float) -> list[str]:
-    """`host` itself when it is an IP literal; otherwise up to two addresses from this host's resolver
-    (`getent ahosts`, bounded by `timeout`); [] when it does not resolve or the lookup outlasts `timeout`."""
+    """`host` itself when it is an IP literal; otherwise the addresses from this host's resolver
+    (`getent ahosts`, bounded by `timeout`); [] when it does not resolve or the lookup outlasts `timeout`. Every
+    address is kept: a stream is up when any one of them accepts a connection."""
     try:
         ipaddress.ip_address(host)
         return [host]
@@ -674,7 +675,7 @@ def _addresses_to_connect(host: str, timeout: float) -> list[str]:
         fields = line.split()
         if fields and fields[0] not in addresses:
             addresses.append(fields[0])
-    return addresses[:2]
+    return addresses
 
 
 def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:

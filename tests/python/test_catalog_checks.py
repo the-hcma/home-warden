@@ -1681,6 +1681,24 @@ def test_check_stream_upstream_hostname_is_resolved_under_the_timeout() -> None:
     mock_connect.assert_called_once_with(("10.0.0.9", 8883), timeout=2)
 
 
+def test_check_stream_upstream_is_up_when_a_later_address_accepts() -> None:
+    stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "mqtt.example.com", "port": 8883}}
+    output = "10.0.0.1 STREAM\n10.0.0.2 STREAM\n10.0.0.3 STREAM\n"
+
+    def connect(address: tuple[str, int], timeout: float) -> MagicMock:
+        if address[0] != "10.0.0.3":
+            raise OSError("refused")
+        return MagicMock()
+
+    with (
+        patch("app.catalog_checks.subprocess.run", return_value=MagicMock(returncode=0, stdout=output)),
+        patch("socket.create_connection", side_effect=connect),
+    ):
+        result = check_stream_upstream("stream:mqtt", stream, timeout=2)
+
+    assert result.status == "ok"
+
+
 def test_check_stream_upstream_unresolvable_name_fails_without_connecting() -> None:
     stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "nope.example.com", "port": 8883}}
     with (
