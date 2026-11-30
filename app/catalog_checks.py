@@ -121,6 +121,7 @@ def _validate_streams(path: Path, streams: object, service_names: set[str]) -> N
     if not isinstance(streams, list):
         raise ValueError(f"{path}: 'streams' must be a list, got {type(streams).__name__}")
     seen: set[str] = set()
+    listen_ports: set[int] = set()
     for i, entry in enumerate(streams):
         if not isinstance(entry, dict):
             raise ValueError(f"{path}: streams[{i}] must be an object, got {type(entry).__name__}")
@@ -130,6 +131,14 @@ def _validate_streams(path: Path, streams: object, service_names: set[str]) -> N
         if stream_name in seen:
             raise ValueError(f"{path}: streams[{i}].name {stream_name!r} is used by an earlier stream")
         seen.add(stream_name)
+        listen_port = entry.get("listen_port")
+        if isinstance(listen_port, bool) or not isinstance(listen_port, int) or not 1 <= listen_port <= 65535:
+            raise ValueError(
+                f"{path}: streams[{i}].listen_port must be an integer from 1 to 65535, got {listen_port!r}"
+            )
+        if listen_port in listen_ports:
+            raise ValueError(f"{path}: streams[{i}].listen_port {listen_port} is already used by an earlier stream")
+        listen_ports.add(listen_port)
         if f"stream:{stream_name}" in service_names:
             # run_all reports a stream as `stream:<name>`; a service of that name would share its checks and
             # its catalog-heal alert state.

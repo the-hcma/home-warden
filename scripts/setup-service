@@ -667,6 +667,14 @@ check_prerequisites() {
       echo "ERROR: scripts/catalog-heal missing or not executable" >&2
       missing=1
     fi
+    # The catalog-heal unit gets XDG_CONFIG_HOME too (it reads the web UI's vhost from config.toml), and that
+    # value goes into the unit through sed, so it has to pass the same check as the web UI's paths.
+    local xdg_problem
+    if xdg_problem="$(unit_path_problem "${XDG_CONFIG_HOME:-${HOME}/.config}")"; then
+      echo "ERROR: XDG_CONFIG_HOME (${XDG_CONFIG_HOME:-${HOME}/.config}) ${xdg_problem};" \
+        "the catalog-heal unit cannot be installed with it" >&2
+      missing=1
+    fi
   fi
   if ((web_ui_enabled)); then
     if [[ ! -f "${unit_template_dir}/home-warden-web.service" ]]; then

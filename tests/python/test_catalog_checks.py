@@ -161,19 +161,30 @@ def test_load_catalog_flattened_upstream_string(tmp_path: Path) -> None:
         ('[{"upstream": {"host": "h", "port": 25}}]', r"streams\[0\]\.name must be a non-empty string"),
         ('[{"name": ["x"]}]', r"streams\[0\]\.name must be a non-empty string"),
         ('[{"name": " "}]', r"streams\[0\]\.name must be a non-empty string"),
-        ('[{"name": "a"}, {"name": "a"}]', r"streams\[1\]\.name 'a' is used by an earlier stream"),
-        ('[{"name": "s", "upstream": "10.0.0.1:25"}]', r"streams\[0\]\.upstream must be an object"),
-        ('[{"name": "s", "upstream": {"host": 5, "port": 25}}]', r"streams\[0\]\.upstream\.host must be a string"),
+        ('[{"name": "a", "listen_port": 1}, {"name": "a", "listen_port": 2}]', r"streams\[1\]\.name 'a' is used"),
+        ('[{"name": "s"}]', r"streams\[0\]\.listen_port must be an integer from 1 to 65535"),
+        ('[{"name": "s", "listen_port": "8883"}]', r"streams\[0\]\.listen_port must be an integer"),
+        ('[{"name": "s", "listen_port": 0}]', r"streams\[0\]\.listen_port must be an integer"),
+        ('[{"name": "s", "listen_port": true}]', r"streams\[0\]\.listen_port must be an integer"),
         (
-            '[{"name": "s", "upstream": {"host": "h", "port": "25"}}]',
+            '[{"name": "a", "listen_port": 8883}, {"name": "b", "listen_port": 8883}]',
+            r"listen_port 8883 is already used",
+        ),
+        ('[{"name": "s", "listen_port": 1, "upstream": "10.0.0.1:25"}]', r"streams\[0\]\.upstream must be an object"),
+        (
+            '[{"name": "s", "listen_port": 1, "upstream": {"host": 5, "port": 25}}]',
+            r"streams\[0\]\.upstream\.host must be a string",
+        ),
+        (
+            '[{"name": "s", "listen_port": 1, "upstream": {"host": "h", "port": "25"}}]',
             r"upstream\.port must be an integer from 1 to 65535",
         ),
         (
-            '[{"name": "s", "upstream": {"host": "h", "port": 70000}}]',
+            '[{"name": "s", "listen_port": 1, "upstream": {"host": "h", "port": 70000}}]',
             r"upstream\.port must be an integer from 1 to 65535",
         ),
         (
-            '[{"name": "s", "upstream": {"host": "h", "port": true}}]',
+            '[{"name": "s", "listen_port": 1, "upstream": {"host": "h", "port": true}}]',
             r"upstream\.port must be an integer from 1 to 65535",
         ),
     ],
@@ -188,20 +199,22 @@ def test_load_catalog_rejects_a_malformed_stream(tmp_path: Path, streams: str, m
 
 def test_load_catalog_rejects_a_stream_that_would_share_a_service_s_reported_name(tmp_path: Path) -> None:
     path = tmp_path / "services.json"
-    path.write_text('{"services": [{"name": "stream:smtp"}], "streams": [{"name": "smtp"}]}')
+    path.write_text('{"services": [{"name": "stream:smtp"}], "streams": [{"name": "smtp", "listen_port": 25}]}')
     with pytest.raises(ValueError, match="under a service's name"):
         load_catalog(path)
 
 
 def test_load_catalog_tolerates_an_unhashable_service_name(tmp_path: Path) -> None:
     path = tmp_path / "services.json"
-    path.write_text('{"services": [{"name": ["x"]}], "streams": [{"name": "smtp"}]}')
+    path.write_text('{"services": [{"name": ["x"]}], "streams": [{"name": "smtp", "listen_port": 25}]}')
     assert load_catalog(path)["streams"][0]["name"] == "smtp"
 
 
 def test_load_catalog_accepts_well_formed_streams(tmp_path: Path) -> None:
     path = tmp_path / "services.json"
-    path.write_text('{"services": [], "streams": [{"name": "smtp", "upstream": {"host": "mail", "port": 25}}]}')
+    path.write_text(
+        '{"services": [], "streams": [{"name": "smtp", "listen_port": 2525, "upstream": {"host": "mail", "port": 25}}]}'
+    )
     assert load_catalog(path)["streams"][0]["name"] == "smtp"
 
 
