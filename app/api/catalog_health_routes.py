@@ -52,7 +52,7 @@ def get_managed_certificates() -> dict:
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
     return {

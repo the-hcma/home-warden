@@ -58,9 +58,13 @@ def list_managed_certificates(
 ) -> list[ManagedCertificate]:
     """One row per certificate name known to any source, sorted by name.
 
+    Raises ValueError for a negative `alert_days` and OSError when the live directory exists but cannot be listed.
+
     `certbot_domains=None` means the domains file does not exist on this host: membership findings are then left
     out instead of flagging every certificate.
     """
+    if alert_days < 0:
+        raise ValueError(f"alert_days must not be negative, got {alert_days}")
     moment = now or datetime.datetime.now(datetime.timezone.utc)
     services_by_name = _services_by_server_name(catalog)
     live_names = _live_lineage_names(certs_live_dir)
@@ -113,15 +117,12 @@ def _build_row(
         row.detail = f"{certs_live_dir / name / 'fullchain.pem'} is missing or unreadable"
         return row
 
-    via = ""
     if lineage is None:
-        covering = _covering_lineage(name, lineages)
-        if covering is None:
-            row.status = "fail"
-            row.detail = "no certificate on disk and no other lineage covers it (never issued?)"
-            return row
-        lineage = covering
-        via = f"covered by lineage {lineage.name}; "
+        # nginx loads `live/<server_name>/fullchain.pem` and cert-renewer issues one lineage per domain
+        # (`--cert-name`), so another lineage's SANs covering the name does not make it servable.
+        row.status = "fail"
+        row.detail = f"no certificate at {certs_live_dir / name / 'fullchain.pem'} (never issued?)"
+        return row
 
     row.sans = list(lineage.sans)
     row.not_after = to_utc_iso(lineage.not_after)
@@ -136,18 +137,10 @@ def _build_row(
         row.detail = f"{name} not covered by cert SANs ({', '.join(lineage.sans) or 'none found'}); {expiry}"
     elif lineage.not_after - moment < datetime.timedelta(days=alert_days):
         row.status = "fail"
-        row.detail = f"{via}expires within {alert_days}d, {expiry}"
+        row.detail = f"expires within {alert_days}d, {expiry}"
     else:
-        row.detail = f"{via}{expiry}"
+        row.detail = expiry
     return row
-
-
-def _covering_lineage(name: str, lineages: dict[str, _Lineage]) -> _Lineage | None:
-    for lineage_name in sorted(lineages):
-        lineage = lineages[lineage_name]
-        if any(_san_covers(san, name) for san in lineage.sans):
-            return lineage
-    return None
 
 
 def _findings(
@@ -168,8 +161,11 @@ def _findings(
 def _live_lineage_names(certs_live_dir: Path) -> set[str]:
     try:
         return {entry.name for entry in certs_live_dir.iterdir() if entry.is_dir()}
-    except OSError:
+    except FileNotFoundError:
+        # No live directory at all: certbot has not issued anything on this host yet.
         return set()
+    # Any other OSError (e.g. a permission failure) propagates: an unreadable directory is not an empty one,
+    # and an empty inventory would read as healthy.
 
 
 def _read_lineage(certs_live_dir: Path, name: str) -> _Lineage | None:

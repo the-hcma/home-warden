@@ -114,13 +114,21 @@ def test_missing_domains_file_leaves_membership_findings_out(tmp_path: Path) -> 
     assert rows["a.example.com"].sources == ["catalog", "live"]
 
 
-def test_name_covered_by_another_lineage_wildcard_is_ok(tmp_path: Path) -> None:
+def test_another_lineage_covering_the_name_does_not_make_it_servable(tmp_path: Path) -> None:
+    # nginx loads live/<server_name>/fullchain.pem, and cert-renewer issues one lineage per domain.
     make_lineage(tmp_path, "example.com", sans=["example.com", "*.example.com"])
     rows = _rows(tmp_path, catalog=_catalog("app.example.com"), domains={"example.com"})
 
     row = rows["app.example.com"]
-    assert row.status == "ok"
-    assert row.detail.startswith("covered by lineage example.com; ")
+    assert row.status == "fail"
+    assert row.detail == f"no certificate at {tmp_path / 'app.example.com' / 'fullchain.pem'} (never issued?)"
+
+
+def test_own_lineage_with_a_wildcard_san_covers_its_name(tmp_path: Path) -> None:
+    make_lineage(tmp_path, "app.example.com", sans=["*.example.com"])
+    rows = _rows(tmp_path, catalog=_catalog("app.example.com"), domains={"app.example.com"})
+
+    assert rows["app.example.com"].status == "ok"
 
 
 def test_wildcard_covers_one_label_only(tmp_path: Path) -> None:
@@ -159,6 +167,18 @@ def test_rows_are_sorted_and_missing_live_dir_is_tolerated(tmp_path: Path) -> No
 
     assert [row.name for row in rows] == ["a.example.com", "b.example.com"]
     assert all(row.status == "fail" for row in rows)
+
+
+def test_unreadable_live_directory_is_an_error_not_an_empty_inventory(tmp_path: Path) -> None:
+    with patch("pathlib.Path.iterdir", side_effect=PermissionError("denied")):
+        with pytest.raises(PermissionError):
+            _rows(tmp_path, catalog=_catalog("a.example.com"), domains=None)
+
+
+def test_negative_alert_days_is_rejected(tmp_path: Path) -> None:
+    make_lineage(tmp_path, "a.example.com", days=1)
+    with pytest.raises(ValueError, match="alert_days must not be negative"):
+        _rows(tmp_path, catalog=_catalog("a.example.com"), domains=None, alert_days=-1)
 
 
 def test_service_without_server_name_is_not_a_certificate(tmp_path: Path) -> None:
@@ -250,3 +270,18 @@ def test_route_reports_when_certbot_domains_file_is_absent(tmp_path: Path) -> No
         body = _client().get("/health/certificates").json()
 
     assert body == {"certbot_domains_configured": False, "certificates": [], "healthy": True}
+
+
+def test_route_unreadable_live_directory_is_a_500(tmp_path: Path) -> None:
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text(json.dumps({"services": []}))
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.services_json_path", return_value=catalog_path),
+        patch("app.api.catalog_health_routes.certbot_domains_path", return_value=tmp_path / "none"),
+        patch("app.api.catalog_health_routes.certs_live_dir", return_value=tmp_path / "live"),
+        patch("app.cert_inventory.Path.iterdir", side_effect=PermissionError("denied")),
+    ):
+        response = _client().get("/health/certificates")
+
+    assert response.status_code == 500
