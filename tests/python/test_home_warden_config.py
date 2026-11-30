@@ -47,6 +47,17 @@ def test_catalog_with_web_ui_service_appends_the_self_catalog_entry() -> None:
     assert [service["name"] for service in catalog["services"]] == ["downloads"]
 
 
+def test_catalog_with_web_ui_service_keeps_streams() -> None:
+    stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "10.0.0.5", "port": 8883}}
+
+    merged = catalog_with_web_ui_service(
+        {"services": [], "streams": [stream]}, HomeWardenConfig(fqdn="warden.example.com")
+    )
+
+    assert [service["name"] for service in merged["services"]] == ["home-warden-web-ui"]
+    assert merged["streams"] == [stream]
+
+
 def test_catalog_with_web_ui_service_rejects_reserved_name_collisions() -> None:
     catalog = {"services": [{"kind": "proxy", "name": "home-warden-web-ui", "server_name": "app.example.com"}]}
 
