@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.catalog_health_settings import enforce_host_guard
+from app.home_warden_config import load_config
 from app.smtp_config import (
     SmtpConfig,
     SmtpConfigStorageError,
@@ -15,8 +16,10 @@ from app.smtp_config import (
     delete_smtp_config,
     load_smtp_config,
     save_smtp_config,
+    smtp_send_ready,
 )
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
+from app.smtp_suggestion import suggest_smtp_config
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -36,7 +39,23 @@ class SmtpConfigOut(BaseModel):
     mail_domain: str
     password_configured: bool
     port: int
+    # True when the saved settings are enough to actually send mail (smtp_send_ready).
+    send_ready: bool
     username: str
+
+
+class SmtpSuggestionOut(BaseModel):
+    banner: str
+    from_address: str
+    host: str
+    mail_domain: str
+    port: int
+
+
+class SmtpSuggestionResponse(BaseModel):
+    reason: str
+    suggestion: SmtpSuggestionOut | None
+    tried: list[str]
 
 
 class SmtpTestEmailIn(SmtpConfigIn):
@@ -64,6 +83,32 @@ def get_smtp_settings() -> SmtpConfigOut | None:
     if config is None:
         return None
     return _to_schema(config)
+
+
+@router.get("/smtp/suggestion", response_model=SmtpSuggestionResponse)
+def get_smtp_suggestion() -> SmtpSuggestionResponse:
+    """Look for `smtp.<domain>` (domain from the configured fqdn) and offer it when it answers (#292).
+
+    Read-only and never saves: it only connects and reads the server's greeting. Skipped, with a reason,
+    when settings are already saved -- the saved settings are what is in effect."""
+    _require_host_guard("smtp-settings-suggestion-api")
+    if load_smtp_config() is not None:
+        return SmtpSuggestionResponse(reason="SMTP settings are already saved.", suggestion=None, tried=[])
+    result = suggest_smtp_config(load_config().fqdn)
+    suggestion = result.suggestion
+    return SmtpSuggestionResponse(
+        reason=result.reason,
+        suggestion=None
+        if suggestion is None
+        else SmtpSuggestionOut(
+            banner=suggestion.banner,
+            from_address=suggestion.from_address,
+            host=suggestion.host,
+            mail_domain=suggestion.mail_domain,
+            port=suggestion.port,
+        ),
+        tried=list(result.tried),
+    )
 
 
 @router.put("/smtp", response_model=SmtpConfigOut)
@@ -181,6 +226,7 @@ def _to_schema(config: SmtpConfig) -> SmtpConfigOut:
         mail_domain=config.mail_domain,
         password_configured=bool(config.password.strip()),
         port=config.port,
+        send_ready=smtp_send_ready(config),
         username=config.username,
     )
 

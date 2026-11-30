@@ -88,6 +88,7 @@ type SmtpConfigOut = {
   mail_domain: string;
   password_configured: boolean;
   port: number;
+  send_ready: boolean;
   username: string;
 };
 type SmtpConfigIn = {
@@ -110,8 +111,23 @@ type SmtpSettingsState = {
   loading: boolean;
   message: string | null;
   saving: boolean;
+  // The relay smtp.<domain> found when nothing is saved: offered in the form, never saved by itself.
+  suggestion: null | SmtpSuggestion;
+  suggestionReason: null | string;
   testPassed: boolean;
   testing: boolean;
+};
+type SmtpSuggestion = {
+  banner: string;
+  from_address: string;
+  host: string;
+  mail_domain: string;
+  port: number;
+};
+type SmtpSuggestionResponse = {
+  reason: string;
+  suggestion: null | SmtpSuggestion;
+  tried: string[];
 };
 type ClientCertMode = "" | "off" | "optional" | "required";
 type FormState = {
@@ -2547,6 +2563,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
     loading: true,
     message: null,
     saving: false,
+    suggestion: null,
+    suggestionReason: null,
     testPassed: false,
     testing: false,
   };
@@ -2555,6 +2573,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   const card = document.createElement("div");
   const heading = document.createElement("h2");
   const lead = document.createElement("p");
+  const currentHost = document.createElement("p");
   const statusHost = document.createElement("div");
   const form = document.createElement("form");
   const testHeading = document.createElement("h3");
@@ -2600,7 +2619,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   });
 
   styleSection(card);
-  card.append(heading, lead, statusHost, form, testHeading, testForm);
+  currentHost.classList.add("message");
+  card.append(heading, lead, currentHost, statusHost, form, testHeading, testForm);
   root.replaceChildren(card);
 
   updateButtons();
@@ -2654,6 +2674,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
         applyConfigToInputs(null);
         state.testPassed = false;
         state.message = "Deleted SMTP settings.";
+        return loadSuggestion();
       })
       .catch((error: unknown) => {
         if (disposed) {
@@ -2671,6 +2692,30 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       });
   }
 
+  async function loadSuggestion(): Promise<void> {
+    // Only when nothing is saved: what is saved is what is in effect. A failed probe is not an error for the
+    // operator, who can still type the relay in by hand.
+    state.suggestion = null;
+    state.suggestionReason = null;
+    try {
+      const result = await readSmtpSuggestion();
+      if (disposed) {
+        return;
+      }
+      state.suggestion = result.suggestion;
+      state.suggestionReason = result.reason;
+      if (result.suggestion) {
+        hostInput.value = result.suggestion.host;
+        portInput.value = String(result.suggestion.port);
+        mailDomainInput.value = result.suggestion.mail_domain;
+        fromAddressInput.value = result.suggestion.from_address;
+        state.testPassed = false;
+      }
+    } catch {
+      state.suggestionReason = "Could not look for an SMTP server on this domain.";
+    }
+  }
+
   function markDirty(): void {
     state.testPassed = false;
     updateButtons();
@@ -2685,6 +2730,9 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       state.existing = existing;
       applyConfigToInputs(existing);
       state.testPassed = existing !== null;
+      if (existing === null) {
+        await loadSuggestion();
+      }
     } catch (error: unknown) {
       if (disposed) {
         return;
@@ -2786,6 +2834,30 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       });
   }
 
+  function updateCurrent(): void {
+    if (state.loading) {
+      currentHost.textContent = "";
+      return;
+    }
+    if (state.existing) {
+      const { from_address: from, host, port, send_ready: ready, username } = state.existing;
+      const login = username ? ` as ${username}` : " without a login";
+      currentHost.textContent =
+        `Current setting: ${host}:${port}${login}, sending from ${from}. ` +
+        (ready ? "Alert mail can be sent." : "Not enough to send mail yet: a username needs its password.");
+      return;
+    }
+    const notEmailed = "No SMTP settings are saved, so alerts are not emailed (they go to stderr). ";
+    if (state.suggestion) {
+      const { banner, host, port } = state.suggestion;
+      currentHost.textContent =
+        `${notEmailed}Found ${host}:${port} ("${banner}") and filled it in below. ` +
+        "It is not saved: send a successful test email, then Save.";
+      return;
+    }
+    currentHost.textContent = `${notEmailed}${state.suggestionReason ?? ""}`.trim();
+  }
+
   function updateButtons(): void {
     saveButton.disabled = !state.testPassed || state.saving || state.loading;
     saveButton.title = state.testPassed ? "" : "Send a successful test email first";
@@ -2799,6 +2871,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   }
 
   function updateStatus(): void {
+    updateCurrent();
     const children: HTMLElement[] = [];
     if (state.loading) {
       const loadingNode = document.createElement("p");
@@ -2837,15 +2910,15 @@ async function previewCatalogMutation(request: CatalogMutationRequest): Promise<
   });
 }
 
-async function readManagedCertificates(): Promise<CertificatesResponse> {
-  return fetchJson<CertificatesResponse>("/health/certificates", {
+async function readCatalogHealth(): Promise<HealthResponse> {
+  return fetchJson<HealthResponse>("/health/catalog", {
     method: "GET",
     signal: AbortSignal.timeout(CERTIFICATES_TIMEOUT_MS),
   });
 }
 
-async function readCatalogHealth(): Promise<HealthResponse> {
-  return fetchJson<HealthResponse>("/health/catalog", {
+async function readManagedCertificates(): Promise<CertificatesResponse> {
+  return fetchJson<CertificatesResponse>("/health/certificates", {
     method: "GET",
   });
 }
@@ -2906,6 +2979,10 @@ async function readSession(): Promise<SessionResponse | null> {
 
 async function readSmtpSettings(): Promise<null | SmtpConfigOut> {
   return fetchJson<null | SmtpConfigOut>("/settings/smtp", { method: "GET" });
+}
+
+async function readSmtpSuggestion(): Promise<SmtpSuggestionResponse> {
+  return fetchJson<SmtpSuggestionResponse>("/settings/smtp/suggestion", { method: "GET" });
 }
 
 async function saveSmtpSettings(payload: SmtpConfigIn): Promise<SmtpConfigOut> {
