@@ -30,7 +30,8 @@ class _FakeSocket:
         return False
 
     def recv(self, size: int) -> bytes:
-        return self._greeting
+        chunk, self._greeting = self._greeting[:size], self._greeting[size:]
+        return chunk
 
     def settimeout(self, value: float) -> None:
         self.timeouts.append(value)
@@ -210,6 +211,49 @@ def test_a_second_address_is_tried_when_the_first_does_not_answer() -> None:
         result = suggest_smtp_config("warden.example.com")
 
     assert result.suggestion is not None and result.suggestion.port == 25
+
+
+def test_a_greeting_split_across_segments_is_read_whole() -> None:
+    class Fragmented(_FakeSocket):
+        def __init__(self) -> None:
+            super().__init__(b"")
+            self._parts = [b"22", b"0 mail.example.com ", b"ESMTP\r\n"]
+
+        def recv(self, size: int) -> bytes:
+            return self._parts.pop(0) if self._parts else b""
+
+    def connect(address: tuple[str, int], timeout: float) -> _FakeSocket:
+        if address == ("192.0.2.25", 25):
+            return Fragmented()
+        raise ConnectionRefusedError(address)
+
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
+        patch("socket.create_connection", connect),
+    ):
+        result = suggest_smtp_config("warden.example.com")
+
+    assert result.suggestion is not None
+    assert result.suggestion.banner == "220 mail.example.com ESMTP"
+
+
+def test_a_deadline_that_passes_mid_search_never_gives_a_socket_a_non_positive_timeout() -> None:
+    seen: list[float] = []
+
+    def connect(address: tuple[str, int], timeout: float) -> _FakeSocket:
+        seen.append(timeout)
+        raise ConnectionRefusedError(address)
+
+    # Plenty left at the loop checks, none left by the time the timeout is computed.
+    readings = iter([0.0] * 6 + [20.0] * 50)
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
+        patch("socket.create_connection", connect),
+        patch("time.monotonic", side_effect=lambda: next(readings)),
+    ):
+        suggest_smtp_config("warden.example.com", timeout=3.0, total_timeout=10.0)
+
+    assert seen and all(value > 0 for value in seen)
 
 
 def test_candidate_domains_never_offer_a_public_suffix() -> None:

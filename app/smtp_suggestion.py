@@ -1,7 +1,7 @@
 """Suggest an SMTP relay when none is configured: look for `smtp.<domain>` (#292).
 
 The domain comes from the configured `fqdn` (`warden.example.com` -> `example.com`; a longer name also tries each
-parent, down to two labels, at most MAX_CANDIDATE_DOMAINS of them: the nearest ones, then always the last). For
+parent, down to two labels, at most MAX_CANDIDATE_DOMAINS of them: the nearest ones, then the last, two-label one). For
 each candidate the host must resolve (one bounded lookup, whose addresses are then connected to directly) and accept
 a connection on 25, 587 or 465 and greet with `220`. The probe only connects and reads that greeting: it never
 authenticates and never sends mail, and it never saves anything -- the operator still has to send a successful test
@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 MAX_ADDRESSES_PER_HOST = 2
 MAX_CANDIDATE_DOMAINS = 3
+MAX_GREETING_BYTES = 512
 MIN_STEP_SECONDS = 0.05
 PROBE_PORTS = (25, 587, 465)
 PROBE_TIMEOUT_SECONDS = 3.0
@@ -63,7 +64,7 @@ def candidate_domains(fqdn: str) -> list[str]:
         return [name]  # example.co.uk is itself the registrable domain
     parents = [".".join(labels[start:]) for start in range(1, len(labels) - 1) if not _is_public_suffix(labels[start:])]
     if len(parents) > MAX_CANDIDATE_DOMAINS:
-        # Keep the nearest parents, but never drop the registrable domain (the last, two-label one).
+        # Keep the nearest parents and the last, two-label one (usually the registrable domain).
         parents = [*parents[: MAX_CANDIDATE_DOMAINS - 1], parents[-1]]
     return parents
 
@@ -92,11 +93,11 @@ def suggest_smtp_config(
         if _remaining(deadline) <= 0:
             break
         tried.append(host)
-        addresses = _resolve_addresses(host, min(timeout, _remaining(deadline)))
+        addresses = _resolve_addresses(host, _step(timeout, deadline))
         for port in PROBE_PORTS:
             if _remaining(deadline) <= 0:
                 break
-            banner = _probe_port(host, addresses, port, min(timeout, _remaining(deadline)), deadline)
+            banner = _probe_port(host, addresses, port, _step(timeout, deadline), deadline)
             if banner is not None:
                 return SmtpSuggestionResult(
                     reason=f"{host} answered on port {port}: {banner}",
@@ -119,6 +120,12 @@ def suggest_smtp_config(
 
 def _remaining(deadline: float) -> float:
     return deadline - time.monotonic()
+
+
+def _step(timeout: float, deadline: float) -> float:
+    """The bound for one step: `timeout`, cut to what is left of the search, never zero or negative (the
+    deadline can pass between the check and the call, and a socket rejects a non-positive timeout)."""
+    return max(min(timeout, _remaining(deadline)), MIN_STEP_SECONDS)
 
 
 def _resolve_addresses(host: str, timeout: float) -> list[str]:
@@ -148,10 +155,23 @@ def _probe_port(host: str, addresses: list[str], port: int, timeout: float, dead
     for address in addresses:
         if _remaining(deadline) <= 0:
             return None
-        banner = _probe_address(host, address, port, min(timeout, _remaining(deadline)))
+        banner = _probe_address(host, address, port, _step(timeout, deadline))
         if banner is not None:
             return banner
     return None
+
+
+def _read_line(sock: socket.socket | ssl.SSLSocket, end: float) -> bytes:
+    """The first line the server sends (a greeting may arrive in more than one segment), at most
+    MAX_GREETING_BYTES, within the time left until `end`."""
+    data = b""
+    while b"\n" not in data and len(data) < MAX_GREETING_BYTES:
+        sock.settimeout(max(end - time.monotonic(), MIN_STEP_SECONDS))
+        chunk = sock.recv(MAX_GREETING_BYTES - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
 
 
 def _probe_address(host: str, address: str, port: int, timeout: float) -> str | None:
@@ -167,10 +187,9 @@ def _probe_address(host: str, address: str, port: int, timeout: float) -> str | 
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
                 with context.wrap_socket(raw, server_hostname=host) as tls:
-                    tls.settimeout(max(end - time.monotonic(), MIN_STEP_SECONDS))
-                    greeting = tls.recv(512)
+                    greeting = _read_line(tls, end)
             else:
-                greeting = raw.recv(512)
+                greeting = _read_line(raw, end)
     except OSError:
         return None
     line = greeting.decode("utf-8", errors="replace").splitlines()[0].strip() if greeting else ""
