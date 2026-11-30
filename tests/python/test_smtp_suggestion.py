@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.api.app import create_app
 from app.smtp_config import SmtpConfigUpdate, save_smtp_config
-from app.smtp_suggestion import PROBE_PORTS, candidate_domains, suggest_smtp_config
+from app.smtp_suggestion import PROBE_PORTS, _resolve_addresses, candidate_domains, suggest_smtp_config
 
 
 class _FakeSocket:
@@ -57,7 +57,8 @@ def test_candidate_domains_use_the_parent_of_the_fqdn() -> None:
 
 def test_candidate_domains_walk_up_to_two_labels() -> None:
     assert candidate_domains("a.b.example.com") == ["b.example.com", "example.com"]
-    assert candidate_domains("a.b.c.d.example.com") == ["b.c.d.example.com", "c.d.example.com", "d.example.com"]
+    # Past the cap the nearest parents are kept, and the registrable domain is never dropped.
+    assert candidate_domains("a.b.c.d.example.com") == ["b.c.d.example.com", "c.d.example.com", "example.com"]
 
 
 def test_candidate_domains_for_a_bare_domain_and_for_nothing() -> None:
@@ -69,9 +70,9 @@ def test_candidate_domains_for_a_bare_domain_and_for_nothing() -> None:
 
 
 def test_suggestion_when_smtp_domain_answers_on_port_25() -> None:
-    connect = _connector({("smtp.example.com", 25): b"220 mail.example.com ESMTP ready\r\n"})
+    connect = _connector({("192.0.2.25", 25): b"220 mail.example.com ESMTP ready\r\n"})
     with (
-        patch("app.smtp_suggestion._host_resolves", return_value=True),
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
         patch("socket.create_connection", connect),
     ):
         result = suggest_smtp_config("warden.example.com")
@@ -86,9 +87,9 @@ def test_suggestion_when_smtp_domain_answers_on_port_25() -> None:
 
 
 def test_ports_are_tried_in_order_and_the_first_greeting_wins() -> None:
-    connect = _connector({("smtp.example.com", 587): b"220 submission\r\n", ("smtp.example.com", 465): b"220 tls\r\n"})
+    connect = _connector({("192.0.2.25", 587): b"220 submission\r\n", ("192.0.2.25", 465): b"220 tls\r\n"})
     with (
-        patch("app.smtp_suggestion._host_resolves", return_value=True),
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
         patch("socket.create_connection", connect),
     ):
         result = suggest_smtp_config("warden.example.com")
@@ -99,12 +100,12 @@ def test_ports_are_tried_in_order_and_the_first_greeting_wins() -> None:
 
 
 def test_implicit_tls_port_is_probed_through_a_tls_wrapper() -> None:
-    connect = _connector({("smtp.example.com", 465): b"220 tls\r\n"})
+    connect = _connector({("192.0.2.25", 465): b"220 tls\r\n"})
     wrapped = _FakeSocket(b"220 tls greeting\r\n")
     context = MagicMock()
     context.wrap_socket.return_value = wrapped
     with (
-        patch("app.smtp_suggestion._host_resolves", return_value=True),
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
         patch("socket.create_connection", connect),
         patch("ssl.create_default_context", return_value=context),
     ):
@@ -116,9 +117,9 @@ def test_implicit_tls_port_is_probed_through_a_tls_wrapper() -> None:
 
 
 def test_every_lookup_and_connect_is_bounded() -> None:
-    connect = _connector({("smtp.example.com", 25): b"220 hi\r\n"})
+    connect = _connector({("192.0.2.25", 25): b"220 hi\r\n"})
     with (
-        patch("app.smtp_suggestion._host_resolves", return_value=True) as resolves,
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]) as resolves,
         patch("socket.create_connection", connect),
     ):
         suggest_smtp_config("warden.example.com", timeout=1.5)
@@ -130,7 +131,7 @@ def test_every_lookup_and_connect_is_bounded() -> None:
 def test_name_that_does_not_resolve_is_skipped_without_connecting() -> None:
     connect = _connector({})
     with (
-        patch("app.smtp_suggestion._host_resolves", return_value=False),
+        patch("app.smtp_suggestion._resolve_addresses", return_value=[]),
         patch("socket.create_connection", connect),
     ):
         result = suggest_smtp_config("warden.example.com")
@@ -143,7 +144,7 @@ def test_name_that_does_not_resolve_is_skipped_without_connecting() -> None:
 
 def test_connection_refused_and_timeouts_give_no_suggestion() -> None:
     with (
-        patch("app.smtp_suggestion._host_resolves", return_value=True),
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
         patch("socket.create_connection", side_effect=TimeoutError("timed out")),
     ):
         result = suggest_smtp_config("warden.example.com")
@@ -152,9 +153,9 @@ def test_connection_refused_and_timeouts_give_no_suggestion() -> None:
 
 
 def test_a_listener_that_is_not_an_smtp_server_is_not_offered() -> None:
-    connect = _connector({("smtp.example.com", 25): b"HTTP/1.1 400 Bad Request\r\n", ("smtp.example.com", 587): b""})
+    connect = _connector({("192.0.2.25", 25): b"HTTP/1.1 400 Bad Request\r\n", ("192.0.2.25", 587): b""})
     with (
-        patch("app.smtp_suggestion._host_resolves", return_value=True),
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
         patch("socket.create_connection", connect),
     ):
         result = suggest_smtp_config("warden.example.com")
@@ -162,27 +163,53 @@ def test_a_listener_that_is_not_an_smtp_server_is_not_offered() -> None:
     assert result.suggestion is None
 
 
-def test_resolver_that_cannot_run_still_lets_the_connect_decide() -> None:
-    connect = _connector({("smtp.example.com", 25): b"220 hi\r\n"})
-    with (
-        patch("app.smtp_suggestion._host_resolves", return_value=None),
-        patch("socket.create_connection", connect),
-    ):
-        result = suggest_smtp_config("warden.example.com")
-
-    assert result.suggestion is not None
-
-
 def test_parent_domains_are_tried_in_turn() -> None:
-    connect = _connector({("smtp.example.com", 25): b"220 hi\r\n"})
+    connect = _connector({("192.0.2.25", 25): b"220 hi\r\n"})
     with (
-        patch("app.smtp_suggestion._host_resolves", return_value=True),
+        patch(
+            "app.smtp_suggestion._resolve_addresses",
+            side_effect=lambda host, timeout: ["192.0.2.25"] if host == "smtp.example.com" else [],
+        ),
         patch("socket.create_connection", connect),
     ):
         result = suggest_smtp_config("a.b.example.com")
 
     assert result.tried == ("smtp.b.example.com", "smtp.example.com")
     assert result.suggestion is not None and result.suggestion.mail_domain == "example.com"
+
+
+def _getent(returncode: int, stdout: str = "") -> MagicMock:
+    return MagicMock(returncode=returncode, stdout=stdout)
+
+
+def test_resolve_addresses_dedupes_getent_rows_and_caps_them() -> None:
+    rows = "192.0.2.25 STREAM h\n192.0.2.25 DGRAM\n192.0.2.25 RAW\n2001:db8::25 STREAM\n198.51.100.1 STREAM\n"
+    with patch("subprocess.run", return_value=_getent(0, rows)) as run:
+        assert _resolve_addresses("smtp.example.com", 1.5) == ["192.0.2.25", "2001:db8::25"]
+
+    assert run.call_args.kwargs["timeout"] == 1.5
+
+
+def test_resolve_addresses_is_empty_on_failure_timeout_or_missing_getent() -> None:
+    import subprocess
+
+    with patch("subprocess.run", return_value=_getent(2)):
+        assert _resolve_addresses("nope.example.com", 1.0) == []
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("getent", 1.0)):
+        assert _resolve_addresses("slow.example.com", 1.0) == []
+    with patch("subprocess.run", side_effect=FileNotFoundError("getent")):
+        assert _resolve_addresses("smtp.example.com", 1.0) == []
+
+
+def test_a_second_address_is_tried_when_the_first_does_not_answer() -> None:
+    connect = _connector({("2001:db8::25", 25): b"220 hi\r\n"})
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25", "2001:db8::25"]),
+        patch("socket.create_connection", connect),
+    ):
+        result = suggest_smtp_config("warden.example.com")
+
+    assert result.suggestion is not None and result.suggestion.port == 25
 
 
 def test_no_fqdn_explains_why_there_is_no_suggestion() -> None:
@@ -226,10 +253,10 @@ def test_route_host_guard_refused() -> None:
 
 def test_route_offers_smtp_domain_when_nothing_is_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _xdg_config(tmp_path, monkeypatch, 'fqdn = "warden.example.com"\n')
-    connect = _connector({("smtp.example.com", 25): b"220 mail ESMTP\r\n"})
+    connect = _connector({("192.0.2.25", 25): b"220 mail ESMTP\r\n"})
     with (
         patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
-        patch("app.smtp_suggestion._host_resolves", return_value=True),
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
         patch("socket.create_connection", connect),
     ):
         body = _client().get("/settings/smtp/suggestion").json()
@@ -248,7 +275,7 @@ def test_route_says_so_when_nothing_answers(tmp_path: Path, monkeypatch: pytest.
     _xdg_config(tmp_path, monkeypatch, 'fqdn = "warden.example.com"\n')
     with (
         patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
-        patch("app.smtp_suggestion._host_resolves", return_value=False),
+        patch("app.smtp_suggestion._resolve_addresses", return_value=[]),
     ):
         response = _client().get("/settings/smtp/suggestion")
 

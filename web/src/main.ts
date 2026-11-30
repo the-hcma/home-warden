@@ -2586,6 +2586,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   testForm.noValidate = true;
   testHeading.textContent = "Send test email";
 
+  let editedSinceSuggestionRequest = false;
+  let suggestionApplied = false;
   const hostInput = appendTextInput(form, "SMTP host", "", markDirty);
   const portInput = appendTextInput(form, "Port", "25", markDirty, "number");
   const usernameInput = appendTextInput(form, "Username (optional)", "", markDirty);
@@ -2697,6 +2699,9 @@ function mountSettingsPanel(root: HTMLElement): () => void {
     // operator, who can still type the relay in by hand.
     state.suggestion = null;
     state.suggestionReason = null;
+    // The probe can take a few seconds: whatever the operator types meanwhile is not overwritten when it lands.
+    editedSinceSuggestionRequest = false;
+    suggestionApplied = false;
     try {
       const result = await readSmtpSuggestion();
       if (disposed) {
@@ -2704,7 +2709,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       }
       state.suggestion = result.suggestion;
       state.suggestionReason = result.reason;
-      if (result.suggestion) {
+      if (result.suggestion && !editedSinceSuggestionRequest) {
+        suggestionApplied = true;
         hostInput.value = result.suggestion.host;
         portInput.value = String(result.suggestion.port);
         mailDomainInput.value = result.suggestion.mail_domain;
@@ -2717,6 +2723,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   }
 
   function markDirty(): void {
+    editedSinceSuggestionRequest = true;
     state.testPassed = false;
     updateButtons();
   }
@@ -2851,8 +2858,10 @@ function mountSettingsPanel(root: HTMLElement): () => void {
     if (state.suggestion) {
       const { banner, host, port } = state.suggestion;
       currentHost.textContent =
-        `${notEmailed}Found ${host}:${port} ("${banner}") and filled it in below. ` +
-        "It is not saved: send a successful test email, then Save.";
+        `${notEmailed}Found ${host}:${port} ("${banner}") ` +
+        (suggestionApplied
+          ? "and filled it in below. It is not saved: send a successful test email, then Save."
+          : "but left the form alone because you had started typing.");
       return;
     }
     currentHost.textContent = `${notEmailed}${state.suggestionReason ?? ""}`.trim();
