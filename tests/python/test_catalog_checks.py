@@ -158,11 +158,24 @@ def test_load_catalog_flattened_upstream_string(tmp_path: Path) -> None:
     [
         ('"nope"', r"'streams' must be a list"),
         ('["x"]', r"streams\[0\] must be an object"),
-        ('[{"upstream": "10.0.0.1:25"}]', r"streams\[0\]\.upstream must be an object"),
-        ('[{"upstream": {"host": 5, "port": 25}}]', r"streams\[0\]\.upstream\.host must be a string"),
-        ('[{"upstream": {"host": "h", "port": "25"}}]', r"upstream\.port must be an integer from 1 to 65535"),
-        ('[{"upstream": {"host": "h", "port": 70000}}]', r"upstream\.port must be an integer from 1 to 65535"),
-        ('[{"upstream": {"host": "h", "port": true}}]', r"upstream\.port must be an integer from 1 to 65535"),
+        ('[{"upstream": {"host": "h", "port": 25}}]', r"streams\[0\]\.name must be a non-empty string"),
+        ('[{"name": ["x"]}]', r"streams\[0\]\.name must be a non-empty string"),
+        ('[{"name": " "}]', r"streams\[0\]\.name must be a non-empty string"),
+        ('[{"name": "a"}, {"name": "a"}]', r"streams\[1\]\.name 'a' is used by an earlier stream"),
+        ('[{"name": "s", "upstream": "10.0.0.1:25"}]', r"streams\[0\]\.upstream must be an object"),
+        ('[{"name": "s", "upstream": {"host": 5, "port": 25}}]', r"streams\[0\]\.upstream\.host must be a string"),
+        (
+            '[{"name": "s", "upstream": {"host": "h", "port": "25"}}]',
+            r"upstream\.port must be an integer from 1 to 65535",
+        ),
+        (
+            '[{"name": "s", "upstream": {"host": "h", "port": 70000}}]',
+            r"upstream\.port must be an integer from 1 to 65535",
+        ),
+        (
+            '[{"name": "s", "upstream": {"host": "h", "port": true}}]',
+            r"upstream\.port must be an integer from 1 to 65535",
+        ),
     ],
 )
 def test_load_catalog_rejects_a_malformed_stream(tmp_path: Path, streams: str, message: str) -> None:
@@ -178,6 +191,12 @@ def test_load_catalog_rejects_a_stream_that_would_share_a_service_s_reported_nam
     path.write_text('{"services": [{"name": "stream:smtp"}], "streams": [{"name": "smtp"}]}')
     with pytest.raises(ValueError, match="under a service's name"):
         load_catalog(path)
+
+
+def test_load_catalog_tolerates_an_unhashable_service_name(tmp_path: Path) -> None:
+    path = tmp_path / "services.json"
+    path.write_text('{"services": [{"name": ["x"]}], "streams": [{"name": "smtp"}]}')
+    assert load_catalog(path)["streams"][0]["name"] == "smtp"
 
 
 def test_load_catalog_accepts_well_formed_streams(tmp_path: Path) -> None:

@@ -107,24 +107,33 @@ def load_catalog(path: Path) -> dict:
         upstream = entry.get("upstream")
         if upstream is not None and not isinstance(upstream, dict):
             raise ValueError(f"{path}: services[{i}].upstream must be an object, got {type(upstream).__name__}")
-    _validate_streams(path, data.get("streams"), {entry.get("name") for entry in services})
+    _validate_streams(
+        path, data.get("streams"), {name for entry in services if isinstance(name := entry.get("name"), str)}
+    )
     return data
 
 
-def _validate_streams(path: Path, streams: object, service_names: set[object]) -> None:
+def _validate_streams(path: Path, streams: object, service_names: set[str]) -> None:
     """`streams[]` is probed too (#289), so a malformed entry must fail here, loudly, rather than escape
     `run_all` as an AttributeError/TypeError mid-report."""
     if streams is None:
         return
     if not isinstance(streams, list):
         raise ValueError(f"{path}: 'streams' must be a list, got {type(streams).__name__}")
+    seen: set[str] = set()
     for i, entry in enumerate(streams):
         if not isinstance(entry, dict):
             raise ValueError(f"{path}: streams[{i}] must be an object, got {type(entry).__name__}")
-        if f"stream:{entry.get('name', '<unnamed>')}" in service_names:
+        stream_name = entry.get("name")
+        if not isinstance(stream_name, str) or not stream_name.strip():
+            raise ValueError(f"{path}: streams[{i}].name must be a non-empty string, got {stream_name!r}")
+        if stream_name in seen:
+            raise ValueError(f"{path}: streams[{i}].name {stream_name!r} is used by an earlier stream")
+        seen.add(stream_name)
+        if f"stream:{stream_name}" in service_names:
             # run_all reports a stream as `stream:<name>`; a service of that name would share its checks and
             # its catalog-heal alert state.
-            raise ValueError(f"{path}: streams[{i}] would be reported as {entry.get('name')!r} under a service's name")
+            raise ValueError(f"{path}: streams[{i}] would be reported as {stream_name!r} under a service's name")
         upstream = entry.get("upstream")
         if upstream is None:
             continue
