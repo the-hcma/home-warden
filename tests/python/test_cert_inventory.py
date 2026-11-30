@@ -132,10 +132,18 @@ def test_own_lineage_with_a_wildcard_san_covers_its_name(tmp_path: Path) -> None
 
 
 def test_wildcard_covers_one_label_only(tmp_path: Path) -> None:
-    make_lineage(tmp_path, "example.com", sans=["*.example.com"])
-    rows = _rows(tmp_path, catalog=_catalog("a.b.example.com"), domains={"example.com"})
+    # The lineage exists under the served name, so only the SAN match decides.
+    make_lineage(tmp_path, "a.b.example.com", sans=["*.example.com"])
+    make_lineage(tmp_path, "c.example.com", sans=["*.example.com"])
+    rows = _rows(
+        tmp_path,
+        catalog=_catalog("a.b.example.com", "c.example.com"),
+        domains={"a.b.example.com", "c.example.com"},
+    )
 
     assert rows["a.b.example.com"].status == "fail"
+    assert "not covered by cert SANs" in rows["a.b.example.com"].detail
+    assert rows["c.example.com"].status == "ok"
 
 
 def test_san_mismatch_and_expiry_fail(tmp_path: Path) -> None:

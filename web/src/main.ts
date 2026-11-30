@@ -530,6 +530,8 @@ function cloneJson<T extends JsonValue>(value: T): T {
   return structuredClone(value);
 }
 
+const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+
 function renderDomainLink(domain: null | string, fallback: string): Node {
   const trimmed = domain?.trim();
   if (!trimmed) {
@@ -1698,7 +1700,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
 
     container.append(
       controls,
-      renderHealthSummary(state.data),
+      renderHealthSummary(state.data, state.certificates, state.certificatesError),
       renderServiceDashboard(state.data),
       renderCertificatePanel(state.certificates, state.certificatesError),
     );
@@ -1759,13 +1761,18 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       ] as const;
       const [nameCell, statusCell, expiresCell, daysCell, servicesCell, sourcesCell, detailCell] = cells;
 
-      nameCell.append(renderDomainLink(certificate.name, certificate.name));
+      // A lineage name on disk need not be a hostname (the inventory lists whatever is there): only link one that is.
+      nameCell.append(
+        HOSTNAME_PATTERN.test(certificate.name)
+          ? renderDomainLink(certificate.name, certificate.name)
+          : document.createTextNode(certificate.name),
+      );
       statusCell.append(buildStatusBadge(certificate.status));
       expiresCell.textContent = certificate.not_after ? formatTimestamp(certificate.not_after) : "—";
       daysCell.textContent = certificate.days_left === null ? "—" : String(certificate.days_left);
       servicesCell.textContent = certificate.services.join(", ") || "—";
       sourcesCell.textContent = certificate.sources.join(", ");
-      detailCell.append(certificate.detail);
+      detailCell.append(localizeTimestamps(certificate.detail));
       for (const finding of certificate.findings) {
         const note = document.createElement("p");
         note.classList.add("check-detail");
@@ -1811,7 +1818,11 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     return section;
   }
 
-  function renderHealthSummary(data: HealthResponse): HTMLElement {
+  function renderHealthSummary(
+    data: HealthResponse,
+    certificates: CertificatesResponse | null,
+    certificatesError: null | string,
+  ): HTMLElement {
     const groups = groupHealthChecks(data.checks);
     const failCount = data.checks.filter((check) => check.status === "fail").length;
     const healthyServices = groups.filter(
@@ -1822,7 +1833,10 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     const summary = document.createElement("p");
     const totals = document.createElement("p");
 
-    heading.textContent = data.healthy ? "Overall status: healthy" : "Overall status: attention needed";
+    // The certificate inventory is its own request: a failed certificate, or no answer at all, is not "healthy".
+    const certificatesHealthy = certificates !== null && certificates.healthy && certificatesError === null;
+    heading.textContent =
+      data.healthy && certificatesHealthy ? "Overall status: healthy" : "Overall status: attention needed";
     summary.textContent =
       groups.length > 0
         ? `${healthyServices}/${groups.length} services have no failing checks.`
@@ -1833,6 +1847,15 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     totals.textContent = `${okCount} ok, ${failCount} fail, ${skipCount} skip across ${data.checks.length} checks.`;
 
     section.append(heading, summary, totals);
+    if (!certificatesHealthy) {
+      const certNote = document.createElement("p");
+      const failing = certificates?.certificates.filter((certificate) => certificate.status === "fail").length ?? 0;
+      certNote.textContent =
+        certificates === null
+          ? `Certificates could not be listed: ${certificatesError ?? "no data yet"}.`
+          : `${failing} managed certificate${failing === 1 ? "" : "s"} failing (see Certificates below).`;
+      section.append(certNote);
+    }
     styleSection(section);
     return section;
   }
