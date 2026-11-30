@@ -224,6 +224,8 @@ def test_a_second_address_is_tried_when_the_first_does_not_answer() -> None:
         b"220-mail.example.com ESMTP\r\n",  # a continuation that never gets its final `220 ` line
         b"220-mail.example.com\r\n220 final",  # the final line is not terminated
         b"220 mail.example.com ESMTP",  # no newline at all
+        b"220 mail.example.com ESMTP\n",  # a bare LF is not a CRLF line (RFC 5321)
+        b"220-mail.example.com\n220 final\r\n",  # a bare LF inside a multi-line greeting
     ],
 )
 def test_a_reply_that_is_not_a_220_greeting_is_not_offered(greeting: bytes) -> None:
@@ -233,6 +235,17 @@ def test_a_reply_that_is_not_a_220_greeting_is_not_offered(greeting: bytes) -> N
         patch("socket.create_connection", connect),
     ):
         assert suggest_smtp_config("warden.example.com").suggestion is None
+
+
+def test_a_bare_220_with_no_text_is_a_greeting() -> None:
+    connect = _connector({("192.0.2.25", 25): b"220\r\n"})
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
+        patch("socket.create_connection", connect),
+    ):
+        result = suggest_smtp_config("warden.example.com")
+
+    assert result.suggestion is not None and result.suggestion.banner == "220"
 
 
 def test_a_multiline_220_greeting_is_accepted() -> None:

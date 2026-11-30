@@ -22,6 +22,8 @@ from dataclasses import dataclass
 MAX_ADDRESSES_PER_HOST = 2
 MAX_CANDIDATE_DOMAINS = 3
 MAX_GREETING_BYTES = 512
+_CONTINUATION_REPLY_LINE = re.compile(rb"^220-[^\r\n]*$")
+_FINAL_REPLY_LINE = re.compile(rb"^220(?: [^\r\n]*)?$")
 MIN_STEP_SECONDS = 0.05
 PROBE_PORTS = (25, 587, 465)
 PROBE_TIMEOUT_SECONDS = 3.0
@@ -183,20 +185,22 @@ def _read_reply(sock: socket.socket | ssl.SSLSocket, end: float) -> bytes:
 
 
 def _has_final_line(data: bytes) -> bool:
-    # Only a newline-terminated line counts: a partial one may still turn into something else.
-    return any(line.startswith(b"220 ") for line in data.split(b"\n")[:-1])
+    # Only a CRLF-terminated line counts (RFC 5321 section 4.2): a partial one may still turn into something else.
+    return any(_FINAL_REPLY_LINE.match(line) for line in data.split(b"\r\n")[:-1])
 
 
 def _greeting_banner(reply: bytes) -> str | None:
-    """The first line of a complete SMTP greeting, or None: every line but the last is `220-`, the last is
-    `220 `, and the whole reply ends with a newline. Anything else (a stray prefix, an unterminated line, another
-    protocol's reply) is not an SMTP server."""
-    if not reply.endswith(b"\n"):
+    """The first line of a complete SMTP greeting (RFC 5321 section 4.2), or None. Every line but the last is
+    `220-<text>`; the last is `220` alone or `220 <text>`; every line ends with CRLF. Anything else (a stray prefix,
+    a bare LF, an unterminated line, another protocol's reply) is not an SMTP server."""
+    if not reply.endswith(b"\r\n"):
         return None
-    lines = reply.decode("utf-8", errors="replace").splitlines()
-    if not lines or any(not line.startswith("220-") for line in lines[:-1]) or not lines[-1].startswith("220 "):
+    lines = reply[: -len(b"\r\n")].split(b"\r\n")
+    if any(not _CONTINUATION_REPLY_LINE.match(line) for line in lines[:-1]):
         return None
-    return lines[0].rstrip()
+    if not _FINAL_REPLY_LINE.match(lines[-1]):
+        return None
+    return lines[0].decode("utf-8", errors="replace").rstrip()
 
 
 def _probe_address(host: str, address: str, port: int, timeout: float) -> str | None:

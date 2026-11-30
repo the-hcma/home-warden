@@ -2852,7 +2852,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       currentHost.textContent =
         `Current setting: ${host}:${port}${login}, sending from ${from}. ` +
         (ready
-          ? "Alert mail can be sent."
+          ? "The settings are complete; the relay itself is not checked until mail is sent."
           : "Not enough to send mail yet: it needs a host, a from address and a mail domain, and a password when a username is set.");
       return;
     }
