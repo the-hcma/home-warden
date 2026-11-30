@@ -21,7 +21,10 @@ from dataclasses import dataclass
 
 MAX_ADDRESSES_PER_HOST = 2
 MAX_CANDIDATE_DOMAINS = 3
-MAX_GREETING_BYTES = 512
+# RFC 5321 section 4.5.3.1.5 limits each reply line to 512 bytes, CRLF included; a multi-line greeting is bounded
+# by this total instead, so a server that sends a long, valid `220-` banner is not cut short.
+MAX_REPLY_LINE_BYTES = 512
+MAX_REPLY_BYTES = 4096
 _CONTINUATION_REPLY_LINE = re.compile(rb"^220-[^\r\n]*\Z")
 _FINAL_REPLY_LINE = re.compile(rb"^220(?: [^\r\n]*)?\Z")
 MIN_STEP_SECONDS = 0.05
@@ -170,14 +173,14 @@ def _probe_port(host: str, addresses: list[str], port: int, timeout: float, dead
 
 def _read_reply(sock: socket.socket | ssl.SSLSocket, end: float) -> bytes:
     """The server's greeting, read until its final `220 ` line arrives (a `220-` greeting spans several lines),
-    at most MAX_GREETING_BYTES and no later than `end`. A drip-fed reply does not get more time than that."""
+    at most MAX_REPLY_BYTES in all and no later than `end`. A drip-fed reply does not get more time than that."""
     data = b""
-    while not _has_final_line(data) and len(data) < MAX_GREETING_BYTES:
+    while not _has_final_line(data) and len(data) < MAX_REPLY_BYTES:
         left = end - time.monotonic()
         if left <= 0:
             break
         sock.settimeout(left)
-        chunk = sock.recv(MAX_GREETING_BYTES - len(data))
+        chunk = sock.recv(MAX_REPLY_BYTES - len(data))
         if not chunk:
             break
         data += chunk
@@ -196,6 +199,8 @@ def _greeting_banner(reply: bytes) -> str | None:
     if not reply.endswith(b"\r\n"):
         return None
     lines = reply[: -len(b"\r\n")].split(b"\r\n")
+    if any(len(line) + len(b"\r\n") > MAX_REPLY_LINE_BYTES for line in lines):
+        return None
     if any(not _CONTINUATION_REPLY_LINE.match(line) for line in lines[:-1]):
         return None
     if not _FINAL_REPLY_LINE.match(lines[-1]):

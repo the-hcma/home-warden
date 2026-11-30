@@ -260,6 +260,29 @@ def test_a_multiline_220_greeting_is_accepted() -> None:
     assert result.suggestion is not None and result.suggestion.banner == "220-mail.example.com ESMTP"
 
 
+def test_a_long_multiline_greeting_is_accepted_when_each_line_fits_rfc_5321() -> None:
+    # Two 300-byte continuation lines: more than 512 bytes in all, but each line is within RFC 5321's limit.
+    first = b"220-" + b"a" * 296 + b"\r\n"
+    second = b"220-" + b"b" * 296 + b"\r\n"
+    connect = _connector({("192.0.2.25", 25): first + second + b"220 done\r\n"})
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
+        patch("socket.create_connection", connect),
+    ):
+        result = suggest_smtp_config("warden.example.com")
+
+    assert result.suggestion is not None and result.suggestion.banner.startswith("220-aaa")
+
+
+def test_a_single_reply_line_over_512_bytes_is_not_a_greeting() -> None:
+    connect = _connector({("192.0.2.25", 25): b"220 " + b"x" * 600 + b"\r\n"})
+    with (
+        patch("app.smtp_suggestion._resolve_addresses", return_value=["192.0.2.25"]),
+        patch("socket.create_connection", connect),
+    ):
+        assert suggest_smtp_config("warden.example.com").suggestion is None
+
+
 def test_a_greeting_split_across_segments_is_read_whole() -> None:
     class Fragmented(_FakeSocket):
         def __init__(self) -> None:

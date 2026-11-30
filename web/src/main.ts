@@ -108,6 +108,8 @@ type SmtpSettingsState = {
   deleting: boolean;
   error: string | null;
   existing: null | SmtpConfigOut;
+  // The saved settings could not be read: whether any are saved is unknown, so the page must not say none are.
+  existingUnknown: boolean;
   loading: boolean;
   message: string | null;
   saving: boolean;
@@ -2560,6 +2562,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
     deleting: false,
     error: null,
     existing: null,
+    existingUnknown: false,
     loading: true,
     message: null,
     saving: false,
@@ -2735,6 +2738,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
         return;
       }
       state.existing = existing;
+      state.existingUnknown = false;
       applyConfigToInputs(existing);
       state.testPassed = existing !== null;
       if (existing === null) {
@@ -2744,6 +2748,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       if (disposed) {
         return;
       }
+      state.existingUnknown = true;
       state.error = error instanceof Error ? error.message : "Failed to load SMTP settings";
     } finally {
       if (!disposed) {
@@ -2844,6 +2849,10 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   function updateCurrent(): void {
     if (state.loading) {
       currentHost.textContent = "";
+      return;
+    }
+    if (state.existingUnknown) {
+      currentHost.textContent = "The saved SMTP settings could not be read, so whether any are saved is unknown.";
       return;
     }
     if (state.existing) {
