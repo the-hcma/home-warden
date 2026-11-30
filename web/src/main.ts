@@ -1638,10 +1638,6 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       }
       const message = error instanceof Error ? error.message : "Failed to load health data";
       state.error = hasData && source !== "initial" ? `Refresh failed: ${message}` : message;
-    } finally {
-      if (currentRequest === requestVersion) {
-        requestInFlight = false;
-      }
     }
 
     if (disposed || currentRequest !== requestVersion) {
@@ -1651,7 +1647,12 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     state.refreshing = false;
     safeRender();
 
+    // The refresh stays in flight until the certificate list settles too, so a poll cannot start meanwhile and
+    // discard this refresh's certificates as stale.
     const certificatesResult = await certificatesRequest;
+    if (currentRequest === requestVersion) {
+      requestInFlight = false;
+    }
     if (disposed || currentRequest !== requestVersion) {
       return;
     }
