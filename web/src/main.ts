@@ -571,6 +571,11 @@ async function fetchJson<T>(path: string, init: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+// `run_all` reports a TCP `streams[]` entry as `stream:<name>`; it has no server_name, TLS or client_cert of its own.
+function isStream(service: string): boolean {
+  return service.startsWith("stream:");
+}
+
 function groupHealthChecks(checks: HealthCheck[]): HealthGroup[] {
   const groups = new Map<string, HealthGroup>();
 
@@ -1791,11 +1796,11 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     return section;
   }
 
-  function renderCheckCell(check: HealthCheck | null): HTMLElement {
+  function renderCheckCell(check: HealthCheck | null, applicable = true): HTMLElement {
     const wrapper = document.createElement("div");
 
     if (!check) {
-      wrapper.textContent = "No check returned.";
+      wrapper.textContent = applicable ? "No check returned." : "n/a";
       return wrapper;
     }
 
@@ -1839,7 +1844,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       data.healthy && certificatesHealthy ? "Overall status: healthy" : "Overall status: attention needed";
     summary.textContent =
       groups.length > 0
-        ? `${healthyServices}/${groups.length} services have no failing checks.`
+        ? `${healthyServices}/${groups.length} services and streams have no failing checks.`
         : "No services were returned by /health/catalog.";
 
     const okCount = data.checks.filter((check) => check.status === "ok").length;
@@ -1897,9 +1902,9 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       const serviceCell = document.createElement("td");
       const upstreamCell = document.createElement("td");
 
-      certCell.append(renderCheckCell(group.checks.cert));
-      clientCertCell.append(renderCheckCell(group.checks.client_cert));
-      dnsCell.append(renderCheckCell(group.checks.dns));
+      certCell.append(renderCheckCell(group.checks.cert, !isStream(group.service)));
+      clientCertCell.append(renderCheckCell(group.checks.client_cert, !isStream(group.service)));
+      dnsCell.append(renderCheckCell(group.checks.dns, !isStream(group.service)));
       localDnsCell.append(renderCheckCell(group.checks.local_dns));
       serviceCell.textContent = group.service;
       upstreamCell.append(renderCheckCell(group.checks.upstream));

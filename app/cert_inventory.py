@@ -132,7 +132,7 @@ def _build_row(
     # A lineage only on disk is not required to be named after a domain it covers; a name the catalog or
     # certbot-domains asks for must be covered by the certificate that answers it.
     names_a_domain = bool(catalog_services) or (certbot_domains is not None and name in certbot_domains)
-    if names_a_domain and not any(_san_covers(san, name) for san in lineage.sans):
+    if names_a_domain and not any(san_covers(san, name) for san in lineage.sans):
         row.status = "fail"
         row.detail = f"{name} not covered by cert SANs ({', '.join(lineage.sans) or 'none found'}); {expiry}"
     elif lineage.not_after - moment < datetime.timedelta(days=alert_days):
@@ -181,7 +181,8 @@ def _read_lineage(certs_live_dir: Path, name: str) -> _Lineage | None:
     return _Lineage(name=name, not_after=cert.not_valid_after_utc, sans=names)
 
 
-def _san_covers(san: str, name: str) -> bool:
+def san_covers(san: str, name: str) -> bool:
+    """Does the certificate name `san` (case-insensitive; a `*.` wildcard covers exactly one label) cover `name`?"""
     san, name = san.lower(), name.lower()
     if san == name:
         return True
