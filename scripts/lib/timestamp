@@ -14,6 +14,10 @@ hw_format_timestamp() {
   if [[ "${epoch}" == "now" ]]; then
     # Read the clock once: both fields below must describe the same instant, even across a second boundary.
     printf -v epoch '%(%s)T' -1
+  elif [[ ! "${epoch}" =~ ^-?[0-9]+$ ]]; then
+    # Not whole epoch seconds: show the value as given rather than fail under the caller's `set -e`.
+    printf '%s' "${epoch}"
+    return 0
   fi
   local local_part
   local utc_part
