@@ -39,6 +39,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -655,17 +656,34 @@ def check_stream_upstream(name: str, stream: dict, timeout: float) -> CheckResul
     return CheckResult(name, "upstream", "fail", f"TCP connect to {host}:{port} failed: {error}")
 
 
+# Run in a child process so the lookup can be killed at its timeout (socket.getaddrinfo has none of its own). It
+# passes no flags: `getent ahosts` applies AI_ADDRCONFIG, which drops every address family this host does not
+# configure -- loopback does not count -- so an IPv6-only upstream would be reported down on an IPv4-only host.
+_RESOLVE_SCRIPT = (
+    "import socket, sys\n"
+    "for info in socket.getaddrinfo(sys.argv[1], None, type=socket.SOCK_STREAM):\n"
+    "    print(info[4][0])\n"
+)
+
+
 def _addresses_to_connect(host: str, timeout: float) -> list[str]:
-    """`host` itself when it is an IP literal; otherwise the addresses from this host's resolver
-    (`getent ahosts`, bounded by `timeout`); [] when it does not resolve or the lookup outlasts `timeout`. Every
-    address is kept: a stream is up when any one of them accepts a connection."""
+    """`host` itself when it is an IP literal; otherwise every address this host's resolver returns for it
+    (`socket.getaddrinfo` with no AI_ADDRCONFIG filter, in a child process bounded by `timeout`); [] when it does
+    not resolve or the lookup outlasts `timeout`. Every address is kept: a stream is up when any one of them
+    accepts a connection."""
     try:
         ipaddress.ip_address(host)
         return [host]
     except ValueError:
         pass
     try:
-        proc = subprocess.run(["getent", "ahosts", host], capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _RESOLVE_SCRIPT, host],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:

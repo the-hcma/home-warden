@@ -13,7 +13,9 @@ from __future__ import annotations
 import datetime
 import email.message
 import ipaddress
+import socket
 import subprocess
+import sys
 import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -25,8 +27,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 from app.catalog_checks import (
+    _RESOLVE_SCRIPT,
     CheckResult,
     SyncResult,
+    _addresses_to_connect,
     _cf_request,
     _host_resolves,
     _resolve_via_authoritative_ns,
@@ -1669,7 +1673,7 @@ def test_check_stream_upstream_ok() -> None:
 def test_check_stream_upstream_hostname_is_resolved_under_the_timeout() -> None:
     stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "mqtt.example.com", "port": 8883}}
     with (
-        patch("app.catalog_checks.subprocess.run", return_value=MagicMock(returncode=0, stdout="10.0.0.9 STREAM\n")),
+        patch("app.catalog_checks.subprocess.run", return_value=MagicMock(returncode=0, stdout="10.0.0.9\n")),
         patch("socket.create_connection") as mock_connect,
     ):
         mock_connect.return_value.__enter__ = lambda self: self
@@ -1683,7 +1687,7 @@ def test_check_stream_upstream_hostname_is_resolved_under_the_timeout() -> None:
 
 def test_check_stream_upstream_is_up_when_a_later_address_accepts() -> None:
     stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "mqtt.example.com", "port": 8883}}
-    output = "10.0.0.1 STREAM\n10.0.0.2 STREAM\n10.0.0.3 STREAM\n"
+    output = "10.0.0.1\n10.0.0.2\n10.0.0.3\n"
 
     def connect(address: tuple[str, int], timeout: float) -> MagicMock:
         if address[0] != "10.0.0.3":
@@ -1711,6 +1715,49 @@ def test_check_stream_upstream_unresolvable_name_fails_without_connecting() -> N
     mock_connect.assert_not_called()
 
 
+def test_stream_hostname_lookup_is_a_bounded_child_that_is_not_getent() -> None:
+    with patch("app.catalog_checks.subprocess.run", return_value=MagicMock(returncode=0, stdout="::1\n")) as run:
+        assert _addresses_to_connect("localhost", 2) == ["::1"]
+
+    argv = run.call_args.args[0]
+    assert argv[0] == sys.executable
+    assert argv[-1] == "localhost"
+    assert "getent" not in argv
+    assert run.call_args.kwargs["timeout"] == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        MagicMock(returncode=1, stdout=""),
+        subprocess.TimeoutExpired(cmd="python", timeout=2),
+        FileNotFoundError(),
+    ],
+    ids=["child-failed", "timed-out", "no-interpreter"],
+)
+def test_stream_hostname_lookup_failures_resolve_to_nothing(failure: object) -> None:
+    # A list side_effect returns its items, and raises one that is an exception.
+    with patch("app.catalog_checks.subprocess.run", side_effect=[failure]):
+        assert _addresses_to_connect("nope.example.com", 2) == []
+
+
+def test_stream_hostname_lookup_script_applies_no_addrconfig_filter(capsys: pytest.CaptureFixture[str]) -> None:
+    infos = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 0, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+    ]
+    with (
+        patch("socket.getaddrinfo", return_value=infos) as lookup,
+        patch.object(sys, "argv", ["-c", "localhost"]),
+    ):
+        exec(compile(_RESOLVE_SCRIPT, "<resolve>", "exec"), {})
+
+    assert capsys.readouterr().out.split() == ["::1", "127.0.0.1"]
+    assert lookup.call_args.args[0] == "localhost"
+    # getaddrinfo's `flags` defaults to 0: AI_ADDRCONFIG, which would drop ::1 on an IPv4-only host, is never passed.
+    assert lookup.call_args.kwargs.get("flags", 0) == 0
+
+
 def test_check_stream_upstream_connect_failure() -> None:
     stream = {"name": "mqtt", "listen_port": 8883, "upstream": {"host": "10.0.0.5", "port": 8883}}
     with patch("socket.create_connection", side_effect=OSError("refused")):
@@ -1732,6 +1779,7 @@ def test_run_all_includes_streams_with_applicable_dimensions(tmp_path: Path) -> 
 
     with (
         patch("app.catalog_checks.check_local_dns", side_effect=_stub_local_dns) as dns,
+        patch("app.catalog_checks._addresses_to_connect", return_value=["10.0.0.9"]) as resolve,
         patch("socket.create_connection", side_effect=OSError("refused")),
     ):
         results = run_all(
@@ -1745,6 +1793,7 @@ def test_run_all_includes_streams_with_applicable_dimensions(tmp_path: Path) -> 
         )
 
     assert [(r.service, r.dimension) for r in results] == [("stream:mqtt", "local_dns"), ("stream:mqtt", "upstream")]
+    resolve.assert_called_once_with("h", 1)
     assert dns.call_args.args[1]["kind"] == "proxy"
 
 
