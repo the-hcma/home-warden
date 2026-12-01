@@ -5,6 +5,7 @@ on PATH (no network, no real units) and a fixed TZ.
 """
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -84,10 +85,9 @@ def test_the_mail_carries_local_time_and_utc_and_the_log_both_zones(tmp_path: Pa
     env = _stubs(tmp_path, service="inactive", socket="inactive")
     _run(env)
     mail = _mail(tmp_path)
-    assert " EST" in mail or " EDT" in mail
-    assert "UTC" in mail
+    assert re.search(r"\d{2}:\d{2}:\d{2} (EST|EDT) \(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\)", mail)
     log = (tmp_path / "scratch" / "healthcheck.log").read_text()
-    assert "Z (" in log
+    assert re.search(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} (EST|EDT) \(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\) ", log)
 
 
 def test_recovery_mail_says_when_it_started_and_how_long_and_what_was_wrong(tmp_path: Path) -> None:

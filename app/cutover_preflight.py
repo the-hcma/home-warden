@@ -26,6 +26,8 @@ from pathlib import Path
 
 from cryptography import x509
 
+from app.timefmt import format_timestamp
+
 _TOOLS = ("nginx", "dig", "uv", "gpg", "openssl")
 _MIN_SYSTEMD = 259
 _MIN_NGINX = (1, 28)
@@ -251,11 +253,10 @@ def check_certs(ctx: Context, conf: dict[str, set[str]]) -> list[Result]:
             out.append(Result(f"cert:{path}", "fail", f"not readable/parsable: {e}"))
             continue
         if cert.not_valid_after_utc < deadline:
-            out.append(
-                Result(f"cert:{path}", "fail", f"expires {cert.not_valid_after_utc:%Y-%m-%d} (< {_CERT_MIN_DAYS} days)")
-            )
+            expires = format_timestamp(cert.not_valid_after_utc)
+            out.append(Result(f"cert:{path}", "fail", f"expires {expires} (< {_CERT_MIN_DAYS} days)"))
         else:
-            out.append(Result(f"cert:{path}", "ok", f"valid until {cert.not_valid_after_utc:%Y-%m-%d}"))
+            out.append(Result(f"cert:{path}", "ok", f"valid until {format_timestamp(cert.not_valid_after_utc)}"))
     for path_s in sorted(conf.get("keys", ())):
         issue = _mode_issue(Path(path_s), 0o007)
         out.append(

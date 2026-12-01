@@ -12,6 +12,12 @@
 
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck source=scripts/lib/timestamp
+source "${script_dir}/lib/timestamp"
+
 conf_dir="${CONF_DIR:-${HOME}/conf/home-warden}"
 certs_live_dir="${CERTS_LIVE_DIR:-${conf_dir}/certs/live}"
 alert_days="${ALERT_DAYS:-10}"
@@ -53,6 +59,7 @@ end_raw=""
 end_epoch=""
 days=0
 dir=""
+end_display=""
 
 shopt -s nullglob
 for dir in "${certs_live_dir}"/*/; do
@@ -70,13 +77,14 @@ for dir in "${certs_live_dir}"/*/; do
     continue
   fi
   days=$(( (end_epoch - now_epoch) / 86400 ))
+  end_display="$(hw_format_timestamp "${end_epoch}")"
   if ((verbose)); then
     if ((days > 0)); then
-      echo "info: ${host} expires in ${days} day(s) (${end_raw})"
+      echo "info: ${host} expires in ${days} day(s), on ${end_display}"
     elif ((days == 0)); then
-      echo "info: ${host} expires today (${end_raw})"
+      echo "info: ${host} expires today, on ${end_display}"
     else
-      echo "info: ${host} expired $((-days)) day(s) ago (${end_raw})"
+      echo "info: ${host} expired $((-days)) day(s) ago, on ${end_display}"
     fi
   fi
   if ((days < alert_days)); then

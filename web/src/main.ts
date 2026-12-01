@@ -167,6 +167,7 @@ type DashboardState = {
 type HealthCheck = {
   detail: string;
   dimension: "cert" | "client_cert" | "dns" | "local_dns" | "upstream";
+  not_after: null | string;
   service: string;
   status: "fail" | "ok" | "skip";
 };
@@ -599,7 +600,7 @@ function inferRenewalState(check: HealthCheck): string {
     return "Not configured";
   }
 
-  const expiry = parseExpiryDate(check.detail);
+  const expiry = parseExpiryDate(check);
   if (check.status === "ok") {
     if (!expiry) {
       return "Healthy";
@@ -1638,7 +1639,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       }
       state.data = data;
       state.error = null;
-      state.lastUpdatedLabel = new Date().toLocaleString();
+      state.lastUpdatedLabel = formatTimestamp(new Date());
     } catch (error: unknown) {
       if (disposed || currentRequest !== requestVersion) {
         return;
@@ -1753,7 +1754,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       const serviceCell = document.createElement("td");
       const statusCell = document.createElement("td");
 
-      detailCell.textContent = check.detail;
+      detailCell.textContent = localizeTimestamps(check.detail);
       domainCell.append(renderDomainLink(extractCertDomain(check), "Unavailable from current API response"));
       renewalCell.textContent = inferRenewalState(check);
       serviceCell.textContent = check.service;
@@ -1781,7 +1782,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     }
 
     const detail = document.createElement("p");
-    detail.textContent = check.detail;
+    detail.textContent = localizeTimestamps(check.detail);
     detail.classList.add("check-detail");
 
     wrapper.append(buildStatusBadge(check.status), detail);
@@ -2306,15 +2307,15 @@ function mountPkiView(root: HTMLElement): () => void {
         "CA",
         data.ca?.cn ?? "(unknown)",
         data.ca?.status ?? "unknown",
-        `expires ${formatPkiDate(data.ca?.expires)}`,
+        `expires ${formatTimestamp(data.ca?.expires)}`,
         data.ca?.days_remaining,
         data.ca?.reasons,
       ),
       pkiRow(
         "CRL",
-        `last refreshed ${formatPkiDate(data.crl?.this_update)}`,
+        `last refreshed ${formatTimestamp(data.crl?.this_update)}`,
         data.crl?.status ?? "missing",
-        `next update ${formatPkiDate(data.crl?.next_update)}`,
+        `next update ${formatTimestamp(data.crl?.next_update)}`,
         data.crl?.days_remaining,
         data.crl?.reasons,
       ),
@@ -2349,8 +2350,8 @@ function mountPkiView(root: HTMLElement): () => void {
         : pkiBadge(certificate.state ?? "unknown", "badge--skip");
 
       badge.title = [
-        ...certificate.reasons,
-        certificate.revoked_at ? `revoked ${formatPkiDate(certificate.revoked_at)}` : "",
+        ...certificate.reasons.map(localizeTimestamps),
+        certificate.revoked_at ? `revoked ${formatTimestamp(certificate.revoked_at)}` : "",
         certificate.superseded_by ? `superseded by ${certificate.superseded_by}` : "",
       ]
         .filter(Boolean)
@@ -2361,7 +2362,7 @@ function mountPkiView(root: HTMLElement): () => void {
         pkiCell(certificate.cn ?? "(unknown)"),
         pkiCell(certificate.kind ?? ""),
         statusCell,
-        pkiCell(`${formatPkiDate(certificate.expires)}${formatPkiDays(active ? certificate.days_remaining : null)}`),
+        pkiCell(`${formatTimestamp(certificate.expires)}${formatPkiDays(active ? certificate.days_remaining : null)}`),
         pkiCell((certificate.serial ?? "").slice(0, 16)),
       );
       row.lastElementChild?.setAttribute("title", certificate.serial ?? "");
@@ -2406,16 +2407,47 @@ function mountPkiView(root: HTMLElement): () => void {
   }
 }
 
-function formatPkiDate(iso: null | string | undefined): string {
-  if (!iso) {
-    return "(unknown)";
-  }
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleDateString();
-}
-
 function formatPkiDays(days: null | number | undefined): string {
   return typeof days === "number" ? ` (${days} days)` : "";
+}
+
+// Every displayed timestamp is the browser's local time zone with UTC in parentheses, for example
+// "2026-11-30 09:17:42 EST (2026-11-30T14:17:42Z)" (#290). Machine-readable values stay UTC ISO-8601.
+// The server words every timestamp in a detail as `key=<its local zone> (<UTC ISO>)` (app/timefmt.py), e.g.
+// `notAfter=... (2027-02-28T16:11:37Z)` or `nextUpdate=...`. Show each in the viewer's own zone, from the UTC
+// value in the parentheses, so the dashboard agrees with every other timestamp on it.
+function localizeTimestamps(detail: string): string {
+  // One pass, so a timestamp this just printed is never matched again: `key=<local> (<UTC>)` becomes
+  // `key=<local>`, and a bare UTC timestamp (tiny-pki's `revoked on 2026-...+00:00` reasons, from Python's
+  // isoformat(), or `...Z`) becomes its local form.
+  return detail.replace(
+    /(?:(\w+)=\d{4}-\d{2}-\d{2} [^()]+ \((\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|\+00:00))\))|\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00))\b/g,
+    (_match, key: string | undefined, paired: string | undefined, bare: string | undefined) =>
+      key ? `${key}=${formatTimestamp(paired)}` : formatTimestamp(bare),
+  );
+}
+
+function formatTimestamp(value: Date | null | string | undefined): string {
+  if (value === null || value === undefined || value === "") {
+    return "(unknown)";
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return String(value);
+  }
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+    minute: "2-digit",
+    month: "2-digit",
+    second: "2-digit",
+    timeZoneName: "short",
+    year: "numeric",
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes): string => parts.find((entry) => entry.type === type)?.value ?? "";
+  const local = `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
+  return `${local} ${part("timeZoneName")} (${date.toISOString().slice(0, 19)}Z)`;
 }
 
 function mountSettingsPanel(root: HTMLElement): () => void {
@@ -2707,14 +2739,13 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   }
 }
 
-function parseExpiryDate(detail: string): Date | null {
-  const match = /notAfter=([^); ]+)/u.exec(detail);
-
-  if (!match?.[1]) {
+function parseExpiryDate(check: HealthCheck): Date | null {
+  // The structured UTC field, not the human-readable `detail`, which is formatted for display (#290).
+  if (!check.not_after) {
     return null;
   }
 
-  const expiry = new Date(match[1]);
+  const expiry = new Date(check.not_after);
   return Number.isNaN(expiry.getTime()) ? null : expiry;
 }
 
@@ -3059,7 +3090,8 @@ function pkiRow(
   const statusCell = document.createElement("td");
   const badge = pkiStatusBadge(status);
 
-  badge.title = (reasons ?? []).join("; ");
+  // tiny-pki's reasons can carry a timestamp too: show it in the viewer's own zone, like every other one.
+  badge.title = (reasons ?? []).map(localizeTimestamps).join("; ");
   styleTableCell(statusCell);
   statusCell.append(badge);
   row.append(pkiCell(label), pkiCell(subject), statusCell, pkiCell(`${when}${formatPkiDays(days)}`));

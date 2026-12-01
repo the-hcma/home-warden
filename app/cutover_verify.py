@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 
 from cryptography import x509
 
+from app.timefmt import format_timestamp
+
 COMPARED_HEADERS = (
     "strict-transport-security",
     "x-frame-options",
@@ -135,7 +137,7 @@ def _describe_cert(der: bytes, p: Probe) -> None:
             p.facts["tls.san"] = ",".join(sorted(san.get_values_for_type(x509.DNSName)))
         except x509.ExtensionNotFound:
             p.facts["tls.san"] = ""
-        p.info["tls.notAfter"] = cert.not_valid_after_utc.isoformat()
+        p.info["tls.notAfter"] = format_timestamp(cert.not_valid_after_utc)
         p.info["tls.serial"] = format(cert.serial_number, "x")
     except ValueError:
         p.facts["tls.cert"] = "unparsable"

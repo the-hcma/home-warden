@@ -9,6 +9,11 @@
 # Changes nothing: no setup-service, no certbot run (unless WITH_CERTBOT=1), no DNS writes.
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck source=scripts/lib/timestamp
+source "${script_dir}/lib/timestamp"
+
 readonly curl_opts=(--silent --show-error --connect-timeout 5 --max-time 15)
 readonly dig_opts=(+time=3 +tries=1 +nottlid)
 fail=0
@@ -80,7 +85,9 @@ preflight() {
   while read -r path; do
     if [[ ! -r "$path" ]]; then note_fail "cert not readable: $path"; continue; fi
     if openssl x509 -in "$path" -noout -checkend $((30*86400)) >/dev/null; then
-      ok "cert $path valid >30d: $(openssl x509 -in "$path" -noout -enddate)"
+      not_after="$(openssl x509 -in "$path" -noout -enddate)"
+      not_after="$(date --date="${not_after#notAfter=}" +%s)"
+      ok "cert $path valid >30d, notAfter=$(hw_format_timestamp "$not_after")"
     else note_fail "cert $path expires within 30d or is invalid"; fi
   done < <(grep --only-matching --extended-regexp 'ssl_certificate +[^;]+' <<<"$dump" \
     | awk '{print $2}' | sort --unique)
