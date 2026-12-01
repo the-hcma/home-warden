@@ -72,6 +72,20 @@ def test_get_smtp_settings_returns_null_when_unset(tmp_path: Path) -> None:
     config_path_mock.assert_called()
 
 
+def test_get_smtp_settings_reports_an_unreadable_config_instead_of_nothing_saved(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text("fqdn = warden.example.com\n")  # unquoted string -- invalid TOML
+    client = make_client()
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=config_file),
+    ):
+        response = client.get("/settings/smtp")
+
+    assert response.status_code == 500
+    assert "unknown" in response.json()["detail"]
+
+
 def test_get_smtp_settings_host_guard_refused() -> None:
     client = make_client()
     with patch("app.api.smtp_routes.enforce_host_guard", return_value=False):

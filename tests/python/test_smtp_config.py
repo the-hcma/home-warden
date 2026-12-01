@@ -14,6 +14,7 @@ from app.smtp_config import (
     SmtpConfigUpdate,
     delete_smtp_config,
     load_smtp_config,
+    load_smtp_config_strict,
     save_smtp_config,
     smtp_send_ready,
 )
@@ -153,6 +154,17 @@ def test_smtp_send_ready_requires_host_domain_and_from_address() -> None:
     assert smtp_send_ready(SmtpConfig()) is False
     assert smtp_send_ready(SmtpConfig(from_address="a@b.com", host="smtp.example.com", mail_domain="b.com")) is True
 
+    def ready(username: str, password: str) -> bool:
+        config = SmtpConfig(
+            from_address="a@b.com", host="smtp.example.com", mail_domain="b.com", username=username, password=password
+        )
+        return smtp_send_ready(config)
+
+    assert ready("", "secret") is False  # a password with no username is still a login attempt
+    assert ready("alerts", "") is False
+    assert ready("alerts", "secret") is True
+    assert ready("", "") is True
+
 
 def test_load_smtp_config_gracefully_degrades_on_malformed_file(tmp_path: Path) -> None:
     # Reads stay lenient (matches home_warden_config.load_config's own
@@ -161,6 +173,29 @@ def test_load_smtp_config_gracefully_degrades_on_malformed_file(tmp_path: Path) 
     path.write_text("fqdn = warden.example.com\n")  # unquoted string -- invalid TOML
 
     assert load_smtp_config(path) is None
+
+
+def test_load_smtp_config_strict_raises_on_a_file_it_cannot_read(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("fqdn = warden.example.com\n")  # unquoted string -- invalid TOML
+
+    with pytest.raises(SmtpConfigStorageError, match="unknown"):
+        load_smtp_config_strict(path)
+
+
+def test_load_smtp_config_strict_treats_a_missing_file_and_a_missing_table_as_nothing_saved(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    assert load_smtp_config_strict(path) is None
+
+    path.write_text('fqdn = "warden.example.com"\n')
+    assert load_smtp_config_strict(path) is None
+
+
+def test_load_smtp_config_strict_agrees_with_the_lenient_loader_on_a_good_file(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    save_smtp_config(_update(), path)
+
+    assert load_smtp_config_strict(path) == load_smtp_config(path) is not None
 
 
 def test_save_smtp_config_refuses_to_overwrite_malformed_file(tmp_path: Path) -> None:

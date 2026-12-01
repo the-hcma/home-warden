@@ -77,19 +77,16 @@ def delete_smtp_config(path: Path | None = None) -> None:
 
 def load_smtp_config(path: Path | None = None) -> SmtpConfig | None:
     """Return stored SMTP settings, or None when the [smtp] table is absent."""
+    return _smtp_config_from(_read_toml_dict(config_path(path)))
+
+
+def load_smtp_config_strict(path: Path | None = None) -> SmtpConfig | None:
+    """Like `load_smtp_config`, but a config.toml that exists and cannot be read or parsed raises
+    SmtpConfigStorageError instead of reading as "nothing saved". The settings page needs the difference: saved
+    settings may still be in effect behind a file this process cannot read (#292). `catalog-heal` and the other
+    lenient consumers keep `load_smtp_config`."""
     resolved = config_path(path)
-    data = _read_toml_dict(resolved)
-    table = data.get(SMTP_TABLE)
-    if not isinstance(table, dict):
-        return None
-    return SmtpConfig(
-        from_address=_str(table, "from_address"),
-        host=_str(table, "host"),
-        mail_domain=_str(table, "mail_domain"),
-        password=_str(table, "password"),
-        port=_int(table, "port", DEFAULT_PORT),
-        username=_str(table, "username"),
-    )
+    return _smtp_config_from(_read_toml_dict_strict(resolved, "so whether SMTP settings are saved is unknown"))
 
 
 def save_smtp_config(update: SmtpConfigUpdate, path: Path | None = None) -> SmtpConfig:
@@ -129,7 +126,9 @@ def smtp_send_ready(config: SmtpConfig | None) -> bool:
     if not config.host.strip() or not config.from_address.strip() or not config.mail_domain.strip():
         return False
     if not config.username.strip():
-        return True
+        # No login is attempted only when both are empty (smtp_service._maybe_login); a password with no username
+        # would still be sent as a login and fail.
+        return not config.password
     return bool(config.password.strip())
 
 
@@ -191,20 +190,34 @@ def _read_toml_dict_for_write(path: Path) -> dict[str, object]:
     (see SmtpConfigStorageError). Only a genuinely absent file starts
     from {}.
     """
+    return _read_toml_dict_strict(path, "refusing to overwrite it")
+
+
+def _read_toml_dict_strict(path: Path, consequence: str) -> dict[str, object]:
     if not path.is_file():
         return {}
     try:
         with path.open("rb") as config_file:
             data = tomllib.load(config_file)
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
-        raise SmtpConfigStorageError(
-            f"{path} exists but could not be parsed as TOML -- refusing to overwrite it: {exc}"
-        ) from exc
+        raise SmtpConfigStorageError(f"{path} exists but could not be read as TOML -- {consequence}: {exc}") from exc
     if not isinstance(data, dict):
-        raise SmtpConfigStorageError(
-            f"{path} does not contain a TOML table at its top level -- refusing to overwrite it"
-        )
+        raise SmtpConfigStorageError(f"{path} does not contain a TOML table at its top level -- {consequence}")
     return data
+
+
+def _smtp_config_from(data: dict[str, object]) -> SmtpConfig | None:
+    table = data.get(SMTP_TABLE)
+    if not isinstance(table, dict):
+        return None
+    return SmtpConfig(
+        from_address=_str(table, "from_address"),
+        host=_str(table, "host"),
+        mail_domain=_str(table, "mail_domain"),
+        password=_str(table, "password"),
+        port=_int(table, "port", DEFAULT_PORT),
+        username=_str(table, "username"),
+    )
 
 
 def _str(table: dict[str, object], key: str) -> str:
