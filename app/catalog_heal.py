@@ -109,7 +109,12 @@ def heal_catalog(
 
     real_run = apply_cert or apply_dns
     services_by_name = {s.get("name", "<unnamed>"): s for s in catalog.get("services") or []}
-    state = _load_state(state_path) if real_run else {}
+    # Only remap legacy heal keys when the synthetic web UI entry is actually in
+    # this served catalog (fqdn set); otherwise an ordinary home-warden service
+    # must not inherit the retired web UI's cooldown/attempt budget.
+    state = (
+        _load_state(state_path, migrate_legacy_web_ui=WEB_UI_SERVICE_NAME in services_by_name) if real_run else {}
+    )
     now = time.time()
 
     results = [
@@ -314,7 +319,7 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
         print(f"catalog-heal: ALERT SEND FAILED ({friendly}): {subject}\n{body}", file=sys.stderr)
 
 
-def _load_state(path: Path) -> dict:
+def _load_state(path: Path, *, migrate_legacy_web_ui: bool = True) -> dict:
     if not path.is_file():
         return {}
     try:
@@ -323,6 +328,8 @@ def _load_state(path: Path) -> dict:
         return {}
     if not isinstance(data, dict):
         return {}
+    if not migrate_legacy_web_ui:
+        return data
     # One-shot rename: keep flap/cooldown budgets when the synthetic web UI catalog
     # name moved from home-warden-web-ui to home-warden (do not invent a new budget).
     legacy_prefix = f"{LEGACY_WEB_UI_SERVICE_NAME}:"

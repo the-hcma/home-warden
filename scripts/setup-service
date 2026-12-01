@@ -1336,14 +1336,16 @@ migrate_healthcheck_env_unit_names() {
   local changed=0
   local out_line
   local key_value
+  local assign_key
+  local assign_val
 
   if [[ ! -f "${env_file}" ]]; then
     return 0
   fi
 
   if ((dry_run)); then
-    if grep -Eq '^[[:space:]]*HEALTHCHECK_SERVICE=["'\'']?home-warden\.service["'\'']?[[:space:]]*$' "${env_file}" \
-      || grep -Eq '^[[:space:]]*HEALTHCHECK_SOCKET=["'\'']?home-warden\.socket["'\'']?[[:space:]]*$' "${env_file}"; then
+    if grep -Eq '^[[:space:]]*HEALTHCHECK_SERVICE=[[:space:]]*["'\'']?home-warden\.service["'\'']?[[:space:]]*$' "${env_file}" \
+      || grep -Eq '^[[:space:]]*HEALTHCHECK_SOCKET=[[:space:]]*["'\'']?home-warden\.socket["'\'']?[[:space:]]*$' "${env_file}"; then
       echo "DRY-RUN: would rewrite legacy HEALTHCHECK_SERVICE/SOCKET in ${env_file}"
     fi
     return 0
@@ -1352,23 +1354,30 @@ migrate_healthcheck_env_unit_names() {
   tmp="$(mktemp)"
   while IFS= read -r line || [[ -n "${line}" ]]; do
     out_line="${line}"
-    # Trim only for the legacy-value match; keep unrelated lines byte-identical.
+    # Trim line edges and whitespace around '=', matching EnvironmentFile= value rules;
+    # keep unrelated lines byte-identical.
     key_value="${line#"${line%%[![:space:]]*}"}"
     key_value="${key_value%"${key_value##*[![:space:]]}"}"
-    case "${key_value}" in
-      HEALTHCHECK_SERVICE=home-warden.service | \
-      HEALTHCHECK_SERVICE=\"home-warden.service\" | \
-      "HEALTHCHECK_SERVICE='home-warden.service'")
-        out_line="HEALTHCHECK_SERVICE=home-warden-nginx.service"
-        changed=1
-        ;;
-      HEALTHCHECK_SOCKET=home-warden.socket | \
-      HEALTHCHECK_SOCKET=\"home-warden.socket\" | \
-      "HEALTHCHECK_SOCKET='home-warden.socket'")
-        out_line="HEALTHCHECK_SOCKET=home-warden-nginx.socket"
-        changed=1
-        ;;
-    esac
+    if [[ "${key_value}" == HEALTHCHECK_SERVICE=* || "${key_value}" == HEALTHCHECK_SOCKET=* ]]; then
+      assign_key="${key_value%%=*}"
+      assign_val="${key_value#*=}"
+      assign_val="${assign_val#"${assign_val%%[![:space:]]*}"}"
+      assign_val="${assign_val%"${assign_val##*[![:space:]]}"}"
+      case "${assign_key}=${assign_val}" in
+        HEALTHCHECK_SERVICE=home-warden.service | \
+        HEALTHCHECK_SERVICE=\"home-warden.service\" | \
+        "HEALTHCHECK_SERVICE='home-warden.service'")
+          out_line="HEALTHCHECK_SERVICE=home-warden-nginx.service"
+          changed=1
+          ;;
+        HEALTHCHECK_SOCKET=home-warden.socket | \
+        HEALTHCHECK_SOCKET=\"home-warden.socket\" | \
+        "HEALTHCHECK_SOCKET='home-warden.socket'")
+          out_line="HEALTHCHECK_SOCKET=home-warden-nginx.socket"
+          changed=1
+          ;;
+      esac
+    fi
     printf '%s\n' "${out_line}"
   done <"${env_file}" >"${tmp}"
 
@@ -1410,14 +1419,12 @@ migrate_legacy_unit_names() {
   if ((dry_run)); then
     echo "DRY-RUN: would migrate legacy systemd unit names" \
       "(nginx home-warden.{service,socket} → home-warden-nginx.*; web home-warden-web.service → home-warden.service);" \
-      "preserve non-generated drop-ins under home-warden-nginx.*.d"
+      "preserve non-generated drop-ins under home-warden-nginx.*.d / home-warden.service.d"
     return 0
   fi
 
   if ((legacy_nginx)); then
-    echo "Migrating nginx units home-warden.{service,socket} → home-warden-nginx.{service,socket}"
-    # Refuse conflicts before stopping the live nginx unit so a blocked migrate
-    # cannot leave the host with neither legacy nor replacement units running.
+    # Refuse nginx drop-in conflicts before stopping the live nginx unit.
     if ! preflight_nginx_dropin_dir \
       "${system_unit_dir}/home-warden.service.d" \
       "${system_unit_dir}/home-warden-nginx.service.d"; then
@@ -1428,6 +1435,19 @@ migrate_legacy_unit_names() {
       "${system_unit_dir}/home-warden-nginx.socket.d"; then
       exit 1
     fi
+  fi
+  if ((legacy_web)) && ((legacy_nginx == 0)); then
+    # When nginx is also migrating, home-warden.service.d is cleared first; preflight
+    # web→home-warden.service.d only once that destination is the post-nginx state.
+    if ! preflight_nginx_dropin_dir \
+      "${system_unit_dir}/home-warden-web.service.d" \
+      "${system_unit_dir}/home-warden.service.d"; then
+      exit 1
+    fi
+  fi
+
+  if ((legacy_nginx)); then
+    echo "Migrating nginx units home-warden.{service,socket} → home-warden-nginx.{service,socket}"
     run sudo systemctl disable --now home-warden.service home-warden.socket 2>/dev/null || true
     if ! migrate_nginx_dropin_dir \
       "${system_unit_dir}/home-warden.service.d" \
@@ -1443,7 +1463,19 @@ migrate_legacy_unit_names() {
   fi
   if ((legacy_web)); then
     echo "Migrating web UI unit home-warden-web.service → home-warden.service"
+    if ((legacy_nginx)); then
+      if ! preflight_nginx_dropin_dir \
+        "${system_unit_dir}/home-warden-web.service.d" \
+        "${system_unit_dir}/home-warden.service.d"; then
+        exit 1
+      fi
+    fi
     run sudo systemctl disable --now home-warden-web.service 2>/dev/null || true
+    if ! migrate_nginx_dropin_dir \
+      "${system_unit_dir}/home-warden-web.service.d" \
+      "${system_unit_dir}/home-warden.service.d"; then
+      exit 1
+    fi
     run sudo rm -f "${legacy_web_service}"
   fi
   run sudo systemctl daemon-reload
