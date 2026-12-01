@@ -267,7 +267,8 @@ def test_setup_service_installs_and_starts_the_unit_only_when_the_web_ui_is_enab
     text = SETUP.read_text()
     assert "web_ui_enabled=0" in text
     assert re.search(r"if \(\(web_ui_enabled\)\); then\n\s+expand_unit .*home-warden\.service", text)
-    assert re.search(r"if \(\(web_ui_enabled\)\); then\n\s+# .*\n\s+run sudo systemctl enable home-warden\.service", text)
+    enable = r"if \(\(web_ui_enabled\)\); then\n\s+# .*\n\s+run sudo systemctl enable home-warden\.service"
+    assert re.search(enable, text)
     assert "run sudo systemctl restart home-warden.service" in text
     assert "run sudo systemctl disable --now home-warden.service" in text
     assert "migrate_legacy_unit_names" in text
