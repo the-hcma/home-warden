@@ -11,6 +11,7 @@ BACKEND_LOOPBACK_HOST = "127.0.0.1"
 BACKEND_LOOPBACK_PORT = 8090
 CONFIG_FILENAME = "config.toml"
 CONFIG_SUBDIR = "home-warden"
+LEGACY_WEB_UI_SERVICE_NAME = "home-warden-web-ui"
 WEB_UI_SERVICE_NAME = "home-warden"
 
 

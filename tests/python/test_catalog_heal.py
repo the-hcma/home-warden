@@ -456,6 +456,39 @@ def test_load_state_corrupt_file_is_empty(tmp_path: Path) -> None:
     assert _load_state(path) == {}
 
 
+def test_load_state_migrates_legacy_web_ui_keys(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "home-warden-web-ui:cert": {"attempts": 2, "last_attempt_epoch": 10.0},
+                "home-warden-web-ui:cert:alert": {"last_status": "bad"},
+                "other:dns": {"attempts": 1},
+            }
+        )
+    )
+    state = _load_state(path)
+    assert state["home-warden:cert"]["attempts"] == 2
+    assert state["home-warden:cert:alert"]["last_status"] == "bad"
+    assert "home-warden-web-ui:cert" not in state
+    assert state["other:dns"]["attempts"] == 1
+
+
+def test_load_state_keeps_current_web_ui_key_over_legacy(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "home-warden-web-ui:cert": {"attempts": 9},
+                "home-warden:cert": {"attempts": 1},
+            }
+        )
+    )
+    state = _load_state(path)
+    assert state["home-warden:cert"]["attempts"] == 1
+    assert "home-warden-web-ui:cert" not in state
+
+
 def test_save_and_load_state_round_trips(tmp_path: Path) -> None:
     path = tmp_path / "nested" / "state.json"
     state = {"svc:cert": {"attempts": 1}}

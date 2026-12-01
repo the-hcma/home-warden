@@ -1228,6 +1228,111 @@ install_sudoers() {
   fi
 }
 
+# migrate_nginx_dropin_dir SRC DEST — move operator drop-ins from a legacy
+# home-warden.{service,socket}.d directory into home-warden-nginx.*.d. The
+# generated home-warden-ipv6.conf is dropped (setup regenerates it for the new
+# unit). A destination file with different content fails closed.
+migrate_nginx_dropin_dir() {
+  local -r src="$1"
+  local -r dest="$2"
+  local -r generated_name="home-warden-ipv6.conf"
+  local entry
+  local base
+  local dest_file
+  local -a to_move=()
+  local -a to_drop=()
+
+  [[ -d "${src}" ]] || return 0
+
+  shopt -s nullglob
+  for entry in "${src}"/*; do
+    base="$(basename "${entry}")"
+    if [[ "${base}" == "${generated_name}" ]]; then
+      to_drop+=("${entry}")
+      continue
+    fi
+    dest_file="${dest}/${base}"
+    if [[ -e "${dest_file}" ]]; then
+      if cmp -s "${entry}" "${dest_file}"; then
+        to_drop+=("${entry}")
+        continue
+      fi
+      echo "ERROR: cannot migrate ${entry}: ${dest_file} already exists with different content" >&2
+      shopt -u nullglob
+      return 1
+    fi
+    to_move+=("${entry}")
+  done
+  shopt -u nullglob
+
+  if ((${#to_move[@]})); then
+    run sudo install -d -m 755 "${dest}"
+    for entry in "${to_move[@]}"; do
+      base="$(basename "${entry}")"
+      echo "Migrating drop-in ${entry} → ${dest}/${base}"
+      run sudo mv "${entry}" "${dest}/${base}"
+    done
+  fi
+  for entry in "${to_drop[@]}"; do
+    run sudo rm -f "${entry}"
+  done
+  run sudo rmdir "${src}" 2>/dev/null || run sudo rm -rf "${src}"
+}
+
+# migrate_healthcheck_env_unit_names — rewrite legacy HEALTHCHECK_SERVICE /
+# HEALTHCHECK_SOCKET overrides that still name home-warden.{service,socket}
+# after nginx moved to home-warden-nginx.*.
+migrate_healthcheck_env_unit_names() {
+  local env_file="${XDG_CONFIG_HOME:-${owner_home}/.config}/home-warden-healthcheck.env"
+  local tmp
+  local line
+  local changed=0
+  local out_line
+  local key_value
+
+  if [[ ! -f "${env_file}" ]]; then
+    return 0
+  fi
+
+  if ((dry_run)); then
+    if grep -Eq '^[[:space:]]*HEALTHCHECK_SERVICE=["'\'']?home-warden\.service["'\'']?[[:space:]]*$' "${env_file}" \
+      || grep -Eq '^[[:space:]]*HEALTHCHECK_SOCKET=["'\'']?home-warden\.socket["'\'']?[[:space:]]*$' "${env_file}"; then
+      echo "DRY-RUN: would rewrite legacy HEALTHCHECK_SERVICE/SOCKET in ${env_file}"
+    fi
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    out_line="${line}"
+    # Trim only for the legacy-value match; keep unrelated lines byte-identical.
+    key_value="${line#"${line%%[![:space:]]*}"}"
+    key_value="${key_value%"${key_value##*[![:space:]]}"}"
+    case "${key_value}" in
+      HEALTHCHECK_SERVICE=home-warden.service | \
+      HEALTHCHECK_SERVICE=\"home-warden.service\" | \
+      "HEALTHCHECK_SERVICE='home-warden.service'")
+        out_line="HEALTHCHECK_SERVICE=home-warden-nginx.service"
+        changed=1
+        ;;
+      HEALTHCHECK_SOCKET=home-warden.socket | \
+      HEALTHCHECK_SOCKET=\"home-warden.socket\" | \
+      "HEALTHCHECK_SOCKET='home-warden.socket'")
+        out_line="HEALTHCHECK_SOCKET=home-warden-nginx.socket"
+        changed=1
+        ;;
+    esac
+    printf '%s\n' "${out_line}"
+  done <"${env_file}" >"${tmp}"
+
+  if ((changed)); then
+    echo "Rewriting legacy HEALTHCHECK_SERVICE/SOCKET in ${env_file}"
+    # Truncate-in-place keeps the existing owner/mode of the operator env file.
+    cat "${tmp}" >"${env_file}"
+  fi
+  rm -f "${tmp}"
+}
+
 # migrate_legacy_unit_names — retire pre-rename nginx (home-warden.{service,socket}) and web
 # (home-warden-web.service) units so the new home-warden-nginx.* + home-warden.service names can
 # take over without two units fighting for the same names or ports.
@@ -1246,21 +1351,36 @@ migrate_legacy_unit_names() {
   if [[ -f "${legacy_web_service}" ]]; then
     legacy_web=1
   fi
+
+  # Healthcheck env rewrite is independent of whether units still need migrating
+  # (a host may already have new unit files but an old env override).
+  migrate_healthcheck_env_unit_names
+
   if ((legacy_nginx == 0 && legacy_web == 0)); then
     return 0
   fi
 
   if ((dry_run)); then
     echo "DRY-RUN: would migrate legacy systemd unit names" \
-      "(nginx home-warden.{service,socket} → home-warden-nginx.*; web home-warden-web.service → home-warden.service)"
+      "(nginx home-warden.{service,socket} → home-warden-nginx.*; web home-warden-web.service → home-warden.service);" \
+      "preserve non-generated drop-ins under home-warden-nginx.*.d"
     return 0
   fi
 
   if ((legacy_nginx)); then
     echo "Migrating nginx units home-warden.{service,socket} → home-warden-nginx.{service,socket}"
     run sudo systemctl disable --now home-warden.service home-warden.socket 2>/dev/null || true
+    if ! migrate_nginx_dropin_dir \
+      "${system_unit_dir}/home-warden.service.d" \
+      "${system_unit_dir}/home-warden-nginx.service.d"; then
+      exit 1
+    fi
+    if ! migrate_nginx_dropin_dir \
+      "${system_unit_dir}/home-warden.socket.d" \
+      "${system_unit_dir}/home-warden-nginx.socket.d"; then
+      exit 1
+    fi
     run sudo rm -f "${legacy_nginx_service}" "${legacy_nginx_socket}"
-    run sudo rm -rf "${system_unit_dir}/home-warden.service.d" "${system_unit_dir}/home-warden.socket.d"
   fi
   if ((legacy_web)); then
     echo "Migrating web UI unit home-warden-web.service → home-warden.service"

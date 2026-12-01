@@ -45,6 +45,7 @@ from pathlib import Path
 
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_register import ensure_cert
+from app.home_warden_config import LEGACY_WEB_UI_SERVICE_NAME, WEB_UI_SERVICE_NAME
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
@@ -320,7 +321,21 @@ def _load_state(path: Path) -> dict:
         data = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    # One-shot rename: keep flap/cooldown budgets when the synthetic web UI catalog
+    # name moved from home-warden-web-ui to home-warden (do not invent a new budget).
+    legacy_prefix = f"{LEGACY_WEB_UI_SERVICE_NAME}:"
+    current_prefix = f"{WEB_UI_SERVICE_NAME}:"
+    migrated: dict = {}
+    for key, value in data.items():
+        if isinstance(key, str) and key.startswith(legacy_prefix):
+            new_key = current_prefix + key[len(legacy_prefix) :]
+            if new_key not in data:
+                migrated[new_key] = value
+            continue
+        migrated[key] = value
+    return migrated
 
 
 def _save_state(path: Path, state: dict) -> None:
