@@ -530,6 +530,9 @@ function cloneJson<T extends JsonValue>(value: T): T {
   return structuredClone(value);
 }
 
+// The certificate list is a read of the live directory; a response that stalls longer than this is a failure, so the
+// refresh controls are released and the error shown instead of hanging.
+const CERTIFICATES_TIMEOUT_MS = 30_000;
 const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
 
 function renderDomainLink(domain: null | string, fallback: string): Node {
@@ -1619,7 +1622,12 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       (certificates) => ({ certificates, error: null }),
       (error: unknown) => ({
         certificates: null,
-        error: error instanceof Error ? error.message : "Failed to load certificates",
+        error:
+          error instanceof DOMException && error.name === "TimeoutError"
+            ? "Timed out loading certificates"
+            : error instanceof Error
+              ? error.message
+              : "Failed to load certificates",
       }),
     );
 
@@ -2818,6 +2826,7 @@ async function previewCatalogMutation(request: CatalogMutationRequest): Promise<
 async function readManagedCertificates(): Promise<CertificatesResponse> {
   return fetchJson<CertificatesResponse>("/health/certificates", {
     method: "GET",
+    signal: AbortSignal.timeout(CERTIFICATES_TIMEOUT_MS),
   });
 }
 
