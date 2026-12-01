@@ -117,7 +117,14 @@ def heal_catalog(
     # Only remap legacy heal keys when the synthetic web UI entry is actually in
     # this served catalog (fqdn set); otherwise an ordinary home-warden service
     # must not inherit the retired web UI's cooldown/attempt budget.
-    state = _load_state(state_path, migrate_legacy_web_ui=WEB_UI_SERVICE_NAME in services_by_name) if real_run else {}
+    web_ui = services_by_name.get(WEB_UI_SERVICE_NAME) or {}
+    web_ui_upstream = web_ui.get("upstream") or {}
+    migrate_legacy_web_ui = (
+        web_ui.get("name") == WEB_UI_SERVICE_NAME
+        and web_ui_upstream.get("host") == BACKEND_LOOPBACK_HOST
+        and web_ui_upstream.get("port") == BACKEND_LOOPBACK_PORT
+    )
+    state = _load_state(state_path, migrate_legacy_web_ui=migrate_legacy_web_ui) if real_run else {}
     now = time.time()
 
     results = [
