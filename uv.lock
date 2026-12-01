@@ -2,8 +2,6 @@ version = 1
 revision = 5
 requires-python = ">=3.12"
 
-[options]
-
 [[package]]
 name = "annotated-doc"
 version = "0.0.7"
@@ -425,6 +423,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "six" },
     { name = "tiny-pki", extra = ["cli"] },
+    { name = "tldextract" },
     { name = "urllib3" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -452,6 +451,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "six", specifier = ">=1.17.0" },
     { name = "tiny-pki", extras = ["cli"], specifier = "==1.0.0" },
+    { name = "tldextract", specifier = ">=5.3.2" },
     { name = "urllib3", specifier = "==2.8.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54.0" },
 ]

@@ -1,13 +1,14 @@
-"""Suggest an SMTP relay when none is configured: look for `smtp.<domain>` (#292).
+"""Suggest an SMTP relay when none is configured: look for `smtp.<domain>` (#292, #298).
 
 The domain comes from the configured `fqdn` (`warden.example.com` -> `example.com`; a longer name also tries each
-parent, down to two labels, at most MAX_CANDIDATE_DOMAINS of them: the nearest ones, then the last parent). For
-each candidate the host must resolve (one bounded lookup, whose addresses are then connected to directly) and accept
-a connection on 25, 587 or 465 and greet with `220`. The probe only connects and reads that greeting: it never
-authenticates and never sends mail, and it never saves anything -- the operator still has to send a successful test
-email before Save.
+parent, down to the registrable domain from the Public Suffix List, at most MAX_CANDIDATE_DOMAINS of them: the nearest
+ones, then the last parent). For each candidate the host must resolve (one bounded lookup, whose addresses are then
+connected to directly) and accept a connection on 25, 587 or 465 and greet with `220`. The probe only connects and
+reads that greeting: it never authenticates and never sends mail, and it never saves anything -- the operator still
+has to send a successful test email before Save.
 
 Every lookup and connect has an explicit timeout and nothing is retried (.agents/rules/remote-timeouts-retries.md).
+The Public Suffix List comes from tldextract's bundled snapshot only (`suffix_list_urls=()`): never fetched at runtime.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import ssl
 import subprocess
 import time
 from dataclasses import dataclass
+
+import tldextract
 
 MAX_ADDRESSES_PER_HOST = 2
 
@@ -135,15 +138,14 @@ def suggest_smtp_config(
 _CONTINUATION_REPLY_LINE = re.compile(rb"^220-[^\r\n]*\Z")
 
 
+# Offline snapshot only: never fetch the Public Suffix List (remote-timeouts-retries). Bundled with tldextract.
+_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
+
+
 _FINAL_REPLY_LINE = re.compile(rb"^220(?: [^\r\n]*)?\Z")
 
 
 _HOSTNAME_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-
-
-# Second-level labels that make `<label>.<2-letter ccTLD>` a public suffix (co.uk, com.au, ac.jp, ...): a heuristic in
-# place of the full Public Suffix List, so a parent walk never offers `smtp.co.uk` and `home-warden@co.uk`.
-_SECOND_LEVEL_SUFFIX_LABELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "net", "or", "org"})
 
 
 def _greeting_banner(reply: bytes) -> str | None:
@@ -168,7 +170,8 @@ def _has_final_line(data: bytes) -> bool:
 
 
 def _is_public_suffix(labels: list[str]) -> bool:
-    return len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _SECOND_LEVEL_SUFFIX_LABELS
+    """True when `labels` join to a Public Suffix List entry (or have no suffix at all, e.g. localhost)."""
+    return not _EXTRACTOR(".".join(labels)).top_domain_under_public_suffix
 
 
 def _probe_address(host: str, address: str, port: int, timeout: float) -> str | None:
