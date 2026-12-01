@@ -12,9 +12,6 @@ from __future__ import annotations
 
 import datetime
 
-_LOCAL_FORMAT = "%Y-%m-%d %H:%M:%S %Z"
-_UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-
 
 def format_timestamp(value: datetime.datetime | float | int | str) -> str:
     """Local time with UTC in parentheses. A naive datetime and a number (epoch seconds) are read as UTC; an
@@ -28,6 +25,12 @@ def format_timestamp(value: datetime.datetime | float | int | str) -> str:
 def to_utc_iso(value: datetime.datetime) -> str:
     """The machine-readable form: UTC ISO-8601 with a `Z` suffix."""
     return value.astimezone(datetime.timezone.utc).strftime(_UTC_FORMAT)
+
+
+_LOCAL_FORMAT = "%Y-%m-%d %H:%M:%S %Z"
+
+
+_UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def _to_utc(value: datetime.datetime | float | int | str) -> datetime.datetime | None:
