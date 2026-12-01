@@ -1643,8 +1643,10 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     if (disposed || currentRequest !== requestVersion) {
       return;
     }
+    // The catalog is on screen now, but the refresh is not over: "Refresh now" stays disabled until the certificate
+    // list settles, since a click meanwhile would supersede and discard its response.
     state.loading = false;
-    state.refreshing = false;
+    state.refreshing = true;
     safeRender();
 
     // The refresh stays in flight until the certificate list settles too, so a poll cannot start meanwhile and
@@ -1656,6 +1658,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     if (disposed || currentRequest !== requestVersion) {
       return;
     }
+    state.refreshing = false;
     if (certificatesResult.certificates) {
       state.certificates = certificatesResult.certificates;
     }
