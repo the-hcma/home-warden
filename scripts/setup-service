@@ -1265,25 +1265,43 @@ migrate_nginx_dropin_dir() {
   done
   shopt -u nullglob
 
+  # Explicit status checks: this helper is called under `if !`, which disables
+  # errexit for the whole function body in bash — a failed mv must not continue
+  # into directory cleanup.
   if ((${#to_move[@]})); then
-    run sudo install -d -m 755 "${dest}"
+    if ! run sudo install -d -m 755 "${dest}"; then
+      echo "ERROR: failed to create ${dest} for drop-in migration" >&2
+      return 1
+    fi
     for entry in "${to_move[@]}"; do
       base="$(basename "${entry}")"
       echo "Migrating drop-in ${entry} → ${dest}/${base}"
-      run sudo mv "${entry}" "${dest}/${base}"
+      if ! run sudo mv "${entry}" "${dest}/${base}"; then
+        echo "ERROR: failed to move ${entry} to ${dest}/${base}" >&2
+        return 1
+      fi
     done
   fi
   for entry in "${to_drop[@]}"; do
-    run sudo rm -f "${entry}"
+    if ! run sudo rm -f "${entry}"; then
+      echo "ERROR: failed to remove ${entry}" >&2
+      return 1
+    fi
   done
-  run sudo rmdir "${src}" 2>/dev/null || run sudo rm -rf "${src}"
+  if [[ -d "${src}" ]]; then
+    if ! run sudo rmdir "${src}"; then
+      echo "ERROR: ${src} is not empty after drop-in migration; refusing to delete leftovers" >&2
+      return 1
+    fi
+  fi
 }
 
 # migrate_healthcheck_env_unit_names — rewrite legacy HEALTHCHECK_SERVICE /
 # HEALTHCHECK_SOCKET overrides that still name home-warden.{service,socket}
-# after nginx moved to home-warden-nginx.*.
+# after nginx moved to home-warden-nginx.*. The unit loads
+# @@HOME_DIR@@/.config/home-warden-healthcheck.env (owner home), not XDG_CONFIG_HOME.
 migrate_healthcheck_env_unit_names() {
-  local env_file="${XDG_CONFIG_HOME:-${owner_home}/.config}/home-warden-healthcheck.env"
+  local env_file="${owner_home}/.config/home-warden-healthcheck.env"
   local tmp
   local line
   local changed=0
