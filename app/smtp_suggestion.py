@@ -20,25 +20,29 @@ import time
 from dataclasses import dataclass
 
 MAX_ADDRESSES_PER_HOST = 2
+
+
 MAX_CANDIDATE_DOMAINS = 3
+
+
+MAX_REPLY_BYTES = 4096
+
+
 # RFC 5321 section 4.5.3.1.5 limits each reply line to 512 bytes, CRLF included; a multi-line greeting is bounded
 # by this total instead, so a server that sends a long, valid `220-` banner is not cut short.
 MAX_REPLY_LINE_BYTES = 512
-MAX_REPLY_BYTES = 4096
-_CONTINUATION_REPLY_LINE = re.compile(rb"^220-[^\r\n]*\Z")
-_FINAL_REPLY_LINE = re.compile(rb"^220(?: [^\r\n]*)?\Z")
+
+
 MIN_STEP_SECONDS = 0.05
+
+
 PROBE_PORTS = (25, 587, 465)
+
+
 PROBE_TIMEOUT_SECONDS = 3.0
-# The whole search, however many candidates, addresses and ports: the settings page waits on it.
-TOTAL_TIMEOUT_SECONDS = 10.0
+
+
 SMTP_IMPLICIT_TLS_PORT = 465
-
-# Second-level labels that make `<label>.<2-letter ccTLD>` a public suffix (co.uk, com.au, ac.jp, ...): a heuristic in
-# place of the full Public Suffix List, so a parent walk never offers `smtp.co.uk` and `home-warden@co.uk`.
-_SECOND_LEVEL_SUFFIX_LABELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "net", "or", "org"})
-
-_HOSTNAME_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,10 @@ class SmtpSuggestionResult:
     tried: tuple[str, ...]
 
 
+# The whole search, however many candidates, addresses and ports: the settings page waits on it.
+TOTAL_TIMEOUT_SECONDS = 10.0
+
+
 def candidate_domains(fqdn: str) -> list[str]:
     """Domains to look for `smtp.<domain>` under, nearest parent first; empty when `fqdn` gives none."""
     name = fqdn.strip().lower().rstrip(".")
@@ -72,10 +80,6 @@ def candidate_domains(fqdn: str) -> list[str]:
         # Keep the nearest parents and the last one (usually the registrable domain).
         parents = [*parents[: MAX_CANDIDATE_DOMAINS - 1], parents[-1]]
     return parents
-
-
-def _is_public_suffix(labels: list[str]) -> bool:
-    return len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _SECOND_LEVEL_SUFFIX_LABELS
 
 
 def suggest_smtp_config(
@@ -128,35 +132,64 @@ def suggest_smtp_config(
     )
 
 
-def _remaining(deadline: float) -> float:
-    return deadline - time.monotonic()
+_CONTINUATION_REPLY_LINE = re.compile(rb"^220-[^\r\n]*\Z")
 
 
-def _step(timeout: float, deadline: float) -> float:
-    """The bound for one step: `timeout`, cut to what is left of the search, never zero or negative (the
-    deadline can pass between the check and the call, and a socket rejects a non-positive timeout)."""
-    return max(min(timeout, _remaining(deadline)), MIN_STEP_SECONDS)
+_FINAL_REPLY_LINE = re.compile(rb"^220(?: [^\r\n]*)?\Z")
 
 
-def _resolve_addresses(host: str, timeout: float) -> list[str]:
-    """Up to MAX_ADDRESSES_PER_HOST addresses for `host` from this host's resolver, or [] when it does not
-    resolve, the lookup outlasts `timeout`, or `getent` cannot run.
+_HOSTNAME_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
-    Asked via `getent ahosts` (the same resolver nginx uses) because `socket.getaddrinfo` takes no timeout, and
-    done once: connecting by name would repeat the lookup inside `socket.create_connection`, unbounded.
-    """
+
+# Second-level labels that make `<label>.<2-letter ccTLD>` a public suffix (co.uk, com.au, ac.jp, ...): a heuristic in
+# place of the full Public Suffix List, so a parent walk never offers `smtp.co.uk` and `home-warden@co.uk`.
+_SECOND_LEVEL_SUFFIX_LABELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "net", "or", "org"})
+
+
+def _greeting_banner(reply: bytes) -> str | None:
+    """The first line of a complete SMTP greeting (RFC 5321 section 4.2), or None. Every line but the last is
+    `220-<text>`; the last is `220` alone or `220 <text>`; every line ends with CRLF. Anything else (a stray prefix,
+    a bare LF, an unterminated line, another protocol's reply) is not an SMTP server."""
+    if not reply.endswith(b"\r\n"):
+        return None
+    lines = reply[: -len(b"\r\n")].split(b"\r\n")
+    if any(len(line) + len(b"\r\n") > MAX_REPLY_LINE_BYTES for line in lines):
+        return None
+    if any(not _CONTINUATION_REPLY_LINE.match(line) for line in lines[:-1]):
+        return None
+    if not _FINAL_REPLY_LINE.match(lines[-1]):
+        return None
+    return lines[0].decode("utf-8", errors="replace").rstrip()
+
+
+def _has_final_line(data: bytes) -> bool:
+    # Only a CRLF-terminated line counts (RFC 5321 section 4.2): a partial one may still turn into something else.
+    return any(_FINAL_REPLY_LINE.match(line) for line in data.split(b"\r\n")[:-1])
+
+
+def _is_public_suffix(labels: list[str]) -> bool:
+    return len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _SECOND_LEVEL_SUFFIX_LABELS
+
+
+def _probe_address(host: str, address: str, port: int, timeout: float) -> str | None:
+    """One address: connect, (TLS handshake,) and read the greeting, all within `timeout` in total."""
+    end = time.monotonic() + timeout
     try:
-        proc = subprocess.run(["getent", "ahosts", host], capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if proc.returncode != 0:
-        return []
-    addresses: list[str] = []
-    for line in proc.stdout.splitlines():
-        fields = line.split()
-        if fields and fields[0] not in addresses:
-            addresses.append(fields[0])
-    return addresses[:MAX_ADDRESSES_PER_HOST]
+        with socket.create_connection((address, port), timeout=timeout) as raw:
+            raw.settimeout(max(end - time.monotonic(), MIN_STEP_SECONDS))
+            if port == SMTP_IMPLICIT_TLS_PORT:
+                # A read-only probe of "is a mail server here": an internal relay's certificate is often
+                # private, and nothing is sent that a wrong peer could misuse.
+                context = ssl.create_default_context()
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                with context.wrap_socket(raw, server_hostname=host) as tls:
+                    reply = _read_reply(tls, end)
+            else:
+                reply = _read_reply(raw, end)
+    except OSError:
+        return None
+    return _greeting_banner(reply)
 
 
 def _probe_port(host: str, addresses: list[str], port: int, timeout: float, deadline: float) -> str | None:
@@ -187,43 +220,32 @@ def _read_reply(sock: socket.socket | ssl.SSLSocket, end: float) -> bytes:
     return data
 
 
-def _has_final_line(data: bytes) -> bool:
-    # Only a CRLF-terminated line counts (RFC 5321 section 4.2): a partial one may still turn into something else.
-    return any(_FINAL_REPLY_LINE.match(line) for line in data.split(b"\r\n")[:-1])
+def _remaining(deadline: float) -> float:
+    return deadline - time.monotonic()
 
 
-def _greeting_banner(reply: bytes) -> str | None:
-    """The first line of a complete SMTP greeting (RFC 5321 section 4.2), or None. Every line but the last is
-    `220-<text>`; the last is `220` alone or `220 <text>`; every line ends with CRLF. Anything else (a stray prefix,
-    a bare LF, an unterminated line, another protocol's reply) is not an SMTP server."""
-    if not reply.endswith(b"\r\n"):
-        return None
-    lines = reply[: -len(b"\r\n")].split(b"\r\n")
-    if any(len(line) + len(b"\r\n") > MAX_REPLY_LINE_BYTES for line in lines):
-        return None
-    if any(not _CONTINUATION_REPLY_LINE.match(line) for line in lines[:-1]):
-        return None
-    if not _FINAL_REPLY_LINE.match(lines[-1]):
-        return None
-    return lines[0].decode("utf-8", errors="replace").rstrip()
+def _resolve_addresses(host: str, timeout: float) -> list[str]:
+    """Up to MAX_ADDRESSES_PER_HOST addresses for `host` from this host's resolver, or [] when it does not
+    resolve, the lookup outlasts `timeout`, or `getent` cannot run.
 
-
-def _probe_address(host: str, address: str, port: int, timeout: float) -> str | None:
-    """One address: connect, (TLS handshake,) and read the greeting, all within `timeout` in total."""
-    end = time.monotonic() + timeout
+    Asked via `getent ahosts` (the same resolver nginx uses) because `socket.getaddrinfo` takes no timeout, and
+    done once: connecting by name would repeat the lookup inside `socket.create_connection`, unbounded.
+    """
     try:
-        with socket.create_connection((address, port), timeout=timeout) as raw:
-            raw.settimeout(max(end - time.monotonic(), MIN_STEP_SECONDS))
-            if port == SMTP_IMPLICIT_TLS_PORT:
-                # A read-only probe of "is a mail server here": an internal relay's certificate is often
-                # private, and nothing is sent that a wrong peer could misuse.
-                context = ssl.create_default_context()
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
-                with context.wrap_socket(raw, server_hostname=host) as tls:
-                    reply = _read_reply(tls, end)
-            else:
-                reply = _read_reply(raw, end)
-    except OSError:
-        return None
-    return _greeting_banner(reply)
+        proc = subprocess.run(["getent", "ahosts", host], capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    addresses: list[str] = []
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0] not in addresses:
+            addresses.append(fields[0])
+    return addresses[:MAX_ADDRESSES_PER_HOST]
+
+
+def _step(timeout: float, deadline: float) -> float:
+    """The bound for one step: `timeout`, cut to what is left of the search, never zero or negative (the
+    deadline can pass between the check and the call, and a socket rejects a non-positive timeout)."""
+    return max(min(timeout, _remaining(deadline)), MIN_STEP_SECONDS)

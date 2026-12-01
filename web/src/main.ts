@@ -2589,6 +2589,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   testForm.noValidate = true;
   testHeading.textContent = "Send test email";
 
+  // Bumped on every change to the draft (typed or applied), so a test result for an older draft cannot approve a newer one.
+  let draftGeneration = 0;
   let editedSinceSuggestionRequest = false;
   let suggestionApplied = false;
   const hostInput = appendTextInput(form, "SMTP host", "", markDirty);
@@ -2638,6 +2640,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   };
 
   function applyConfigToInputs(config: null | SmtpConfigOut): void {
+    draftGeneration += 1;
     hostInput.value = config?.host ?? "";
     portInput.value = String(config?.port ?? 25);
     usernameInput.value = config?.username ?? "";
@@ -2715,6 +2718,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       state.suggestionReason = result.reason;
       if (result.suggestion && !editedSinceSuggestionRequest) {
         suggestionApplied = true;
+        draftGeneration += 1;
         hostInput.value = result.suggestion.host;
         portInput.value = String(result.suggestion.port);
         mailDomainInput.value = result.suggestion.mail_domain;
@@ -2728,6 +2732,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
 
   function markDirty(): void {
     editedSinceSuggestionRequest = true;
+    draftGeneration += 1;
     state.testPassed = false;
     updateButtons();
   }
@@ -2819,12 +2824,15 @@ function mountSettingsPanel(root: HTMLElement): () => void {
     state.message = "Sending test email…";
     updateButtons();
     updateStatus();
+    const testedGeneration = draftGeneration;
     sendSmtpTestEmail({ ...buildDraft(), to_address: recipientInput.value.trim() })
       .then((result) => {
         if (disposed) {
           return;
         }
-        if (result.ok) {
+        if (result.ok && testedGeneration !== draftGeneration) {
+          state.message = "The settings changed while the test email was sending; send another test.";
+        } else if (result.ok) {
           state.testPassed = true;
           state.message = result.message;
         } else {
