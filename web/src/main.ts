@@ -1617,22 +1617,51 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     state.refreshing = hasData;
     safeRender();
 
-    // The certificate list is its own request: a failure there must not blank the rest of the dashboard.
-    const certificatesRequest = readManagedCertificates().then(
-      (certificates) => ({ certificates, error: null }),
-      (error: unknown) => ({
-        certificates: null,
-        error:
-          error instanceof DOMException && error.name === "TimeoutError"
-            ? "Timed out loading certificates"
-            : error instanceof Error
-              ? error.message
-              : "Failed to load certificates",
-      }),
-    );
+    // The catalog health and the certificate list are independent requests: each is shown the moment it settles, a
+    // failure in one never blanks the other, and a slow catalog check never hides a finished certificate list. The
+    // refresh is over (controls re-enabled, polling allowed again) only once both have settled, since a new request
+    // meanwhile would supersede and discard the other one's response.
+    let outstanding = 2;
+    const settle = (): void => {
+      outstanding -= 1;
+      if (outstanding > 0) {
+        return;
+      }
+      if (currentRequest === requestVersion) {
+        requestInFlight = false;
+      }
+      if (disposed || currentRequest !== requestVersion) {
+        return;
+      }
+      state.refreshing = false;
+      safeRender();
+    };
+
+    void readManagedCertificates()
+      .then(
+        (certificates) => ({ certificates, error: null }),
+        (error: unknown) => ({
+          certificates: null,
+          error:
+            error instanceof DOMException && error.name === "TimeoutError"
+              ? "Timed out loading certificates"
+              : error instanceof Error
+                ? error.message
+                : "Failed to load certificates",
+        }),
+      )
+      .then((result) => {
+        if (!disposed && currentRequest === requestVersion) {
+          if (result.certificates) {
+            state.certificates = result.certificates;
+          }
+          state.certificatesError = result.error;
+          safeRender();
+        }
+        settle();
+      });
 
     try {
-      // The catalog is shown as soon as it arrives; a slow certificate list does not hold it back.
       const data = await readCatalogHealth();
       if (disposed || currentRequest !== requestVersion) {
         return;
@@ -1648,30 +1677,11 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       state.error = hasData && source !== "initial" ? `Refresh failed: ${message}` : message;
     }
 
-    if (disposed || currentRequest !== requestVersion) {
-      return;
-    }
-    // The catalog is on screen now, but the refresh is not over: "Refresh now" stays disabled until the certificate
-    // list settles, since a click meanwhile would supersede and discard its response.
+    // The catalog is on screen now; "Refresh now" stays disabled until the certificate list has settled too.
     state.loading = false;
     state.refreshing = true;
     safeRender();
-
-    // The refresh stays in flight until the certificate list settles too, so a poll cannot start meanwhile and
-    // discard this refresh's certificates as stale.
-    const certificatesResult = await certificatesRequest;
-    if (currentRequest === requestVersion) {
-      requestInFlight = false;
-    }
-    if (disposed || currentRequest !== requestVersion) {
-      return;
-    }
-    state.refreshing = false;
-    if (certificatesResult.certificates) {
-      state.certificates = certificatesResult.certificates;
-    }
-    state.certificatesError = certificatesResult.error;
-    safeRender();
+    settle();
   }
 
   function render(): void {
@@ -1709,6 +1719,10 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       const loadingNode = document.createElement("p");
       loadingNode.textContent = "Loading health checks…";
       container.append(controls, loadingNode);
+      // A certificate list that has already settled is not held back by the slow catalog checks.
+      if (state.certificates !== null || state.certificatesError !== null) {
+        container.append(renderCertificatePanel(state.certificates, state.certificatesError));
+      }
       root.replaceChildren(container);
       return;
     }
