@@ -1344,8 +1344,8 @@ migrate_healthcheck_env_unit_names() {
   fi
 
   if ((dry_run)); then
-    if grep -Eq '^[[:space:]]*HEALTHCHECK_SERVICE=[[:space:]]*["'\'']?home-warden\.service["'\'']?[[:space:]]*$' "${env_file}" \
-      || grep -Eq '^[[:space:]]*HEALTHCHECK_SOCKET=[[:space:]]*["'\'']?home-warden\.socket["'\'']?[[:space:]]*$' "${env_file}"; then
+    if grep -Eq '^[[:space:]]*HEALTHCHECK_SERVICE[[:space:]]*=[[:space:]]*["'\'']?home-warden\.service["'\'']?[[:space:]]*$' "${env_file}" \
+      || grep -Eq '^[[:space:]]*HEALTHCHECK_SOCKET[[:space:]]*=[[:space:]]*["'\'']?home-warden\.socket["'\'']?[[:space:]]*$' "${env_file}"; then
       echo "DRY-RUN: would rewrite legacy HEALTHCHECK_SERVICE/SOCKET in ${env_file}"
     fi
     return 0
@@ -1358,8 +1358,9 @@ migrate_healthcheck_env_unit_names() {
     # keep unrelated lines byte-identical.
     key_value="${line#"${line%%[![:space:]]*}"}"
     key_value="${key_value%"${key_value##*[![:space:]]}"}"
-    if [[ "${key_value}" == HEALTHCHECK_SERVICE=* || "${key_value}" == HEALTHCHECK_SOCKET=* ]]; then
+    if [[ "${key_value}" == HEALTHCHECK_SERVICE*=* || "${key_value}" == HEALTHCHECK_SOCKET*=* ]]; then
       assign_key="${key_value%%=*}"
+      assign_key="${assign_key%"${assign_key##*[![:space:]]}"}"
       assign_val="${key_value#*=}"
       assign_val="${assign_val#"${assign_val%%[![:space:]]*}"}"
       assign_val="${assign_val%"${assign_val##*[![:space:]]}"}"

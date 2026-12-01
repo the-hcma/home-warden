@@ -45,7 +45,12 @@ from pathlib import Path
 
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_register import ensure_cert
-from app.home_warden_config import LEGACY_WEB_UI_SERVICE_NAME, WEB_UI_SERVICE_NAME
+from app.home_warden_config import (
+    BACKEND_LOOPBACK_HOST,
+    BACKEND_LOOPBACK_PORT,
+    LEGACY_WEB_UI_SERVICE_NAME,
+    WEB_UI_SERVICE_NAME,
+)
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
@@ -112,9 +117,7 @@ def heal_catalog(
     # Only remap legacy heal keys when the synthetic web UI entry is actually in
     # this served catalog (fqdn set); otherwise an ordinary home-warden service
     # must not inherit the retired web UI's cooldown/attempt budget.
-    state = (
-        _load_state(state_path, migrate_legacy_web_ui=WEB_UI_SERVICE_NAME in services_by_name) if real_run else {}
-    )
+    state = _load_state(state_path, migrate_legacy_web_ui=WEB_UI_SERVICE_NAME in services_by_name) if real_run else {}
     now = time.time()
 
     results = [
