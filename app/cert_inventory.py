@@ -22,10 +22,6 @@ from cryptography import x509
 
 from app.timefmt import format_timestamp, to_utc_iso
 
-SOURCE_CATALOG = "catalog"
-SOURCE_CERTBOT_DOMAINS = "certbot-domains"
-SOURCE_LIVE = "live"
-
 
 @dataclass
 class ManagedCertificate:
@@ -41,11 +37,13 @@ class ManagedCertificate:
     status: str = "ok"  # "ok" | "fail"
 
 
-@dataclass(frozen=True)
-class _Lineage:
-    name: str
-    not_after: datetime.datetime
-    sans: tuple[str, ...]
+SOURCE_CATALOG = "catalog"
+
+
+SOURCE_CERTBOT_DOMAINS = "certbot-domains"
+
+
+SOURCE_LIVE = "live"
 
 
 def list_managed_certificates(
@@ -94,6 +92,25 @@ def read_certbot_domains(path: Path) -> set[str] | None:
     except FileNotFoundError:
         return None
     return {line.strip() for line in lines if line.strip() and not line.strip().startswith("#")}
+
+
+def san_covers(san: str, name: str) -> bool:
+    """Does the certificate name `san` (case-insensitive; a `*.` wildcard covers exactly one label) cover `name`?"""
+    san, name = san.lower(), name.lower()
+    if san == name:
+        return True
+    # A wildcard covers exactly one label: *.example.com covers a.example.com, not a.b.example.com or example.com.
+    if san.startswith("*."):
+        head, _, rest = name.partition(".")
+        return bool(head) and rest == san[2:]
+    return False
+
+
+@dataclass(frozen=True)
+class _Lineage:
+    name: str
+    not_after: datetime.datetime
+    sans: tuple[str, ...]
 
 
 def _build_row(
@@ -179,18 +196,6 @@ def _read_lineage(certs_live_dir: Path, name: str) -> _Lineage | None:
     except x509.ExtensionNotFound:
         names = ()
     return _Lineage(name=name, not_after=cert.not_valid_after_utc, sans=names)
-
-
-def san_covers(san: str, name: str) -> bool:
-    """Does the certificate name `san` (case-insensitive; a `*.` wildcard covers exactly one label) cover `name`?"""
-    san, name = san.lower(), name.lower()
-    if san == name:
-        return True
-    # A wildcard covers exactly one label: *.example.com covers a.example.com, not a.b.example.com or example.com.
-    if san.startswith("*."):
-        head, _, rest = name.partition(".")
-        return bool(head) and rest == san[2:]
-    return False
 
 
 def _services_by_server_name(catalog: dict) -> dict[str, list[str]]:
