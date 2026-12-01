@@ -9,7 +9,9 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from app.catalog_health_settings import enforce_host_guard
+import pytest
+
+from app.catalog_health_settings import certs_live_dir, enforce_host_guard
 
 
 def test_enforce_host_guard_skip_env_short_circuits(monkeypatch) -> None:
@@ -42,3 +44,24 @@ def test_enforce_host_guard_succeeds_with_matching_pin(monkeypatch, tmp_path: Pa
     ).stdout.strip()
     (config_dir / "home-warden-host").write_text(current_host + "\n")
     assert enforce_host_guard("test") is True
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({"CERTS_LIVE_DIR": "/live", "CERTBOT_CONFIG_DIR": "/cb", "CONF_DIR": "/conf"}, "/live"),
+        ({"CERTBOT_CONFIG_DIR": "/cb", "CONF_DIR": "/conf"}, "/cb/live"),
+        ({"CONF_DIR": "/conf"}, "/conf/certs/live"),
+        ({"CERTS_LIVE_DIR": "", "CERTBOT_CONFIG_DIR": "", "CONF_DIR": "/conf"}, "/conf/certs/live"),
+    ],
+    ids=["explicit", "certbot-config-dir", "conf-dir", "empty-values-are-unset"],
+)
+def test_certs_live_dir_follows_the_directory_certbot_writes_to(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], expected: str
+) -> None:
+    for name in ("CERTS_LIVE_DIR", "CERTBOT_CONFIG_DIR", "CONF_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert certs_live_dir() == Path(expected)

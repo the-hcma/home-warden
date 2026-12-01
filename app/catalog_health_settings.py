@@ -31,8 +31,16 @@ def certbot_domains_path() -> Path:
 
 
 def certs_live_dir() -> Path:
-    conf_dir = Path(os.environ.get("CONF_DIR", str(Path.home() / "conf" / "home-warden")))
-    return Path(os.environ.get("CERTS_LIVE_DIR", str(conf_dir / "certs" / "live")))
+    """Where certbot's lineages are: `CERTS_LIVE_DIR` when set, else `$CERTBOT_CONFIG_DIR/live` (the directory
+    cert-renewer's certbot writes to, which an operator may move on its own), else `$CONF_DIR/certs/live`."""
+    explicit = os.environ.get("CERTS_LIVE_DIR")
+    if explicit:
+        return Path(explicit)
+    certbot_config_dir = os.environ.get("CERTBOT_CONFIG_DIR")
+    if certbot_config_dir:
+        return Path(certbot_config_dir) / "live"
+    conf_dir = Path(os.environ.get("CONF_DIR") or str(Path.home() / "conf" / "home-warden"))
+    return conf_dir / "certs" / "live"
 
 
 def cloudflare_credentials_path() -> Path:

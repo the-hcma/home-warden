@@ -1706,9 +1706,10 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     }
 
     if (!state.data) {
+      // The certificate inventory is its own request: it stays visible when the catalog check failed.
       const emptyNode = document.createElement("p");
       emptyNode.textContent = "Health data is not available yet.";
-      container.append(controls, emptyNode);
+      container.append(controls, emptyNode, renderCertificatePanel(state.certificates, state.certificatesError));
       root.replaceChildren(container);
       return;
     }
