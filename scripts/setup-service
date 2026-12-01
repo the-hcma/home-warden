@@ -1228,6 +1228,35 @@ install_sudoers() {
   fi
 }
 
+# preflight_nginx_dropin_dir SRC DEST — reject destination conflicts without
+# changing anything (so migrate can refuse before stopping the live nginx unit).
+preflight_nginx_dropin_dir() {
+  local -r src="$1"
+  local -r dest="$2"
+  local -r generated_name="home-warden-ipv6.conf"
+  local entry
+  local base
+  local dest_file
+
+  [[ -d "${src}" ]] || return 0
+
+  shopt -s nullglob
+  for entry in "${src}"/*; do
+    base="$(basename "${entry}")"
+    if [[ "${base}" == "${generated_name}" ]]; then
+      continue
+    fi
+    dest_file="${dest}/${base}"
+    if [[ -e "${dest_file}" ]] && ! cmp -s "${entry}" "${dest_file}"; then
+      echo "ERROR: cannot migrate ${entry}: ${dest_file} already exists with different content" >&2
+      shopt -u nullglob
+      return 1
+    fi
+  done
+  shopt -u nullglob
+  return 0
+}
+
 # migrate_nginx_dropin_dir SRC DEST — move operator drop-ins from a legacy
 # home-warden.{service,socket}.d directory into home-warden-nginx.*.d. The
 # generated home-warden-ipv6.conf is dropped (setup regenerates it for the new
@@ -1244,6 +1273,10 @@ migrate_nginx_dropin_dir() {
 
   [[ -d "${src}" ]] || return 0
 
+  if ! preflight_nginx_dropin_dir "${src}" "${dest}"; then
+    return 1
+  fi
+
   shopt -s nullglob
   for entry in "${src}"/*; do
     base="$(basename "${entry}")"
@@ -1253,13 +1286,9 @@ migrate_nginx_dropin_dir() {
     fi
     dest_file="${dest}/${base}"
     if [[ -e "${dest_file}" ]]; then
-      if cmp -s "${entry}" "${dest_file}"; then
-        to_drop+=("${entry}")
-        continue
-      fi
-      echo "ERROR: cannot migrate ${entry}: ${dest_file} already exists with different content" >&2
-      shopt -u nullglob
-      return 1
+      # Preflight already rejected differing content; identical copies are dropped.
+      to_drop+=("${entry}")
+      continue
     fi
     to_move+=("${entry}")
   done
@@ -1387,6 +1416,18 @@ migrate_legacy_unit_names() {
 
   if ((legacy_nginx)); then
     echo "Migrating nginx units home-warden.{service,socket} → home-warden-nginx.{service,socket}"
+    # Refuse conflicts before stopping the live nginx unit so a blocked migrate
+    # cannot leave the host with neither legacy nor replacement units running.
+    if ! preflight_nginx_dropin_dir \
+      "${system_unit_dir}/home-warden.service.d" \
+      "${system_unit_dir}/home-warden-nginx.service.d"; then
+      exit 1
+    fi
+    if ! preflight_nginx_dropin_dir \
+      "${system_unit_dir}/home-warden.socket.d" \
+      "${system_unit_dir}/home-warden-nginx.socket.d"; then
+      exit 1
+    fi
     run sudo systemctl disable --now home-warden.service home-warden.socket 2>/dev/null || true
     if ! migrate_nginx_dropin_dir \
       "${system_unit_dir}/home-warden.service.d" \

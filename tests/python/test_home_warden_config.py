@@ -65,6 +65,13 @@ def test_catalog_with_web_ui_service_rejects_reserved_name_collisions() -> None:
         catalog_with_web_ui_service(catalog, HomeWardenConfig(fqdn="warden.example.com"))
 
 
+def test_catalog_with_web_ui_service_rejects_retired_legacy_web_ui_name() -> None:
+    catalog = {"services": [{"kind": "proxy", "name": "home-warden-web-ui", "server_name": "app.example.com"}]}
+
+    with pytest.raises(ValueError, match="retired"):
+        catalog_with_web_ui_service(catalog, HomeWardenConfig())
+
+
 def test_catalog_with_web_ui_service_rejects_reserved_server_name_collisions() -> None:
     catalog = {"services": [{"kind": "proxy", "name": "app", "server_name": "warden.example.com"}]}
 

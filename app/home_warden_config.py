@@ -40,11 +40,20 @@ def build_web_ui_catalog_service(config: HomeWardenConfig) -> dict | None:
 
 
 def catalog_with_web_ui_service(catalog: dict, config: HomeWardenConfig) -> dict:
+    services = list(catalog.get("services") or [])
+    # Retired synthetic name: keep it unusable so heal-state migration from
+    # home-warden-web-ui:* → home-warden:* cannot steal an ordinary service's budget.
+    for service in services:
+        if service.get("name") == LEGACY_WEB_UI_SERVICE_NAME:
+            raise ValueError(
+                f"catalog service name {LEGACY_WEB_UI_SERVICE_NAME!r} is retired; "
+                f"rename it (the web UI synthetic entry is now {WEB_UI_SERVICE_NAME!r})"
+            )
+
     web_ui_service = build_web_ui_catalog_service(config)
     if web_ui_service is None:
         return catalog
 
-    services = list(catalog.get("services") or [])
     for service in services:
         if service.get("name") == web_ui_service["name"]:
             raise ValueError(f"catalog already defines reserved service name {web_ui_service['name']!r}")

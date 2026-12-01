@@ -103,12 +103,23 @@ fi
 HW_STATE_OWNER="${owner}"
 export HW_STATE_OWNER
 
+# Prefer the post-rename nginx unit; until setup-service migrates, fall back to
+# legacy home-warden.service only while it still runs nginx (afterwards that
+# name is the web UI and must not be reloaded here).
+nginx_unit=""
 if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
-  main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
+  nginx_unit="home-warden-nginx.service"
+elif systemctl is-active --quiet home-warden.service 2>/dev/null \
+  && systemctl cat home-warden.service 2>/dev/null | grep -q 'ExecStart=/usr/sbin/nginx'; then
+  nginx_unit="home-warden.service"
+fi
+
+if [[ -n "${nginx_unit}" ]]; then
+  main_pid="$(systemctl show --property=MainPID --value "${nginx_unit}" 2>/dev/null || true)"
   running_conf="$(hw_nginx_master_conf "${main_pid}")"
-  unit_conf="$(hw_unit_nginx_conf home-warden-nginx.service)"
+  unit_conf="$(hw_unit_nginx_conf "${nginx_unit}")"
   if ((listens_changed)); then
-    # nginx gets its privileged listening sockets (80, 443) from home-warden-nginx.socket as inherited fds, so neither a
+    # nginx gets its privileged listening sockets (80, 443) from the socket unit as inherited fds, so neither a
     # reload nor a restart of the service alone can add or move one (docs/architecture-socket-activation.md); that is
     # setup-service's job (the IPv6 drop-ins), and it records the new fingerprint, which clears this. Until then the
     # warning repeats, whichever of the branches below runs. Unprivileged ports nginx opens itself, so they are not here.
@@ -116,15 +127,15 @@ if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
   fi
   if [[ -n "${unit_conf}" && "${unit_conf}" != "${home_nginx_conf}" ]]; then
     # a restart would start nginx with the unit's own -c path, so it cannot help; rewriting the unit can
-    log "WARN: home-warden-nginx.service starts nginx with -c ${unit_conf} but the config is ${home_nginx_conf}; run scripts/setup-service to rewrite the unit — reloading what is running"
+    log "WARN: ${nginx_unit} starts nginx with -c ${unit_conf} but the config is ${home_nginx_conf}; run scripts/setup-service to rewrite the unit — reloading what is running"
   elif ((listens_known && listens_changed == 0)) && [[ -n "${unit_conf}" && -n "${running_conf}" && "${running_conf}" != "${home_nginx_conf}" ]]; then
     # only with the privileged listen set known and unchanged: a replacement master could not bind a new 80/443 listen
     # (the socket unit supplies none, the service has no capabilities), so a path change that comes with one is left to
     # setup-service, which rewrites the sockets and the unit together; the running nginx keeps serving meanwhile.
     # unit_conf equals the config here (the branch above took any other value), so a restart starts nginx on it;
     # when the unit's ExecStart could not be read it is empty and the reload fallback below is all that is safe
-    log "restarting home-warden-nginx.service (nginx runs ${running_conf}, the config is now ${home_nginx_conf}; a reload cannot change that)"
-    if systemctl restart home-warden-nginx.service; then
+    log "restarting ${nginx_unit} (nginx runs ${running_conf}, the config is now ${home_nginx_conf}; a reload cannot change that)"
+    if systemctl restart "${nginx_unit}"; then
       log "restart OK"
       if ((listens_known && listens_changed == 0)); then hw_fingerprint_save "${listen_state}" "${listen_now}"; fi
       exit 0
@@ -132,13 +143,13 @@ if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
     log "FAIL: restart failed"
     exit 1
   fi
-  log "reloading home-warden-nginx.service"
-  if systemctl reload home-warden-nginx.service; then
+  log "reloading ${nginx_unit}"
+  if systemctl reload "${nginx_unit}"; then
     log "reload OK"
     if ((listens_known && listens_changed == 0)); then hw_fingerprint_save "${listen_state}" "${listen_now}"; fi
   else
     log "reload failed — trying restart"
-    if systemctl restart home-warden-nginx.service; then
+    if systemctl restart "${nginx_unit}"; then
       log "restart OK"
     else
       log "FAIL: reload and restart both failed"
