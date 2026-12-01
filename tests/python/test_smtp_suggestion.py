@@ -172,6 +172,10 @@ def test_candidate_domains_never_offer_a_public_suffix() -> None:
     assert candidate_domains("example.co.uk") == ["example.co.uk"]
     assert candidate_domains("co.uk") == []
     assert candidate_domains("com.au") == []
+    assert candidate_domains("me.uk") == []
+    # me.uk is on the Public Suffix List; the old label heuristic treated it as a domain and offered smtp.me.uk.
+    assert candidate_domains("example.me.uk") == ["example.me.uk"]
+    assert candidate_domains("warden.example.me.uk") == ["example.me.uk"]
     # Not a public suffix: a real two-letter-TLD domain whose first label just looks short.
     assert candidate_domains("warden.co.example.io") == ["co.example.io", "example.io"]
 
