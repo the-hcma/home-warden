@@ -364,6 +364,15 @@ def test_the_unit_runs_the_loopback_backend_as_the_owner() -> None:
     assert "WantedBy=multi-user.target" in text
 
 
+def test_unit_loads_the_certbot_env_file_so_the_inventory_agrees_with_cert_renewer() -> None:
+    # CERTBOT_DOMAINS_FILE / CERTBOT_CONFIG_DIR overrides live in the file only cert-renewer's unit used to load.
+    line = "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env"
+    certbot_unit = (REPO / "etc" / "systemd" / "home-warden-certbot.service").read_text().splitlines()
+
+    assert line in certbot_unit
+    assert line in UNIT.read_text().splitlines()
+
+
 def _bash_function(name: str) -> str:
     match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", LIB.read_text(), re.S | re.M)
     assert match, f"{name} not found in scripts/lib/web-ui-config"

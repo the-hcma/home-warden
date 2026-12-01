@@ -51,6 +51,7 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
+from app.cert_inventory import san_covers
 from app.home_warden_config import catalog_with_web_ui_service, config_path, load_config
 from app.timefmt import format_timestamp, to_utc_iso
 
@@ -427,7 +428,7 @@ def check_cert(name: str, service: dict, certs_live_dir: Path, alert_days: int) 
     except x509.ExtensionNotFound:
         sans = []
 
-    if domain not in sans:
+    if not any(san_covers(san, domain) for san in sans):
         return CheckResult(
             name,
             "cert",

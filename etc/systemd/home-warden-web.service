@@ -20,6 +20,9 @@ Environment="PDNS_ZONES_YAML=@@WEB_PDNS_ZONES_YAML@@"
 Environment="HOME_WARDEN_PKI_STORE=@@CLIENT_PKI_STORE@@"
 Environment=HOME_WARDEN_LISTEN_HOST=127.0.0.1
 Environment=HOME_WARDEN_LISTEN_PORT=8090
+# The optional file home-warden-certbot.service loads too (CERTBOT_DOMAINS_FILE, CERTBOT_CONFIG_DIR, ...), so the
+# Certificates view reads what cert-renewer manages even when the operator moved it. Overrides Environment= above.
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 ExecStart="@@REPO_DIR@@/scripts/catalog-health-server"
 Restart=on-failure
 RestartSec=5

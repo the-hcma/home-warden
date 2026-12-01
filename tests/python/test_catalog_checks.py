@@ -344,6 +344,16 @@ def test_check_cert_san_mismatch(tmp_path: Path) -> None:
     assert "not covered" in result.detail
 
 
+def test_check_cert_accepts_a_one_label_wildcard_san_like_the_certificate_inventory(tmp_path: Path) -> None:
+    make_self_signed_cert(tmp_path, "app.example.com", days=365, sans=["*.Example.com"])
+    ok = check_cert("svc", {"server_name": "app.example.com"}, tmp_path, alert_days=10)
+    make_self_signed_cert(tmp_path, "a.b.example.com", days=365, sans=["*.example.com"])
+    too_deep = check_cert("svc", {"server_name": "a.b.example.com"}, tmp_path, alert_days=10)
+
+    assert ok.status == "ok"
+    assert too_deep.status == "fail"
+
+
 def test_check_cert_san_with_leading_non_dns_entry(tmp_path: Path) -> None:
     # A SAN extension mixing general-name types (e.g. IP + DNS) must
     # still find the DNS entry -- get_values_for_type(DNSName) filters by
