@@ -41,7 +41,8 @@ The longer-term goal: a one-stop front door for all home services, local and rem
 ./scripts/bootstrap --fix-packages # optional: sudo apt-get install -y missing packages
 ./scripts/bootstrap --fix          # optional: scratch, dhparam, staging certs
 ./scripts/setup-service            # nginx account, nginx -t, install units, start service
-systemctl status home-warden-nginx.socket home-warden-nginx.service home-warden.service
+systemctl status home-warden-nginx.socket home-warden-nginx.service
+# home-warden.service (admin UI) only when fqdn is set in ~/.config/home-warden/config.toml
 ```
 
 nginx runs as its own locked `home-warden-nginx` system account, never the operator; `setup-service` creates it. Why, and how to create it by hand: [docs/host-prerequisites.md](./docs/host-prerequisites.md#nginx-service-account).
@@ -51,10 +52,12 @@ nginx runs as its own locked `home-warden-nginx` system account, never the opera
 ```bash
 ./scripts/setup-service --status
 systemctl status home-warden-nginx.socket home-warden-nginx.service \
-  home-warden.service home-warden-certbot.timer home-warden-reload.path \
+  home-warden-certbot.timer home-warden-reload.path \
   home-warden-healthcheck.timer --no-pager
+# Add home-warden.service when the admin UI fqdn is set.
 systemctl list-timers home-warden-certbot.timer home-warden-healthcheck.timer
 ```
+
 
 
 ## Development

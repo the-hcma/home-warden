@@ -252,9 +252,11 @@ All units are **system** units installed by `setup-service` (need `sudo` for sta
 ```bash
 ./scripts/setup-service --status
 systemctl status home-warden-nginx.socket home-warden-nginx.service \
-  home-warden.service home-warden-certbot.timer home-warden-reload.path \
+  home-warden-certbot.timer home-warden-reload.path \
   home-warden-healthcheck.timer --no-pager
+# Add home-warden.service when the admin UI fqdn is set in ~/.config/home-warden/config.toml.
 ```
+
 
 | Unit | Role | Typical ops |
 | --- | --- | --- |
