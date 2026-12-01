@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Fail-closed: nginx -t then systemctl reload home-warden-nginx.service.
-# Used by home-warden-reload.service (systemd path unit).
+# Fail-closed: nginx -t then systemctl reload/restart the active nginx unit
+# (home-warden-nginx.service, or legacy home-warden.service while it still runs
+# nginx before setup-service migrates). Used by home-warden-reload.service.
 #
 # Env:
 #   HOME_NGINX_CONF  nginx -c path (required unless default resolve works)
@@ -9,7 +10,7 @@
 #                     nginx -t (this script runs as root, via
 #                     home-warden-reload.service); default: SCRATCH_DIR's
 #                     existing owner
-#   SERVICE_GROUP    home-warden-nginx.service's Group=, given group write on that pid
+#   SERVICE_GROUP    nginx unit's Group=, given group write on that pid
 #                     file; default: the installed unit's Group=, else OWNER
 #
 # Exit:
