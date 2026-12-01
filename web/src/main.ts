@@ -552,6 +552,8 @@ function cloneJson<T extends JsonValue>(value: T): T {
 // refresh controls are released and the error shown instead of hanging.
 const CERTIFICATES_TIMEOUT_MS = 30_000;
 const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+// The server bounds its relay search at 10 s; a response later than this is lost, and the form never waits on it.
+const SMTP_SUGGESTION_TIMEOUT_MS = 15_000;
 
 function renderDomainLink(domain: null | string, fallback: string): Node {
   const trimmed = domain?.trim();
@@ -2593,6 +2595,9 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   let draftGeneration = 0;
   let editedSinceSuggestionRequest = false;
   let suggestionApplied = false;
+  let suggestionPending = false;
+  // Only the latest probe may land: an older one that finishes late is ignored.
+  let suggestionRequest = 0;
   const hostInput = appendTextInput(form, "SMTP host", "", markDirty);
   const portInput = appendTextInput(form, "Port", "25", markDirty, "number");
   const usernameInput = appendTextInput(form, "Username (optional)", "", markDirty);
@@ -2683,7 +2688,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
         applyConfigToInputs(null);
         state.testPassed = false;
         state.message = "Deleted SMTP settings.";
-        return loadSuggestion();
+        // Not awaited: the probe can take seconds, and the form must stay usable meanwhile.
+        void loadSuggestion();
       })
       .catch((error: unknown) => {
         if (disposed) {
@@ -2709,9 +2715,13 @@ function mountSettingsPanel(root: HTMLElement): () => void {
     // The probe can take a few seconds: whatever the operator types meanwhile is not overwritten when it lands.
     editedSinceSuggestionRequest = false;
     suggestionApplied = false;
+    suggestionPending = true;
+    suggestionRequest += 1;
+    const request = suggestionRequest;
+    updateStatus();
     try {
       const result = await readSmtpSuggestion();
-      if (disposed) {
+      if (disposed || request !== suggestionRequest) {
         return;
       }
       state.suggestion = result.suggestion;
@@ -2726,8 +2736,14 @@ function mountSettingsPanel(root: HTMLElement): () => void {
         state.testPassed = false;
       }
     } catch {
+      if (disposed || request !== suggestionRequest) {
+        return;
+      }
       state.suggestionReason = "Could not look for an SMTP server on this domain.";
     }
+    suggestionPending = false;
+    updateButtons();
+    updateStatus();
   }
 
   function markDirty(): void {
@@ -2748,7 +2764,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       applyConfigToInputs(existing);
       state.testPassed = existing !== null;
       if (existing === null) {
-        await loadSuggestion();
+        // Not awaited, so a slow or stalled probe cannot hold the form disabled.
+        void loadSuggestion();
       }
     } catch (error: unknown) {
       if (disposed) {
@@ -2885,7 +2902,9 @@ function mountSettingsPanel(root: HTMLElement): () => void {
           : "but left the form alone because you had started typing.");
       return;
     }
-    currentHost.textContent = `${notEmailed}${state.suggestionReason ?? ""}`.trim();
+    currentHost.textContent = suggestionPending
+      ? `${notEmailed}Looking for an SMTP server on this domain…`
+      : `${notEmailed}${state.suggestionReason ?? ""}`.trim();
   }
 
   function updateButtons(): void {
@@ -3012,7 +3031,10 @@ async function readSmtpSettings(): Promise<null | SmtpConfigOut> {
 }
 
 async function readSmtpSuggestion(): Promise<SmtpSuggestionResponse> {
-  return fetchJson<SmtpSuggestionResponse>("/settings/smtp/suggestion", { method: "GET" });
+  return fetchJson<SmtpSuggestionResponse>("/settings/smtp/suggestion", {
+    method: "GET",
+    signal: AbortSignal.timeout(SMTP_SUGGESTION_TIMEOUT_MS),
+  });
 }
 
 async function saveSmtpSettings(payload: SmtpConfigIn): Promise<SmtpConfigOut> {
