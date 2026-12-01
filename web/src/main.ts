@@ -1851,10 +1851,14 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     // The certificate inventory is its own request: a failed certificate, or no answer at all, is not "healthy".
     const certificatesPending = certificates === null && certificatesError === null;
     const certificatesHealthy = certificates !== null && certificates.healthy && certificatesError === null;
-    heading.textContent =
-      data.healthy && (certificatesHealthy || certificatesPending)
-        ? "Overall status: healthy"
-        : "Overall status: attention needed";
+    // "Healthy" is reserved for a healthy answer to both requests; while the inventory is still loading, say so.
+    if (!data.healthy || (!certificatesPending && !certificatesHealthy)) {
+      heading.textContent = "Overall status: attention needed";
+    } else if (certificatesPending) {
+      heading.textContent = "Overall status: checking certificates…";
+    } else {
+      heading.textContent = "Overall status: healthy";
+    }
     summary.textContent =
       groups.length > 0
         ? `${healthyServices}/${groups.length} services and streams have no failing checks.`

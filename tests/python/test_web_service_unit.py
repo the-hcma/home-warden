@@ -495,3 +495,12 @@ def _web_tree(repo: Path) -> Path:
     bundle.write_text("bundle\n")
     os.utime(bundle, (2_000_000, 2_000_000))
     return bundle
+
+
+def test_unit_loads_the_certbot_env_file_so_the_inventory_agrees_with_cert_renewer() -> None:
+    # CERTBOT_DOMAINS_FILE / CERTBOT_CONFIG_DIR overrides live in the file only cert-renewer's unit used to load.
+    line = "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env"
+    certbot_unit = (REPO / "etc" / "systemd" / "home-warden-certbot.service").read_text().splitlines()
+
+    assert line in certbot_unit
+    assert line in UNIT.read_text().splitlines()
