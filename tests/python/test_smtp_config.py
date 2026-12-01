@@ -14,6 +14,7 @@ from app.smtp_config import (
     SmtpConfigUpdate,
     delete_smtp_config,
     load_smtp_config,
+    load_smtp_config_strict,
     save_smtp_config,
     smtp_send_ready,
 )
@@ -172,6 +173,29 @@ def test_load_smtp_config_gracefully_degrades_on_malformed_file(tmp_path: Path) 
     path.write_text("fqdn = warden.example.com\n")  # unquoted string -- invalid TOML
 
     assert load_smtp_config(path) is None
+
+
+def test_load_smtp_config_strict_raises_on_a_file_it_cannot_read(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("fqdn = warden.example.com\n")  # unquoted string -- invalid TOML
+
+    with pytest.raises(SmtpConfigStorageError, match="unknown"):
+        load_smtp_config_strict(path)
+
+
+def test_load_smtp_config_strict_treats_a_missing_file_and_a_missing_table_as_nothing_saved(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    assert load_smtp_config_strict(path) is None
+
+    path.write_text('fqdn = "warden.example.com"\n')
+    assert load_smtp_config_strict(path) is None
+
+
+def test_load_smtp_config_strict_agrees_with_the_lenient_loader_on_a_good_file(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    save_smtp_config(_update(), path)
+
+    assert load_smtp_config_strict(path) == load_smtp_config(path) is not None
 
 
 def test_save_smtp_config_refuses_to_overwrite_malformed_file(tmp_path: Path) -> None:

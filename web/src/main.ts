@@ -2859,12 +2859,12 @@ function mountSettingsPanel(root: HTMLElement): () => void {
     }
     if (state.existing) {
       const { from_address: from, host, port, send_ready: ready, username } = state.existing;
-      const login = username ? ` as ${username}` : " without a login";
+      const login = username ? ` as ${username}` : " with no username";
       currentHost.textContent =
         `Current setting: ${host}:${port}${login}, sending from ${from}. ` +
         (ready
           ? "The settings are complete; the relay itself is not checked until mail is sent."
-          : "Not enough to send mail yet: it needs a host, a from address and a mail domain, and a password when a username is set.");
+          : "Not enough to send mail yet: it needs a host, a from address and a mail domain, and a username and password that are either both set or both empty.");
       return;
     }
     const notEmailed = "No SMTP settings are saved, so alerts are not emailed (they go to stderr). ";

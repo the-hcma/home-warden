@@ -15,6 +15,7 @@ from app.smtp_config import (
     SmtpConfigUpdate,
     delete_smtp_config,
     load_smtp_config,
+    load_smtp_config_strict,
     save_smtp_config,
     smtp_send_ready,
 )
@@ -79,7 +80,11 @@ def delete_smtp_settings_route() -> None:
 @router.get("/smtp", response_model=SmtpConfigOut | None)
 def get_smtp_settings() -> SmtpConfigOut | None:
     _require_host_guard("smtp-settings-get-api")
-    config = load_smtp_config()
+    # A file that exists but cannot be read is an error, not "nothing saved": saved settings may still be in effect.
+    try:
+        config = load_smtp_config_strict()
+    except SmtpConfigStorageError as exc:
+        raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
     if config is None:
         return None
     return _to_schema(config)
@@ -92,7 +97,16 @@ def get_smtp_suggestion() -> SmtpSuggestionResponse:
     Read-only and never saves: it only connects and reads the server's greeting. Skipped, with a reason,
     when settings are already saved -- the saved settings are what is in effect."""
     _require_host_guard("smtp-settings-suggestion-api")
-    if load_smtp_config() is not None:
+    try:
+        saved = load_smtp_config_strict()
+    except SmtpConfigStorageError:
+        # Whether anything is saved is unknown, so offering a replacement would be a guess.
+        return SmtpSuggestionResponse(
+            reason="The saved SMTP settings could not be read, so no suggestion is offered.",
+            suggestion=None,
+            tried=[],
+        )
+    if saved is not None:
         return SmtpSuggestionResponse(reason="SMTP settings are already saved.", suggestion=None, tried=[])
     result = suggest_smtp_config(load_config().fqdn)
     suggestion = result.suggestion

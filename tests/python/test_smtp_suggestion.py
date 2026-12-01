@@ -417,6 +417,21 @@ def test_route_offers_smtp_domain_when_nothing_is_saved(tmp_path: Path, monkeypa
     assert body["tried"] == ["smtp.example.com"]
 
 
+def test_route_offers_nothing_when_the_saved_settings_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _xdg_config(tmp_path, monkeypatch, "fqdn = warden.example.com\n")  # unquoted string -- invalid TOML
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.api.smtp_routes.suggest_smtp_config") as suggest,
+    ):
+        body = _client().get("/settings/smtp/suggestion").json()
+
+    assert body["suggestion"] is None and body["tried"] == []
+    assert "could not be read" in body["reason"]
+    suggest.assert_not_called()
+
+
 def test_route_says_so_when_nothing_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _xdg_config(tmp_path, monkeypatch, 'fqdn = "warden.example.com"\n')
     with (
