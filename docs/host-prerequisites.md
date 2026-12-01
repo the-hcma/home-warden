@@ -260,9 +260,10 @@ systemctl status home-warden-nginx.socket home-warden-nginx.service \
 
 | Unit | Role | Typical ops |
 | --- | --- | --- |
-| `home-warden-nginx.socket` | Binds 80/443; passes fds to the service | `systemctl status/restart home-warden-nginx.socket` |
+| `home-warden-nginx.socket` | Binds 80/443; passes fds to the service | `systemctl status home-warden-nginx.socket`; `sudo systemctl restart home-warden-nginx.socket` |
 | `home-warden-nginx.service` | nginx (`-p` scratch, `-c` home conf) | `sudo systemctl reload\|restart home-warden-nginx.service` |
-| `home-warden.service` | Admin web UI backend (loopback `:8090`; installed when `fqdn` is set) | `systemctl status/restart home-warden.service` |
+| `home-warden.service` | Admin web UI backend (loopback `:8090`; installed when `fqdn` is set) | `systemctl status home-warden.service`; `sudo systemctl restart home-warden.service` |
+
 | `home-warden-certbot.timer` | Daily 04:30 → cert renewer | `systemctl list-timers home-warden-certbot.timer`; `sudo systemctl start home-warden-certbot.service` for a one-shot run |
 | `home-warden-certbot.service` | Oneshot renewer (no `[Install]`) | Activated by the timer or manual `start` |
 | `home-warden-reload.path` | Watches nginx conf file + directory, plus CRL / client CA directories (drop-in) | Enabled by setup-service; `systemctl status home-warden-reload.path` |
