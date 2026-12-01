@@ -2940,15 +2940,15 @@ async function previewCatalogMutation(request: CatalogMutationRequest): Promise<
   });
 }
 
-async function readCatalogHealth(): Promise<HealthResponse> {
-  return fetchJson<HealthResponse>("/health/catalog", {
+async function readManagedCertificates(): Promise<CertificatesResponse> {
+  return fetchJson<CertificatesResponse>("/health/certificates", {
     method: "GET",
     signal: AbortSignal.timeout(CERTIFICATES_TIMEOUT_MS),
   });
 }
 
-async function readManagedCertificates(): Promise<CertificatesResponse> {
-  return fetchJson<CertificatesResponse>("/health/certificates", {
+async function readCatalogHealth(): Promise<HealthResponse> {
+  return fetchJson<HealthResponse>("/health/catalog", {
     method: "GET",
   });
 }
