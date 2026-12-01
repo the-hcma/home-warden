@@ -201,6 +201,7 @@ home-warden's first-party admin web UI ([#55](https://github.com/the-hcma/home-w
 
 `app/catalog_heal.py` (CLI: `catalog-heal`, wrapper: `scripts/catalog-heal [--apply-cert] [--apply-dns]`) detects and repairs drift across the catalog's cert/DNS/upstream health, reusing `app.catalog_checks.run_all`'s existing dimensions as the trigger. See [#57](https://github.com/the-hcma/home-warden/issues/57).
 
+- **What gets checked**: every vhost nginx serves — the catalog's `services` plus, when `fqdn` is set in `config.toml`, the home-warden web UI's own `home-warden-web-ui` entry (`app.catalog_checks.load_served_catalog`, shared by `catalog-health-check`, `GET /health/catalog` and `catalog-heal`, [#289](https://github.com/the-hcma/home-warden/issues/289)) — and each `streams[]` entry as `stream:<name>`, which gets only the `local_dns` and `upstream` dimensions (a plain TCP connect, since a stream is passthrough with no `server_name` or TLS of its own).
 - **What actually gets healed, and what only gets alerted**:
   - `cert` — repaired via `app.catalog_register.ensure_cert` (shared unchanged with #110's registration flow: add `server_name` to `conf/certbot-domains`, then invoke `scripts/cert-renewer`).
   - `dns` (external, Cloudflare) — repaired via `app.catalog_checks.sync_dns_record` (#109's write path, reused as-is).

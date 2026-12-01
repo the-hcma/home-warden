@@ -6,6 +6,13 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _isolated_config_home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    # The served catalog (app.catalog_checks.load_served_catalog) merges in the web UI vhost when config.toml sets
+    # `fqdn`: point XDG_CONFIG_HOME at an empty directory so no test reads the operator's real config.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
+
+
+@pytest.fixture(autouse=True)
 def _no_answer_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     # The authoritative-answer check after a DNS write retries with a delay (DNS_SYNC_ANSWER_DELAY_S): no test sleeps.
     # The attempt count is pinned too, to a value other than the built-in default (5) so that a test can tell the pin is

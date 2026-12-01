@@ -39,6 +39,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -49,6 +50,8 @@ from pathlib import Path
 
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
+
+from app.home_warden_config import catalog_with_web_ui_service, config_path, load_config
 
 CF_API_BASE = "https://api.cloudflare.com/client/v4"
 
@@ -105,7 +108,65 @@ def load_catalog(path: Path) -> dict:
         upstream = entry.get("upstream")
         if upstream is not None and not isinstance(upstream, dict):
             raise ValueError(f"{path}: services[{i}].upstream must be an object, got {type(upstream).__name__}")
+    _validate_streams(
+        path, data.get("streams"), {name for entry in services if isinstance(name := entry.get("name"), str)}
+    )
     return data
+
+
+def _validate_streams(path: Path, streams: object, service_names: set[str]) -> None:
+    """`streams[]` is probed too (#289), so a malformed entry must fail here, loudly, rather than escape
+    `run_all` as an AttributeError/TypeError mid-report."""
+    if streams is None:
+        return
+    if not isinstance(streams, list):
+        raise ValueError(f"{path}: 'streams' must be a list, got {type(streams).__name__}")
+    seen: set[str] = set()
+    listen_ports: set[int] = set()
+    for i, entry in enumerate(streams):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: streams[{i}] must be an object, got {type(entry).__name__}")
+        stream_name = entry.get("name")
+        if not isinstance(stream_name, str) or not stream_name.strip():
+            raise ValueError(f"{path}: streams[{i}].name must be a non-empty string, got {stream_name!r}")
+        if stream_name in seen:
+            raise ValueError(f"{path}: streams[{i}].name {stream_name!r} is used by an earlier stream")
+        seen.add(stream_name)
+        listen_port = entry.get("listen_port")
+        if isinstance(listen_port, bool) or not isinstance(listen_port, int) or not 1 <= listen_port <= 65535:
+            raise ValueError(
+                f"{path}: streams[{i}].listen_port must be an integer from 1 to 65535, got {listen_port!r}"
+            )
+        if listen_port in listen_ports:
+            raise ValueError(f"{path}: streams[{i}].listen_port {listen_port} is already used by an earlier stream")
+        listen_ports.add(listen_port)
+        if f"stream:{stream_name}" in service_names:
+            # run_all reports a stream as `stream:<name>`; a service of that name would share its checks and
+            # its catalog-heal alert state.
+            raise ValueError(f"{path}: streams[{i}] would be reported as {stream_name!r} under a service's name")
+        upstream = entry.get("upstream")
+        if upstream is None:
+            continue
+        if not isinstance(upstream, dict):
+            raise ValueError(f"{path}: streams[{i}].upstream must be an object, got {type(upstream).__name__}")
+        host, port = upstream.get("host"), upstream.get("port")
+        if host is not None and not isinstance(host, str):
+            raise ValueError(f"{path}: streams[{i}].upstream.host must be a string, got {type(host).__name__}")
+        if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536):
+            raise ValueError(f"{path}: streams[{i}].upstream.port must be an integer from 1 to 65535, got {port!r}")
+
+
+def load_served_catalog(path: Path, config_file: Path | None = None) -> dict:
+    """The catalog nginx actually serves: `load_catalog` plus the home-warden
+    web UI's own vhost when `fqdn` is set in config.toml (#289).
+
+    Every health surface (the API route, `catalog-health-check`,
+    `catalog-heal`) loads through here so home-warden itself is checked like
+    any other service, and the three cannot drift apart. Raises like
+    `load_catalog`, plus ValueError when the catalog already claims the web
+    UI's reserved name or server_name -- the same failure rendering gives.
+    """
+    return catalog_with_web_ui_service(load_catalog(path), load_config(config_path(config_file)))
 
 
 def parse_cloudflare_credentials(path: Path) -> dict[str, str] | None:
@@ -569,6 +630,74 @@ def check_local_dns(name: str, service: dict, *, local_dns_port: int, timeout: f
     return CheckResult(name, "local_dns", "ok", f"A/AAAA={', '.join(answers)}")
 
 
+def check_stream_upstream(name: str, stream: dict, timeout: float) -> CheckResult:
+    """A `streams[]` entry is raw TCP passthrough, so unlike `check_upstream`
+    there is no HTTP request to make: the backend either accepts a
+    connection or it does not (#289)."""
+    upstream = stream.get("upstream") or {}
+    host = upstream.get("host")
+    port = upstream.get("port")
+    if not host or not port:
+        return CheckResult(name, "upstream", "fail", "upstream.host/port missing from catalog entry")
+    # The name is resolved here, under `timeout` (socket.create_connection would look it up with no bound), and
+    # each address is then connected to directly.
+    addresses = _addresses_to_connect(host, timeout)
+    if not addresses:
+        return CheckResult(name, "upstream", "fail", f"{host} does not resolve within {timeout:g}s")
+    error: OSError | None = None
+    for address in addresses:
+        try:
+            with socket.create_connection((address, port), timeout=timeout):
+                pass
+        except OSError as e:
+            error = e
+            continue
+        return CheckResult(name, "upstream", "ok", f"TCP connect to {host}:{port} succeeded")
+    return CheckResult(name, "upstream", "fail", f"TCP connect to {host}:{port} failed: {error}")
+
+
+# Run in a child process so the lookup can be killed at its timeout (socket.getaddrinfo has none of its own). It
+# passes no flags: `getent ahosts` applies AI_ADDRCONFIG, which drops every address family this host does not
+# configure -- loopback does not count -- so an IPv6-only upstream would be reported down on an IPv4-only host.
+# A link-local IPv6 address keeps its interface outside the address string, so it is appended as `%<scope id>`.
+_RESOLVE_SCRIPT = (
+    "import socket, sys\n"
+    "for family, _, _, _, sockaddr in socket.getaddrinfo(sys.argv[1], None, type=socket.SOCK_STREAM):\n"
+    "    scope = sockaddr[3] if family == socket.AF_INET6 and len(sockaddr) > 3 else 0\n"
+    "    print(f'{sockaddr[0]}%{scope}' if scope else sockaddr[0])\n"
+)
+
+
+def _addresses_to_connect(host: str, timeout: float) -> list[str]:
+    """`host` itself when it is an IP literal; otherwise every address this host's resolver returns for it
+    (`socket.getaddrinfo` with no AI_ADDRCONFIG filter, in a child process bounded by `timeout`); [] when it does
+    not resolve or the lookup outlasts `timeout`. Every address is kept: a stream is up when any one of them
+    accepts a connection."""
+    try:
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
+        pass
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _RESOLVE_SCRIPT, host],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    addresses: list[str] = []
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0] not in addresses:
+            addresses.append(fields[0])
+    return addresses
+
+
 def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
     if service.get("kind") != "proxy":
         return CheckResult(name, "upstream", "skip", f"kind={service.get('kind')!r}, no upstream to probe")
@@ -678,7 +807,7 @@ def run_all(
     skip_local_dns: bool = False,
     skip_upstream: bool = False,
 ) -> list[CheckResult]:
-    """Run the requested dimensions for every service in the catalog.
+    """Run the requested dimensions for every service (and stream) in the catalog.
 
     Validates `timeout`/`alert_days`/`local_dns_port` here -- the one
     choke point both the CLI and the route funnel through -- rather than
@@ -722,6 +851,16 @@ def run_all(
                     name, service, ca_alert_days=client_ca_alert_days, crl_alert_days=client_crl_alert_days
                 )
             )
+    # Streams are TCP passthrough with no server_name, TLS or client_cert of their own,
+    # so only the upstream-facing dimensions apply (#289).
+    for stream in catalog.get("streams") or []:
+        name = f"stream:{stream.get('name', '<unnamed>')}"
+        if not skip_local_dns:
+            results.append(
+                check_local_dns(name, {**stream, "kind": "proxy"}, local_dns_port=local_dns_port, timeout=timeout)
+            )
+        if not skip_upstream:
+            results.append(check_stream_upstream(name, stream, timeout))
     return results
 
 

@@ -20,7 +20,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from app.catalog_checks import load_catalog, parse_cloudflare_credentials, run_all
+from app.catalog_checks import load_served_catalog, parse_cloudflare_credentials, run_all
 from app.catalog_health_settings import (
     alert_days,
     certs_live_dir,
@@ -77,7 +77,7 @@ def main() -> int:
         return 2
 
     try:
-        catalog = load_catalog(args.services_json)
+        catalog = load_served_catalog(args.services_json)
         cf_headers = None
         if not args.skip_dns:
             cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)

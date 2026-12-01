@@ -94,6 +94,19 @@ def test_upstream_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
     assert results == [HealStepResult("svc", "upstream", "alert-only", "unreachable")]
 
 
+def test_stream_failures_are_alert_only_though_no_service_matches_them(tmp_path: Path) -> None:
+    # run_all names a stream's checks "stream:<name>" (#289), which is not an entry in catalog["services"].
+    checks = [
+        CheckResult("stream:mqtt", "local_dns", "fail", "no local record"),
+        CheckResult("stream:mqtt", "upstream", "fail", "TCP connect failed"),
+    ]
+    results = _heal(checks, apply_cert=True, apply_dns=True, state_path=tmp_path / "state.json")
+    assert results == [
+        HealStepResult("stream:mqtt", "local_dns", "alert-only", "no local record"),
+        HealStepResult("stream:mqtt", "upstream", "alert-only", "TCP connect failed"),
+    ]
+
+
 # --- dry run -------------------------------------------------------------
 
 

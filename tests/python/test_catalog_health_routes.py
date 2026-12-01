@@ -200,3 +200,44 @@ def test_health_catalog_unhealthy_when_any_check_fails(tmp_path: Path) -> None:
 
     assert resp.status_code == 200
     assert resp.json()["healthy"] is False
+
+
+def test_health_catalog_includes_web_ui_service_when_fqdn_set(tmp_path: Path, monkeypatch) -> None:
+    config_dir = tmp_path / "xdg" / "home-warden"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text('fqdn = "warden.example.com"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text(json.dumps({"services": []}))
+
+    mock_run_all = MagicMock(return_value=[])
+    client = make_client()
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.services_json_path", return_value=catalog_path),
+        patch("app.api.catalog_health_routes.run_all", mock_run_all),
+    ):
+        resp = client.get("/health/catalog")
+
+    assert resp.status_code == 200
+    checked = mock_run_all.call_args.args[0]
+    assert [s["name"] for s in checked["services"]] == ["home-warden-web-ui"]
+
+
+def test_health_catalog_reserved_name_collision_is_a_500(tmp_path: Path, monkeypatch) -> None:
+    config_dir = tmp_path / "xdg" / "home-warden"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text('fqdn = "warden.example.com"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text(json.dumps({"services": [{"name": "home-warden-web-ui", "kind": "static"}]}))
+
+    client = make_client()
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.services_json_path", return_value=catalog_path),
+    ):
+        resp = client.get("/health/catalog")
+
+    assert resp.status_code == 500
+    assert "reserved" in resp.json()["detail"]

@@ -33,6 +33,9 @@ Environment=PATH=@@HOME_DIR@@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbi
 # @@OWNER@@'s -- set it explicitly so scripts/lib/host-guard finds the pin
 # under the operator's ~/.config, not /root/.config.
 Environment=HOME=@@HOME_DIR@@
+# The served catalog includes the web UI's own vhost, read from $XDG_CONFIG_HOME/home-warden/config.toml
+# (#289); pass the same base dir home-warden-web.service gets so a custom one is not silently ignored.
+Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"
 Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
 Environment=CONF_DIR=@@CONF_DIR@@
 Environment=CERTBOT_CONFIG_DIR=@@CONF_DIR@@/certs
