@@ -271,12 +271,21 @@ if ((dry_run == 0)); then
 fi
 
 if [[ "${home_warden_reload}" == "1" ]] && ((dry_run == 0)); then
+  # Prefer home-warden-nginx.service; before setup-service migrates a host, nginx still runs as the
+  # legacy home-warden.service (afterwards that name is the web UI and must not be reloaded here).
+  nginx_unit=""
   if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
-    echo "cert-renewer: reloading home-warden-nginx.service"
-    if ! sudo systemctl reload home-warden-nginx.service; then
+    nginx_unit="home-warden-nginx.service"
+  elif systemctl is-active --quiet home-warden.service 2>/dev/null \
+    && systemctl cat home-warden.service 2>/dev/null | grep -q 'ExecStart=/usr/sbin/nginx'; then
+    nginx_unit="home-warden.service"
+  fi
+  if [[ -n "${nginx_unit}" ]]; then
+    echo "cert-renewer: reloading ${nginx_unit}"
+    if ! sudo systemctl reload "${nginx_unit}"; then
       echo "cert-renewer: reload failed — trying restart" >&2
-      if ! sudo systemctl restart home-warden-nginx.service; then
-        echo "cert-renewer: ERROR: could not reload/restart home-warden-nginx.service" >&2
+      if ! sudo systemctl restart "${nginx_unit}"; then
+        echo "cert-renewer: ERROR: could not reload/restart ${nginx_unit}" >&2
         exit 1
       fi
     fi

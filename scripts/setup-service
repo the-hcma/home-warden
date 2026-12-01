@@ -1233,7 +1233,7 @@ install_sudoers() {
 preflight_nginx_dropin_dir() {
   local -r src="$1"
   local -r dest="$2"
-  local -r generated_name="home-warden-ipv6.conf"
+  local -r generated_name="${3-home-warden-ipv6.conf}"
   local entry
   local base
   local dest_file
@@ -1243,7 +1243,7 @@ preflight_nginx_dropin_dir() {
   shopt -s nullglob
   for entry in "${src}"/*; do
     base="$(basename "${entry}")"
-    if [[ "${base}" == "${generated_name}" ]]; then
+    if [[ -n "${generated_name}" && "${base}" == "${generated_name}" ]]; then
       continue
     fi
     dest_file="${dest}/${base}"
@@ -1264,7 +1264,8 @@ preflight_nginx_dropin_dir() {
 migrate_nginx_dropin_dir() {
   local -r src="$1"
   local -r dest="$2"
-  local -r generated_name="home-warden-ipv6.conf"
+  # Generated IPv6 drop-in is nginx-only; pass "" for the web unit so nothing is discarded.
+  local -r generated_name="${3-home-warden-ipv6.conf}"
   local entry
   local base
   local dest_file
@@ -1273,14 +1274,14 @@ migrate_nginx_dropin_dir() {
 
   [[ -d "${src}" ]] || return 0
 
-  if ! preflight_nginx_dropin_dir "${src}" "${dest}"; then
+  if ! preflight_nginx_dropin_dir "${src}" "${dest}" "${generated_name}"; then
     return 1
   fi
 
   shopt -s nullglob
   for entry in "${src}"/*; do
     base="$(basename "${entry}")"
-    if [[ "${base}" == "${generated_name}" ]]; then
+    if [[ -n "${generated_name}" && "${base}" == "${generated_name}" ]]; then
       to_drop+=("${entry}")
       continue
     fi
@@ -1398,12 +1399,19 @@ migrate_legacy_unit_names() {
   local legacy_nginx_socket="${system_unit_dir}/home-warden.socket"
   local legacy_web_service="${system_unit_dir}/home-warden-web.service"
   local legacy_nginx=0
+  local legacy_socket_only=0
   local legacy_web=0
 
   if [[ -f "${legacy_nginx_service}" ]] && grep -q 'ExecStart=/usr/sbin/nginx' "${legacy_nginx_service}"; then
     legacy_nginx=1
   elif [[ -f "${legacy_nginx_socket}" && ! -f "${system_unit_dir}/home-warden-nginx.socket" ]]; then
-    legacy_nginx=1
+    # A leftover socket with a non-nginx home-warden.service (the renamed web backend) is not a
+    # legacy nginx unit: retire the socket alone and leave the backend and its drop-ins in place.
+    if [[ -f "${legacy_nginx_service}" ]]; then
+      legacy_socket_only=1
+    else
+      legacy_nginx=1
+    fi
   fi
   if [[ -f "${legacy_web_service}" ]]; then
     legacy_web=1
@@ -1413,7 +1421,7 @@ migrate_legacy_unit_names() {
   # (a host may already have new unit files but an old env override).
   migrate_healthcheck_env_unit_names
 
-  if ((legacy_nginx == 0 && legacy_web == 0)); then
+  if ((legacy_nginx == 0 && legacy_socket_only == 0 && legacy_web == 0)); then
     return 0
   fi
 
@@ -1422,6 +1430,22 @@ migrate_legacy_unit_names() {
       "(nginx home-warden.{service,socket} → home-warden-nginx.*; web home-warden-web.service → home-warden.service);" \
       "preserve non-generated drop-ins under home-warden-nginx.*.d / home-warden.service.d"
     return 0
+  fi
+
+  if ((legacy_socket_only)); then
+    echo "Retiring leftover home-warden.socket (home-warden.service is the web backend, left in place)"
+    if ! preflight_nginx_dropin_dir \
+      "${system_unit_dir}/home-warden.socket.d" \
+      "${system_unit_dir}/home-warden-nginx.socket.d"; then
+      exit 1
+    fi
+    run sudo systemctl disable --now home-warden.socket 2>/dev/null || true
+    if ! migrate_nginx_dropin_dir \
+      "${system_unit_dir}/home-warden.socket.d" \
+      "${system_unit_dir}/home-warden-nginx.socket.d"; then
+      exit 1
+    fi
+    run sudo rm -f "${legacy_nginx_socket}"
   fi
 
   if ((legacy_nginx)); then
@@ -1442,7 +1466,7 @@ migrate_legacy_unit_names() {
     # web→home-warden.service.d only once that destination is the post-nginx state.
     if ! preflight_nginx_dropin_dir \
       "${system_unit_dir}/home-warden-web.service.d" \
-      "${system_unit_dir}/home-warden.service.d"; then
+      "${system_unit_dir}/home-warden.service.d" ""; then
       exit 1
     fi
   fi
@@ -1467,14 +1491,14 @@ migrate_legacy_unit_names() {
     if ((legacy_nginx)); then
       if ! preflight_nginx_dropin_dir \
         "${system_unit_dir}/home-warden-web.service.d" \
-        "${system_unit_dir}/home-warden.service.d"; then
+        "${system_unit_dir}/home-warden.service.d" ""; then
         exit 1
       fi
     fi
     run sudo systemctl disable --now home-warden-web.service 2>/dev/null || true
     if ! migrate_nginx_dropin_dir \
       "${system_unit_dir}/home-warden-web.service.d" \
-      "${system_unit_dir}/home-warden.service.d"; then
+      "${system_unit_dir}/home-warden.service.d" ""; then
       exit 1
     fi
     run sudo rm -f "${legacy_web_service}"

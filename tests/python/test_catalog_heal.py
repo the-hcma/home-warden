@@ -482,7 +482,7 @@ def test_load_state_skips_legacy_web_ui_migration_without_synthetic_entry(tmp_pa
     assert state["home-warden:cert"]["attempts"] == 1
 
 
-def test_load_state_keeps_current_web_ui_key_over_legacy(tmp_path: Path) -> None:
+def test_load_state_legacy_web_ui_budget_wins_over_stale_current_key(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     path.write_text(
         json.dumps(
@@ -493,7 +493,7 @@ def test_load_state_keeps_current_web_ui_key_over_legacy(tmp_path: Path) -> None
         )
     )
     state = _load_state(path, migrate_legacy_web_ui=True)
-    assert state["home-warden:cert"]["attempts"] == 1
+    assert state["home-warden:cert"]["attempts"] == 9
     assert "home-warden-web-ui:cert" not in state
 
 

@@ -347,11 +347,12 @@ def _load_state(path: Path, *, migrate_legacy_web_ui: bool = True) -> dict:
     migrated: dict = {}
     for key, value in data.items():
         if isinstance(key, str) and key.startswith(legacy_prefix):
-            new_key = current_prefix + key[len(legacy_prefix) :]
-            if new_key not in data:
-                migrated[new_key] = value
+            # The legacy web UI budget wins over any stale home-warden:* key left by a
+            # former ordinary service of that name (only one owner exists once fqdn is set).
+            migrated[current_prefix + key[len(legacy_prefix) :]] = value
             continue
-        migrated[key] = value
+        if key not in migrated:
+            migrated[key] = value
     return migrated
 
 
