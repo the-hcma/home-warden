@@ -30,35 +30,6 @@ WRAPPERS = {
 }
 
 
-def _env(tmp_path: Path, helpers: Path, **extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in {"CI_TMP_LAYOUT", "GITHUB_ACTIONS"}}
-    env.update({"HOME": str(tmp_path), "REPOSITORY_HELPERS_DIR": str(helpers), "TMPDIR": str(tmp_path)})
-    env.update(extra)
-    return env
-
-
-def _fake_helpers(tmp_path: Path) -> Path:
-    helpers = tmp_path / "helpers"
-    (helpers / "scripts" / "dev").mkdir(parents=True)
-    fake = helpers / "scripts" / "dev" / "with-tmp-layout"
-    # Like the real helper: take `<tool> -- <command...>`, refuse a missing separator, and run the command. The
-    # innermost command is the wrapper re-entering itself; record the recursion guard it would see instead of
-    # running the real work.
-    fake.write_text(
-        "#!/usr/bin/env bash\n"
-        'printf \'%s\\n\' "tool=$1" >> "$TMPDIR/layout-calls"\n'
-        '[[ "$2" == -- ]] || { echo "missing -- separator" >&2; exit 64; }\n'
-        "shift 2\n"
-        'if [[ "$1" == bash ]]; then\n'
-        '  printf \'%s\\n\' "guard=${CI_TMP_LAYOUT:-}" >> "$TMPDIR/layout-calls"\n'
-        "  exit 0\n"
-        "fi\n"
-        'exec "$@"\n'
-    )
-    fake.chmod(0o755)
-    return helpers
-
-
 @pytest.mark.parametrize("wrapper", sorted(WRAPPERS))
 def test_ci_without_the_layout_helper_fails_with_a_pointer_to_the_action(tmp_path: Path, wrapper: str) -> None:
     empty = tmp_path / "none"
@@ -97,23 +68,16 @@ def test_the_wrapper_runs_itself_again_through_each_tool_layout_with_the_guard_s
 
 @pytest.mark.parametrize("wrapper", sorted(WRAPPERS))
 def test_a_wrapper_already_inside_the_layout_does_not_enter_it_again(tmp_path: Path, wrapper: str) -> None:
-    helpers = _fake_helpers(tmp_path)
-    stubs = tmp_path / "stubs"
-    stubs.mkdir()
-    for tool in ("bash", "uv", "pnpm"):
-        (stubs / tool).write_text("#!/bin/sh\nexit 0\n")
-        (stubs / tool).chmod(0o755)
-    env = _env(tmp_path, helpers, CI_TMP_LAYOUT="1", PATH=f"{stubs}:{os.environ['PATH']}")
-    subprocess.run(
-        [shutil.which("bash") or "/bin/bash", str(CI_DIR / wrapper)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    _run_inside_the_layout(tmp_path, wrapper)
     assert not (tmp_path / "layout-calls").exists()
+
+
+def test_the_catalog_render_validate_wrapper_reaches_the_stubbed_sudo_not_the_real_one(tmp_path: Path) -> None:
+    result = _run_inside_the_layout(tmp_path, "catalog-render-validate")
+    assert result.returncode == 0, result.stderr
+    calls = [line for line in (tmp_path / "privileged-calls").read_text().splitlines() if line.startswith("sudo ")]
+    assert len(calls) == 1
+    assert re.fullmatch(rf"sudo nginx -t -c {re.escape(str(tmp_path))}/tmp\.\w+/nginx\.conf", calls[0]), calls
 
 
 @pytest.mark.parametrize("wrapper", sorted(WRAPPERS))
@@ -141,3 +105,60 @@ def test_every_workflow_job_that_runs_a_wrapper_or_uv_sets_up_the_layout_first()
                 f"{workflow.name}: {lines[0]} runs a layout tool without {ACTION}"
             )
     assert checked >= 8
+
+
+def _env(tmp_path: Path, helpers: Path, **extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in {"CI_TMP_LAYOUT", "GITHUB_ACTIONS"}}
+    env.update({"HOME": str(tmp_path), "REPOSITORY_HELPERS_DIR": str(helpers), "TMPDIR": str(tmp_path)})
+    env.update(extra)
+    return env
+
+
+def _fake_helpers(tmp_path: Path) -> Path:
+    helpers = tmp_path / "helpers"
+    (helpers / "scripts" / "dev").mkdir(parents=True)
+    fake = helpers / "scripts" / "dev" / "with-tmp-layout"
+    # Like the real helper: take `<tool> -- <command...>`, refuse a missing separator, and run the command. The
+    # innermost command is the wrapper re-entering itself; record the recursion guard it would see instead of
+    # running the real work.
+    fake.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\n\' "tool=$1" >> "$TMPDIR/layout-calls"\n'
+        '[[ "$2" == -- ]] || { echo "missing -- separator" >&2; exit 64; }\n'
+        "shift 2\n"
+        'if [[ "$1" == bash ]]; then\n'
+        '  printf \'%s\\n\' "guard=${CI_TMP_LAYOUT:-}" >> "$TMPDIR/layout-calls"\n'
+        "  exit 0\n"
+        "fi\n"
+        'exec "$@"\n'
+    )
+    fake.chmod(0o755)
+    return helpers
+
+
+def _run_inside_the_layout(tmp_path: Path, wrapper: str) -> subprocess.CompletedProcess[str]:
+    """Run a wrapper with the recursion guard set, so its whole body runs, against stubs for every tool it calls.
+
+    Privileged and server tools are stubs too: catalog-render-validate runs `sudo nginx -t`, which would otherwise reach
+    the real sudo (and nginx as root) from a unit test (#300), and dns-catalog-validate starts `pdns_server`. Those
+    stubs record their calls in `privileged-calls`.
+    """
+    helpers = _fake_helpers(tmp_path)
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for tool in ("bash", "pnpm", "uv"):
+        (stubs / tool).write_text("#!/bin/sh\nexit 0\n")
+        (stubs / tool).chmod(0o755)
+    for tool in ("dig", "nginx", "pdns_server", "python3", "sudo"):
+        (stubs / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> "$TMPDIR/privileged-calls"\nexit 0\n')
+        (stubs / tool).chmod(0o755)
+    env = _env(tmp_path, helpers, CI_TMP_LAYOUT="1", PATH=f"{stubs}:{os.environ['PATH']}")
+    return subprocess.run(
+        [shutil.which("bash") or "/bin/bash", str(CI_DIR / wrapper)],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
