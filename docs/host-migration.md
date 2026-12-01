@@ -35,7 +35,8 @@ During the overlap, both hosts have the units installed. Decide per unit:
 
 | Unit | Current host | Replacement |
 | --- | --- | --- |
-| `home-warden.socket`/`.service` | serving | installed, not receiving traffic until stage 5 |
+| `home-warden-nginx.socket`/`.service` | serving | installed, not receiving traffic until stage 5 |
+| `home-warden.service` (web UI) | on when `fqdn` is set | on when `fqdn` is set (loopback only; not public until nginx serves the vhost) |
 | `home-warden-certbot.timer` | on | on (each renews its own lineages; both add DNS-01 challenge TXT records, which is fine) |
 | `home-warden-healthcheck.timer` | on | on, so both mail on their own failure |
 | `home-warden-catalog-heal.timer` | on | **off** until stage 5d; it never applies DNS, but two alert senders are noise. `setup-service` enables it whenever `services.json` exists, so run `sudo systemctl disable --now home-warden-catalog-heal.timer` after every `setup-service` run on the replacement |

@@ -128,38 +128,38 @@ CONF = "server {\n    listen 443 ssl;\n}\n"
 
 def test_nginx_is_reloaded_when_nothing_structural_changed(tmp_path) -> None:
     calls, _, _ = run_nginx(tmp_path, CONF, None, listens(CONF))
-    assert "reload home-warden.service" in calls
+    assert "reload home-warden-nginx.service" in calls
     assert "restart" not in calls
 
 
 def test_a_changed_listen_set_warns_and_reloads_but_does_not_restart_the_service_alone(tmp_path) -> None:
     calls, out, saved = run_nginx(tmp_path, CONF + "server {\n    listen [::]:443 ssl;\n}\n", None, listens(CONF))
     assert "WARN: the privileged listen directives" in out and "scripts/setup-service" in out
-    assert "reload home-warden.service" in calls
+    assert "reload home-warden-nginx.service" in calls
     assert "restart" not in calls
     assert saved == listens(CONF), "the old fingerprint stays, so the warning repeats until setup-service ran"
 
 
 def test_a_config_with_no_listen_line_still_reloads(tmp_path) -> None:
     calls, _, _ = run_nginx(tmp_path, "events {}\nhttp {}\n", None, listens(""))
-    assert "reload home-warden.service" in calls
+    assert "reload home-warden-nginx.service" in calls
 
 
 def test_nginx_is_restarted_when_it_runs_another_config_path_and_the_unit_points_at_the_new_one(tmp_path) -> None:
     calls, out, saved = run_nginx(tmp_path, CONF, "/old/place/nginx.conf", listens(CONF))
-    assert "restart home-warden.service" in calls and "reload home-warden.service" not in calls
+    assert "restart home-warden-nginx.service" in calls and "reload home-warden-nginx.service" not in calls
     assert saved == listens(CONF)
 
 
 def test_a_unit_that_still_uses_the_old_path_gets_a_warning_and_a_reload_not_a_restart_loop(tmp_path) -> None:
     calls, out, _ = run_nginx(tmp_path, CONF, "/old/nginx.conf", listens(CONF), unit_conf="/old/nginx.conf")
-    assert "WARN: home-warden.service starts nginx with -c /old/nginx.conf" in out
-    assert "reload home-warden.service" in calls and "restart" not in calls
+    assert "WARN: home-warden-nginx.service starts nginx with -c /old/nginx.conf" in out
+    assert "reload home-warden-nginx.service" in calls and "restart" not in calls
 
 
 def test_the_first_run_only_records_the_listens_and_reloads(tmp_path) -> None:
     calls, _, saved = run_nginx(tmp_path, CONF, None, None)
-    assert "reload home-warden.service" in calls and "restart" not in calls
+    assert "reload home-warden-nginx.service" in calls and "restart" not in calls
     assert saved == listens(CONF)
 
 
@@ -256,7 +256,7 @@ def test_recording_the_listens_after_setup_service_clears_the_listen_warning(tmp
     state = (scratch / "nginx-listens.sha256").read_text().strip()
     assert state == listens(dump_of(changed))
     calls, out, saved = run_nginx(tmp_path, changed, None, state)
-    assert "WARN" not in out and "reload home-warden.service" in calls
+    assert "WARN" not in out and "reload home-warden-nginx.service" in calls
     assert saved == state
 
 
@@ -273,7 +273,7 @@ def test_a_path_change_that_comes_with_a_new_privileged_listen_is_only_reloaded_
 ) -> None:
     changed = CONF + "server {\n    listen [::]:443 ssl;\n}\n"
     calls, out, saved = run_nginx(tmp_path, changed, "/old/place/nginx.conf", listens(CONF))
-    assert "restart" not in calls and "reload home-warden.service" in calls
+    assert "restart" not in calls and "reload home-warden-nginx.service" in calls
     assert "WARN: the privileged listen directives" in out
     assert saved == listens(CONF)
 
@@ -318,7 +318,7 @@ def test_the_listen_fingerprint_is_a_set_of_privileged_addresses_only() -> None:
 def test_a_new_unprivileged_listen_is_just_reloaded_without_a_warning(tmp_path) -> None:
     calls, out, saved = run_nginx(tmp_path, CONF + "server {\n    listen 8443 ssl;\n}\n", None, listens(CONF))
     assert "WARN" not in out
-    assert "reload home-warden.service" in calls and "restart" not in calls
+    assert "reload home-warden-nginx.service" in calls and "restart" not in calls
     assert saved == listens(CONF)
 
 
@@ -326,7 +326,7 @@ def test_a_failed_nginx_dump_neither_warns_about_a_change_nor_records_a_hash(tmp
     calls, out, saved = run_nginx(tmp_path, CONF, None, listens(CONF), dump_ok=False)
     assert "nginx -T printed no configuration" in out
     assert "privileged listen directives" not in out
-    assert "reload home-warden.service" in calls
+    assert "reload home-warden-nginx.service" in calls
     (tmp_path / "again").mkdir()
     _, _, first_saved = run_nginx(tmp_path / "again", CONF, None, None, dump_ok=False)
     assert first_saved == "", "a failed dump on the first run must not record the empty set"
@@ -336,7 +336,7 @@ def test_a_failing_systemctl_show_does_not_abort_the_reload(tmp_path) -> None:
     bin_dir = tmp_path / "bin"
     stub(bin_dir, "systemctl", "exit 1\n")
     result = bash(
-        "hw_unit_nginx_conf home-warden.service\necho survived", env={"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+        "hw_unit_nginx_conf home-warden-nginx.service\necho survived", env={"PATH": f"{bin_dir}:{os.environ['PATH']}"}
     )
     assert result.returncode == 0 and result.stdout.strip() == "survived"
 
@@ -445,7 +445,7 @@ def test_an_unreadable_unit_execstart_never_restarts_for_a_changed_config_path(t
         ["bash", str(ROOT / "scripts" / "nginx-test-and-reload")], capture_output=True, text=True, env=env
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "reload home-warden.service" in calls.read_text() and "restart" not in calls.read_text()
+    assert "reload home-warden-nginx.service" in calls.read_text() and "restart" not in calls.read_text()
 
 
 def test_quoted_listen_tokens_are_read_like_nginx_reads_them() -> None:

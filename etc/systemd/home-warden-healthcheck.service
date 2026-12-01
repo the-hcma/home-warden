@@ -10,7 +10,7 @@
 [Unit]
 Description=home-warden nginx healthcheck (oneshot)
 Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/host-prerequisites.md
-After=network-online.target home-warden.service
+After=network-online.target home-warden-nginx.service
 Wants=network-online.target
 
 [Service]

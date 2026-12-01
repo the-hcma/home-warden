@@ -221,7 +221,7 @@ def test_health_catalog_includes_web_ui_service_when_fqdn_set(tmp_path: Path, mo
 
     assert resp.status_code == 200
     checked = mock_run_all.call_args.args[0]
-    assert [s["name"] for s in checked["services"]] == ["home-warden-web-ui"]
+    assert [s["name"] for s in checked["services"]] == ["home-warden"]
 
 
 def test_health_catalog_reserved_name_collision_is_a_500(tmp_path: Path, monkeypatch) -> None:
@@ -230,7 +230,7 @@ def test_health_catalog_reserved_name_collision_is_a_500(tmp_path: Path, monkeyp
     (config_dir / "config.toml").write_text('fqdn = "warden.example.com"\n')
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     catalog_path = tmp_path / "services.json"
-    catalog_path.write_text(json.dumps({"services": [{"name": "home-warden-web-ui", "kind": "static"}]}))
+    catalog_path.write_text(json.dumps({"services": [{"name": "home-warden", "kind": "static"}]}))
 
     client = make_client()
     with (

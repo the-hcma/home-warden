@@ -16,7 +16,7 @@
 #   DNS_CLOUDFLARE_PROPAGATION_SECONDS  default: 60 (plugin default 10 is often too short)
 #   CERTBOT_TIMEOUT_SEC    default: 600 — cap per certbot run (one domain); a run that
 #                          overruns is killed and fails the renewer, never retried here
-#   SERVICE_GROUP          default: the installed home-warden.service's Group= (the group it
+#   SERVICE_GROUP          default: the installed home-warden-nginx.service's Group= (the group it
 #                          reads certs through; skipped when the unit has no Group=)
 #
 # Usage:
@@ -99,7 +99,7 @@ fix_cert_permissions() {
   share_certs_with_service_group
 }
 
-# home-warden.service runs as its own account (#43) and reads certs only
+# home-warden-nginx.service runs as its own account (#43) and reads certs only
 # through SERVICE_GROUP membership. certbot creates new lineages with the
 # operator's primary group, so hand certs/, live/ and archive/ (never
 # accounts/, which holds the ACME account key) back to that group every run.
@@ -109,13 +109,13 @@ share_certs_with_service_group() {
   fi
   if ! getent group "${service_group}" >/dev/null 2>&1; then
     echo "cert-renewer: WARNING: SERVICE_GROUP ${service_group} does not exist —" \
-      "home-warden.service may fail to read new keys" >&2
+      "home-warden-nginx.service may fail to read new keys" >&2
     return 0
   fi
   if ! chgrp "${service_group}" "${certbot_config_dir}" ||
     ! chgrp -R "${service_group}" "${certbot_config_dir}/archive" "${certbot_config_dir}/live"; then
     echo "cert-renewer: WARNING: could not chgrp certs to ${service_group} —" \
-      "is $(id -un) in that group? home-warden.service may fail to read new keys" >&2
+      "is $(id -un) in that group? home-warden-nginx.service may fail to read new keys" >&2
   fi
 }
 
@@ -271,17 +271,17 @@ if ((dry_run == 0)); then
 fi
 
 if [[ "${home_warden_reload}" == "1" ]] && ((dry_run == 0)); then
-  if systemctl is-active --quiet home-warden.service 2>/dev/null; then
-    echo "cert-renewer: reloading home-warden.service"
-    if ! sudo systemctl reload home-warden.service; then
+  if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
+    echo "cert-renewer: reloading home-warden-nginx.service"
+    if ! sudo systemctl reload home-warden-nginx.service; then
       echo "cert-renewer: reload failed — trying restart" >&2
-      if ! sudo systemctl restart home-warden.service; then
-        echo "cert-renewer: ERROR: could not reload/restart home-warden.service" >&2
+      if ! sudo systemctl restart home-warden-nginx.service; then
+        echo "cert-renewer: ERROR: could not reload/restart home-warden-nginx.service" >&2
         exit 1
       fi
     fi
   else
-    echo "cert-renewer: home-warden.service not active — skip reload"
+    echo "cert-renewer: home-warden-nginx.service not active — skip reload"
   fi
 fi
 

@@ -174,7 +174,7 @@ def test_route_lists_certificates_from_all_sources(tmp_path: Path, monkeypatch: 
     by_name = {c["name"]: c for c in body["certificates"]}
     # catalog, certbot-domains, live, plus the home-warden web UI's own name and the stray lineage
     assert sorted(by_name) == ["a.example.com", "new.example.com", "stray.example.com", "warden.example.com"]
-    assert by_name["warden.example.com"]["services"] == ["home-warden-web-ui"]
+    assert by_name["warden.example.com"]["services"] == ["home-warden"]
     assert by_name["new.example.com"]["status"] == "fail"
     assert body["healthy"] is False
     assert body["certbot_domains_configured"] is True

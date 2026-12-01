@@ -422,8 +422,8 @@ check_downloads_root() {
 check_unit_templates() {
   local f
   for f in \
-    home-warden.socket \
-    home-warden.service \
+    home-warden-nginx.socket \
+    home-warden-nginx.service \
     home-warden-certbot.service \
     home-warden-certbot.timer \
     home-warden-client-pki-crl.service \
@@ -478,7 +478,7 @@ check_ports() {
   if command -v ss >/dev/null 2>&1; then
     # Match local address ending in :80 / :443 (ss column 4), not ":80" mid-token.
     if ss -H -tln 2>/dev/null | awk '$4 ~ /(^|:)80$/ { found=1 } END { exit !found }'; then
-      record warn port_80 "something listening on :80 — confirm it will be home-warden.socket"
+      record warn port_80 "something listening on :80 — confirm it will be home-warden-nginx.socket"
     else
       record pass port_80 "nothing listening on :80"
     fi
@@ -494,18 +494,18 @@ check_ports() {
 
 check_home_warden_units() {
   local en ac
-  en="$(systemctl is-enabled home-warden.socket 2>/dev/null || true)"
-  ac="$(systemctl is-active home-warden.socket 2>/dev/null || true)"
+  en="$(systemctl is-enabled home-warden-nginx.socket 2>/dev/null || true)"
+  ac="$(systemctl is-active home-warden-nginx.socket 2>/dev/null || true)"
   if [[ "${en}" == enabled || "${ac}" == active || "${ac}" == listening ]]; then
-    record pass home_warden_socket "home-warden.socket enabled=${en:-n/a} active=${ac:-n/a}"
+    record pass home_warden_socket "home-warden-nginx.socket enabled=${en:-n/a} active=${ac:-n/a}"
   else
     record warn home_warden_socket "not installed/enabled yet — run ./scripts/setup-service (sudo)"
   fi
-  en="$(systemctl is-enabled home-warden.service 2>/dev/null || true)"
-  ac="$(systemctl is-active home-warden.service 2>/dev/null || true)"
+  en="$(systemctl is-enabled home-warden-nginx.service 2>/dev/null || true)"
+  ac="$(systemctl is-active home-warden-nginx.service 2>/dev/null || true)"
   if [[ "${en}" == enabled || "${ac}" == active ]]; then
-    record pass home_warden_service "home-warden.service enabled=${en:-n/a} active=${ac:-n/a}"
-  elif systemctl cat home-warden.service >/dev/null 2>&1; then
+    record pass home_warden_service "home-warden-nginx.service enabled=${en:-n/a} active=${ac:-n/a}"
+  elif systemctl cat home-warden-nginx.service >/dev/null 2>&1; then
     record warn home_warden_service "unit present but enabled=${en:-n/a} active=${ac:-n/a}"
   else
     record warn home_warden_service "not installed yet — run ./scripts/setup-service (sudo)"

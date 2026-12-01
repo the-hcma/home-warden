@@ -10,7 +10,7 @@
 [Unit]
 Description=home-warden certbot renewer (oneshot)
 Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/host-prerequisites.md
-After=network-online.target home-warden.service
+After=network-online.target home-warden-nginx.service
 Wants=network-online.target
 
 [Service]
@@ -28,12 +28,12 @@ Environment=CONF_DIR=@@CONF_DIR@@
 Environment=CERTBOT_CONFIG_DIR=@@CONF_DIR@@/certs
 Environment=HOME_WARDEN_RELOAD=0
 # Group cert-renewer hands certs/live + certs/archive to, so the dedicated
-# home-warden.service account can read renewed keys (home-warden#43).
+# home-warden-nginx.service account can read renewed keys (home-warden#43).
 Environment=SERVICE_GROUP=@@SERVICE_GROUP@@
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 # Script does the renew; reload runs privileged so the timer needs no passwordless sudo.
 ExecStart=@@REPO_DIR@@/scripts/cert-renewer
-ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden.service
+ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service
 TimeoutStartSec=1h
 TimeoutStopSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/cert-renewer.log

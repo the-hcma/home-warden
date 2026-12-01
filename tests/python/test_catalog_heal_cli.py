@@ -242,4 +242,4 @@ def test_cli_heals_the_catalog_including_the_web_ui_service(monkeypatch, tmp_pat
     monkeypatch.setattr("app.catalog_heal_cli.heal_catalog", _fake_heal)
 
     assert main() == 0
-    assert "home-warden-web-ui" in [s["name"] for s in seen[0]["services"]]
+    assert "home-warden" in [s["name"] for s in seen[0]["services"]]

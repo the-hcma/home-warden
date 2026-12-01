@@ -16,7 +16,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/nginx-conf-statements"
 # (a bare `listen 443` stays `443`; an address with no port, as in `listen [::];`, is port 80 as nginx reads it). The
 # config is split into statements the way nginx's lexer does (lib/nginx-conf-statements), so `server { listen [::]:443
 # ssl; }` on one line, or a directive spread over several lines, counts. Only privileged ports matter here: nginx runs
-# unprivileged and gets ports 80 and 443 as inherited fds from home-warden.socket, which only setup-service can change,
+# unprivileged and gets ports 80 and 443 as inherited fds from home-warden-nginx.socket, which only setup-service can change,
 # while any other port nginx opens itself on a reload. It is a set: every vhost repeats its own `listen 443 ssl;`, and
 # flags such as ssl or default_server are not part of the address. Quotes around a token are removed first, as nginx
 # does, and a datagram listener (`udp`, `quic`) is a different address than the TCP one on the same port: it carries a
@@ -48,7 +48,7 @@ hw_fingerprint_listens() {
   hw_fingerprint_listen_specs | sha256sum | cut -d' ' -f1
 }
 
-# hw_listen_specs_unsupported -- reads the specs on stdin and prints those home-warden.socket cannot supply: it binds
+# hw_listen_specs_unsupported -- reads the specs on stdin and prints those home-warden-nginx.socket cannot supply: it binds
 # 0.0.0.0:80 and 0.0.0.0:443, and setup-service adds [::]:80 and [::]:443 for matching listens, so any other privileged
 # address (127.0.0.1:443, a second port, ...) would be bound by nginx itself, which the unprivileged account cannot.
 hw_listen_specs_unsupported() {
@@ -117,7 +117,7 @@ hw_nginx_record_listens() {
   fi
   unsupported="$(hw_fingerprint_listen_specs <<<"${dump}" | hw_listen_specs_unsupported)"
   if [[ -n "${unsupported}" ]]; then
-    echo "ERROR: home-warden.socket cannot supply these privileged listen addresses (it binds 80 and 443 on IPv4, and [::]:80, [::]:443 for matching listens): ${unsupported//$'\n'/ }" >&2
+    echo "ERROR: home-warden-nginx.socket cannot supply these privileged listen addresses (it binds 80 and 443 on IPv4, and [::]:80, [::]:443 for matching listens): ${unsupported//$'\n'/ }" >&2
     return 2
   fi
   hw_fingerprint_save "$1/nginx-listens.sha256" "$(hw_fingerprint_listens <<<"${dump}")"

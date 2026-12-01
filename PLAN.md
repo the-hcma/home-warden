@@ -37,7 +37,7 @@ In progress:
 | Config owned by the user | Served conf lives in `thehcma/home`; pid/temp/logs under `~/scratch/home-warden/` |
 | Install story like siblings | `scripts/setup-service` (system units via sudo) + host guards |
 
-> nginx no longer runs as the home user: `home-warden.service` runs as a dedicated, purpose-named `home-warden-nginx` account ([#146](https://github.com/the-hcma/home-warden/pull/146)) that reads the operator's config and certs through group membership. The diagrams and unit sketches below still show the original `User=<owner>` plan.
+> nginx no longer runs as the home user: `home-warden-nginx.service` runs as a dedicated, purpose-named `home-warden-nginx` account ([#146](https://github.com/the-hcma/home-warden/pull/146)) that reads the operator's config and certs through group membership. The diagrams and unit sketches below still show the original `User=<owner>` plan.
 
 Non-goals for v1: shipping a full site catalog, multi-host HA, or replacing sibling apps’ own listen ports (they stay on high ports; nginx proxies to them).
 
@@ -49,13 +49,13 @@ Non-goals for v1: shipping a full site catalog, multi-host HA, or replacing sibl
 Internet
    │
    ▼
-systemd (root) ── home-warden.socket
+systemd (root) ── home-warden-nginx.socket
    ListenStream=80
    ListenStream=443
    │
    │  (pass fds 3, 4; Environment=NGINX=3:4;)
    ▼
-home-warden.service   User=<owner>
+home-warden-nginx.service   User=<owner>
    /usr/sbin/nginx -p ~/scratch/home-warden/ -c …/nginx.conf -g 'daemon off;'
    │
    ├─► proxy_pass http://127.0.0.1:8001  (bunnify)
@@ -92,7 +92,7 @@ Live certs and private keys stay **outside** git (`~/conf/home-warden/certs/` or
 
 ## Unit sketches
 
-### `home-warden.socket`
+### `home-warden-nginx.socket`
 
 ```ini
 [Unit]
@@ -110,15 +110,15 @@ WantedBy=sockets.target
 
 As shipped, the unit binds `0.0.0.0:80` / `0.0.0.0:443`, and `setup-service` adds the IPv6 sockets from the conf's `listen [::]:…` directives ([#156](https://github.com/the-hcma/home-warden/issues/156)).
 
-### `home-warden.service`
+### `home-warden-nginx.service`
 
-> This was the original sketch — it shipped with one correction, called out below. See [`etc/systemd/home-warden.service`](./etc/systemd/home-warden.service) for the real, current unit.
+> This was the original sketch — it shipped with one correction, called out below. See [`etc/systemd/home-warden-nginx.service`](./etc/systemd/home-warden-nginx.service) for the real, current unit.
 
 ```ini
 [Unit]
 Description=home-warden nginx (unprivileged)
-Requires=home-warden.socket
-After=network.target home-warden.socket
+Requires=home-warden-nginx.socket
+After=network.target home-warden-nginx.socket
 
 [Service]
 Type=simple
@@ -145,7 +145,7 @@ WantedBy=multi-user.target
 
 - Challenge: **DNS-01 via Cloudflare** (`python3-certbot-dns-cloudflare`, token in gitignored `conf/cloudflare.ini`).
 - `home-warden-certbot.service`: oneshot, `scripts/cert-renewer` (per-domain `certbot renew` / `certonly`).
-- Deploy hook: `ExecStartPost=-+systemctl try-reload-or-restart home-warden.service` on the oneshot unit itself (`+` runs as root regardless of the unit's own `User=`, `-` ignores failure) — no passwordless sudo needed for the timer.
+- Deploy hook: `ExecStartPost=-+systemctl try-reload-or-restart home-warden-nginx.service` on the oneshot unit itself (`+` runs as root regardless of the unit's own `User=`, `-` ignores failure) — no passwordless sudo needed for the timer.
 - `home-warden-certbot.timer`: daily at 04:30, `Persistent=true`.
 
 ---
@@ -178,7 +178,7 @@ For the fuller, currently-tracked list of security trade-offs (not just the five
 
 ## Success criteria
 
-- [x] `systemctl status home-warden.socket` active; nginx process uid ≠ 0
+- [x] `systemctl status home-warden-nginx.socket` active; nginx process uid ≠ 0
 - [x] HTTPS terminates for at least one vhost; HTTP→HTTPS redirect works
 - [x] `certbot renew --dry-run` succeeds; timer armed
 - [x] Sibling upstream(s) reachable through the proxy

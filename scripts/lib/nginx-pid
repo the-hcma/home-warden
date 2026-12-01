@@ -6,15 +6,15 @@
 # only *creation* sets the owner — a later root-run `-t` just truncates an
 # existing file and keeps root ownership. Several call sites run `nginx -t` as
 # root against the same ${scratch_dir}/logs/nginx.pid the live, unprivileged
-# home-warden.service writes on every start: scripts/setup-service's
+# home-warden-nginx.service writes on every start: scripts/setup-service's
 # validate_nginx_config, scripts/on-deploy's sudo -n nginx -t, and
 # home-warden-reload.service's whole-process-as-root nginx -t (via
-# scripts/nginx-test-and-reload). Left root-owned, the next home-warden.service
+# scripts/nginx-test-and-reload). Left root-owned, the next home-warden-nginx.service
 # start hits "permission denied" on its own pid file and crash-loops
 # (Restart=on-failure). Call this right after every such nginx -t succeeds.
 
 #
-# home-warden.service runs as a dedicated account (#43) that is not OWNER, so
+# home-warden-nginx.service runs as a dedicated account (#43) that is not OWNER, so
 # the file goes back to OWNER:<group> with group write, <group> being the
 # service's Group= (defaults to OWNER when the service still runs as OWNER).
 

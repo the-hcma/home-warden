@@ -43,7 +43,7 @@ REPO = Path(__file__).resolve().parents[2]
 SETUP = Path(__file__).resolve().parents[2] / "scripts" / "setup-service"
 
 
-UNIT = Path(__file__).resolve().parents[2] / "etc" / "systemd" / "home-warden-web.service"
+UNIT = Path(__file__).resolve().parents[2] / "etc" / "systemd" / "home-warden.service"
 
 
 def test_a_bundle_is_stale_when_an_input_cannot_be_inspected(tmp_path: Path) -> None:
@@ -190,7 +190,9 @@ def test_a_rebuilt_bundle_is_a_change_even_at_an_unchanged_commit(
 def test_a_unit_that_is_disabled_but_still_running_is_stopped_when_the_web_ui_is_turned_off() -> None:
     text = SETUP.read_text()
     pattern = (
-        r"elif systemctl is-enabled --quiet home-warden-web\.service 2>/dev/null \|\|\n"
+        r"elif systemctl is-enabled --quiet home-warden\.service 2>/dev/null \|\|\n"
+        r"\s+systemctl is-active --quiet home-warden\.service 2>/dev/null \|\|\n"
+        r"\s+systemctl is-enabled --quiet home-warden-web\.service 2>/dev/null \|\|\n"
         r"\s+systemctl is-active --quiet home-warden-web\.service"
     )
     assert re.search(pattern, text)
@@ -264,10 +266,11 @@ def test_setup_service_checks_for_uv_before_installing_the_web_unit() -> None:
 def test_setup_service_installs_and_starts_the_unit_only_when_the_web_ui_is_enabled() -> None:
     text = SETUP.read_text()
     assert "web_ui_enabled=0" in text
-    assert re.search(r"if \(\(web_ui_enabled\)\); then\n\s+expand_unit .*home-warden-web\.service", text)
-    assert re.search(r"if \(\(web_ui_enabled\)\); then\n\s+# .*\n\s+run sudo systemctl enable home-warden-web", text)
-    assert "run sudo systemctl restart home-warden-web.service" in text
-    assert "run sudo systemctl disable --now home-warden-web.service" in text
+    assert re.search(r"if \(\(web_ui_enabled\)\); then\n\s+expand_unit .*home-warden\.service", text)
+    assert re.search(r"if \(\(web_ui_enabled\)\); then\n\s+# .*\n\s+run sudo systemctl enable home-warden\.service", text)
+    assert "run sudo systemctl restart home-warden.service" in text
+    assert "run sudo systemctl disable --now home-warden.service" in text
+    assert "migrate_legacy_unit_names" in text
 
 
 def test_setup_service_reads_no_fqdn_from_a_missing_file(tmp_path: Path) -> None:

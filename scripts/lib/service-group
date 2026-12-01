@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/lib/service-group — resolve home-warden.service's Group= for the
+# scripts/lib/service-group — resolve home-warden-nginx.service's Group= for the
 # operator-side scripts that hand files back to it (cert lineages, pid file).
 #
 # The certbot/catalog-heal/reload units pass SERVICE_GROUP explicitly, but a
@@ -8,7 +8,7 @@
 # scripts/setup-service actually rendered, including SERVICE_GROUP overrides.
 
 # hw_service_group [fallback] — prints SERVICE_GROUP if set, else the installed
-# home-warden.service's Group=, else fallback (may be empty).
+# home-warden-nginx.service's Group=, else fallback (may be empty).
 hw_service_group() {
   local -r fallback="${1:-}"
   local unit_group
@@ -17,7 +17,7 @@ hw_service_group() {
     printf '%s\n' "${SERVICE_GROUP}"
     return 0
   fi
-  unit_group="$(systemctl show --property=Group --value home-warden.service 2>/dev/null || true)"
+  unit_group="$(systemctl show --property=Group --value home-warden-nginx.service 2>/dev/null || true)"
   if [[ -n "${unit_group}" ]]; then
     printf '%s\n' "${unit_group}"
     return 0

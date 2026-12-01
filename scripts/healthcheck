@@ -10,12 +10,12 @@
 #   HEALTHCHECK_CONNECT_TIMEOUT_SEC  default: 3 (TCP + TLS handshake to 127.0.0.1)
 #   HEALTHCHECK_OK_STATUSES  default: 200,204,301,302,303,307,308
 #   HEALTHCHECK_RESEND_SEC   default: 1800 (re-alert while still failing)
-#   HEALTHCHECK_SERVICE      default: home-warden.service
-#   HEALTHCHECK_SOCKET       default: home-warden.socket
+#   HEALTHCHECK_SERVICE      default: home-warden-nginx.service
+#   HEALTHCHECK_SOCKET       default: home-warden-nginx.socket
 #   SCRATCH_DIR              default: ~/scratch/home-warden
 #
-# The service is socket-activated: after a boot (or when idle) home-warden.service can be inactive while
-# home-warden.socket listens, and the first connection starts it. That is not a failure; the probe below is
+# The service is socket-activated: after a boot (or when idle) home-warden-nginx.service can be inactive while
+# home-warden-nginx.socket listens, and the first connection starts it. That is not a failure; the probe below is
 # that first connection. Unhealthy means: the socket is not listening, the service failed or is restarting,
 # curl is missing, or HTTPS does not answer with an accepted status.
 #
@@ -49,8 +49,8 @@ timeout_sec="${HEALTHCHECK_TIMEOUT_SEC:-5}"
 connect_timeout_sec="${HEALTHCHECK_CONNECT_TIMEOUT_SEC:-3}"
 ok_statuses="${HEALTHCHECK_OK_STATUSES:-200,204,301,302,303,307,308}"
 resend_sec="${HEALTHCHECK_RESEND_SEC:-1800}"
-service_name="${HEALTHCHECK_SERVICE:-home-warden.service}"
-socket_name="${HEALTHCHECK_SOCKET:-home-warden.socket}"
+service_name="${HEALTHCHECK_SERVICE:-home-warden-nginx.service}"
+socket_name="${HEALTHCHECK_SOCKET:-home-warden-nginx.socket}"
 state_file="${scratch_dir}/healthcheck.state"
 log_file="${scratch_dir}/healthcheck.log"
 
@@ -61,7 +61,7 @@ usage() {
   cat <<'EOF'
 Usage: healthcheck [--verbose] [--check-only] [-h|--help]
 
-Probe home-warden.service + local HTTPS; email on fail/recovery (see env).
+Probe home-warden-nginx.service + local HTTPS; email on fail/recovery (see env).
   --check-only   Exit 1 when unhealthy (no email, no state writes)
 EOF
 }

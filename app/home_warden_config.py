@@ -11,6 +11,7 @@ BACKEND_LOOPBACK_HOST = "127.0.0.1"
 BACKEND_LOOPBACK_PORT = 8090
 CONFIG_FILENAME = "config.toml"
 CONFIG_SUBDIR = "home-warden"
+WEB_UI_SERVICE_NAME = "home-warden"
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,7 @@ def build_web_ui_catalog_service(config: HomeWardenConfig) -> dict | None:
         "forward_client_ip": True,
         "forward_host_header": True,
         "kind": "proxy",
-        "name": "home-warden-web-ui",
+        "name": WEB_UI_SERVICE_NAME,
         "server_name": fqdn,
         "upstream": {
             "host": BACKEND_LOOPBACK_HOST,

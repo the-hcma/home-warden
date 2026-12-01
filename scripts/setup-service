@@ -39,7 +39,7 @@
 #   OWNER               Operator account that owns the repo, conf, certs and
 #                       scratch, and runs the certbot/healthcheck units
 #                       (default: current user)
-#   SERVICE_USER        Account home-warden.service (nginx) runs as
+#   SERVICE_USER        Account home-warden-nginx.service (nginx) runs as
 #                       (default: home-warden-nginx, created as a system
 #                       account; set to OWNER to roll back to the operator's
 #                       own uid). The #43 `home-warden` account is migrated
@@ -62,12 +62,12 @@ readonly runtime_unit_dir="/run/systemd/system"
 readonly logrotate_template="${repo_dir}/etc/logrotate/home-warden"
 readonly logrotate_dest="/etc/logrotate.d/home-warden"
 readonly preview_dir_name="web-ui-preview"
-readonly sudoers_template="${repo_dir}/etc/sudoers/home-warden-web-ui-nginx-test"
-readonly sudoers_dest="/etc/sudoers.d/home-warden-web-ui-nginx-test"
+readonly sudoers_template="${repo_dir}/etc/sudoers/home-warden-nginx-test"
+readonly sudoers_dest="/etc/sudoers.d/home-warden-nginx-test"
 readonly pdns_dropin_dest="/etc/systemd/system/pdns.service.d/home-warden.conf"
 readonly reload_watch_dropin_dest="/etc/systemd/system/home-warden-reload.path.d/home-warden-client-pki.conf"
-readonly ipv6_service_dropin_dest="/etc/systemd/system/home-warden.service.d/home-warden-ipv6.conf"
-readonly ipv6_socket_dropin_dest="/etc/systemd/system/home-warden.socket.d/home-warden-ipv6.conf"
+readonly ipv6_service_dropin_dest="/etc/systemd/system/home-warden-nginx.service.d/home-warden-ipv6.conf"
+readonly ipv6_socket_dropin_dest="/etc/systemd/system/home-warden-nginx.socket.d/home-warden-ipv6.conf"
 readonly installed_host_guard_dir="/usr/local/libexec/home-warden"
 readonly installed_host_guard="${installed_host_guard_dir}/host-guard"
 readonly resolved_dropin_dest="/etc/systemd/resolved.conf.d/home-warden-local-zones.conf"
@@ -157,7 +157,7 @@ usage() {
   cat <<'EOF'
 Usage: setup-service [--status] [--dry-run] [--confirm-host] [--repin-host] [-h|--help]
 
-Install/enable home-warden.socket + home-warden.service into /etc/systemd/system,
+Install/enable home-warden-nginx.socket + home-warden-nginx.service into /etc/systemd/system,
 plus certbot timer, conf-watch path unit, and healthcheck timer. Also installs
 the pdns zones.yml reload-on-edit path unit when PDNS_ZONES_YAML is set (or
 its default path exists) — skipped otherwise; see #108. Also installs the
@@ -261,7 +261,7 @@ ensure_host_config() {
   hostname >"${hw_pinned_host_fqdn_file}" || hw_current_hostname_short >"${hw_pinned_host_fqdn_file}"
 }
 
-# home-warden.service runs as a dedicated system account (#43), named after
+# home-warden-nginx.service runs as a dedicated system account (#43), named after
 # its one job (#132) so no other component reuses nginx's cert/scratch access,
 # and an nginx compromise is not a compromise of the operator's uid. OWNER
 # joins the group so cert-renewer (running as OWNER) can hand renewed keys to it.
@@ -270,7 +270,7 @@ ensure_service_account() {
   local passwd_entry
 
   if [[ "${service_user}" == "${owner}" ]]; then
-    echo "SERVICE_USER=${owner}: home-warden.service keeps running as the operator (no dedicated account)"
+    echo "SERVICE_USER=${owner}: home-warden-nginx.service keeps running as the operator (no dedicated account)"
     return 0
   fi
   if passwd_entry="$(getent passwd "${service_user}")"; then
@@ -303,7 +303,7 @@ ensure_service_account() {
 }
 
 # #43 named nginx's account `home-warden`; #132 renamed it after its one job.
-# Once home-warden.service runs as the new account nothing should need the old
+# Once home-warden-nginx.service runs as the new account nothing should need the old
 # one, so hand whatever it still owns to OWNER / SERVICE_GROUP and delete it.
 # A same-named account that isn't the locked one #43 created is left alone.
 remove_legacy_service_account() {
@@ -330,14 +330,14 @@ remove_legacy_service_account() {
   elif ! getent group "${legacy}" >/dev/null; then
     return 0
   fi
-  # home-warden.service is restarted onto SERVICE_USER before this runs (the
+  # home-warden-nginx.service is restarted onto SERVICE_USER before this runs (the
   # --dry-run preview has not restarted it yet), so only other units count.
   if getent passwd "${legacy}" >/dev/null; then
     mapfile -t process_units < <(ps -o unit= -u "${legacy}" 2>/dev/null || true)
   fi
   for process_unit in "${process_units[@]}"; do
-    if [[ "${process_unit}" != "home-warden.service" ]]; then
-      echo "WARNING: processes outside home-warden.service (${process_unit}) still run as" \
+    if [[ "${process_unit}" != "home-warden-nginx.service" ]]; then
+      echo "WARNING: processes outside home-warden-nginx.service (${process_unit}) still run as" \
         "${legacy} — keeping the account; re-run setup-service once they exit" >&2
       return 0
     fi
@@ -624,7 +624,7 @@ check_prerequisites() {
       missing=1
     fi
   done
-  if [[ ! -f "${unit_template_dir}/home-warden.service" || ! -f "${unit_template_dir}/home-warden.socket" ]]; then
+  if [[ ! -f "${unit_template_dir}/home-warden-nginx.service" || ! -f "${unit_template_dir}/home-warden-nginx.socket" ]]; then
     echo "ERROR: missing unit templates under ${unit_template_dir}" >&2
     missing=1
   fi
@@ -677,7 +677,7 @@ check_prerequisites() {
     fi
   fi
   if ((web_ui_enabled)); then
-    if [[ ! -f "${unit_template_dir}/home-warden-web.service" ]]; then
+    if [[ ! -f "${unit_template_dir}/home-warden.service" ]]; then
       echo "ERROR: missing web UI unit template under ${unit_template_dir}" >&2
       missing=1
     fi
@@ -800,7 +800,7 @@ validate_nginx_config() {
   # already declares its own `pid` directive, so overriding it via -g fails
   # with "duplicate" — instead let -t run, then hand the pid file back to
   # OWNER (scripts/lib/nginx-pid) so it doesn't leave the unprivileged
-  # home-warden.service unable to write its own pid on the next start.
+  # home-warden-nginx.service unable to write its own pid on the next start.
   # -T is -t plus a dump of the effective config (includes expanded), which
   # resolve_nginx_extra_read_paths scans for paths the sandbox must expose.
   echo "Validating nginx config (sudo nginx -T)..."
@@ -1159,7 +1159,7 @@ install_generated_dropin() {
   rm -f "${tmp}"
 }
 
-# home-warden.socket gets an IPv6 socket for each `listen [::]:80|443` the
+# home-warden-nginx.socket gets an IPv6 socket for each `listen [::]:80|443` the
 # served conf declares, and NGINX= lists every fd (#156). Both drop-ins are
 # removed once the conf declares none.
 install_ipv6_socket_dropins() {
@@ -1174,7 +1174,7 @@ install_ipv6_socket_dropins() {
   if ! result="$(
     sync_ipv6_socket_dropins "${nginx_dump}" "${ipv6_service_dropin_dest}" "${ipv6_socket_dropin_dest}"
   )"; then
-    echo "ERROR: could not bring the home-warden.socket IPv6 drop-ins in line with the conf" >&2
+    echo "ERROR: could not bring the home-warden-nginx.socket IPv6 drop-ins in line with the conf" >&2
     exit 1
   fi
   if [[ "${result}" == changed ]]; then
@@ -1221,6 +1221,54 @@ install_sudoers() {
   sudo visudo -cf "${tmp}" >/dev/null
   run sudo install -o root -g root -m 440 "${tmp}" "${sudoers_dest}"
   rm -f "${tmp}"
+  # Previous name before the web UI claimed home-warden.service (nginx moved to home-warden-nginx.*).
+  if [[ -f /etc/sudoers.d/home-warden-web-ui-nginx-test ]]; then
+    echo "Removing legacy sudoers /etc/sudoers.d/home-warden-web-ui-nginx-test"
+    run sudo rm -f /etc/sudoers.d/home-warden-web-ui-nginx-test
+  fi
+}
+
+# migrate_legacy_unit_names — retire pre-rename nginx (home-warden.{service,socket}) and web
+# (home-warden-web.service) units so the new home-warden-nginx.* + home-warden.service names can
+# take over without two units fighting for the same names or ports.
+migrate_legacy_unit_names() {
+  local legacy_nginx_service="${system_unit_dir}/home-warden.service"
+  local legacy_nginx_socket="${system_unit_dir}/home-warden.socket"
+  local legacy_web_service="${system_unit_dir}/home-warden-web.service"
+  local legacy_nginx=0
+  local legacy_web=0
+
+  if [[ -f "${legacy_nginx_service}" ]] && grep -q 'ExecStart=/usr/sbin/nginx' "${legacy_nginx_service}"; then
+    legacy_nginx=1
+  elif [[ -f "${legacy_nginx_socket}" && ! -f "${system_unit_dir}/home-warden-nginx.socket" ]]; then
+    legacy_nginx=1
+  fi
+  if [[ -f "${legacy_web_service}" ]]; then
+    legacy_web=1
+  fi
+  if ((legacy_nginx == 0 && legacy_web == 0)); then
+    return 0
+  fi
+
+  if ((dry_run)); then
+    echo "DRY-RUN: would migrate legacy systemd unit names" \
+      "(nginx home-warden.{service,socket} → home-warden-nginx.*; web home-warden-web.service → home-warden.service)"
+    return 0
+  fi
+
+  if ((legacy_nginx)); then
+    echo "Migrating nginx units home-warden.{service,socket} → home-warden-nginx.{service,socket}"
+    run sudo systemctl disable --now home-warden.service home-warden.socket 2>/dev/null || true
+    run sudo rm -f "${legacy_nginx_service}" "${legacy_nginx_socket}"
+    run sudo rm -rf "${system_unit_dir}/home-warden.service.d" "${system_unit_dir}/home-warden.socket.d"
+  fi
+  if ((legacy_web)); then
+    echo "Migrating web UI unit home-warden-web.service → home-warden.service"
+    run sudo systemctl disable --now home-warden-web.service 2>/dev/null || true
+    run sudo rm -f "${legacy_web_service}"
+  fi
+  run sudo systemctl daemon-reload
+  run sudo systemctl reset-failed home-warden.service home-warden.socket home-warden-web.service 2>/dev/null || true
 }
 
 run_on_deploy() {
@@ -1256,7 +1304,7 @@ run_on_deploy() {
 
 
 service_restart_count() {
-  systemctl show --property=NRestarts --value home-warden.service 2>/dev/null || echo 0
+  systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0
 }
 
 print_status() {
@@ -1312,15 +1360,15 @@ print_status() {
     local ac
     local pair
     for pair in \
-      "socket:home-warden.socket" \
-      "service:home-warden.service" \
+      "socket:home-warden-nginx.socket" \
+      "service:home-warden-nginx.service" \
       "certbot_timer:home-warden-certbot.timer" \
       "reload_path:home-warden-reload.path" \
       "pdns_reload_path:home-warden-pdns-reload.path" \
       "healthcheck_timer:home-warden-healthcheck.timer" \
       "catalog_heal_timer:home-warden-catalog-heal.timer" \
       "client_pki_crl_timer:home-warden-client-pki-crl.timer" \
-      "web_ui:home-warden-web.service"; do
+      "web_ui:home-warden.service"; do
       label="${pair%%:*}"
       unit="${pair##*:}"
       en="$(systemctl is-enabled "${unit}" 2>/dev/null || true)"
@@ -1359,18 +1407,18 @@ confirm_running() {
   initial_restarts="$(service_restart_count)"
   for ((i = 0; i < settle_seconds; i++)); do
     sleep 1
-    state="$(systemctl is-active home-warden.service 2>/dev/null || true)"
+    state="$(systemctl is-active home-warden-nginx.service 2>/dev/null || true)"
     restarts="$(service_restart_count)"
     if [[ "${state}" != "active" || "${restarts}" != "${initial_restarts}" ]]; then
-      systemctl --no-pager --full status home-warden.socket home-warden.service || true
-      echo "ERROR: home-warden.service is not staying up" \
+      systemctl --no-pager --full status home-warden-nginx.socket home-warden-nginx.service || true
+      echo "ERROR: home-warden-nginx.service is not staying up" \
         "(state=${state}, restarts ${initial_restarts}->${restarts})" >&2
       echo "  last lines of ${scratch_dir}/home-warden.log:" >&2
       tail -n 5 "${scratch_dir}/home-warden.log" >&2 || true
       exit 1
     fi
   done
-  systemctl --no-pager --full status home-warden.socket home-warden.service || true
+  systemctl --no-pager --full status home-warden-nginx.socket home-warden-nginx.service || true
   nginx_procs="$(ps -o user,pid,cmd -C nginx 2>/dev/null || true)"
   echo "${nginx_procs}"
   expected_ids="$(service_account_ids)"
@@ -1383,11 +1431,11 @@ confirm_running() {
 }
 
 # uid:gid of the running nginx master (ps truncates long user names, so
-# compare ids); empty when home-warden.service has no main process.
+# compare ids); empty when home-warden-nginx.service has no main process.
 nginx_master_ids() {
   local main_pid
 
-  main_pid="$(systemctl show --property=MainPID --value home-warden.service 2>/dev/null || true)"
+  main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
   if [[ -z "${main_pid}" || "${main_pid}" == 0 ]]; then
     return 0
   fi
@@ -1403,7 +1451,7 @@ nginx_conf_from_args() {
 nginx_master_conf() {
   local main_pid
 
-  main_pid="$(systemctl show --property=MainPID --value home-warden.service 2>/dev/null || true)"
+  main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
   if [[ -z "${main_pid}" || "${main_pid}" == 0 ]]; then
     return 0
   fi
@@ -1419,7 +1467,7 @@ nginx_conf_changed() {
   [[ -n "${running}" && "${running}" != "${home_nginx_conf}" ]]
 }
 
-# uid:gid home-warden.service should run as (SERVICE_USER / SERVICE_GROUP).
+# uid:gid home-warden-nginx.service should run as (SERVICE_USER / SERVICE_GROUP).
 service_account_ids() {
   local gid
   local uid
@@ -1519,9 +1567,11 @@ main() {
 
   grant_service_access
 
+  migrate_legacy_unit_names
+
   deployed_commit="$(git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || true)"
-  expand_unit "${unit_template_dir}/home-warden.socket" "${system_unit_dir}/home-warden.socket"
-  expand_unit "${unit_template_dir}/home-warden.service" "${system_unit_dir}/home-warden.service"
+  expand_unit "${unit_template_dir}/home-warden-nginx.socket" "${system_unit_dir}/home-warden-nginx.socket"
+  expand_unit "${unit_template_dir}/home-warden-nginx.service" "${system_unit_dir}/home-warden-nginx.service"
   install_ipv6_socket_dropins
   expand_unit "${unit_template_dir}/home-warden-certbot.service" "${system_unit_dir}/home-warden-certbot.service"
   expand_unit "${unit_template_dir}/home-warden-certbot.timer" "${system_unit_dir}/home-warden-certbot.timer"
@@ -1541,7 +1591,7 @@ main() {
     expand_unit "${unit_template_dir}/home-warden-catalog-heal.timer" "${system_unit_dir}/home-warden-catalog-heal.timer"
   fi
   if ((web_ui_enabled)); then
-    expand_unit "${unit_template_dir}/home-warden-web.service" "${system_unit_dir}/home-warden-web.service"
+    expand_unit "${unit_template_dir}/home-warden.service" "${system_unit_dir}/home-warden.service"
   fi
   if ((client_pki_crl_enabled)); then
     expand_unit "${unit_template_dir}/home-warden-client-pki-crl.service" \
@@ -1560,17 +1610,17 @@ main() {
   run sudo systemctl daemon-reload
   # Clears a StartLimitBurst= trip (or a socket failed by it) left over from
   # a previous broken deploy, so the start below is not refused outright.
-  run sudo systemctl reset-failed home-warden.service home-warden.socket 2>/dev/null || true
+  run sudo systemctl reset-failed home-warden-nginx.service home-warden-nginx.socket 2>/dev/null || true
   if ((ipv6_socket_dropins_changed)); then
     # A running socket keeps its old listeners until it restarts, and nginx
     # only sees the new fds (and NGINX=) from a fresh start; both start again below.
-    echo "Stopping home-warden.service and home-warden.socket to apply the new sockets..."
-    run sudo systemctl stop home-warden.service home-warden.socket
+    echo "Stopping home-warden-nginx.service and home-warden-nginx.socket to apply the new sockets..."
+    run sudo systemctl stop home-warden-nginx.service home-warden-nginx.socket
   fi
-  run sudo systemctl enable --now home-warden.socket
+  run sudo systemctl enable --now home-warden-nginx.socket
   # Enabled (not just started below): nginx is then up right after a boot,
   # not only once the first connection reaches the socket.
-  run sudo systemctl enable home-warden.service
+  run sudo systemctl enable home-warden-nginx.service
   run sudo systemctl enable --now home-warden-certbot.timer
   run sudo systemctl enable --now home-warden-reload.path
   if ((reload_watch_dropin_changed)); then
@@ -1595,32 +1645,35 @@ main() {
   fi
   if ((web_ui_enabled)); then
     # restart, not just enable --now: a unit already running keeps the code and environment it started with
-    run sudo systemctl enable home-warden-web.service
-    run sudo systemctl restart home-warden-web.service
-  elif systemctl is-enabled --quiet home-warden-web.service 2>/dev/null ||
+    run sudo systemctl enable home-warden.service
+    run sudo systemctl restart home-warden.service
+  elif systemctl is-enabled --quiet home-warden.service 2>/dev/null ||
+    systemctl is-active --quiet home-warden.service 2>/dev/null ||
+    systemctl is-enabled --quiet home-warden-web.service 2>/dev/null ||
     systemctl is-active --quiet home-warden-web.service 2>/dev/null; then
     # enabled and active are independent: a unit disabled without --now can still be running
-    echo "no web UI fqdn set in ${home_warden_config_path}: stopping home-warden-web.service"
-    run sudo systemctl disable --now home-warden-web.service
+    echo "no web UI fqdn set in ${home_warden_config_path}: stopping home-warden.service"
+    run sudo systemctl disable --now home-warden.service 2>/dev/null || true
+    run sudo systemctl disable --now home-warden-web.service 2>/dev/null || true
   fi
 
-  if systemctl is-active --quiet home-warden.service 2>/dev/null; then
+  if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
     if ((on_deploy_rc == 0)); then
       # restart (not reload): unit Environment=DEPLOYED_COMMIT=… only refreshes on a new process
-      echo "Restarting home-warden.service (on-deploy changed)..."
-      run sudo systemctl restart home-warden.service
+      echo "Restarting home-warden-nginx.service (on-deploy changed)..."
+      run sudo systemctl restart home-warden-nginx.service
     elif nginx_conf_changed; then
       # a HUP reload re-reads the file nginx was started with, so a changed -c path (and the sandbox binds
       # derived from it) only takes effect on a restart, even when the deployed commit did not change
-      echo "Restarting home-warden.service (nginx runs ${home_nginx_conf} now, was $(nginx_master_conf))..."
-      run sudo systemctl restart home-warden.service
+      echo "Restarting home-warden-nginx.service (nginx runs ${home_nginx_conf} now, was $(nginx_master_conf))..."
+      run sudo systemctl restart home-warden-nginx.service
     elif [[ "$(nginx_master_ids)" != "$(service_account_ids)" ]]; then
-      echo "Restarting home-warden.service (nginx not yet running as ${service_user}:${service_group})..."
-      run sudo systemctl restart home-warden.service
+      echo "Restarting home-warden-nginx.service (nginx not yet running as ${service_user}:${service_group})..."
+      run sudo systemctl restart home-warden-nginx.service
     fi
   else
-    echo "Starting home-warden.service..."
-    run sudo systemctl start home-warden.service
+    echo "Starting home-warden-nginx.service..."
+    run sudo systemctl start home-warden-nginx.service
   fi
 
   if ((dry_run == 0)); then

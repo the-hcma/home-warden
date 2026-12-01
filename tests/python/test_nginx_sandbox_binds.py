@@ -1,4 +1,4 @@
-"""scripts/lib/nginx-sandbox-binds: which served-conf paths home-warden.service's
+"""scripts/lib/nginx-sandbox-binds: which served-conf paths home-warden-nginx.service's
 sandbox binds back in (#148).
 
 A file republished by rename (a CRL, a client CA bundle) must be bound by its

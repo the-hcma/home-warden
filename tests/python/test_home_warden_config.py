@@ -27,7 +27,7 @@ def test_build_web_ui_catalog_service_returns_proxy_entry_when_fqdn_set() -> Non
         "forward_client_ip": True,
         "forward_host_header": True,
         "kind": "proxy",
-        "name": "home-warden-web-ui",
+        "name": "home-warden",
         "server_name": "warden.example.com",
         "upstream": {
             "host": BACKEND_LOOPBACK_HOST,
@@ -43,7 +43,7 @@ def test_catalog_with_web_ui_service_appends_the_self_catalog_entry() -> None:
 
     merged = catalog_with_web_ui_service(catalog, HomeWardenConfig(fqdn="warden.example.com"))
 
-    assert [service["name"] for service in merged["services"]] == ["downloads", "home-warden-web-ui"]
+    assert [service["name"] for service in merged["services"]] == ["downloads", "home-warden"]
     assert [service["name"] for service in catalog["services"]] == ["downloads"]
 
 
@@ -54,12 +54,12 @@ def test_catalog_with_web_ui_service_keeps_streams() -> None:
         {"services": [], "streams": [stream]}, HomeWardenConfig(fqdn="warden.example.com")
     )
 
-    assert [service["name"] for service in merged["services"]] == ["home-warden-web-ui"]
+    assert [service["name"] for service in merged["services"]] == ["home-warden"]
     assert merged["streams"] == [stream]
 
 
 def test_catalog_with_web_ui_service_rejects_reserved_name_collisions() -> None:
-    catalog = {"services": [{"kind": "proxy", "name": "home-warden-web-ui", "server_name": "app.example.com"}]}
+    catalog = {"services": [{"kind": "proxy", "name": "home-warden", "server_name": "app.example.com"}]}
 
     with pytest.raises(ValueError, match="reserved service name"):
         catalog_with_web_ui_service(catalog, HomeWardenConfig(fqdn="warden.example.com"))
