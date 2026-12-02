@@ -25,7 +25,7 @@ The public Cloudflare records of a zone that point at hosts (A, AAAA and CNAME) 
 A real run that changed or failed to change a record mails `$DNS_SYNC_MAIL_TO` (default `root`) through `$DNS_SYNC_MAIL_CMD` (default `/usr/sbin/sendmail -t`), laid out like the apply mail of `home-wardenette` in the served-config repository: a plain-text body, then an HTML alternative with a facts table, yellow notes for failures and undeclared records, and the change as a coloured diff. The facts are the host, the zone, the result, the declared file's commit, pull request and issues, and the snapshot with the command that puts it back.
 
 - The links go under `$DNS_SYNC_REPO_URL`, else the https form of the `origin` remote of the checkout that holds the declared file (an ssh or credentialed remote is rewritten to a plain https URL), else no links.
-- A declared file with uncommitted changes names no commit and says so in a note, because what was applied is then not what any commit holds.
+- A declared file with uncommitted changes, or one that was never committed (untracked or only staged), names no commit and says so in a note, because what was applied is then not what any commit holds.
 - `--no-mail` turns the mail off. A failed hand-over prints `ERROR: DNS_SYNC_MAIL_FAILED` and makes the exit status 1; the changes are already applied.
 
 ```text
@@ -40,7 +40,9 @@ A real run that changed or failed to change a record mails `$DNS_SYNC_MAIL_TO` (
 
 ## Exit status
 
-0 when nothing failed, 1 when a record failed or was left for a human (`failed` or `manual`), the mail could not be handed over, or the zone could not be listed, 2 for a usage or file error (a conflicting or abbreviated flag, an unreadable or invalid file, no credentials).
+- 0: nothing failed.
+- 1: a record failed or was left for a human (`failed` or `manual`); the mail could not be handed over; the zone could not be listed (so `--export` fails too); or the snapshot could not be taken or written, in which case nothing is written.
+- 2: a usage, file or host error: a conflicting or abbreviated flag, an unreadable or invalid file, no credentials, or a run on a host that is not the one `setup-service --confirm-host` pinned.
 
 ## Before the first real apply
 
