@@ -70,7 +70,11 @@ from app.dns_declared import (
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Create/update Cloudflare DNS records for catalog services.")
+    # No abbreviated flags: --declared and --export refuse the catalog-sync flags by their exact spelling, and an
+    # accepted prefix (`--targ`) would slip past that check and be silently ignored.
+    parser = argparse.ArgumentParser(
+        description="Create/update Cloudflare DNS records for catalog services.", allow_abbrev=False
+    )
     parser.add_argument("--services-json", type=Path, default=services_json_path())
     parser.add_argument("--cloudflare-credentials", type=Path, default=cloudflare_credentials_path())
     parser.add_argument("--timeout", type=float, default=timeout_seconds())

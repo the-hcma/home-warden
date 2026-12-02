@@ -14,6 +14,7 @@ import urllib.parse
 from pathlib import Path
 
 import pytest
+import yaml
 
 from app import catalog_checks, catalog_dns_sync_cli, dns_address_set, dns_change_mail, dns_declared
 from app.catalog_checks import SyncResult
@@ -539,3 +540,25 @@ def test_reconcile_gives_a_cname_no_leave_to_sit_next_to_an_address_record(zone,
     cname = next(r for r in results if r.service == "www.example.com CNAME")
     assert cname.status == "failed" and "different type" in cname.detail
     assert not any(d.get("name") == "www.example.com" for _, d in fake.writes())
+
+
+def test_an_export_quotes_what_yaml_would_read_differently(declared_file) -> None:
+    live = [
+        {"name": "*.example.com", "type": "A", "content": "192.0.2.1", "ttl": 1},
+        {"name": "v6.example.com", "type": "AAAA", "content": "2001:1:2:3:4:5:6:7", "ttl": 1},
+    ]
+    text = export_yaml("example.com", live)
+    assert '  "*.example.com":' in text and 'addresses: ["2001:1:2:3:4:5:6:7"]' in text
+    data = yaml.safe_load(text)
+    assert data["records"]["v6.example.com"]["aaaa"]["addresses"] == ["2001:1:2:3:4:5:6:7"]
+    assert "*.example.com" in data["records"]
+    with pytest.raises(ValueError, match="not a valid lower-case name"):
+        load_declared(declared_file(text))
+
+
+@pytest.mark.parametrize("flag", ["--targ", "--serv", "--dns-o", "--old-t", "--dry"])
+def test_cli_an_abbreviated_flag_is_refused_not_ignored(monkeypatch, tmp_path, declared_file, flag) -> None:
+    _cli(monkeypatch, tmp_path, declared_file, [flag, "x"])
+    with pytest.raises(SystemExit) as raised:
+        catalog_dns_sync_cli.main()
+    assert raised.value.code == 2

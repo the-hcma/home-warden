@@ -13,6 +13,7 @@ loader re-checks what a write depends on, because a bad file here costs a real r
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import urllib.parse
 from dataclasses import dataclass
@@ -87,20 +88,20 @@ def export_yaml(zone: str, live: list[dict]) -> str:
         entry["values"].append(str(record["content"]).rstrip(".") if rtype == "cname" else str(record["content"]))
     lines = [
         f"# Exported from the Cloudflare zone {zone}: A, AAAA and CNAME records only.",
-        f"zone: {zone}",
+        f"zone: {_scalar(zone)}",
         "records:",
     ]
     for name in sorted(grouped):
-        lines.append(f"  {name}:")
+        lines.append(f"  {_scalar(name, key=True)}:")
         for rtype in _TYPES:
             entry = grouped[name].get(rtype)
             if entry is None:
                 continue
             lines.append(f"    {rtype}:")
             if rtype == "cname":
-                lines.append(f"      target: {entry['values'][0]}")
+                lines.append(f"      target: {_scalar(entry['values'][0])}")
             else:
-                lines.append(f"      addresses: [{', '.join(sorted(entry['values']))}]")
+                lines.append(f"      addresses: [{', '.join(_scalar(v) for v in sorted(entry['values']))}]")
             lines.append(f"      ttl: {'auto' if entry['ttl'] == AUTO_TTL else entry['ttl']}")
             if entry["proxied"]:
                 lines.append("      proxied: true")
@@ -203,6 +204,18 @@ _PER_PAGE = 100
 
 
 _TYPES = ("a", "aaaa", "cname")
+
+
+def _scalar(text: str, *, key: bool = False) -> str:
+    """`text` as a YAML scalar that loads back as exactly that string: plain when YAML reads it plain, double-quoted
+    otherwise (a leading `*` is an alias, `2001:1:2:3:4:5:6:7` is a base-60 integer in YAML 1.1, and so on)."""
+    probe = f"{{{text}: 1}}" if key else f"[{text}]"
+    try:
+        loaded = yaml.safe_load(probe)
+        same = loaded == ({text: 1} if key else [text])
+    except yaml.YAMLError:
+        same = False
+    return text if same else json.dumps(text)
 
 
 def _is_name(value: object) -> TypeGuard[str]:
