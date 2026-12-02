@@ -67,30 +67,26 @@ def commit_links(repo_url: str, commit: str, subject: str) -> list[tuple[str, st
 
 
 def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
-    """(commit, subject, clean) for the last commit that changed `path` in the git checkout holding it, `clean` being
-    False when the file on disk differs from the checkout's HEAD (edited, or not committed). None when it is not in a
-    checkout (or git is missing or slow): the mail then names no commit."""
+    """(commit, subject, clean) for the git checkout holding `path`: the last commit that changed it, and whether the
+    file on disk is exactly what that commit holds. A file that was never committed (untracked, or only staged) gives
+    an empty commit and subject and `clean` False. None when `path` is not in a checkout (or git is missing or slow):
+    the mail then says nothing about a commit."""
     directory = str(path.resolve().parent)
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True, timeout=10, check=False)
+
     try:
-        proc = subprocess.run(
-            ["git", "-C", directory, "log", "-1", "--format=%H%x00%s", "--", path.name],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        status = subprocess.run(
-            ["git", "-C", directory, "status", "--porcelain", "--", path.name],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        inside = git("rev-parse", "--is-inside-work-tree")
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            return None
+        log = git("log", "-1", "--format=%H%x00%s", "--", path.name)
+        status = git("status", "--porcelain", "--", path.name)
     except (OSError, subprocess.SubprocessError):
         return None
-    commit, _, subject = proc.stdout.strip().partition("\x00")
-    if proc.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        return None
+    commit, _, subject = log.stdout.strip().partition("\x00")
+    if log.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return "", "", False
     return commit, subject, status.returncode == 0 and not status.stdout.strip()
 
 

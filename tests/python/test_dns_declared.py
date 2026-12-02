@@ -626,3 +626,19 @@ def test_the_mail_of_a_clean_file_links_its_commit_and_pull_request(monkeypatch,
     assert facts["Pull request"] == "#7 https://example.net/x/pull/7"
     assert facts["Commit"].endswith(f"/commit/{'b' * 40}")
     assert "Declared file state" not in facts
+
+
+def test_a_declared_file_that_was_never_committed_is_flagged_not_ignored(tmp_path: Path) -> None:
+    path = _git_repo(tmp_path, None)
+    assert declared_file_commit(path) == ("", "", False)
+    subprocess.run(["git", "-C", str(path.parent), "add", "external.yml"], check=True)
+    assert declared_file_commit(path) == ("", "", False)  # staged only: still no commit holds it
+
+
+def test_a_name_or_target_with_a_trailing_newline_is_refused(declared_file) -> None:
+    for edit in (
+        ("target: apex.example.com", 'target: "apex.example.com\\n"'),
+        ("  www.example.com:", '  "www.example.com\\n":'),
+    ):
+        with pytest.raises(ValueError, match="valid lower-case"):
+            load_declared(declared_file(GOOD.replace(*edit)))

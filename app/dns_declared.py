@@ -225,7 +225,7 @@ def _is_name(value: object) -> TypeGuard[str]:
         and 0 < len(value) <= 253
         and value == value.lower()
         and not value.endswith(".")
-        and all(_LABEL.match(label) for label in value.split("."))
+        and all(_LABEL.fullmatch(label) for label in value.split("."))
     )
 
 
