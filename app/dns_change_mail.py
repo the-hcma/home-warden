@@ -1,11 +1,11 @@
 """The mail `dns-sync --declared` sends after it changed (or failed to change) public DNS records.
 
-It is laid out like the apply mail of home-wardenette (the gate in the home repository): a plain-text body first, then
-an HTML alternative with a small facts table, yellow boxes for what needs a human, and the change as a diff with added
-and removed lines coloured (`###` names a record set, `@@` the zone, `-` a record that goes, `+` one that arrives).
-The HTML uses inline styles only (mail clients drop <style>), and text and background colours are always set together,
-so dark mode stays readable. It is handed to sendmail like wardenette's mail; a failed hand-over is reported to the
-caller, never raised.
+It is laid out like the apply mail of home-wardenette (the gate in the served-config repository): a plain-text body
+first, then an HTML alternative with a small facts table, yellow boxes for what needs a human, and the change as a
+diff with added and removed lines coloured (`###` names a record set, `@@` the zone, `-` a record that goes, `+` one
+that arrives). The HTML uses inline styles only (mail clients drop <style>), and text and background colours are always
+set together, so dark mode stays readable. It is handed to sendmail like wardenette's mail; a failed hand-over is
+reported to the caller, never raised.
 """
 
 from __future__ import annotations
@@ -34,9 +34,6 @@ DEFAULT_MAIL_CMD = "/usr/sbin/sendmail -t"
 
 
 DEFAULT_MAIL_TO = "root"
-
-
-DEFAULT_REPO_URL = "https://github.com/thehcma/home"
 
 
 DIFF_CHARS = 20000
@@ -69,12 +66,21 @@ def commit_links(repo_url: str, commit: str, subject: str) -> list[tuple[str, st
     return links
 
 
-def declared_file_commit(path: Path) -> tuple[str, str] | None:
-    """(commit, subject) of the last commit that changed `path` in the git checkout holding it, or None when it is not
-    in one (or git is missing or slow): the mail then names no commit."""
+def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
+    """(commit, subject, clean) for the last commit that changed `path` in the git checkout holding it, `clean` being
+    False when the file on disk differs from the checkout's HEAD (edited, or not committed). None when it is not in a
+    checkout (or git is missing or slow): the mail then names no commit."""
+    directory = str(path.resolve().parent)
     try:
         proc = subprocess.run(
-            ["git", "-C", str(path.resolve().parent), "log", "-1", "--format=%H%x00%s", "--", path.name],
+            ["git", "-C", directory, "log", "-1", "--format=%H%x00%s", "--", path.name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        status = subprocess.run(
+            ["git", "-C", directory, "status", "--porcelain", "--", path.name],
             capture_output=True,
             text=True,
             timeout=10,
@@ -83,17 +89,38 @@ def declared_file_commit(path: Path) -> tuple[str, str] | None:
     except (OSError, subprocess.SubprocessError):
         return None
     commit, _, subject = proc.stdout.strip().partition("\x00")
-    return (commit, subject) if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", commit) else None
+    if proc.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return None
+    return commit, subject, status.returncode == 0 and not status.stdout.strip()
 
 
-def mail_settings() -> tuple[str, str, str]:
-    """(recipient, sendmail command, repository URL) from DNS_SYNC_MAIL_TO, DNS_SYNC_MAIL_CMD and DNS_SYNC_REPO_URL."""
+def mail_settings() -> tuple[str, str]:
+    """(recipient, sendmail command) from DNS_SYNC_MAIL_TO and DNS_SYNC_MAIL_CMD."""
     env = os.environ.get
-    return (
-        env("DNS_SYNC_MAIL_TO", DEFAULT_MAIL_TO),
-        env("DNS_SYNC_MAIL_CMD", DEFAULT_MAIL_CMD),
-        env("DNS_SYNC_REPO_URL", DEFAULT_REPO_URL).rstrip("/"),
-    )
+    return env("DNS_SYNC_MAIL_TO", DEFAULT_MAIL_TO), env("DNS_SYNC_MAIL_CMD", DEFAULT_MAIL_CMD)
+
+
+def repo_url_for(path: Path) -> str:
+    """The https URL the mail links commits, pull requests and issues under: $DNS_SYNC_REPO_URL, else the `origin`
+    remote of the checkout holding `path` (an ssh or credentialed URL becomes a plain https one), else empty."""
+    configured = os.environ.get("DNS_SYNC_REPO_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path.resolve().parent), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    found = re.fullmatch(r"(?:git@([^:/]+):|ssh://git@([^/]+)/|https://([^/]+)/)(.+?)(?:\.git)?/?", proc.stdout.strip())
+    if proc.returncode != 0 or not found:
+        return ""
+    host = (found.group(1) or found.group(2) or found.group(3)).rpartition("@")[2]
+    return f"https://{host}/{found.group(4)}"
 
 
 def render(mail: ChangeMail) -> tuple[str, str]:

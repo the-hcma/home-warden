@@ -1,4 +1,4 @@
-"""`dns-sync --declared` and `--export` (thehcma/home#83): the loader, the reconcile, the diff, the mail, the CLI.
+"""`dns-sync --declared` and `--export`: the loader, the reconcile, the diff, the mail and the CLI.
 
 A small in-memory Cloudflare zone (example.com) stands in for the API; sendmail is a stub that stores the message.
 """
@@ -335,8 +335,10 @@ def test_the_commit_of_the_declared_file_is_read_from_its_checkout(tmp_path: Pat
     (repo / "external.yml").write_text("zone: example.com\n")
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), *env, "commit", "-q", "-m", "declare (#7)"], check=True)
-    commit, subject = declared_file_commit(repo / "external.yml") or ("", "")
-    assert len(commit) == 40 and subject == "declare (#7)"
+    commit, subject, clean = declared_file_commit(repo / "external.yml") or ("", "", False)
+    assert len(commit) == 40 and subject == "declare (#7)" and clean is True
+    (repo / "external.yml").write_text("zone: example.com\n# edited, not committed\n")
+    assert declared_file_commit(repo / "external.yml") == (commit, subject, False)
 
 
 def _stub_sendmail(tmp_path: Path, exit_code: int = 0) -> tuple[str, Path]:
@@ -349,9 +351,9 @@ def _stub_sendmail(tmp_path: Path, exit_code: int = 0) -> tuple[str, Path]:
 def test_the_mail_is_multipart_with_plain_text_first_and_a_coloured_diff(tmp_path: Path) -> None:
     command, out = _stub_sendmail(tmp_path)
     mail = ChangeMail(
-        subject="dns-sync on tron: reconciled example.com (1 updated)",
+        subject="dns-sync on host1: reconciled example.com (1 updated)",
         facts=[
-            ("Host", "tron", None),
+            ("Host", "host1", None),
             ("Pull request", "#88 https://x/pull/88", '<a href="https://x/pull/88">#88</a>'),
         ],
         notes=["FAILED: a.example.com A: <boom> & more"],
@@ -365,7 +367,7 @@ def test_the_mail_is_multipart_with_plain_text_first_and_a_coloured_diff(tmp_pat
     plain, rich = message.get_body(("plain",)), message.get_body(("html",))
     assert plain is not None and rich is not None
     text, page = plain.get_content(), rich.get_content()
-    assert "Host: tron" in text and "Pull request: #88 https://x/pull/88" in text and "+192.0.2.2" in text
+    assert "Host: host1" in text and "Pull request: #88 https://x/pull/88" in text and "+192.0.2.2" in text
     assert "background:#e6ffec;color:#116329" in page and "background:#ffebe9;color:#82071e" in page
     assert "background:#fff8c5;color:#1f2328" in page and "&lt;boom&gt; &amp; more" in page
     assert '<a href="https://x/pull/88"' not in text and '<a href="https://x/pull/88">#88</a>' in page
@@ -384,10 +386,10 @@ def test_the_mail_settings_come_from_the_environment(monkeypatch) -> None:
     monkeypatch.delenv("DNS_SYNC_MAIL_TO", raising=False)
     monkeypatch.delenv("DNS_SYNC_MAIL_CMD", raising=False)
     monkeypatch.delenv("DNS_SYNC_REPO_URL", raising=False)
-    assert dns_change_mail.mail_settings() == ("root", "/usr/sbin/sendmail -t", "https://github.com/thehcma/home")
+    assert dns_change_mail.mail_settings() == ("root", "/usr/sbin/sendmail -t")
     monkeypatch.setenv("DNS_SYNC_MAIL_TO", "me@example.org")
-    monkeypatch.setenv("DNS_SYNC_REPO_URL", "https://example.org/r/")
-    assert dns_change_mail.mail_settings()[0::2] == ("me@example.org", "https://example.org/r")
+    monkeypatch.setenv("DNS_SYNC_MAIL_CMD", "/bin/true")
+    assert dns_change_mail.mail_settings() == ("me@example.org", "/bin/true")
 
 
 def _cli(monkeypatch, tmp_path: Path, declared_file, extra: list[str], *, results=None, live=None, mail_ok=True):
@@ -562,3 +564,65 @@ def test_cli_an_abbreviated_flag_is_refused_not_ignored(monkeypatch, tmp_path, d
     with pytest.raises(SystemExit) as raised:
         catalog_dns_sync_cli.main()
     assert raised.value.code == 2
+
+
+def _git_repo(tmp_path: Path, remote: str | None) -> Path:
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    if remote is not None:
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", remote], check=True)
+    (repo / "external.yml").write_text("zone: example.com\n")
+    return repo / "external.yml"
+
+
+@pytest.mark.parametrize(
+    ("remote", "expected"),
+    [
+        ("https://example.org/org/repo.git", "https://example.org/org/repo"),
+        ("git@example.org:org/repo.git", "https://example.org/org/repo"),
+        ("ssh://git@example.org/org/repo", "https://example.org/org/repo"),
+        ("https://user:token@example.org/org/repo.git", "https://example.org/org/repo"),
+        ("/some/local/path", ""),
+    ],
+)
+def test_the_repository_url_comes_from_the_checkouts_origin_without_credentials(
+    tmp_path: Path, monkeypatch, remote: str, expected: str
+) -> None:
+    monkeypatch.delenv("DNS_SYNC_REPO_URL", raising=False)
+    url = dns_change_mail.repo_url_for(_git_repo(tmp_path, remote))
+    assert url == expected
+    assert "token" not in url
+
+
+def test_the_repository_url_has_no_default_and_the_environment_wins(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("DNS_SYNC_REPO_URL", raising=False)
+    assert dns_change_mail.repo_url_for(tmp_path / "not-in-a-checkout" / "external.yml") == ""
+    assert dns_change_mail.repo_url_for(_git_repo(tmp_path, None)) == ""
+    monkeypatch.setenv("DNS_SYNC_REPO_URL", "https://example.net/x/")
+    assert dns_change_mail.repo_url_for(tmp_path / "anything.yml") == "https://example.net/x"
+
+
+def test_the_mail_of_a_file_with_uncommitted_changes_names_no_commit(monkeypatch, tmp_path, declared_file) -> None:
+    sent, _, _ = _cli(monkeypatch, tmp_path, declared_file, [])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("a" * 40, "declare the records (#7)", False)
+    )
+    assert catalog_dns_sync_cli.main() == 0
+    facts = {label: text for label, text, _ in sent[0].facts}
+    assert facts["Declared file state"] == "has uncommitted changes; no commit is named"
+    assert not {"Commit", "Pull request", "Subject"} & set(facts)
+    assert sent[0].notes[0].startswith("The declared file has uncommitted changes")
+
+
+def test_the_mail_of_a_clean_file_links_its_commit_and_pull_request(monkeypatch, tmp_path, declared_file) -> None:
+    sent, _, _ = _cli(monkeypatch, tmp_path, declared_file, [])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("b" * 40, "declare the records (#7)", True)
+    )
+    monkeypatch.setenv("DNS_SYNC_REPO_URL", "https://example.net/x")
+    assert catalog_dns_sync_cli.main() == 0
+    facts = {label: text for label, text, _ in sent[0].facts}
+    assert facts["Pull request"] == "#7 https://example.net/x/pull/7"
+    assert facts["Commit"].endswith(f"/commit/{'b' * 40}")
+    assert "Declared file state" not in facts

@@ -10,10 +10,10 @@ Usage:
   catalog-dns-sync --target 203.0.113.10 --dns-only mail.example.com=203.0.113.11
   catalog-dns-sync --target 203.0.113.10 --dns-only mail.example.com=203.0.113.11,203.0.113.12   # two A records
   catalog-dns-sync --restore ~/scratch/home-warden/dns-sync-snapshots/<file>.json [--dry-run]
-  catalog-dns-sync --declared ~/home/dns/external.yml [--dry-run]   # reconcile to the declared public records
-  catalog-dns-sync --export hcma.info > external.yml                # read-only: a zone in the declared-file shape
+  catalog-dns-sync --declared <served-config>/dns/external.yml [--dry-run]   # reconcile to the declared records
+  catalog-dns-sync --export example.com > external.yml   # read-only: a zone in the declared-file shape
 
-`--declared FILE` (thehcma/home#83) reconciles Cloudflare to the home repository's declared public records: every
+`--declared FILE` reconciles Cloudflare to the served-config repository's declared public records: every
 name and type the file lists is synced (a round-robin set, a CNAME, an A and an AAAA side by side), nothing else is
 touched, and the A, AAAA and CNAME records it does not list are printed as `NOT DECLARED` (drift, never deleted).
 `--export ZONE` prints a zone's A, AAAA and CNAME records in that file's shape. Neither takes --target, --service,
@@ -56,7 +56,7 @@ from app.catalog_health_settings import (
     timeout_seconds,
 )
 from app.dns_address_set import parse_address_set, sync_dns_address_set
-from app.dns_change_mail import ChangeMail, commit_links, declared_file_commit, mail_settings, send
+from app.dns_change_mail import ChangeMail, commit_links, declared_file_commit, mail_settings, repo_url_for, send
 from app.dns_cutover import find_stragglers, load_snapshot, restore_snapshot, take_snapshot, write_snapshot
 from app.dns_declared import (
     Declared,
@@ -113,7 +113,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--declared",
         type=Path,
         metavar="FILE",
-        help="Reconcile Cloudflare to the declared public records in FILE (the home repository's dns/external.yml)",
+        help="Reconcile Cloudflare to the declared public records in FILE (the served-config repository's file)",
     )
     parser.add_argument(
         "--export",
@@ -361,7 +361,7 @@ def _declared(args: argparse.Namespace) -> int:
     problems = [r for r in results if r.status in ("failed", "manual")]
     if (changed or problems) and not args.no_mail:
         mail = _change_mail(args, declared, results, extra, diff, snapshot_path)
-        recipient, mail_cmd, _ = mail_settings()
+        recipient, mail_cmd = mail_settings()
         if send(mail, recipient, mail_cmd):
             print(f"catalog-dns-sync: change mail sent to {recipient}", file=sys.stderr)
         else:
@@ -384,7 +384,7 @@ def _change_mail(
 ) -> ChangeMail:
     """The mail for a real `--declared` run, laid out like home-wardenette's apply mail."""
     host = os.uname().nodename
-    _, _, repo_url = mail_settings()
+    repo_url = repo_url_for(args.declared)
     counts = {s: sum(1 for r in results if r.status == s) for s in ("created", "updated", "noop", "failed", "manual")}
     summary = ", ".join(f"{n} {s}" for s, n in counts.items() if n)
     facts: list[tuple[str, str, str | None]] = [
@@ -394,8 +394,13 @@ def _change_mail(
         ("Result", summary, f"<b>{html.escape(summary)}</b>"),
     ]
     found = declared_file_commit(args.declared)
-    if found:
-        commit, subject = found
+    notes = [f"{r.status.upper()}: {r.service}: {r.detail}" for r in results if r.status in ("failed", "manual")]
+    if found and not found[2]:
+        # The file on disk is not what that commit holds, so naming the commit would point at the wrong content.
+        facts.append(("Declared file state", "has uncommitted changes; no commit is named", None))
+        notes.insert(0, "The declared file has uncommitted changes: what was applied is not what any commit holds.")
+    elif found:
+        commit, subject, _ = found
         facts.append(("Subject", subject, None))
         for label, text, url in commit_links(repo_url, commit, subject):
             link = f'<a href="{html.escape(url, quote=True)}" style="color:#0969da">{html.escape(text)}</a>'
@@ -403,7 +408,6 @@ def _change_mail(
     if snapshot_path is not None:
         facts.append(("Snapshot", str(snapshot_path), None))
         facts.append(("Put back", f"catalog-dns-sync --restore {snapshot_path}", None))
-    notes = [f"{r.status.upper()}: {r.service}: {r.detail}" for r in results if r.status in ("failed", "manual")]
     notes += [f"NOT DECLARED (left alone): {r['type']} {r['name']} {r.get('content')}" for r in extra]
     subject_line = f"dns-sync on {host}: reconciled {declared.zone} to the declared records ({summary})"
     return ChangeMail(subject=subject_line, facts=facts, notes=notes, diff=diff or "No record changed.")

@@ -1,12 +1,13 @@
-"""Reconcile Cloudflare to a declared file of public records, and export a zone in that shape (thehcma/home#83).
+"""Reconcile Cloudflare to a declared file of public records, and export a zone in that shape (issue 83 of the
+served-config repository).
 
-The file is the home repository's `dns/external.yml`: `zone:`, then `records:` mapping a name to one entry per type
+The file is that repository's `dns/external.yml`: `zone:`, then `records:` mapping a name to one entry per type
 (`a` / `aaaa` with `addresses:`, or `cname` with `target:`, each with an optional `ttl:` and `proxied:`). `reconcile`
 applies it one name and type at a time through the existing, snapshot-backed syncers (`sync_dns_address_set`,
 `sync_dns_record`), so a write is read back and checked against the zone's own nameserver like any other `dns-sync`
 write. It only ever touches the names and types the file lists: a record of any other type or name (MX, TXT, CAA, an
 undeclared host) is neither read for change nor written, and `undeclared_records` names the A, AAAA and CNAME ones so
-they show as drift. The home repository's validator (`dns/scripts/validate-external`) is the pull-request check; this
+they show as drift. That repository's validator (`dns/scripts/validate-external`) is the pull-request check; this
 loader re-checks what a write depends on, because a bad file here costs a real record.
 """
 
