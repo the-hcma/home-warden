@@ -675,3 +675,28 @@ def test_a_zone_with_more_pages_than_the_cap_is_an_error_not_an_endless_loop(zon
     with pytest.raises(RuntimeError, match="more than 20 pages"):
         list_zone_records("example.com", {"a": "b"}, 5.0, 1)
     assert sum(1 for m, u, _ in fake.calls if m == "GET" and "page=" in u) == 20
+
+
+@pytest.mark.parametrize("failing", ["take_snapshot", "write_snapshot"])
+def test_cli_a_snapshot_that_cannot_be_taken_stops_before_any_write_or_mail(
+    monkeypatch, tmp_path, declared_file, capsys, failing
+) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, [])
+
+    def boom(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(catalog_dns_sync_cli, failing, boom)
+    assert catalog_dns_sync_cli.main() == 1
+    assert reconciled == [] and sent == []
+    assert "refusing to write" in capsys.readouterr().err
+
+
+def test_cli_no_snapshot_skips_the_snapshot_and_the_mail_then_has_no_put_back_line(
+    monkeypatch, tmp_path, declared_file
+) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--no-snapshot"])
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and snaps == []
+    assert len(sent) == 1
+    assert not {"Snapshot", "Put back"} & {label for label, _, _ in sent[0].facts}
