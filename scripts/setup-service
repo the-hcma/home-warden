@@ -1240,7 +1240,7 @@ preflight_nginx_dropin_dir() {
 
   [[ -d "${src}" ]] || return 0
 
-  shopt -s nullglob
+  shopt -s nullglob dotglob
   for entry in "${src}"/*; do
     base="$(basename "${entry}")"
     if [[ -n "${generated_name}" && "${base}" == "${generated_name}" ]]; then
@@ -1249,11 +1249,11 @@ preflight_nginx_dropin_dir() {
     dest_file="${dest}/${base}"
     if [[ -e "${dest_file}" ]] && ! cmp -s "${entry}" "${dest_file}"; then
       echo "ERROR: cannot migrate ${entry}: ${dest_file} already exists with different content" >&2
-      shopt -u nullglob
+      shopt -u nullglob dotglob
       return 1
     fi
   done
-  shopt -u nullglob
+  shopt -u nullglob dotglob
   return 0
 }
 
@@ -1278,7 +1278,7 @@ migrate_nginx_dropin_dir() {
     return 1
   fi
 
-  shopt -s nullglob
+  shopt -s nullglob dotglob
   for entry in "${src}"/*; do
     base="$(basename "${entry}")"
     if [[ -n "${generated_name}" && "${base}" == "${generated_name}" ]]; then
@@ -1293,7 +1293,7 @@ migrate_nginx_dropin_dir() {
     fi
     to_move+=("${entry}")
   done
-  shopt -u nullglob
+  shopt -u nullglob dotglob
 
   # Explicit status checks: this helper is called under `if !`, which disables
   # errexit for the whole function body in bash — a failed mv must not continue
@@ -1416,10 +1416,6 @@ migrate_legacy_unit_names() {
   if [[ -f "${legacy_web_service}" ]]; then
     legacy_web=1
   fi
-
-  # Healthcheck env rewrite is independent of whether units still need migrating
-  # (a host may already have new unit files but an old env override).
-  migrate_healthcheck_env_unit_names
 
   if ((legacy_nginx == 0 && legacy_socket_only == 0 && legacy_web == 0)); then
     return 0
@@ -1911,6 +1907,11 @@ main() {
     echo "Starting home-warden-nginx.service..."
     run sudo systemctl start home-warden-nginx.service
   fi
+
+  # Only now that home-warden-nginx.* exist and are started: a refused migration (drop-in conflict) exits
+  # earlier and leaves the healthcheck overrides pointing at the still-running legacy units. Independent of
+  # whether units needed migrating (a host may have new unit files but an old env override).
+  migrate_healthcheck_env_unit_names
 
   if ((dry_run == 0)); then
     confirm_running

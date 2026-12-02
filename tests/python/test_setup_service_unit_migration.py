@@ -13,7 +13,6 @@ SETUP = Path(__file__).resolve().parents[2] / "scripts" / "setup-service"
 FUNCTIONS = (
     "preflight_nginx_dropin_dir",
     "migrate_nginx_dropin_dir",
-    "migrate_healthcheck_env_unit_names",
     "migrate_legacy_unit_names",
 )
 
@@ -176,4 +175,31 @@ def test_dry_run_changes_nothing(units: Path) -> None:
     assert "DRY-RUN: would migrate legacy systemd unit names" in result.stdout
     assert (units / "home-warden.service").exists()
     assert (units / "home-warden.service.d" / "override.conf").exists()
+    assert _systemctl_log(units) == ""
+
+
+def test_hidden_dropin_files_are_migrated_so_the_legacy_directory_can_be_removed(units: Path) -> None:
+    (units / "home-warden.service").write_text(NGINX_SERVICE)
+    (units / "home-warden.service.d").mkdir()
+    (units / "home-warden.service.d" / ".keep").write_text("")
+    (units / "home-warden.service.d" / "override.conf").write_text("[Service]\nNice=5\n")
+
+    result = _migrate(units, units.parent / "home")
+
+    assert result.returncode == 0, result.stderr
+    assert not (units / "home-warden.service.d").exists()
+    assert (units / "home-warden-nginx.service.d" / ".keep").exists()
+    assert (units / "home-warden-nginx.service.d" / "override.conf").exists()
+
+
+def test_hidden_dropin_conflict_is_refused_before_any_unit_is_stopped(units: Path) -> None:
+    (units / "home-warden.service").write_text(NGINX_SERVICE)
+    (units / "home-warden.service.d").mkdir()
+    (units / "home-warden.service.d" / ".keep").write_text("old\n")
+    (units / "home-warden-nginx.service.d").mkdir()
+    (units / "home-warden-nginx.service.d" / ".keep").write_text("different\n")
+
+    result = _migrate(units, units.parent / "home")
+
+    assert result.returncode != 0
     assert _systemctl_log(units) == ""
