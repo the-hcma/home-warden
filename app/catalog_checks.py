@@ -1046,6 +1046,14 @@ def sync_dns_record(
     ]
     if not confirmed:
         return SyncResult(name, "failed", f"write accepted but {record_type}={target} not found on read-back")
+    # The write also set the proxied flag and, when the caller pinned one, the TTL: a read-back that still shows the
+    # old value means the change did not take, and must not be reported as done.
+    if not any(bool(r.get("proxied", False)) == proxied and (ttl is None or r.get("ttl") == ttl) for r in confirmed):
+        return SyncResult(
+            name,
+            "failed",
+            f"write accepted but the read-back shows a different proxied flag or TTL on {record_type}={target}",
+        )
 
     # Skip for proxied records: a proxied name's authoritative answer is
     # Cloudflare's anycast edge (or nothing, for a proxied CNAME), never the
