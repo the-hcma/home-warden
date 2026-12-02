@@ -893,6 +893,7 @@ def sync_dns_record(
     dry_run: bool = False,
     verify_resolution: bool = True,
     ttl: int | None = None,
+    allow_other_family: bool = False,
 ) -> SyncResult:
     """Idempotent create-or-update of a Cloudflare A/AAAA/CNAME record for
     `service["server_name"]`, pointed at `target` (this host's own public
@@ -979,7 +980,13 @@ def sync_dns_record(
         return SyncResult(name, "failed", f"no Cloudflare zone found for {domain}")
 
     same_type = [r for r in existing if r.get("type") == record_type]
-    other_type = [r for r in existing if r.get("type") != record_type]
+    # `allow_other_family`: an A and an AAAA may sit side by side (a declared dual-stack name); a CNAME never may.
+    other_type = [
+        r
+        for r in existing
+        if r.get("type") != record_type
+        and not (allow_other_family and record_type in ("A", "AAAA") and r.get("type") in ("A", "AAAA"))
+    ]
 
     if other_type:
         kinds = ", ".join(f"{r['type']}={r.get('content')}" for r in other_type)

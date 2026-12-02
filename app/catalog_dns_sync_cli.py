@@ -10,6 +10,14 @@ Usage:
   catalog-dns-sync --target 203.0.113.10 --dns-only mail.example.com=203.0.113.11
   catalog-dns-sync --target 203.0.113.10 --dns-only mail.example.com=203.0.113.11,203.0.113.12   # two A records
   catalog-dns-sync --restore ~/scratch/home-warden/dns-sync-snapshots/<file>.json [--dry-run]
+  catalog-dns-sync --declared ~/home/dns/external.yml [--dry-run]   # reconcile to the declared public records
+  catalog-dns-sync --export hcma.info > external.yml                # read-only: a zone in the declared-file shape
+
+`--declared FILE` (thehcma/home#83) reconciles Cloudflare to the home repository's declared public records: every
+name and type the file lists is synced (a round-robin set, a CNAME, an A and an AAAA side by side), nothing else is
+touched, and the A, AAAA and CNAME records it does not list are printed as `NOT DECLARED` (drift, never deleted).
+`--export ZONE` prints a zone's A, AAAA and CNAME records in that file's shape. Neither takes --target, --service,
+--dns-only, --old-target or --proxied (the file carries each record's own TTL and proxied flag).
 
 Before writing anything (unless --dry-run or --no-snapshot), the current records are saved to a
 0600 snapshot under $SCRATCH_DIR/dns-sync-snapshots/ (#190), and the write is refused if that can't be
@@ -28,14 +36,16 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import html
 import ipaddress
 import json
+import os
 import re
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from app.catalog_checks import load_catalog, parse_cloudflare_credentials, sync_dns_record
+from app.catalog_checks import SyncResult, load_catalog, parse_cloudflare_credentials, sync_dns_record
 from app.catalog_health_settings import (
     cloudflare_credentials_path,
     dns_sync_target,
@@ -46,7 +56,17 @@ from app.catalog_health_settings import (
     timeout_seconds,
 )
 from app.dns_address_set import parse_address_set, sync_dns_address_set
+from app.dns_change_mail import ChangeMail, commit_links, declared_file_commit, mail_settings, send
 from app.dns_cutover import find_stragglers, load_snapshot, restore_snapshot, take_snapshot, write_snapshot
+from app.dns_declared import (
+    Declared,
+    change_diff,
+    export_yaml,
+    list_zone_records,
+    load_declared,
+    reconcile,
+    undeclared_records,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -85,6 +105,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "snapshotted and, with --old-target, not reported as leftovers"
         ),
     )
+    parser.add_argument(
+        "--declared",
+        type=Path,
+        metavar="FILE",
+        help="Reconcile Cloudflare to the declared public records in FILE (the home repository's dns/external.yml)",
+    )
+    parser.add_argument(
+        "--export",
+        metavar="ZONE",
+        help="Print ZONE's A, AAAA and CNAME records in the declared-file shape (read-only)",
+    )
+    parser.add_argument(
+        "--no-mail",
+        action="store_true",
+        help="With --declared: do not mail the change (the mail goes to $DNS_SYNC_MAIL_TO, default root)",
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
     return parser
 
@@ -100,12 +136,20 @@ def main() -> int:
         print(f"catalog-dns-sync: {e}", file=sys.stderr)
         return 2
 
-    if not args.target and not args.restore:
+    if not args.target and not args.restore and not args.declared and not args.export:
         print("catalog-dns-sync: --target is required (or set DNS_SYNC_TARGET)", file=sys.stderr)
         return 2
 
     if not enforce_host_guard("catalog-dns-sync"):
         return 2
+
+    if args.declared or args.export:
+        conflicts = _mode_conflicts(args)
+        if conflicts:
+            mode = "--declared" if args.declared else "--export"
+            print(f"catalog-dns-sync: {mode} can't be combined with {', '.join(conflicts)}", file=sys.stderr)
+            return 2
+        return _declared(args) if args.declared else _export(args)
 
     if args.restore:
         ignored = [
@@ -239,6 +283,158 @@ def _normalize_name(name: str) -> str:
     """Lower-case and drop at most one trailing root dot (two dots stay malformed)."""
     name = name.strip().lower()
     return name[:-1] if name.endswith(".") else name
+
+
+def _declared(args: argparse.Namespace) -> int:
+    """Reconcile to the declared file, then name the live records it does not list."""
+    try:
+        declared = load_declared(args.declared)
+        cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"catalog-dns-sync: {e}", file=sys.stderr)
+        return 2
+    if cf_headers is None:
+        print(f"catalog-dns-sync: no Cloudflare credentials at {args.cloudflare_credentials}", file=sys.stderr)
+        return 2
+
+    # The zone as it is now: the "before" of the diff and the base of the drift report. A real run refuses to write
+    # without it, like it refuses to write without a snapshot.
+    try:
+        before = list_zone_records(declared.zone, cf_headers, args.timeout, args.max_retries)
+    except Exception as e:
+        print(f"catalog-dns-sync: could not list {declared.zone}, refusing to reconcile: {e}", file=sys.stderr)
+        return 1
+
+    snapshot_path: Path | None = None
+    if not args.dry_run and not args.no_snapshot:
+        names = sorted({r.name for r in declared.records})
+        try:
+            snapshot = take_snapshot(
+                [{"name": n, "server_name": n} for n in names], cf_headers, args.timeout, args.max_retries
+            )
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            path = Path(args.snapshot_dir) / f"{stamp}.json"
+            write_snapshot(path, snapshot)
+        except Exception as e:
+            print(f"catalog-dns-sync: could not snapshot the current records, refusing to write: {e}", file=sys.stderr)
+            return 1
+        snapshot_path = path
+        print(f"catalog-dns-sync: snapshot written to {snapshot_path}", file=sys.stderr)
+
+    results = reconcile(
+        declared,
+        cf_headers,
+        args.timeout,
+        args.max_retries,
+        dry_run=args.dry_run,
+        verify_resolution=not args.no_verify_resolution,
+    )
+    if args.verbose:
+        for r in results:
+            print(f"{r.status:14} {r.service:36} {r.detail}", file=sys.stderr)
+    print(json.dumps([asdict(r) for r in results], indent=2))
+    exit_code = 1 if any(r.status in ("failed", "manual") for r in results) else 0
+
+    extra = undeclared_records(declared, before)
+    for record in extra:
+        print(
+            f"catalog-dns-sync: NOT DECLARED: {record['type']} {record['name']} {record.get('content')}",
+            file=sys.stderr,
+        )
+    diff = change_diff(declared, before, results)
+    if args.dry_run:
+        if diff:
+            print(diff, file=sys.stderr)
+        changing = [r for r in results if r.status.startswith("would-")]
+        print(
+            f"catalog-dns-sync: dry run: {len(changing)} of {len(results)} declared record set(s) would change, "
+            f"{len(extra)} live record(s) not declared",
+            file=sys.stderr,
+        )
+        return exit_code
+
+    changed = [r for r in results if r.status in ("created", "updated")]
+    problems = [r for r in results if r.status in ("failed", "manual")]
+    if (changed or problems) and not args.no_mail:
+        mail = _change_mail(args, declared, results, extra, diff, snapshot_path)
+        recipient, mail_cmd, _ = mail_settings()
+        if send(mail, recipient, mail_cmd):
+            print(f"catalog-dns-sync: change mail sent to {recipient}", file=sys.stderr)
+        else:
+            print(
+                f"ERROR: DNS_SYNC_MAIL_FAILED to={recipient} (the changes above were applied; "
+                f"the mail command {mail_cmd!r} failed)",
+                file=sys.stderr,
+            )
+            exit_code = 1
+    return exit_code
+
+
+def _change_mail(
+    args: argparse.Namespace,
+    declared: Declared,
+    results: list[SyncResult],
+    extra: list[dict],
+    diff: str,
+    snapshot_path: Path | None,
+) -> ChangeMail:
+    """The mail for a real `--declared` run, laid out like home-wardenette's apply mail."""
+    host = os.uname().nodename
+    _, _, repo_url = mail_settings()
+    counts = {s: sum(1 for r in results if r.status == s) for s in ("created", "updated", "noop", "failed", "manual")}
+    summary = ", ".join(f"{n} {s}" for s, n in counts.items() if n)
+    facts: list[tuple[str, str, str | None]] = [
+        ("Host", host, None),
+        ("Zone", declared.zone, None),
+        ("Declared file", str(args.declared), None),
+        ("Result", summary, f"<b>{html.escape(summary)}</b>"),
+    ]
+    found = declared_file_commit(args.declared)
+    if found:
+        commit, subject = found
+        facts.append(("Subject", subject, None))
+        for label, text, url in commit_links(repo_url, commit, subject):
+            link = f'<a href="{html.escape(url, quote=True)}" style="color:#0969da">{html.escape(text)}</a>'
+            facts.append((label, f"{text} {url}", link))
+    if snapshot_path is not None:
+        facts.append(("Snapshot", str(snapshot_path), None))
+        facts.append(("Put back", f"catalog-dns-sync --restore {snapshot_path}", None))
+    notes = [f"{r.status.upper()}: {r.service}: {r.detail}" for r in results if r.status in ("failed", "manual")]
+    notes += [f"NOT DECLARED (left alone): {r['type']} {r['name']} {r.get('content')}" for r in extra]
+    subject_line = f"dns-sync on {host}: reconciled {declared.zone} to the declared records ({summary})"
+    return ChangeMail(subject=subject_line, facts=facts, notes=notes, diff=diff or "No record changed.")
+
+
+def _export(args: argparse.Namespace) -> int:
+    try:
+        cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"catalog-dns-sync: {e}", file=sys.stderr)
+        return 2
+    if cf_headers is None:
+        print(f"catalog-dns-sync: no Cloudflare credentials at {args.cloudflare_credentials}", file=sys.stderr)
+        return 2
+    try:
+        text = export_yaml(args.export, list_zone_records(args.export, cf_headers, args.timeout, args.max_retries))
+    except Exception as e:
+        print(f"catalog-dns-sync: could not export {args.export}: {e}", file=sys.stderr)
+        return 1
+    sys.stdout.write(text)
+    return 0
+
+
+def _mode_conflicts(args: argparse.Namespace) -> list[str]:
+    """The catalog-sync flags (and the other modes) given on the command line next to --declared or --export. The
+    environment's DNS_SYNC_TARGET is not a conflict, so this reads the arguments, not the parsed defaults."""
+
+    def given(flag: str) -> bool:
+        return any(a == flag or a.startswith(flag + "=") for a in sys.argv[1:])
+
+    flags = ["--target", "--service", "--old-target", "--proxied", "--dns-only", "--restore"]
+    conflicts = [flag for flag in flags if given(flag)]
+    if args.declared and args.export:
+        conflicts.append("--export" if given("--export") else "--declared")
+    return conflicts
 
 
 def _restore(args: argparse.Namespace) -> int:

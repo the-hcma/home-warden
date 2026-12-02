@@ -57,10 +57,13 @@ def sync_dns_address_set(
     verify_resolution: bool = True,
     ttl: int | None = None,
     allow_extra: bool = False,
+    allow_other_family: bool = False,
 ) -> SyncResult:
     """Reconcile the A/AAAA records of `service["server_name"]` to exactly `targets` (see the module doc).
 
-    Statuses are the ones `sync_dns_record` uses, plus "manual" when `allow_extra` left unwanted records."""
+    Statuses are the ones `sync_dns_record` uses, plus "manual" when `allow_extra` left unwanted records.
+    `allow_other_family` lets the name also hold records of the other address family (a name with both an A and an
+    AAAA, declared as two sets): they are neither touched nor counted as unwanted. A CNAME still conflicts."""
     domain = service.get("server_name")
     if not domain:
         return SyncResult(name, "skip", "no server_name on this catalog entry")
@@ -107,7 +110,11 @@ def sync_dns_address_set(
     if zone_id is None:
         return SyncResult(name, "failed", f"no Cloudflare zone found for {domain}")
 
-    other_type = [r for r in existing if r.get("type") != record_type]
+    other_type = [
+        r
+        for r in existing
+        if r.get("type") != record_type and not (allow_other_family and r.get("type") in ("A", "AAAA"))
+    ]
     if other_type:
         kinds = ", ".join(f"{r['type']}={r.get('content')}" for r in other_type)
         return SyncResult(
