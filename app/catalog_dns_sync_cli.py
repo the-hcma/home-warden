@@ -431,9 +431,13 @@ def _change_mail(
     elif found:
         commit, subject, _ = found
         facts.append(("Subject", subject, None))
-        for label, text, url in commit_links(repo_url, commit, subject):
+        links = commit_links(repo_url, commit, subject)
+        for label, text, url in links:
             link = f'<a href="{html.escape(url, quote=True)}" style="color:#0969da">{html.escape(text)}</a>'
             facts.append((label, f"{text} {url}", link))
+        if not links:
+            # No repository URL to link under: the commit is still known, so name it without a link.
+            facts.append(("Commit", commit[:12], None))
     if snapshot_path is not None:
         facts.append(("Snapshot", str(snapshot_path), None))
         put_back = (

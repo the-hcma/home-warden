@@ -14,6 +14,7 @@ import email.message
 import html
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -144,8 +145,13 @@ def send(mail: ChangeMail, to: str, mail_cmd: str) -> bool:
         rich.encode(), maintype="text", subtype="html", cte="quoted-printable", params={"charset": "utf-8"}
     )
     try:
-        proc = subprocess.run(mail_cmd.split(), input=message.as_bytes(), capture_output=True, timeout=60, check=False)
-    except (OSError, subprocess.SubprocessError):
+        # Split like a shell would (quoted paths and arguments stay whole) but run without one. A command that is
+        # empty or has unbalanced quotes cannot be run: a failed hand-over, never an exception after the DNS write.
+        command = shlex.split(mail_cmd)
+        if not command:
+            return False
+        proc = subprocess.run(command, input=message.as_bytes(), capture_output=True, timeout=60, check=False)
+    except (ValueError, OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0
 

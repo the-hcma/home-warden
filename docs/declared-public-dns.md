@@ -23,9 +23,9 @@ The public Cloudflare records of a zone that point at hosts (A, AAAA and CNAME) 
 
 ## The mail
 
-A real run that changed or failed to change a record mails `$DNS_SYNC_MAIL_TO` (default `root`) through `$DNS_SYNC_MAIL_CMD` (default `/usr/sbin/sendmail -t`), laid out like the apply mail of `home-wardenette` in the served-config repository: a plain-text body, then an HTML alternative with a facts table, yellow notes for failures and undeclared records, and the change as a coloured diff. The facts are the host, the zone, the result, the declared file's commit, pull request and issues, and the snapshot with the command that puts it back.
+A real run that changed or failed to change a record mails `$DNS_SYNC_MAIL_TO` (default `root`) through `$DNS_SYNC_MAIL_CMD` (default `/usr/sbin/sendmail -t`, split into words like a shell would, so quoted paths stay whole, but run without a shell; an empty or malformed command is a failed hand-over), laid out like the apply mail of `home-wardenette` in the served-config repository: a plain-text body, then an HTML alternative with a facts table, yellow notes for failures and undeclared records, and the change as a coloured diff. The facts are the host, the zone, the result, the declared file's commit, pull request and issues, and the snapshot with the command that puts it back.
 
-- The links go under `$DNS_SYNC_REPO_URL`, else the https form of the `origin` remote of the checkout that holds the declared file (an ssh or credentialed remote is rewritten to a plain https URL), else no links.
+- The links go under `$DNS_SYNC_REPO_URL`, else the https form of the `origin` remote of the checkout that holds the declared file (an ssh or credentialed remote is rewritten to a plain https URL), else no links; the commit's short hash is still named, unlinked.
 - A declared file with uncommitted changes, or one that was never committed (untracked or only staged), names no commit and says so in a note, because what was applied is then not what any commit holds.
 - `--no-mail` turns the mail off. A failed hand-over prints `ERROR: DNS_SYNC_MAIL_FAILED` and makes the exit status 1; the changes are already applied.
 
