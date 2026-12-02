@@ -66,6 +66,7 @@ from app.dns_declared import (
     load_declared,
     reconcile,
     undeclared_records,
+    zone_conflicts,
 )
 
 
@@ -309,6 +310,21 @@ def _declared(args: argparse.Namespace) -> int:
         print(f"catalog-dns-sync: could not list {declared.zone}, refusing to reconcile: {e}", file=sys.stderr)
         return 1
 
+    # The syncers pick the most specific existing zone that holds a name. With a second candidate zone in the
+    # account (a declared sub-zone and its parent) a write could land outside the declared zone, so refuse first.
+    try:
+        conflicts = zone_conflicts(declared, cf_headers, args.timeout, args.max_retries)
+    except Exception as e:
+        print(f"catalog-dns-sync: could not check the account's zones, refusing to reconcile: {e}", file=sys.stderr)
+        return 1
+    if conflicts:
+        print(
+            f"catalog-dns-sync: the account also holds {', '.join(conflicts)}, which the record syncers could pick "
+            f"instead of {declared.zone}; refusing to reconcile until that is resolved",
+            file=sys.stderr,
+        )
+        return 1
+
     snapshot_path: Path | None = None
     if not args.dry_run and not args.no_snapshot:
         names = sorted({r.name for r in declared.records})
@@ -394,7 +410,14 @@ def _change_mail(
         ("Result", summary, f"<b>{html.escape(summary)}</b>"),
     ]
     found = declared_file_commit(args.declared)
-    notes = [f"{r.status.upper()}: {r.service}: {r.detail}" for r in results if r.status in ("failed", "manual")]
+    unfinished = [r for r in results if r.status in ("failed", "manual")]
+    notes = [f"{r.status.upper()}: {r.service}: {r.detail}" for r in unfinished]
+    if unfinished:
+        notes.insert(
+            0,
+            f"{len(unfinished)} record set(s) did not finish, and a failed write may have partly applied: the change "
+            "below lists only what is confirmed. Run --dry-run to see what remains.",
+        )
     if found and not found[2]:
         # The file on disk is not what that commit holds, so naming the commit would point at the wrong content.
         facts.append(("Declared file state", "has uncommitted changes; no commit is named", None))
@@ -410,7 +433,8 @@ def _change_mail(
         facts.append(("Put back", f"catalog-dns-sync --restore {snapshot_path}", None))
     notes += [f"NOT DECLARED (left alone): {r['type']} {r['name']} {r.get('content')}" for r in extra]
     subject_line = f"dns-sync on {host}: reconciled {declared.zone} to the declared records ({summary})"
-    return ChangeMail(subject=subject_line, facts=facts, notes=notes, diff=diff or "No record changed.")
+    nothing = "No change is confirmed." if unfinished else "No record changed."
+    return ChangeMail(subject=subject_line, facts=facts, notes=notes, diff=diff or nothing)
 
 
 def _export(args: argparse.Namespace) -> int:

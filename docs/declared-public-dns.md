@@ -17,7 +17,8 @@ The public Cloudflare records of a zone that point at hosts (A, AAAA and CNAME) 
 - Only the names and types the file lists. A record of another type or name (MX, TXT, CAA, a host the file does not mention) is never changed. The A, AAAA and CNAME records the file does not list are printed as `NOT DECLARED` on stderr, and named in the mail: drift for a person to resolve, never a deletion.
 - A name may hold an A set and an AAAA set side by side (a dual-stack name such as the zone apex). A CNAME never sits next to an address record: that is refused as a different type, not replaced.
 - A set is reconciled the way `--dns-only NAME=a,b` does it: addresses are moved or created, and a record that is not wanted is never deleted (it fails and names the record, for a human to remove).
-- It refuses to write when it cannot list the whole zone, or cannot take the snapshot first (`--no-snapshot` skips the snapshot).
+- It refuses to write when it cannot list the whole zone, or cannot take the snapshot first (`--no-snapshot` skips the snapshot), and when the account holds another zone that the syncers could pick for a declared name instead of the declared one (a declared sub-zone next to its parent zone): they choose the most specific existing zone that holds a record, so a write could land outside the declared zone. Resolve that before applying.
+- A failed record set may follow a partial write, so the mail then lists only the confirmed changes, says that nothing more is confirmed, and points at `--dry-run` to see what remains.
 - `--export` quotes a name or address that YAML would read differently (a leading `*`, or an IPv6 address of decimal groups only), so its output loads back as the same strings. A wildcard name is exported but not accepted by `--declared`.
 
 ## The mail

@@ -29,6 +29,7 @@ from app.dns_declared import (
     load_declared,
     reconcile,
     undeclared_records,
+    zone_conflicts,
 )
 
 GOOD = """\
@@ -54,7 +55,8 @@ records:
 class FakeZone:
     """Records of example.com; the calls the syncers and the lister make."""
 
-    def __init__(self, records: list[dict] | None = None, *, page_size: int = 100) -> None:
+    def __init__(self, records: list[dict] | None = None, *, page_size: int = 100, zones=("example.com",)) -> None:
+        self.zones = set(zones)
         self.records = [{"id": f"r{i}", "proxied": False, "ttl": 1, **r} for i, r in enumerate(records or [])]
         self.page_size = page_size
         self.calls: list[tuple[str, str, dict]] = []
@@ -66,7 +68,7 @@ class FakeZone:
         parsed = urllib.parse.urlparse(url)
         query = urllib.parse.parse_qs(parsed.query)
         if parsed.path.endswith("/zones"):
-            if query.get("name") == ["example.com"]:
+            if query.get("name", [""])[0] in self.zones:
                 return {"result": [{"id": "z1", "name_servers": ["ns1.example.net"]}]}
             return {"result": []}
         if method == "GET" and parsed.path.endswith("/dns_records"):
@@ -409,6 +411,7 @@ def _cli(monkeypatch, tmp_path: Path, declared_file, extra: list[str], *, result
         return results if results is not None else [SyncResult("www.example.com CNAME", "updated", "ok")]
 
     monkeypatch.setattr(catalog_dns_sync_cli, "reconcile", fake_reconcile)
+    monkeypatch.setattr(catalog_dns_sync_cli, "zone_conflicts", lambda *a, **kw: [])
     monkeypatch.setattr(
         catalog_dns_sync_cli, "list_zone_records", lambda *a, **kw: live if live is not None else list(LIVE)
     )
@@ -733,3 +736,46 @@ def test_cli_export_exits_1_for_a_set_with_mixed_ttls_and_for_an_unlistable_zone
     monkeypatch.setattr(catalog_dns_sync_cli, "list_zone_records", unlistable)
     assert catalog_dns_sync_cli.main() == 1
     assert "could not export example.com" in capsys.readouterr().err
+
+
+def test_a_second_candidate_zone_in_the_account_is_a_conflict(zone, declared_file) -> None:
+    zone([], zones=("example.com", "mail.example.com"))
+    declared = load_declared(declared_file())
+    assert zone_conflicts(declared, {"a": "b"}, 5.0, 1) == ["mail.example.com"]
+    zone([])
+    assert zone_conflicts(declared, {"a": "b"}, 5.0, 1) == []
+
+
+def test_cli_a_conflicting_zone_stops_before_any_snapshot_or_write(
+    monkeypatch, tmp_path, declared_file, capsys
+) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, [])
+    monkeypatch.setattr(catalog_dns_sync_cli, "zone_conflicts", lambda *a, **kw: ["sub.example.com"])
+    assert catalog_dns_sync_cli.main() == 1
+    assert reconciled == [] and snaps == [] and sent == []
+    assert "also holds sub.example.com" in capsys.readouterr().err
+
+    def boom(*a, **kw):
+        raise RuntimeError("API down")
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "zone_conflicts", boom)
+    assert catalog_dns_sync_cli.main() == 1
+    assert "could not check the account's zones" in capsys.readouterr().err
+    assert reconciled == [] and snaps == [] and sent == []
+
+
+def test_the_mail_of_a_run_with_failures_says_what_is_unconfirmed(monkeypatch, tmp_path, declared_file) -> None:
+    results = [SyncResult("a.example.com A", "failed", "PATCH failed part way")]
+    sent, _, _ = _cli(monkeypatch, tmp_path, declared_file, [], results=results)
+    assert catalog_dns_sync_cli.main() == 1
+    assert sent[0].diff == "No change is confirmed."
+    assert sent[0].notes[0].startswith("1 record set(s) did not finish, and a failed write may have partly applied")
+    sent, _, _ = _cli(
+        monkeypatch,
+        tmp_path,
+        declared_file,
+        [],
+        results=[SyncResult("a.example.com A", "failed", "x"), SyncResult("www.example.com CNAME", "updated", "ok")],
+    )
+    assert catalog_dns_sync_cli.main() == 1
+    assert "lists only what is confirmed" in sent[0].notes[0]

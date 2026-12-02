@@ -23,7 +23,7 @@ from typing import TypeGuard
 
 import yaml
 
-from app.catalog_checks import CF_API_BASE, SyncResult, _cf_request, sync_dns_record
+from app.catalog_checks import CF_API_BASE, SyncResult, _cf_request, candidate_zone_names, sync_dns_record
 from app.dns_address_set import parse_address_set, sync_dns_address_set
 
 AUTO_TTL = 1  # Cloudflare's "automatic"
@@ -189,6 +189,25 @@ def reconcile(
                 )
             )
     return results
+
+
+def zone_conflicts(declared: Declared, cf_headers: dict[str, str], timeout: float, max_retries: int) -> list[str]:
+    """The other zones of the Cloudflare account that the syncers could pick for a declared name instead of the
+    declared zone. They choose the most specific existing zone that already holds a record, so a declared sub-zone with
+    its parent zone also in the account could have a record written to the parent while the listing, the diff and the
+    snapshot describe the sub-zone. Reconcile refuses to run while this list is not empty. Raises on an API error."""
+    candidates: set[str] = set()
+    for record in declared.records:
+        candidates.update(candidate_zone_names(record.name))
+    candidates.discard(declared.zone)
+    found = []
+    for candidate in sorted(candidates):
+        data = _cf_request(
+            f"{CF_API_BASE}/zones?name={urllib.parse.quote(candidate)}", cf_headers, timeout, max_retries
+        )
+        if data.get("result"):
+            found.append(candidate)
+    return found
 
 
 def undeclared_records(declared: Declared, live: list[dict]) -> list[dict]:
