@@ -45,6 +45,12 @@ from pathlib import Path
 
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_register import ensure_cert
+from app.home_warden_config import (
+    BACKEND_LOOPBACK_HOST,
+    BACKEND_LOOPBACK_PORT,
+    LEGACY_WEB_UI_SERVICE_NAME,
+    WEB_UI_SERVICE_NAME,
+)
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
@@ -108,7 +114,17 @@ def heal_catalog(
 
     real_run = apply_cert or apply_dns
     services_by_name = {s.get("name", "<unnamed>"): s for s in catalog.get("services") or []}
-    state = _load_state(state_path) if real_run else {}
+    # Only remap legacy heal keys when the synthetic web UI entry is actually in
+    # this served catalog (fqdn set); otherwise an ordinary home-warden service
+    # must not inherit the retired web UI's cooldown/attempt budget.
+    web_ui = services_by_name.get(WEB_UI_SERVICE_NAME) or {}
+    web_ui_upstream = web_ui.get("upstream") or {}
+    migrate_legacy_web_ui = (
+        web_ui.get("name") == WEB_UI_SERVICE_NAME
+        and web_ui_upstream.get("host") == BACKEND_LOOPBACK_HOST
+        and web_ui_upstream.get("port") == BACKEND_LOOPBACK_PORT
+    )
+    state = _load_state(state_path, migrate_legacy_web_ui=migrate_legacy_web_ui) if real_run else {}
     now = time.time()
 
     results = [
@@ -313,14 +329,31 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
         print(f"catalog-heal: ALERT SEND FAILED ({friendly}): {subject}\n{body}", file=sys.stderr)
 
 
-def _load_state(path: Path) -> dict:
+def _load_state(path: Path, *, migrate_legacy_web_ui: bool = True) -> dict:
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    if not migrate_legacy_web_ui:
+        return data
+    # One-shot rename: keep flap/cooldown budgets when the synthetic web UI catalog
+    # name moved from home-warden-web-ui to home-warden (do not invent a new budget).
+    legacy_prefix = f"{LEGACY_WEB_UI_SERVICE_NAME}:"
+    current_prefix = f"{WEB_UI_SERVICE_NAME}:"
+    migrated: dict = {}
+    for key, value in data.items():
+        if isinstance(key, str) and key.startswith(legacy_prefix):
+            # The legacy web UI budget wins over any stale home-warden:* key left by a
+            # former ordinary service of that name (only one owner exists once fqdn is set).
+            migrated[current_prefix + key[len(legacy_prefix) :]] = value
+            continue
+        if key not in migrated:
+            migrated[key] = value
+    return migrated
 
 
 def _save_state(path: Path, state: dict) -> None:

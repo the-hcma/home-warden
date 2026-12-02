@@ -458,7 +458,7 @@ def test_catalog_preview_surfaces_reserved_web_ui_collisions_as_400(
     tmp_path: Path,
 ) -> None:
     catalog_path = tmp_path / "services.json"
-    catalog_path.write_text(json.dumps({"services": [_service("home-warden-web-ui")]}), encoding="utf-8")
+    catalog_path.write_text(json.dumps({"services": [_service("home-warden")]}), encoding="utf-8")
     monkeypatch.setattr("app.catalog_crud.load_config", lambda path: HomeWardenConfig(fqdn="warden.example.com"))
 
     client = make_client()
@@ -468,7 +468,7 @@ def test_catalog_preview_surfaces_reserved_web_ui_collisions_as_400(
     ):
         response = client.post(
             "/catalog/preview",
-            json={"action": "update", "name": "home-warden-web-ui", "service": {"server_name": "new.example.com"}},
+            json={"action": "update", "name": "home-warden", "service": {"server_name": "new.example.com"}},
         )
 
     assert response.status_code == 400
@@ -488,7 +488,7 @@ def test_catalog_create_rejects_reserved_web_ui_collisions_without_persisting(
         patch("app.api.catalog_crud_routes.enforce_host_guard", return_value=True),
         patch("app.api.catalog_crud_routes.services_json_path", return_value=catalog_path),
     ):
-        response = client.post("/catalog/services", json={"service": _service("home-warden-web-ui")})
+        response = client.post("/catalog/services", json={"service": _service("home-warden")})
 
     assert response.status_code == 400
     assert "reserved service name" in response.json()["detail"]

@@ -46,7 +46,7 @@ Subsequent runs on the same host need no flag:
 
 ## nginx service account
 
-nginx (`home-warden.service`) runs as its own locked system account, `home-warden-nginx`, with a group of the same name. The certbot, healthcheck, and catalog-heal units keep running as you, the operator.
+nginx (`home-warden-nginx.service`) runs as its own locked system account, `home-warden-nginx`, with a group of the same name. The certbot, healthcheck, and catalog-heal units keep running as you, the operator.
 
 ### Why a dedicated account
 
@@ -93,7 +93,7 @@ Everything else under your home is hidden by the unit's `ProtectHome=tmpfs`. The
 ```bash
 ps -o user:20,pid,cmd -C nginx             # master + workers as home-warden-nginx
 sudo systemctl start home-warden-certbot.service
-sudo systemctl reload home-warden.service  # privileged reload across the uid boundary
+sudo systemctl reload home-warden-nginx.service  # privileged reload across the uid boundary
 ./scripts/healthcheck --check-only
 ```
 
@@ -215,9 +215,9 @@ sudo systemctl start home-warden-certbot.service   # oneshot trial
 
 ## Healthcheck email alarms
 
-Minute timer probes `home-warden.service` and a local HTTPS request (`curl` to `127.0.0.1:443` with `HEALTHCHECK_HOST` as SNI/Host). Emails on first failure, re-alerts at most every `HEALTHCHECK_RESEND_SEC` (default 1800) while still down, and sends a recovery message when healthy again.
+Minute timer probes `home-warden-nginx.service` and a local HTTPS request (`curl` to `127.0.0.1:443` with `HEALTHCHECK_HOST` as SNI/Host). Emails on first failure, re-alerts at most every `HEALTHCHECK_RESEND_SEC` (default 1800) while still down, and sends a recovery message when healthy again.
 
-The service is socket-activated, so right after a boot it can be inactive while `home-warden.socket` listens: that is not a failure, and the probe is the first connection that starts it (the log says so). `setup-service` also enables `home-warden.service`, so nginx normally starts with the host instead of at the first connection. An alert says why it failed, when the failure began (local time with UTC in parentheses) and for how long, and names the commands to run; the recovery message says when the outage started and how long it lasted. Log lines carry the local time after the UTC stamp.
+The service is socket-activated, so right after a boot it can be inactive while `home-warden-nginx.socket` listens: that is not a failure, and the probe is the first connection that starts it (the log says so). `setup-service` also enables `home-warden-nginx.service`, so nginx normally starts with the host instead of at the first connection. An alert says why it failed, when the failure began (local time with UTC in parentheses) and for how long, and names the commands to run; the recovery message says when the outage started and how long it lasted. Log lines carry the local time after the UTC stamp.
 
 Copy [`etc/home-warden-healthcheck.env.example`](../etc/home-warden-healthcheck.env.example) to `~/.config/home-warden-healthcheck.env` (`chmod 600`). Set a real `HEALTHCHECK_EMAIL_TO` and `HEALTHCHECK_HOST` **only in that local file** (never in the repo). Without `HEALTHCHECK_EMAIL_TO`, the probe still runs and logs; mail is skipped.
 
@@ -243,7 +243,7 @@ openssl dhparam -out ~/conf/home-warden/dhparam.pem 2048
 
 ## Web UI backend
 
-The admin web UI is a FastAPI backend (`scripts/catalog-health-server`) on loopback `127.0.0.1:8090`, with a PAM login and a per-source-IP rate limiter. It is on when `fqdn` is set in `~/.config/home-warden/config.toml`. `setup-service` then installs and restarts `home-warden-web.service`, a system unit run as the owner; with `fqdn` empty it stops and disables it. The unit deliberately sets no `NoNewPrivileges=`: the PAM login runs the setgid `unix_chkpwd` helper, which a no-new-privileges unit would block. The backend binds loopback only and nginx is its only public entrance. On a host whose nginx config is rendered from the catalog, setting `fqdn` makes `render-catalog` include the vhost (proxying to `127.0.0.1:8090` with `X-Forwarded-For` and the `Host` header passed, which the rate limiter and the cookie domain depend on), but neither `setup-service` nor `on-deploy` runs `render-catalog`: render it, write the output to the file `HOME_NGINX_CONF` names, and let the config watch run `nginx -t` and reload (or run `scripts/nginx-test-and-reload`). The certificate and the DNS record are separate steps. A host that serves a hand-written config needs its own vhost for the name with the same proxying. The page's JavaScript bundle (`app/api/static/dist/main.js`) is built, not checked in. `scripts/on-deploy`, which `setup-service` runs, builds it when the web UI is enabled and the bundle is missing or older than `web/` (a frozen `pnpm install` and `pnpm run build`, through the shared helpers of repository-helpers, which must be installed as a sibling clone, at `~/work/ai/repository-helpers`, or named by `REPOSITORY_HELPERS_DIR`); a host without the web UI needs neither node nor repository-helpers. After the hook, `setup-service` refuses to install the unit if the bundle is still missing or stale, and prints the build command to run by hand: `cd web && pnpm install --frozen-lockfile && pnpm run build`. `setup-service` refuses to install the unit when a path it writes into it (the repository, home, scratch, conf and config directories, `services.json`, the zones file, the PKI store) contains anything but letters, digits, space and `. _ / @ : + , = ~ -`: `sed` and systemd read characters such as `&`, `|`, a backslash and `%` differently, so such a path would reach the unit changed. Log: `~/scratch/home-warden/web.log`.
+The admin web UI is a FastAPI backend (`scripts/catalog-health-server`) on loopback `127.0.0.1:8090`, with a PAM login and a per-source-IP rate limiter. It is on when `fqdn` is set in `~/.config/home-warden/config.toml`. `setup-service` then installs and restarts `home-warden.service`, a system unit run as the owner; with `fqdn` empty it stops and disables it. The synthetic catalog entry for that vhost is named `home-warden` (reserved): before enabling `fqdn`, rename any existing `services.json` entry that already uses `name: "home-warden"` or the same `server_name` as `fqdn`, or render/health/heal will refuse the collision. Before upgrading, also rename any existing `services.json` entry named `home-warden-web-ui` (retired), whether or not `fqdn` is set — catalog operations reject that name outright. The unit deliberately sets no `NoNewPrivileges=`: the PAM login runs the setgid `unix_chkpwd` helper, which a no-new-privileges unit would block. The backend binds loopback only and nginx is its only public entrance. On a host whose nginx config is rendered from the catalog, setting `fqdn` makes `render-catalog` include the vhost (proxying to `127.0.0.1:8090` with `X-Forwarded-For` and the `Host` header passed, which the rate limiter and the cookie domain depend on), but neither `setup-service` nor `on-deploy` runs `render-catalog`: render it, write the output to the file `HOME_NGINX_CONF` names, and let the config watch run `nginx -t` and reload (or run `scripts/nginx-test-and-reload`). The certificate and the DNS record are separate steps. A host that serves a hand-written config needs its own vhost for the name with the same proxying. The page's JavaScript bundle (`app/api/static/dist/main.js`) is built, not checked in. `scripts/on-deploy`, which `setup-service` runs, builds it when the web UI is enabled and the bundle is missing or older than `web/` (a frozen `pnpm install` and `pnpm run build`, through the shared helpers of repository-helpers, which must be installed as a sibling clone, at `~/work/ai/repository-helpers`, or named by `REPOSITORY_HELPERS_DIR`); a host without the web UI needs neither node nor repository-helpers. After the hook, `setup-service` refuses to install the unit if the bundle is still missing or stale, and prints the build command to run by hand: `cd web && pnpm install --frozen-lockfile && pnpm run build`. `setup-service` refuses to install the unit when a path it writes into it (the repository, home, scratch, conf and config directories, `services.json`, the zones file, the PKI store) contains anything but letters, digits, space and `. _ / @ : + , = ~ -`: `sed` and systemd read characters such as `&`, `|`, a backslash and `%` differently, so such a path would reach the unit changed. Log: `~/scratch/home-warden/web.log`.
 
 ## Operating units (status, start, stop)
 
@@ -251,15 +251,18 @@ All units are **system** units installed by `setup-service` (need `sudo` for sta
 
 ```bash
 ./scripts/setup-service --status
-systemctl status home-warden.socket home-warden.service \
+systemctl status home-warden-nginx.socket home-warden-nginx.service \
   home-warden-certbot.timer home-warden-reload.path \
   home-warden-healthcheck.timer --no-pager
+# Add home-warden.service when the admin UI fqdn is set in ~/.config/home-warden/config.toml.
 ```
+
 
 | Unit | Role | Typical ops |
 | --- | --- | --- |
-| `home-warden.socket` | Binds 80/443; passes fds to the service | `systemctl status/restart home-warden.socket` |
-| `home-warden.service` | nginx (`-p` scratch, `-c` home conf) | `sudo systemctl reload\|restart home-warden.service` |
+| `home-warden-nginx.socket` | Binds 80/443; passes fds to the service | `systemctl status home-warden-nginx.socket`; `sudo systemctl restart home-warden-nginx.socket` |
+| `home-warden-nginx.service` | nginx (`-p` scratch, `-c` home conf) | `sudo systemctl reload\|restart home-warden-nginx.service` |
+| `home-warden.service` | Admin web UI backend (loopback `:8090`; installed when `fqdn` is set) | `systemctl status home-warden.service`; `sudo systemctl restart home-warden.service` |
 | `home-warden-certbot.timer` | Daily 04:30 → cert renewer | `systemctl list-timers home-warden-certbot.timer`; `sudo systemctl start home-warden-certbot.service` for a one-shot run |
 | `home-warden-certbot.service` | Oneshot renewer (no `[Install]`) | Activated by the timer or manual `start` |
 | `home-warden-reload.path` | Watches nginx conf file + directory, plus CRL / client CA directories (drop-in) | Enabled by setup-service; `systemctl status home-warden-reload.path` |
@@ -269,13 +272,14 @@ systemctl status home-warden.socket home-warden.service \
 | `home-warden-client-pki-crl.timer` | Daily 04:45 → re-sign the client CA's CRL; installed once the store has a CA ([docs/client-pki.md](./client-pki.md)) | `systemctl list-timers home-warden-client-pki-crl.timer`; `sudo systemctl start home-warden-client-pki-crl.service` |
 | `home-warden-client-pki-crl.service` | Oneshot `scripts/client-pki crl` (no `[Install]`) | Activated by the timer or manual `start` |
 
-`setup-service` also installs a root-owned `/usr/local/sbin/home-warden-nginx-test-candidate` helper, `/usr/local/libexec/home-warden/host-guard`, the matching `/etc/sudoers.d/home-warden-web-ui-nginx-test` rule, and the root-owned `/usr/local/etc/home-warden-preview-conf-path` marker that records the one preview candidate path the helper is allowed to test. The web UI backend may only run that exact command via `sudo -n`; both the backend and the helper read the candidate path from the same marker file, so changing `SCRATCH_DIR` means re-running `setup-service` to refresh that single source of truth. Until `setup-service` installs or refreshes those files on the designated host, the UI can still render diffs but `nginx -t` remains unavailable and Apply stays blocked.
+`setup-service` also installs a root-owned `/usr/local/sbin/home-warden-nginx-test-candidate` helper, `/usr/local/libexec/home-warden/host-guard`, the matching `/etc/sudoers.d/home-warden-nginx-test` rule, and the root-owned `/usr/local/etc/home-warden-preview-conf-path` marker that records the one preview candidate path the helper is allowed to test. The web UI backend may only run that exact command via `sudo -n`; both the backend and the helper read the candidate path from the same marker file, so changing `SCRATCH_DIR` means re-running `setup-service` to refresh that single source of truth. Until `setup-service` installs or refreshes those files on the designated host, the UI can still render diffs but `nginx -t` remains unavailable and Apply stays blocked.
 
 Logs (also listed above):
 
 | Unit / script | Log |
 | --- | --- |
-| `home-warden.service` | `~/scratch/home-warden/home-warden.log` (+ nginx `logs/`) |
+| `home-warden-nginx.service` | `~/scratch/home-warden/home-warden.log` (+ nginx `logs/`) |
+| `home-warden.service` | `~/scratch/home-warden/web.log` |
 | cert renewer | `~/scratch/home-warden/cert-renewer.log` |
 | config reload oneshot | `~/scratch/home-warden/nginx-test-and-reload.log` |
 | healthcheck | `~/scratch/home-warden/healthcheck.log` |
@@ -291,7 +295,7 @@ nginx rereads a CRL or client CA bundle only on reload, so a revoke has to trigg
 **What runs:** `home-warden-reload.service` executes `scripts/nginx-test-and-reload` as root:
 
 1. `nginx -t` against the conf + scratch prefix  
-2. On success → `systemctl reload home-warden.service` (restart fallback)  
+2. On success → `systemctl reload home-warden-nginx.service` (restart fallback)  
 3. On `-t` failure → **no reload** (fail closed; last good workers keep serving)
 
 ```bash
@@ -306,11 +310,11 @@ HOME_NGINX_CONF=/path/to/nginx.conf ./scripts/nginx-test-and-reload
 
 Editor save storms / temp files in the conf directory may trigger extra runs; `-t` still prevents applying a broken conf.
 
-**Sandbox caveat:** `home-warden.service` only sees the parts of `/home` it was bound at install time — the conf's own directory, `CONF_DIR`, `SCRATCH_DIR`, and any `root`/`alias`/`include`/`ssl_*` path under a home directory that `setup-service` found via `nginx -T`. If an edit adds a new such path (e.g. a new static `root`), re-run `./scripts/setup-service`; the reload alone passes `nginx -t` (run as root, outside the sandbox) but the live workers will get `403`/`404` or fail to load the file. Discovery binds single files for most file directives, but binds the containing directory for `ssl_crl`, `ssl_client_certificate`, and `ssl_trusted_certificate`: those files are typically republished by atomic rename (a CRL refresh, a rotated CA bundle), and a single-file bind pins the old inode, so nginx would keep reading the stale file across reloads ([#148](https://github.com/the-hcma/home-warden/issues/148)). Keep such a file in a dedicated, key-free directory, since that whole directory becomes readable to the sandbox; if the directory holds a private key (`*.key`, `*.p12`, `*.pfx`, or a PEM `PRIVATE KEY` block), discovery falls back to a single-file bind and warns, trading freshness for keeping the key out of the sandbox. Discovery never exposes `/root`, a bare home directory, a hidden path (`~/.ssh`, `~/.config`, …), or a path with characters outside `[A-Za-z0-9._@+-]` — keep served files under a dedicated directory; `setup-service` warns about any it refused.
+**Sandbox caveat:** `home-warden-nginx.service` only sees the parts of `/home` it was bound at install time — the conf's own directory, `CONF_DIR`, `SCRATCH_DIR`, and any `root`/`alias`/`include`/`ssl_*` path under a home directory that `setup-service` found via `nginx -T`. If an edit adds a new such path (e.g. a new static `root`), re-run `./scripts/setup-service`; the reload alone passes `nginx -t` (run as root, outside the sandbox) but the live workers will get `403`/`404` or fail to load the file. Discovery binds single files for most file directives, but binds the containing directory for `ssl_crl`, `ssl_client_certificate`, and `ssl_trusted_certificate`: those files are typically republished by atomic rename (a CRL refresh, a rotated CA bundle), and a single-file bind pins the old inode, so nginx would keep reading the stale file across reloads ([#148](https://github.com/the-hcma/home-warden/issues/148)). Keep such a file in a dedicated, key-free directory, since that whole directory becomes readable to the sandbox; if the directory holds a private key (`*.key`, `*.p12`, `*.pfx`, or a PEM `PRIVATE KEY` block), discovery falls back to a single-file bind and warns, trading freshness for keeping the key out of the sandbox. Discovery never exposes `/root`, a bare home directory, a hidden path (`~/.ssh`, `~/.config`, …), or a path with characters outside `[A-Za-z0-9._@+-]` — keep served files under a dedicated directory; `setup-service` warns about any it refused.
 
 ## Notes
 
 - Units are **system** (not user linger): systemd binds 80/443 and passes fds via `Environment=NGINX=3:4;`.
 - `ConditionHost` pins the units to the designated host (machine-id **or** hostname); see [Designated host](#designated-host) for the same guard applied inside the scripts themselves.
-- IPv6: each `listen [::]:80` / `listen [::]:443` in the served conf gets a matching IPv6-only socket, via generated `home-warden-ipv6.conf` drop-ins for `home-warden.socket` and `home-warden.service` (which also extend `NGINX=`). Add the IPv6 listens to every vhost that should answer over IPv6, then rerun `setup-service`; see [Dual-stack IPv6](./architecture-socket-activation.md#dual-stack-ipv6).
-- Certbot runs as the operator (not the `home-warden-nginx` account nginx uses); reload of `home-warden.service` is done via a privileged `ExecStartPost` on the oneshot unit (no passwordless sudo required for the timer).
+- IPv6: each `listen [::]:80` / `listen [::]:443` in the served conf gets a matching IPv6-only socket, via generated `home-warden-ipv6.conf` drop-ins for `home-warden-nginx.socket` and `home-warden-nginx.service` (which also extend `NGINX=`). Add the IPv6 listens to every vhost that should answer over IPv6, then rerun `setup-service`; see [Dual-stack IPv6](./architecture-socket-activation.md#dual-stack-ipv6).
+- Certbot runs as the operator (not the `home-warden-nginx` account nginx uses); reload of `home-warden-nginx.service` is done via a privileged `ExecStartPost` on the oneshot unit (no passwordless sudo required for the timer).

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # scripts/lib/nginx-sandbox-binds — which paths from the served nginx conf
-# home-warden.service's sandbox must bind back in, and which it refuses; plus
+# home-warden-nginx.service's sandbox must bind back in, and which it refuses; plus
 # which directories home-warden-reload.path must watch beyond the conf's own.
 #
-# home-warden.service runs with ProtectHome=tmpfs, so any file the served conf
+# home-warden-nginx.service runs with ProtectHome=tmpfs, so any file the served conf
 # references under /home or /root is invisible unless bind-mounted back in
 # (BindReadOnlyPaths=, rendered by scripts/setup-service).
 #
@@ -158,7 +158,7 @@ resolve_nginx_extra_read_paths() {
         target="$(dirname "${path}")"
         if dir_holds_private_key "${target}"; then
           echo "WARNING: binding ${path} (from ${directive}) as a single file: ${target} holds a" \
-            "private key, so a renamed replacement stays stale until home-warden.service" \
+            "private key, so a renamed replacement stays stale until home-warden-nginx.service" \
             "restarts — publish it from a key-free dir" >&2
           target="${path}"
         fi

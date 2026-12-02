@@ -333,7 +333,7 @@ def test_render_preview_wraps_candidate_web_ui_name_collisions_as_validation_err
 
     with pytest.raises(CatalogValidationError, match="reserved service name"):
         render_preview(
-            {"services": [_proxy_service("home-warden-web-ui")]},
+            {"services": [_proxy_service("home-warden")]},
             current_catalog={"services": [_proxy_service("candidate")]},
             current_services_path=tmp_path / "services.json",
         )

@@ -17,7 +17,7 @@
 [Unit]
 Description=home-warden catalog auto-heal (oneshot)
 Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/host-prerequisites.md
-After=network-online.target home-warden.service
+After=network-online.target home-warden-nginx.service
 Wants=network-online.target
 
 [Service]
@@ -34,7 +34,7 @@ Environment=PATH=@@HOME_DIR@@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbi
 # under the operator's ~/.config, not /root/.config.
 Environment=HOME=@@HOME_DIR@@
 # The served catalog includes the web UI's own vhost, read from $XDG_CONFIG_HOME/home-warden/config.toml
-# (#289); pass the same base dir home-warden-web.service gets so a custom one is not silently ignored.
+# (#289); pass the same base dir home-warden.service gets so a custom one is not silently ignored.
 Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"
 Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
 Environment=CONF_DIR=@@CONF_DIR@@
@@ -51,7 +51,7 @@ ExecStart=@@REPO_DIR@@/scripts/catalog-heal --apply-cert
 # only fires after a oneshot's ExecStart exits 0, so gating the reload on
 # it would skip reloading a genuinely renewed cert whenever anything else
 # in the catalog also needed attention. ExecStopPost always runs.
-ExecStopPost=-+/usr/bin/systemctl try-reload-or-restart home-warden.service
+ExecStopPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service
 TimeoutStartSec=1h
 TimeoutStopSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/catalog-heal.log

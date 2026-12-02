@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/lib/service-group — resolve home-warden.service's Group= for the
+# scripts/lib/service-group — resolve home-warden-nginx.service's Group= for the
 # operator-side scripts that hand files back to it (cert lineages, pid file).
 #
 # The certbot/catalog-heal/reload units pass SERVICE_GROUP explicitly, but a
@@ -8,19 +8,30 @@
 # scripts/setup-service actually rendered, including SERVICE_GROUP overrides.
 
 # hw_service_group [fallback] — prints SERVICE_GROUP if set, else the installed
-# home-warden.service's Group=, else fallback (may be empty).
+# nginx unit's Group= (home-warden-nginx.service, or legacy home-warden.service
+# while it still runs nginx), else fallback (may be empty).
 hw_service_group() {
   local -r fallback="${1:-}"
-  local unit_group
+  local unit_group=""
+  local unit
 
   if [[ -n "${SERVICE_GROUP:-}" ]]; then
     printf '%s\n' "${SERVICE_GROUP}"
     return 0
   fi
-  unit_group="$(systemctl show --property=Group --value home-warden.service 2>/dev/null || true)"
-  if [[ -n "${unit_group}" ]]; then
-    printf '%s\n' "${unit_group}"
-    return 0
-  fi
+  for unit in home-warden-nginx.service home-warden.service; do
+    if [[ "${unit}" == home-warden.service ]]; then
+      # After the rename, home-warden.service is the web UI — only use it when it
+      # is still the pre-migration nginx unit.
+      if ! systemctl cat home-warden.service 2>/dev/null | grep -q 'ExecStart=/usr/sbin/nginx'; then
+        continue
+      fi
+    fi
+    unit_group="$(systemctl show --property=Group --value "${unit}" 2>/dev/null || true)"
+    if [[ -n "${unit_group}" ]]; then
+      printf '%s\n' "${unit_group}"
+      return 0
+    fi
+  done
   printf '%s\n' "${fallback}"
 }

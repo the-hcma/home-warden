@@ -1634,7 +1634,7 @@ def test_load_served_catalog_adds_web_ui_when_fqdn_set(tmp_path: Path) -> None:
 
     catalog = load_served_catalog(catalog_path, config_file)
 
-    assert [s["name"] for s in catalog["services"]] == ["svc", "home-warden-web-ui"]
+    assert [s["name"] for s in catalog["services"]] == ["svc", "home-warden"]
     assert catalog["services"][1]["server_name"] == "warden.example.com"
 
 
@@ -1666,7 +1666,7 @@ def test_load_served_catalog_reads_xdg_config_home_by_default(tmp_path: Path, mo
 
     catalog = load_served_catalog(catalog_path)
 
-    assert [s["name"] for s in catalog["services"]] == ["home-warden-web-ui"]
+    assert [s["name"] for s in catalog["services"]] == ["home-warden"]
 
 
 def test_run_all_checks_every_dimension_for_the_web_ui_service(tmp_path: Path) -> None:
@@ -1689,7 +1689,7 @@ def test_run_all_checks_every_dimension_for_the_web_ui_service(tmp_path: Path) -
             max_retries=0,
         )
 
-    assert {r.service for r in results} == {"home-warden-web-ui"}
+    assert {r.service for r in results} == {"home-warden"}
     assert {r.dimension for r in results} == {"cert", "client_cert", "dns", "local_dns", "upstream"}
 
 

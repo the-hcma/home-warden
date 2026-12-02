@@ -111,7 +111,7 @@ def test_the_same_or_an_unknown_running_conf_path_does_not() -> None:
 
 def test_the_conf_path_check_runs_before_the_account_check_in_the_restart_block() -> None:
     text = (ROOT / "scripts/setup-service").read_text()
-    block = text[text.index("if systemctl is-active --quiet home-warden.service") :]
+    block = text[text.index("if systemctl is-active --quiet home-warden-nginx.service") :]
     assert block.index("elif nginx_conf_changed; then") < block.index('elif [[ "$(nginx_master_ids)"')
 
 

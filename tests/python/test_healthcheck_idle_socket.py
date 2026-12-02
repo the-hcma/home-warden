@@ -21,8 +21,8 @@ def _stubs(tmp_path: Path, service: str, socket: str, http: str = "200") -> dict
         "#!/usr/bin/env bash\n"
         'if [[ "$1" == is-active ]]; then\n'
         '  case "${@: -1}" in\n'
-        f"    home-warden.service) echo {service}; [[ {service} == active ]] ;;\n"
-        f"    home-warden.socket) echo {socket}; [[ {socket} == active ]] ;;\n"
+        f"    home-warden-nginx.service) echo {service}; [[ {service} == active ]] ;;\n"
+        f"    home-warden-nginx.socket) echo {socket}; [[ {socket} == active ]] ;;\n"
         "  esac\n"
         "  exit\nfi\nexit 0\n"
     )
@@ -70,7 +70,7 @@ def test_a_stopped_socket_is_unhealthy_and_the_mail_says_nothing_listens(tmp_pat
     mail = _mail(tmp_path)
     assert "UNHEALTHY" in mail
     assert "nothing is listening on ports 80 and 443" in mail
-    assert "systemctl status home-warden.service home-warden.socket" in mail
+    assert "systemctl status home-warden-nginx.service home-warden-nginx.socket" in mail
 
 
 def test_a_failed_service_is_unhealthy_with_the_journal_command(tmp_path: Path) -> None:
@@ -78,7 +78,7 @@ def test_a_failed_service_is_unhealthy_with_the_journal_command(tmp_path: Path) 
     _run(env)
     mail = _mail(tmp_path)
     assert "has failed" in mail
-    assert "journalctl -u home-warden.service" in mail
+    assert "journalctl -u home-warden-nginx.service" in mail
 
 
 def test_the_mail_carries_local_time_and_utc_and_the_log_both_zones(tmp_path: Path) -> None:
@@ -105,7 +105,7 @@ def test_recovery_mail_says_when_it_started_and_how_long_and_what_was_wrong(tmp_
     assert "RECOVERED" in recovery
     assert "Unhealthy from" in recovery
     assert "about 5 min" in recovery
-    assert "What was wrong: home-warden.service is inactive and home-warden.socket is inactive" in recovery
+    assert "What was wrong: home-warden-nginx.service is inactive and home-warden-nginx.socket is inactive" in recovery
 
 
 def test_a_restart_loop_is_not_mistaken_for_an_idle_start(tmp_path: Path) -> None:
@@ -174,10 +174,10 @@ def test_a_service_started_between_readings_is_not_reported_as_not_active(tmp_pa
         "#!/usr/bin/env bash\n"
         'if [[ "$1" == is-active ]]; then\n'
         '  case "${@: -1}" in\n'
-        "    home-warden.service)\n"
+        "    home-warden-nginx.service)\n"
         f'      if [[ -e "{flag}" ]]; then echo active; exit 0; fi\n'
         f'      touch "{flag}"; echo inactive; exit 3 ;;\n'
-        "    home-warden.socket) echo active; exit 0 ;;\n"
+        "    home-warden-nginx.socket) echo active; exit 0 ;;\n"
         "  esac\n"
         "fi\nexit 0\n"
     )

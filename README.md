@@ -14,7 +14,7 @@ The longer-term goal: a one-stop front door for all home services, local and rem
 
 ## What it does
 
-- **Socket-activated nginx** (`home-warden.socket` + `home-warden.service`) — binds 80/443 as root, runs workers as an unprivileged user; distro nginx masked so nothing else competes for the ports.
+- **Socket-activated nginx** (`home-warden-nginx.socket` + `home-warden-nginx.service`) — binds 80/443 as root, runs workers as an unprivileged user; distro nginx masked so nothing else competes for the ports.
 - **Automatic config-watch reload** (`home-warden-reload.path`) — edits to the home nginx conf trigger `nginx -t` then a reload; bad syntax never reaches live workers.
 - **Cert renewal** (`home-warden-certbot.timer`, daily) — DNS-01 via Cloudflare, `scripts/cert-renewer`, reloads nginx after a successful renew.
 - **Healthcheck email alarms** (`home-warden-healthcheck.timer`, every minute) — probes the live service and HTTPS endpoint; emails on failure and recovery.
@@ -41,7 +41,8 @@ The longer-term goal: a one-stop front door for all home services, local and rem
 ./scripts/bootstrap --fix-packages # optional: sudo apt-get install -y missing packages
 ./scripts/bootstrap --fix          # optional: scratch, dhparam, staging certs
 ./scripts/setup-service            # nginx account, nginx -t, install units, start service
-systemctl status home-warden.socket home-warden.service
+systemctl status home-warden-nginx.socket home-warden-nginx.service
+# home-warden.service (admin UI) only when fqdn is set in ~/.config/home-warden/config.toml
 ```
 
 nginx runs as its own locked `home-warden-nginx` system account, never the operator; `setup-service` creates it. Why, and how to create it by hand: [docs/host-prerequisites.md](./docs/host-prerequisites.md#nginx-service-account).
@@ -50,11 +51,14 @@ nginx runs as its own locked `home-warden-nginx` system account, never the opera
 
 ```bash
 ./scripts/setup-service --status
-systemctl status home-warden.socket home-warden.service \
+systemctl status home-warden-nginx.socket home-warden-nginx.service \
   home-warden-certbot.timer home-warden-reload.path \
   home-warden-healthcheck.timer --no-pager
+# Add home-warden.service when the admin UI fqdn is set.
 systemctl list-timers home-warden-certbot.timer home-warden-healthcheck.timer
 ```
+
+
 
 ## Development
 
