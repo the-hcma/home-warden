@@ -1799,8 +1799,6 @@ main() {
 
   grant_service_access
 
-  migrate_legacy_unit_names
-
   deployed_commit="$(git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || true)"
   expand_unit "${unit_template_dir}/home-warden-nginx.socket" "${system_unit_dir}/home-warden-nginx.socket"
   expand_unit "${unit_template_dir}/home-warden-nginx.service" "${system_unit_dir}/home-warden-nginx.service"
@@ -1822,9 +1820,6 @@ main() {
     expand_unit "${unit_template_dir}/home-warden-catalog-heal.service" "${system_unit_dir}/home-warden-catalog-heal.service"
     expand_unit "${unit_template_dir}/home-warden-catalog-heal.timer" "${system_unit_dir}/home-warden-catalog-heal.timer"
   fi
-  if ((web_ui_enabled)); then
-    expand_unit "${unit_template_dir}/home-warden.service" "${system_unit_dir}/home-warden.service"
-  fi
   if ((client_pki_crl_enabled)); then
     expand_unit "${unit_template_dir}/home-warden-client-pki-crl.service" \
       "${system_unit_dir}/home-warden-client-pki-crl.service"
@@ -1836,6 +1831,14 @@ main() {
   install_preview_conf_path
   install_preview_helper
   install_sudoers
+
+  # Retire the legacy nginx/web units only now: every step above that can exit (sudoers validation, socket
+  # drop-ins, resolver and pdns wiring) has passed, so a failure never leaves the host without nginx. It must
+  # still precede the web unit below, which is written to the path the legacy nginx unit occupied.
+  migrate_legacy_unit_names
+  if ((web_ui_enabled)); then
+    expand_unit "${unit_template_dir}/home-warden.service" "${system_unit_dir}/home-warden.service"
+  fi
 
   mask_distro_nginx
 
