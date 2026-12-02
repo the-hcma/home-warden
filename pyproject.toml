@@ -35,7 +35,7 @@ dependencies = [
     "pyyaml>=6.0.4",
     "six>=1.17.0",
     "tiny-pki[cli]==1.0.0",
-    "tldextract>=5.3.2",
+    "tldextract>=5.4.0",
     "urllib3==2.8.0",
     "uvicorn[standard]>=0.54.0",
 ]
