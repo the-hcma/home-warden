@@ -41,7 +41,7 @@ A real run that changed or failed to change a record mails `$DNS_SYNC_MAIL_TO` (
 ## Exit status
 
 - 0: nothing failed.
-- 1: a record failed or was left for a human (`failed` or `manual`); the mail could not be handed over; the zone could not be listed (so `--export` fails too); or the snapshot could not be taken or written, in which case nothing is written.
+- 1: a record failed or was left for a human (`failed` or `manual`); the mail could not be handed over; the zone could not be listed, or, for `--export`, a record set holds records that differ in TTL or proxied flag (the file holds one of each per set, so it cannot be written); or the snapshot could not be taken or written, in which case nothing is written.
 - 2: a usage, file or host error: a conflicting or abbreviated flag, an unreadable or invalid file, no credentials, or a run on a host that is not the one `setup-service --confirm-host` pinned.
 
 ## Before the first real apply

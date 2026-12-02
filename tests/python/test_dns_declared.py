@@ -711,3 +711,25 @@ def test_a_proxied_record_must_declare_an_automatic_ttl(declared_file) -> None:
     assert record.proxied is True and record.ttl == AUTO_TTL
     omitted = GOOD.replace("      ttl: 300\n", "      proxied: true\n")
     assert next(r for r in load_declared(declared_file(omitted)).records if r.rtype == "CNAME").ttl == AUTO_TTL
+
+
+def test_cli_export_exits_1_for_a_set_with_mixed_ttls_and_for_an_unlistable_zone(
+    monkeypatch, tmp_path, declared_file, capsys
+) -> None:
+    _cli(monkeypatch, tmp_path, declared_file, [])
+    argv = ["catalog-dns-sync", "--export", "example.com", "--cloudflare-credentials", str(tmp_path / "cloudflare.ini")]
+    mixed = [
+        {"name": "m.example.com", "type": "A", "content": "192.0.2.1", "ttl": 60},
+        {"name": "m.example.com", "type": "A", "content": "192.0.2.2", "ttl": 120},
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(catalog_dns_sync_cli, "list_zone_records", lambda *a, **kw: mixed)
+    assert catalog_dns_sync_cli.main() == 1
+    assert "different TTL or proxied flag" in capsys.readouterr().err
+
+    def unlistable(*a, **kw):
+        raise RuntimeError("no Cloudflare zone named example.com")
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "list_zone_records", unlistable)
+    assert catalog_dns_sync_cli.main() == 1
+    assert "could not export example.com" in capsys.readouterr().err
