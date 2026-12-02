@@ -41,6 +41,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -141,20 +142,25 @@ def main() -> int:
         print(f"catalog-dns-sync: {e}", file=sys.stderr)
         return 2
 
-    if not args.target and not args.restore and not args.declared and not args.export:
+    # `is not None`: an empty --export "" is a (bad) zone name, not "no mode", and must never fall through to the
+    # catalog sync that DNS_SYNC_TARGET would otherwise enable.
+    if not args.target and not args.restore and args.declared is None and args.export is None:
         print("catalog-dns-sync: --target is required (or set DNS_SYNC_TARGET)", file=sys.stderr)
         return 2
 
     if not enforce_host_guard("catalog-dns-sync"):
         return 2
 
-    if args.declared or args.export:
+    if args.declared is not None or args.export is not None:
+        if args.export is not None and not args.export.strip():
+            print("catalog-dns-sync: --export needs a zone name", file=sys.stderr)
+            return 2
         conflicts = _mode_conflicts(args)
         if conflicts:
-            mode = "--declared" if args.declared else "--export"
+            mode = "--declared" if args.declared is not None else "--export"
             print(f"catalog-dns-sync: {mode} can't be combined with {', '.join(conflicts)}", file=sys.stderr)
             return 2
-        return _declared(args) if args.declared else _export(args)
+        return _declared(args) if args.declared is not None else _export(args)
 
     if args.restore:
         ignored = [
@@ -430,7 +436,11 @@ def _change_mail(
             facts.append((label, f"{text} {url}", link))
     if snapshot_path is not None:
         facts.append(("Snapshot", str(snapshot_path), None))
-        facts.append(("Put back", f"catalog-dns-sync --restore {snapshot_path}", None))
+        put_back = (
+            f"catalog-dns-sync --restore {shlex.quote(str(snapshot_path))} "
+            f"--cloudflare-credentials {shlex.quote(str(args.cloudflare_credentials))}"
+        )
+        facts.append(("Put back", put_back, None))
     notes += [f"NOT DECLARED (left alone): {r['type']} {r['name']} {r.get('content')}" for r in extra]
     subject_line = f"dns-sync on {host}: reconciled {declared.zone} to the declared records ({summary})"
     nothing = "No change is confirmed." if unfinished else "No record changed."
@@ -464,7 +474,7 @@ def _mode_conflicts(args: argparse.Namespace) -> list[str]:
 
     flags = ["--target", "--service", "--old-target", "--proxied", "--dns-only", "--restore"]
     conflicts = [flag for flag in flags if given(flag)]
-    if args.declared and args.export:
+    if args.declared is not None and args.export is not None:
         conflicts.append("--export" if given("--export") else "--declared")
     return conflicts
 

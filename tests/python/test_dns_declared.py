@@ -57,6 +57,7 @@ class FakeZone:
 
     def __init__(self, records: list[dict] | None = None, *, page_size: int = 100, zones=("example.com",)) -> None:
         self.zones = set(zones)
+        self.ignore_ttl_patch = False
         self.records = [{"id": f"r{i}", "proxied": False, "ttl": 1, **r} for i, r in enumerate(records or [])]
         self.page_size = page_size
         self.calls: list[tuple[str, str, dict]] = []
@@ -82,7 +83,7 @@ class FakeZone:
             return {"result": [dict(r) for r in chunk], "result_info": info}
         if method == "PATCH":
             record = next(r for r in self.records if url.endswith("/" + r["id"]))
-            record.update(data)
+            record.update({k: v for k, v in data.items() if not (self.ignore_ttl_patch and k == "ttl")})
             return {"result": record}
         if method == "POST":
             record = {"id": f"r{len(self.records)}", "ttl": 1, **data}
@@ -428,7 +429,9 @@ def test_cli_a_real_run_snapshots_reconciles_and_mails_the_change(monkeypatch, t
     assert len(sent) == 1
     facts = {label: text for label, text, _ in sent[0].facts}
     assert facts["Zone"] == "example.com" and facts["Result"] == "1 updated"
-    assert facts["Put back"] == f"catalog-dns-sync --restore {snaps[0]}"
+    assert facts["Put back"] == (
+        f"catalog-dns-sync --restore {snaps[0]} --cloudflare-credentials {tmp_path / 'cloudflare.ini'}"
+    )
     assert any("NOT DECLARED (left alone): A old.example.com" in n for n in sent[0].notes)
     assert "reconciled example.com" in sent[0].subject
     err = capsys.readouterr().err
@@ -779,3 +782,44 @@ def test_the_mail_of_a_run_with_failures_says_what_is_unconfirmed(monkeypatch, t
     )
     assert catalog_dns_sync_cli.main() == 1
     assert "lists only what is confirmed" in sent[0].notes[0]
+
+
+def test_a_cname_whose_ttl_did_not_take_is_a_failure_not_an_update(zone, declared_file) -> None:
+    fake = zone([{"name": "www.example.com", "type": "CNAME", "content": "apex.example.com", "ttl": 60}])
+    fake.ignore_ttl_patch = True
+    results = _reconcile(load_declared(declared_file()))
+    cname = next(r for r in results if r.service == "www.example.com CNAME")
+    assert cname.status == "failed" and "different proxied flag or TTL" in cname.detail
+    fake.ignore_ttl_patch = False
+    again = next(r for r in _reconcile(load_declared(declared_file())) if r.service == "www.example.com CNAME")
+    assert again.status == "updated" and fake.records[0]["ttl"] == 300
+
+
+@pytest.mark.parametrize("empty", ["", "   "])
+def test_cli_an_empty_export_zone_is_refused_and_never_reaches_the_catalog_sync(
+    monkeypatch, tmp_path, declared_file, capsys, empty
+) -> None:
+    _cli(monkeypatch, tmp_path, declared_file, [])
+    monkeypatch.setenv("DNS_SYNC_TARGET", "192.0.2.1")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["catalog-dns-sync", "--export", empty, "--cloudflare-credentials", str(tmp_path / "cloudflare.ini")],
+    )
+    synced: list[str] = []
+    monkeypatch.setattr(catalog_dns_sync_cli, "sync_dns_record", lambda *a, **kw: synced.append("x"))
+    assert catalog_dns_sync_cli.main() == 2
+    assert "--export needs a zone name" in capsys.readouterr().err and synced == []
+
+
+def test_cli_the_mailed_put_back_command_quotes_both_paths(monkeypatch, tmp_path, declared_file) -> None:
+    creds_dir = tmp_path / "my creds"
+    creds_dir.mkdir()
+    sent, _, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--snapshot-dir", str(tmp_path / "snap dir")])
+    creds = creds_dir / "cloudflare.ini"
+    creds.write_text("dns_cloudflare_api_token = supersecret\n")
+    monkeypatch.setattr(sys, "argv", [a if a != str(tmp_path / "cloudflare.ini") else str(creds) for a in sys.argv])
+    assert catalog_dns_sync_cli.main() == 0
+    put_back = next(text for label, text, _ in sent[0].facts if label == "Put back")
+    assert f"--cloudflare-credentials '{creds}'" in put_back
+    assert f"--restore '{snaps[0]}'" in put_back
