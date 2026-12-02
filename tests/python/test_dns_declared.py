@@ -700,3 +700,14 @@ def test_cli_no_snapshot_skips_the_snapshot_and_the_mail_then_has_no_put_back_li
     assert reconciled == [False] and snaps == []
     assert len(sent) == 1
     assert not {"Snapshot", "Put back"} & {label for label, _, _ in sent[0].facts}
+
+
+def test_a_proxied_record_must_declare_an_automatic_ttl(declared_file) -> None:
+    proxied = GOOD.replace("      ttl: 300\n", "      ttl: 300\n      proxied: true\n")
+    with pytest.raises(ValueError, match="proxied record's ttl must be `auto`"):
+        load_declared(declared_file(proxied))
+    automatic = GOOD.replace("      ttl: 300\n", "      ttl: auto\n      proxied: true\n")
+    record = next(r for r in load_declared(declared_file(automatic)).records if r.rtype == "CNAME")
+    assert record.proxied is True and record.ttl == AUTO_TTL
+    omitted = GOOD.replace("      ttl: 300\n", "      proxied: true\n")
+    assert next(r for r in load_declared(declared_file(omitted)).records if r.rtype == "CNAME").ttl == AUTO_TTL

@@ -10,7 +10,7 @@ The public Cloudflare records of a zone that point at hosts (A, AAAA and CNAME) 
 ./scripts/dns-sync --export example.com > external.yml                     # read-only: a zone in the declared-file shape
 ```
 
-`--declared` and `--export` do not take `--target`, `--service`, `--dns-only`, `--old-target` or `--proxied`: the file carries each record's own addresses, TTL and proxied flag (`ttl` defaults to automatic, `proxied` to off). The `DNS_SYNC_TARGET` environment variable is not a conflict. Flags must be spelled in full: an abbreviation such as `--targ` is refused, so it can never slip past that check.
+`--declared` and `--export` do not take `--target`, `--service`, `--dns-only`, `--old-target` or `--proxied`: the file carries each record's own addresses, TTL and proxied flag (`ttl` defaults to automatic, `proxied` to off; a proxied record must have an automatic `ttl`, because Cloudflare reports automatic for it and any other value would show as a change on every run). The `DNS_SYNC_TARGET` environment variable is not a conflict. Flags must be spelled in full: an abbreviation such as `--targ` is refused, so it can never slip past that check.
 
 ## What it touches
 

@@ -303,6 +303,9 @@ def _parse_record(name: str, rtype: str, body: object) -> DeclaredRecord:
     proxied = body.get("proxied", False)
     if not isinstance(proxied, bool):
         raise ValueError(f"{where}: proxied must be true or false, not {proxied!r}")
+    if proxied and ttl != AUTO_TTL:
+        # Cloudflare stores and returns automatic for a proxied record, so any other TTL would differ on every run.
+        raise ValueError(f"{where}: a proxied record's ttl must be `auto`, not {body.get('ttl')!r}")
     if rtype == "cname":
         target = body.get("target")
         if not _is_name(target):
