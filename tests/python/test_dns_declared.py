@@ -8,6 +8,7 @@ from __future__ import annotations
 import email
 import email.policy
 import json
+import shlex
 import subprocess
 import sys
 import urllib.parse
@@ -823,3 +824,31 @@ def test_cli_the_mailed_put_back_command_quotes_both_paths(monkeypatch, tmp_path
     put_back = next(text for label, text, _ in sent[0].facts if label == "Put back")
     assert f"--cloudflare-credentials '{creds}'" in put_back
     assert f"--restore '{snaps[0]}'" in put_back
+
+
+def test_a_commit_is_named_without_a_link_when_no_repository_url_is_known(monkeypatch, tmp_path, declared_file) -> None:
+    sent, _, _ = _cli(monkeypatch, tmp_path, declared_file, [])
+    monkeypatch.delenv("DNS_SYNC_REPO_URL", raising=False)
+    monkeypatch.setattr(catalog_dns_sync_cli, "repo_url_for", lambda path: "")
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("c" * 40, "declare the records (#7)", True)
+    )
+    assert catalog_dns_sync_cli.main() == 0
+    facts = {label: (text, rich) for label, text, rich in sent[0].facts}
+    assert facts["Commit"] == ("c" * 12, None)
+    assert facts["Subject"][0] == "declare the records (#7)"
+    assert "Pull request" not in facts
+
+
+def test_the_mail_command_is_split_like_a_shell_but_run_without_one(tmp_path: Path) -> None:
+    out = tmp_path / "sent with spaces.eml"
+    script = tmp_path / "my sendmail.py"
+    script.write_text(f"import sys\nopen({str(out)!r}, 'wb').write(sys.stdin.buffer.read())\n")
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} -t"
+    assert send(ChangeMail(subject="s", diff="+x"), "root", command) is True
+    assert out.exists()
+
+
+@pytest.mark.parametrize("command", ["", "   ", "'unbalanced quote", 'sendmail "-t'])
+def test_an_empty_or_malformed_mail_command_is_a_failed_hand_over_not_an_exception(command: str) -> None:
+    assert send(ChangeMail(subject="s"), "root", command) is False
