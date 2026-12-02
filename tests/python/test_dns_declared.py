@@ -582,6 +582,8 @@ def _git_repo(tmp_path: Path, remote: str | None) -> Path:
         ("https://example.org/org/repo.git", "https://example.org/org/repo"),
         ("git@example.org:org/repo.git", "https://example.org/org/repo"),
         ("ssh://git@example.org/org/repo", "https://example.org/org/repo"),
+        ("ssh://git@example.org:2222/org/repo.git", "https://example.org/org/repo"),
+        ("https://example.org:8443/org/repo.git", "https://example.org:8443/org/repo"),
         ("https://user:token@example.org/org/repo.git", "https://example.org/org/repo"),
         ("/some/local/path", ""),
     ],
@@ -642,3 +644,34 @@ def test_a_name_or_target_with_a_trailing_newline_is_refused(declared_file) -> N
     ):
         with pytest.raises(ValueError, match="valid lower-case"):
             load_declared(declared_file(GOOD.replace(*edit)))
+
+
+def test_a_complex_yaml_key_is_a_value_error_not_a_crash(declared_file) -> None:
+    with pytest.raises(ValueError, match="unhashable key"):
+        load_declared(declared_file("zone: example.com\n? [a, b]\n: 1\nrecords: {}\n"))
+
+
+def test_cli_a_complex_yaml_key_is_a_usage_error(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    bad = tmp_path / "bad.yml"
+    bad.write_text("zone: example.com\n? [a, b]\n: 1\nrecords: {}\n")
+    _cli(monkeypatch, tmp_path, lambda: bad, [])
+    assert catalog_dns_sync_cli.main() == 2
+    assert "unhashable key" in capsys.readouterr().err
+
+
+def test_a_symlinked_declared_file_is_asked_about_under_its_real_name(tmp_path: Path) -> None:
+    real = _git_repo(tmp_path, None)
+    subprocess.run(["git", "-C", str(real.parent), "add", "external.yml"], check=True)
+    env = ["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-C", str(real.parent), *env, "commit", "-q", "-m", "declare"], check=True)
+    link = tmp_path / "linked-elsewhere.yml"
+    link.symlink_to(real)
+    commit, subject, clean = declared_file_commit(link) or ("", "", False)
+    assert len(commit) == 40 and subject == "declare" and clean is True
+
+
+def test_a_zone_with_more_pages_than_the_cap_is_an_error_not_an_endless_loop(zone) -> None:
+    fake = zone([{"name": f"h{i}.example.com", "type": "A", "content": "192.0.2.1"} for i in range(2200)])
+    with pytest.raises(RuntimeError, match="more than 20 pages"):
+        list_zone_records("example.com", {"a": "b"}, 5.0, 1)
+    assert sum(1 for m, u, _ in fake.calls if m == "GET" and "page=" in u) == 20

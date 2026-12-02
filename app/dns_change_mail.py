@@ -71,7 +71,8 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
     file on disk is exactly what that commit holds. A file that was never committed (untracked, or only staged) gives
     an empty commit and subject and `clean` False. None when `path` is not in a checkout (or git is missing or slow):
     the mail then says nothing about a commit."""
-    directory = str(path.resolve().parent)
+    resolved = path.resolve()  # git is asked about the file itself, not about the symlink that led here
+    directory = str(resolved.parent)
 
     def git(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True, timeout=10, check=False)
@@ -80,8 +81,8 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
         inside = git("rev-parse", "--is-inside-work-tree")
         if inside.returncode != 0 or inside.stdout.strip() != "true":
             return None
-        log = git("log", "-1", "--format=%H%x00%s", "--", path.name)
-        status = git("status", "--porcelain", "--", path.name)
+        log = git("log", "-1", "--format=%H%x00%s", "--", resolved.name)
+        status = git("status", "--porcelain", "--", resolved.name)
     except (OSError, subprocess.SubprocessError):
         return None
     commit, _, subject = log.stdout.strip().partition("\x00")
@@ -112,9 +113,12 @@ def repo_url_for(path: Path) -> str:
         )
     except (OSError, subprocess.SubprocessError):
         return ""
-    found = re.fullmatch(r"(?:git@([^:/]+):|ssh://git@([^/]+)/|https://([^/]+)/)(.+?)(?:\.git)?/?", proc.stdout.strip())
+    found = re.fullmatch(
+        r"(?:git@([^:/]+):|ssh://git@([^/:]+)(?::\d+)?/|https://([^/]+)/)(.+?)(?:\.git)?/?", proc.stdout.strip()
+    )
     if proc.returncode != 0 or not found:
         return ""
+    # An ssh remote's port is the ssh port, not the web host's; an https remote's port is kept.
     host = (found.group(1) or found.group(2) or found.group(3)).rpartition("@")[2]
     return f"https://{host}/{found.group(4)}"
 

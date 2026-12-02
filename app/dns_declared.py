@@ -130,6 +130,8 @@ def list_zone_records(zone: str, cf_headers: dict[str, str], timeout: float, max
         records += [r for r in batch if r.get("type") in ("A", "AAAA", "CNAME")]
         if pages is None or page >= int(pages):
             return records
+        if page >= _MAX_PAGES:
+            raise RuntimeError(f"the listing of {zone} has more than {_MAX_PAGES} pages of {_PER_PAGE} records")
         page += 1
 
 
@@ -201,6 +203,7 @@ def undeclared_records(declared: Declared, live: list[dict]) -> list[dict]:
 _LABEL = re.compile(r"^(?!-)[a-z0-9_-]{1,63}(?<!-)$")
 
 
+_MAX_PAGES = 20  # so a huge zone cannot turn a listing into an unbounded loop
 _PER_PAGE = 100
 
 
@@ -239,7 +242,11 @@ def _load_yaml(path: Path) -> object:
         seen: set[object] = set()
         for key_node, _ in node.value:
             key = loader.construct_object(key_node, deep=True)
-            if key in seen:
+            try:
+                duplicate = key in seen
+            except TypeError:  # a complex key such as `? [a, b]` loads as a list, which cannot be a mapping key
+                raise yaml.YAMLError(f"unhashable key at line {key_node.start_mark.line + 1}") from None
+            if duplicate:
                 raise yaml.YAMLError(f"duplicate key {key!r} at line {key_node.start_mark.line + 1}")
             seen.add(key)
         return yaml.SafeLoader.construct_mapping(loader, node, deep)
