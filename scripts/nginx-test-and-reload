@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Fail-closed: nginx -t then systemctl reload/restart the active nginx unit
-# (home-warden-nginx.service, or legacy home-warden.service while it still runs
-# nginx before setup-service migrates). Used by home-warden-reload.service.
+# Fail-closed: nginx -t then systemctl reload/restart home-warden-nginx.service.
+# Used by home-warden-reload.service.
 #
 # Env:
 #   HOME_NGINX_CONF  nginx -c path (required unless default resolve works)
@@ -104,26 +103,11 @@ fi
 HW_STATE_OWNER="${owner}"
 export HW_STATE_OWNER
 
-# select_nginx_unit — print the unit that runs nginx. Prefer the post-rename home-warden-nginx.service;
-# until setup-service migrates, fall back to legacy home-warden.service only while it still runs nginx
-# (afterwards that name is the web UI and must not be reloaded here).
-select_nginx_unit() {
-  if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
-    echo "home-warden-nginx.service"
-  elif systemctl is-active --quiet home-warden.service 2>/dev/null \
-    && systemctl cat home-warden.service 2>/dev/null | grep -q 'ExecStart=/usr/sbin/nginx'; then
-    echo "home-warden.service"
-  fi
-}
-
-# unit_still_nginx — setup-service may migrate the legacy unit between selection and the reload/restart
-# below (no lock is shared with it); re-select right before acting so the web UI is never reloaded or
-# restarted in its place.
-unit_still_nginx() {
-  [[ "$(select_nginx_unit)" == "${nginx_unit}" ]]
-}
-
-nginx_unit="$(select_nginx_unit)"
+# home-warden.service is the web UI backend, never nginx: only home-warden-nginx.service is reloaded here.
+nginx_unit=""
+if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
+  nginx_unit="home-warden-nginx.service"
+fi
 
 if [[ -n "${nginx_unit}" ]]; then
   main_pid="$(systemctl show --property=MainPID --value "${nginx_unit}" 2>/dev/null || true)"
@@ -146,10 +130,6 @@ if [[ -n "${nginx_unit}" ]]; then
     # unit_conf equals the config here (the branch above took any other value), so a restart starts nginx on it;
     # when the unit's ExecStart could not be read it is empty and the reload fallback below is all that is safe
     log "restarting ${nginx_unit} (nginx runs ${running_conf}, the config is now ${home_nginx_conf}; a reload cannot change that)"
-    if ! unit_still_nginx; then
-      log "${nginx_unit} no longer runs nginx (unit migration in progress?) — skip restart"
-      exit 0
-    fi
     if systemctl restart "${nginx_unit}"; then
       log "restart OK"
       if ((listens_known && listens_changed == 0)); then hw_fingerprint_save "${listen_state}" "${listen_now}"; fi
@@ -159,19 +139,11 @@ if [[ -n "${nginx_unit}" ]]; then
     exit 1
   fi
   log "reloading ${nginx_unit}"
-  if ! unit_still_nginx; then
-    log "${nginx_unit} no longer runs nginx (unit migration in progress?) — skip reload"
-    exit 0
-  fi
   if systemctl reload "${nginx_unit}"; then
     log "reload OK"
     if ((listens_known && listens_changed == 0)); then hw_fingerprint_save "${listen_state}" "${listen_now}"; fi
   else
     log "reload failed — trying restart"
-    if ! unit_still_nginx; then
-      log "${nginx_unit} no longer runs nginx (unit migration in progress?) — skip restart"
-      exit 0
-    fi
     if systemctl restart "${nginx_unit}"; then
       log "restart OK"
     else

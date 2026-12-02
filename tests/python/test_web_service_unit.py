@@ -191,9 +191,7 @@ def test_a_unit_that_is_disabled_but_still_running_is_stopped_when_the_web_ui_is
     text = SETUP.read_text()
     pattern = (
         r"elif systemctl is-enabled --quiet home-warden\.service 2>/dev/null \|\|\n"
-        r"\s+systemctl is-active --quiet home-warden\.service 2>/dev/null \|\|\n"
-        r"\s+systemctl is-enabled --quiet home-warden-web\.service 2>/dev/null \|\|\n"
-        r"\s+systemctl is-active --quiet home-warden-web\.service"
+        r"\s+systemctl is-active --quiet home-warden\.service 2>/dev/null"
     )
     assert re.search(pattern, text)
 
@@ -271,14 +269,6 @@ def test_setup_service_installs_and_starts_the_unit_only_when_the_web_ui_is_enab
     assert re.search(enable, text)
     assert "run sudo systemctl restart home-warden.service" in text
     assert "run sudo systemctl disable --now home-warden.service" in text
-    # the legacy nginx unit lives at the path the web unit is written to, so the migration must run first,
-    # and only after every earlier step that can abort setup (sudoers validation among them)
-    migrate_call = text.index("\n  migrate_legacy_unit_names\n")
-    web_unit_render = text.index('expand_unit "${unit_template_dir}/home-warden.service"')
-    assert migrate_call < web_unit_render
-    assert text.index("\n  install_sudoers\n") < migrate_call
-    assert text.index("\n  install_host_resolver_dropin\n") < migrate_call
-    assert text.index("\n  install_ipv6_socket_dropins\n") < migrate_call
 
 
 def test_setup_service_reads_no_fqdn_from_a_missing_file(tmp_path: Path) -> None:
