@@ -132,3 +132,4 @@ def test_setup_service_refuses_the_infra_timer_when_dig_is_not_on_the_units_path
     block = SETUP[SETUP.index("if ((infra_health_enabled)); then\n    if [[ ! -f") :]
     block = block[: block.index("if ((web_ui_enabled)); then")]
     assert "command -v dig" in block and "dig not found" in block and "missing=1" in block
+    assert re.search(r'PATH="\$\{HOME\}/\.local/bin:[^"]*" command -v dig', block)

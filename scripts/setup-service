@@ -718,8 +718,8 @@ check_prerequisites() {
       missing=1
     fi
     # The DNS probes run `dig`; without it every dns-auth/dns-recursor check would report a false outage.
-    if ! PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" command -v dig >/dev/null 2>&1; then
-      echo "ERROR: dig not found on the system PATH; the infra-health unit's DNS probes run it" \
+    if ! PATH="${HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" command -v dig >/dev/null 2>&1; then
+      echo "ERROR: dig not found on the unit's PATH (${HOME}/.local/bin and the system directories); the infra-health unit's DNS probes run it" \
         "(install dnsutils on Debian/Ubuntu, bind-utils on RHEL)" >&2
       missing=1
     fi
