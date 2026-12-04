@@ -153,14 +153,24 @@ def _dhcp_option_values(text: str, option: str, problems: list[str]) -> list[str
 
 def _dhcp_statements(text: str) -> list[tuple[str, str]]:
     """The text split into (statement, terminator) pairs, where the terminator is the `;`, `{` or `}` that ended it
-    (an empty string at the end of the text), ignoring any of those inside double quotes. Statements do not depend
-    on line breaks, as in dhcpd.conf itself."""
+    (an empty string at the end of the text). Statements do not depend on line breaks, as in dhcpd.conf itself. A `#`
+    outside double quotes starts a comment that runs to the end of the line, whether it has the line to itself or
+    follows a statement, and a `;`, `{`, `}` or `"` inside a comment means nothing."""
     statements: list[tuple[str, str]] = []
     current: list[str] = []
     quoted = False
+    in_comment = False
     for char in text:
+        if in_comment:
+            if char == "\n":
+                in_comment = False
+                current.append(char)
+            continue
         if char == '"':
             quoted = not quoted
+        elif char == "#" and not quoted:
+            in_comment = True
+            continue
         if not quoted and char in ";{}":
             statements.append(("".join(current).strip(), char))
             current = []
@@ -200,7 +210,8 @@ def _ns_names(zones: dict) -> list[str]:
 
 
 def _read_text(path: Path, problems: list[str]) -> str | None:
-    """The file's text without comment lines, or None (and a problem) when it cannot be read."""
+    """The file's text, or None (and a problem) when it cannot be read. Comments are left for `_dhcp_statements`, which
+    knows quotes."""
     try:
         text = path.read_text()
     except FileNotFoundError:
@@ -209,7 +220,7 @@ def _read_text(path: Path, problems: list[str]) -> str | None:
     except (OSError, UnicodeDecodeError) as exc:
         problems.append(f"cannot read {path}: {type(exc).__name__}")
         return None
-    return re.sub(r"(?m)^\s*#.*$", "", text)
+    return text
 
 
 def _read_zones(path: Path, problems: list[str]) -> dict | None:

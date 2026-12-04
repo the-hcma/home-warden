@@ -215,3 +215,42 @@ def test_an_a_or_ns_entry_of_the_wrong_shape_is_a_problem(tmp_path: Path, entry:
     zones = "domains:\n- domain: lan.example.test\n  records:\n    host.lan.example.test:\n    " + entry
     catalog = read_infra_catalog(make_home(tmp_path, zones=zones))
     assert any("does not have the shape" in problem for problem in catalog.problems)
+
+
+def test_a_trailing_comment_after_a_dhcp_statement_is_ignored(tmp_path: Path) -> None:
+    dhcp4 = (
+        'option domain-name "lan.example.test"; # our domain\n'
+        "option ntp-servers 192.0.2.5; # primary\n"
+        "option domain-name-servers 192.0.2.53;\n"
+    )
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    roles = _by_role(catalog)
+    assert catalog.problems == ()
+    assert "192.0.2.5" in roles[ROLE_NTP].addresses
+    assert roles[ROLE_DNS_RECURSOR].addresses == ("192.0.2.53",)
+
+
+def test_a_semicolon_or_quote_inside_a_comment_means_nothing(tmp_path: Path) -> None:
+    dhcp4 = (
+        'option domain-name "lan.example.test";\n'
+        'option ntp-servers 192.0.2.5; # resolvers; primary "first\n'
+        "option domain-name-servers 192.0.2.53; # { not a block }\n"
+    )
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    roles = _by_role(catalog)
+    assert catalog.problems == ()
+    assert "192.0.2.5" in roles[ROLE_NTP].addresses
+    assert roles[ROLE_DNS_RECURSOR].addresses == ("192.0.2.53",)
+
+
+def test_a_hash_inside_a_quoted_string_is_not_a_comment(tmp_path: Path) -> None:
+    dhcp4 = 'option domain-name "lan#1.example.test";\noption ntp-servers 192.0.2.5;\n'
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    assert catalog.problems == ()
+    assert "192.0.2.5" in _by_role(catalog)[ROLE_NTP].addresses
+
+
+def test_a_commented_out_statement_with_a_semicolon_is_not_read(tmp_path: Path) -> None:
+    dhcp4 = 'option domain-name "lan.example.test";\n#option ntp-servers 198.51.100.1;\noption ntp-servers 192.0.2.5;\n'
+    addresses = _by_role(read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4)))[ROLE_NTP].addresses
+    assert "192.0.2.5" in addresses and "198.51.100.1" not in addresses
