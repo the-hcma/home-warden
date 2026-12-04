@@ -174,31 +174,50 @@ def load_served_catalog(path: Path, config_file: Path | None = None) -> dict:
     return catalog_with_web_ui_service(load_catalog(path), load_config(config_path(config_file)))
 
 
-def _unquote(value: str) -> str:
-    """Drop one pair of matching surrounding quotes, as the configobj parser certbot reads the file with does, so
-    `dns_cloudflare_email = ""` is an empty (unset) value here too."""
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return value[1:-1]
-    return value
+def _config_value(raw: str) -> str:
+    """The value of one `key = value` line as the configobj parser certbot reads the file with sees it: a quoted value
+    is what is inside the matching quotes (anything after them, an inline comment, is dropped, and `""` is an empty,
+    unset value), an unquoted one ends at the first `#` (an inline comment)."""
+    raw = raw.strip()
+    if raw and raw[0] in "\"'":
+        end = raw.find(raw[0], 1)
+        if end != -1:
+            return raw[1:end]
+    return raw.split("#", 1)[0].strip()
+
+
+_CLOUDFLARE_PLACEHOLDER_PREFIX = "REPLACE_WITH_"
 
 
 def _cloudflare_credential_values(path: Path) -> dict[str, str]:
+    """Read the credential lines of the file. A repeated key is an error, as certbot's parser rejects it, and so is a
+    credential still set to the placeholder copied from conf/cloudflare.ini.example, which Cloudflare would refuse.
+    The errors name the key, never the value."""
     values: dict[str, str] = {}
     for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, val = line.partition("=")
-        values[key.strip()] = _unquote(val.strip())
+        key = key.strip()
+        if key in values:
+            raise ValueError(f"{path} sets {key} more than once; certbot-dns-cloudflare refuses a repeated key")
+        values[key] = _config_value(val)
+    for key, val in values.items():
+        if key.startswith("dns_cloudflare_") and val.startswith(_CLOUDFLARE_PLACEHOLDER_PREFIX):
+            raise ValueError(f"{path} still has the example placeholder for {key}; replace it with the real value")
     return values
 
 
 def _classify_cloudflare_credentials(path: Path) -> tuple[str, dict[str, str]] | None:
     """Read the file once and name its form: "token", "global_key", or "mixed" (a token next to the email or the global
-    key). None when the file doesn't exist. Raises ValueError when it exists but holds no usable credentials.
+    key). None only when the path doesn't exist. Raises ValueError when it exists but is not a regular file, or holds
+    no usable credentials.
     """
-    if not path.is_file():
+    if not path.exists():
         return None
+    if not path.is_file():
+        raise ValueError(f"{path} exists but is not a regular file")
     values = _cloudflare_credential_values(path)
     has_token = bool(values.get("dns_cloudflare_api_token"))
     has_key = bool(values.get("dns_cloudflare_email") and values.get("dns_cloudflare_api_key"))

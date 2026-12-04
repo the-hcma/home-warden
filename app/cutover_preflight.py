@@ -299,7 +299,7 @@ def _cloudflare_credential_result(path: Path) -> Result:
     except (OSError, ValueError) as exc:
         return Result("cloudflare-credentials", "fail", str(exc))
     if kind is None:
-        return Result("cloudflare-credentials", "fail", f"{path} is not a regular file")
+        return Result("cloudflare-credentials", "fail", f"{path} is missing")
     if kind == "mixed":
         return Result(
             "cloudflare-credentials",

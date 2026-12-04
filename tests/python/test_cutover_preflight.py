@@ -207,6 +207,15 @@ def test_a_token_next_to_the_email_or_key_fails_because_certbot_refuses_the_mix(
         assert result.status == "fail" and "refuses that mix" in result.detail
 
 
+def test_the_example_placeholder_and_a_repeated_key_fail_the_credentials_check(ctx: Context) -> None:
+    example = Path(__file__).resolve().parents[2] / "conf" / "cloudflare.ini.example"
+    ctx.cloudflare_credentials.write_text(example.read_text())
+    result = _by_name(run_preflight(ctx), "cloudflare-credentials")[0]
+    assert result.status == "fail" and "placeholder" in result.detail
+    ctx.cloudflare_credentials.write_text("dns_cloudflare_api_token = a\ndns_cloudflare_api_token = b\n")
+    assert _by_name(run_preflight(ctx), "cloudflare-credentials")[0].status == "fail"
+
+
 def test_cloudflare_ini_that_is_not_a_regular_file_fails_the_credentials_check(ctx: Context) -> None:
     ctx.cloudflare_credentials.unlink()
     ctx.cloudflare_credentials.mkdir(mode=0o700)

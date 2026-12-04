@@ -291,6 +291,41 @@ def test_quoted_empty_credential_values_count_as_unset_like_certbots_parser(tmp_
     assert parse_cloudflare_credentials(path) == {"Authorization": "Bearer tok", "Content-Type": "application/json"}
 
 
+def test_inline_comments_are_not_part_of_a_credential_value(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text(
+        "dns_cloudflare_api_token = tok # rotated in december\ndns_cloudflare_email = # none\n"
+        'dns_cloudflare_api_key = "" # unset\n'
+    )
+    assert cloudflare_credential_kind(path) == "token"
+    assert parse_cloudflare_credentials(path) == {"Authorization": "Bearer tok", "Content-Type": "application/json"}
+
+
+def test_a_repeated_credential_key_is_rejected_without_echoing_values(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("dns_cloudflare_api_token = secret-one\ndns_cloudflare_api_token = secret-two\n")
+    with pytest.raises(ValueError, match="more than once") as exc:
+        cloudflare_credential_kind(path)
+    assert "secret-one" not in str(exc.value) and "secret-two" not in str(exc.value)
+
+
+def test_an_existing_path_that_is_not_a_file_is_an_error_not_unconfigured(tmp_path: Path) -> None:
+    directory = tmp_path / "cloudflare.ini"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        cloudflare_credential_kind(directory)
+    with pytest.raises(ValueError, match="not a regular file"):
+        parse_cloudflare_credentials(directory)
+
+
+def test_the_placeholder_copied_from_the_example_file_is_not_a_credential(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    example = Path(__file__).resolve().parents[2] / "conf" / "cloudflare.ini.example"
+    path.write_text(example.read_text())
+    with pytest.raises(ValueError, match="example placeholder for dns_cloudflare_api_token"):
+        cloudflare_credential_kind(path)
+
+
 # --- candidate_zone_names -------------------------------------------------
 
 
