@@ -26,6 +26,7 @@ from pathlib import Path
 
 from cryptography import x509
 
+from app.catalog_checks import cloudflare_credential_kind
 from app.timefmt import format_timestamp
 
 _TOOLS = ("nginx", "dig", "uv", "gpg", "openssl")
@@ -291,6 +292,22 @@ def check_domains(ctx: Context, conf: dict[str, set[str]]) -> list[Result]:
     return out
 
 
+def _cloudflare_credential_result(path: Path) -> Result:
+    """A scoped token is the goal; the global key still works but can do anything on the Cloudflare account."""
+    try:
+        kind = cloudflare_credential_kind(path)
+    except (OSError, ValueError) as exc:
+        return Result("cloudflare-credentials", "fail", str(exc))
+    if kind == "global_key":
+        return Result(
+            "cloudflare-credentials",
+            "warn",
+            "uses the account email and global API key; replace them with a scoped dns_cloudflare_api_token "
+            "(docs/host-prerequisites.md, Cloudflare API token)",
+        )
+    return Result("cloudflare-credentials", "ok", "scoped API token")
+
+
 def check_secrets(ctx: Context) -> list[Result]:
     out = []
     # cloudflare.ini drives cert issuance; the session secret belongs to the opt-in web UI and is created on demand.
@@ -303,6 +320,8 @@ def check_secrets(ctx: Context) -> list[Result]:
             continue
         issue = _mode_issue(path, 0o077)
         out.append(Result(label, "fail", issue) if issue else Result(label, "ok", "present, owner-only"))
+        if label == "cloudflare.ini":
+            out.append(_cloudflare_credential_result(path))
     ca_dir = ctx.pki_store / "ca"
     if ca_dir.exists():
         issue = _mode_issue(ca_dir, 0o077)

@@ -42,6 +42,7 @@ from app.catalog_checks import (
     check_local_dns,
     check_stream_upstream,
     check_upstream,
+    cloudflare_credential_kind,
     list_cloudflare_records,
     load_catalog,
     load_served_catalog,
@@ -266,6 +267,18 @@ def test_parse_cloudflare_credentials_email_without_key_raises(tmp_path: Path) -
     path.write_text("dns_cloudflare_email = ops@example.com\n")
     with pytest.raises(ValueError):
         parse_cloudflare_credentials(path)
+
+
+def test_cloudflare_credential_kind_names_the_form_in_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    assert cloudflare_credential_kind(path) is None
+    path.write_text("dns_cloudflare_email = ops@example.com\ndns_cloudflare_api_key = abc\n")
+    assert cloudflare_credential_kind(path) == "global_key"
+    path.write_text("dns_cloudflare_api_token = tok\ndns_cloudflare_email = ops@example.com\n")
+    assert cloudflare_credential_kind(path) == "token"
+    path.write_text("dns_cloudflare_api_token =\n")
+    with pytest.raises(ValueError, match="no usable Cloudflare credentials"):
+        cloudflare_credential_kind(path)
 
 
 # --- candidate_zone_names -------------------------------------------------

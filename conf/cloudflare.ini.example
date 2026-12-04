@@ -1,10 +1,12 @@
-# Copy to conf/cloudflare.ini (gitignored). Prefer one of:
+# Copy to conf/cloudflare.ini (gitignored, mode 0600). Use a scoped API token:
 #
-# A) Global API Key (email + key):
-dns_cloudflare_email = you@example.com
-dns_cloudflare_api_key = REPLACE_WITH_CLOUDFLARE_GLOBAL_API_KEY
+# A) API Token (preferred). Create it in the Cloudflare dashboard (My Profile > API Tokens) limited to the zones in
+#    use, with Zone:DNS:Edit and Zone:Zone:Read. It is usually ~40 chars. See docs/host-prerequisites.md.
+dns_cloudflare_api_token = REPLACE_WITH_CLOUDFLARE_API_TOKEN
 #
-# B) API Token (Zone:DNS:Edit) — usually ~40 chars; do not mix with A:
-# dns_cloudflare_api_token = REPLACE_WITH_CLOUDFLARE_API_TOKEN
+# B) Global API Key (legacy; can do anything on the whole account, certbot-dns-cloudflare warns about it, and
+#    cutover-preflight warns too). Do not mix with A: the token wins when both are present.
+# dns_cloudflare_email = you@example.com
+# dns_cloudflare_api_key = REPLACE_WITH_CLOUDFLARE_GLOBAL_API_KEY
 #
 # https://certbot-dns-cloudflare.readthedocs.io/

@@ -65,8 +65,9 @@ def ctx(tmp_path: Path) -> Context:
     domains = tmp_path / "certbot-domains"
     domains.write_text("app.example.com\nwww.example.com\n")
     cf, secret = tmp_path / "cloudflare.ini", tmp_path / "session-secret"
+    cf.write_text("dns_cloudflare_api_token = tok\n")
+    secret.write_text("x")
     for f in (cf, secret):
-        f.write_text("x")
         f.chmod(0o600)
     pki = tmp_path / "pki"
     (pki / "ca").mkdir(parents=True)
@@ -184,6 +185,29 @@ def test_secret_modes_and_missing_files(ctx: Context) -> None:
     assert by["cloudflare.ini"].status == "fail"
     assert by["session-secret"].status == "warn"  # the web UI is opt-in; the secret is created on demand
     assert by["pki-store"].status == "fail"
+
+
+def test_a_scoped_token_in_cloudflare_ini_is_ok(ctx: Context) -> None:
+    result = _by_name(run_preflight(ctx), "cloudflare-credentials")[0]
+    assert result.status == "ok" and "scoped" in result.detail
+
+
+def test_the_global_api_key_in_cloudflare_ini_is_a_warning_that_names_the_fix(ctx: Context) -> None:
+    ctx.cloudflare_credentials.write_text("dns_cloudflare_email = ops@example.com\ndns_cloudflare_api_key = k\n")
+    result = _by_name(run_preflight(ctx), "cloudflare-credentials")[0]
+    assert result.status == "warn"
+    assert "global API key" in result.detail and "dns_cloudflare_api_token" in result.detail
+    assert "ops@example.com" not in result.detail
+
+
+def test_a_token_wins_over_the_global_key_when_both_are_present(ctx: Context) -> None:
+    ctx.cloudflare_credentials.write_text("dns_cloudflare_api_token = tok\ndns_cloudflare_email = a@example.com\n")
+    assert _by_name(run_preflight(ctx), "cloudflare-credentials")[0].status == "ok"
+
+
+def test_unusable_cloudflare_credentials_fail_the_preflight(ctx: Context) -> None:
+    ctx.cloudflare_credentials.write_text("dns_cloudflare_api_tokenn = tok\n")
+    assert _by_name(run_preflight(ctx), "cloudflare-credentials")[0].status == "fail"
 
 
 def test_no_pki_store_is_a_warning(ctx: Context) -> None:

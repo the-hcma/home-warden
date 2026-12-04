@@ -194,6 +194,25 @@ Local (gitignored) configuration — copy from examples under `conf/` **in the p
 | `conf/certbot-domains.example` | `conf/certbot-domains` |
 | `conf/cloudflare.ini.example` | `conf/cloudflare.ini` |
 
+### Cloudflare API token
+
+`conf/cloudflare.ini` should hold a **scoped API token**, not the account email and global API key. The global key can do anything on the whole Cloudflare account, `certbot-dns-cloudflare` warns about it on every run (`PendingDeprecationWarning`), and `cert-renewer`, `catalog-dns-sync`, `catalog-heal` and the health checks all read this file.
+
+Create the token in the Cloudflare dashboard (My Profile, API Tokens, Create Token) with:
+
+| Permission | Why |
+| --- | --- |
+| `Zone` / `DNS` / `Edit` | the certbot DNS-01 challenge writes TXT records, and the DNS sync writes A, AAAA and CNAME records |
+| `Zone` / `Zone` / `Read` | the DNS lookups resolve a name to its zone |
+
+Under Zone Resources choose **Include, Specific zone** for each zone in use, not "All zones". Put it in the file and remove the email and key lines:
+
+```ini
+dns_cloudflare_api_token = REPLACE_WITH_CLOUDFLARE_API_TOKEN
+```
+
+Keep the file at mode `0600`. When both forms are present the token wins (`parse_cloudflare_credentials`). Prove the token before retiring the key: `scripts/cert-renewer --dry-run` and `scripts/dns-sync --target <ip> --dry-run` both pass, and `scripts/cutover-preflight` reports `cloudflare-credentials` as `ok` (it warns while the file still uses the global key). Then regenerate the global key in the dashboard so a copy left in a backup or a log is dead, and update every host that carries a copy of the file (a replacement host gets one through docs/host-migration.md). Never paste the token or the key into an issue, a log or a pull request.
+
 In a linked worktree, symlink those files from primary (also auto-run by `cert-renewer`):
 
 ```bash
