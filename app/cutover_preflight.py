@@ -314,7 +314,11 @@ def _cloudflare_credential_result(path: Path) -> Result:
             "uses the account email and global API key; replace them with a scoped dns_cloudflare_api_token "
             "(docs/host-prerequisites.md, Cloudflare API token)",
         )
-    return Result("cloudflare-credentials", "ok", "scoped API token")
+    return Result(
+        "cloudflare-credentials",
+        "ok",
+        "an API token is configured (its zones and permissions are not checked here; see docs/host-prerequisites.md)",
+    )
 
 
 def check_secrets(ctx: Context) -> list[Result]:

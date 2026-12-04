@@ -389,6 +389,23 @@ def test_a_reference_to_a_list_or_a_missing_reference_beside_a_default_is_an_err
         assert "secret_" not in str(exc.value)
 
 
+def test_a_blank_token_is_rejected_by_field_name(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text('dns_cloudflare_api_token = "   "\n')
+    for reader in (cloudflare_credential_kind, parse_cloudflare_credentials):
+        with pytest.raises(ValueError, match="blank dns_cloudflare_api_token"):
+            reader(path)
+
+
+def test_a_credential_an_http_header_cannot_carry_is_rejected_without_echoing_it(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("dns_cloudflare_api_token = tok\u2603secret\n", encoding="utf-8")
+    for reader in (cloudflare_credential_kind, parse_cloudflare_credentials):
+        with pytest.raises(ValueError, match="characters in dns_cloudflare_api_token") as exc:
+            reader(path)
+        assert "secret" not in str(exc.value)
+
+
 def test_a_file_that_is_not_utf8_is_rejected_as_such(tmp_path: Path) -> None:
     path = tmp_path / "cloudflare.ini"
     path.write_bytes("dns_cloudflare_api_token = tok\n".encode("utf-16"))

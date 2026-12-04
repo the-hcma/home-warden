@@ -208,6 +208,13 @@ def _classify_cloudflare_credentials(path: Path) -> tuple[str, dict[str, str]] |
             # A wrapped (triple-quoted) value would otherwise pass here and then make the HTTP client reject the header
             # with an error that quotes the credential.
             raise ValueError(f"{path} has line breaks or control characters in {key}")
+        if not values[key].strip():
+            raise ValueError(f"{path} has a blank {key}")
+        try:
+            values[key].encode("latin-1")
+        except UnicodeEncodeError:
+            # An HTTP header carries Latin-1 only; anything else would fail every request before it is sent.
+            raise ValueError(f"{path} has characters in {key} that an HTTP header cannot carry") from None
         if values[key].startswith(_CLOUDFLARE_PLACEHOLDER_PREFIX):
             raise ValueError(f"{path} still has the example placeholder for {key}; replace it with the real value")
     return kind, values

@@ -189,7 +189,7 @@ def test_secret_modes_and_missing_files(ctx: Context) -> None:
 
 def test_a_scoped_token_in_cloudflare_ini_is_ok(ctx: Context) -> None:
     result = _by_name(run_preflight(ctx), "cloudflare-credentials")[0]
-    assert result.status == "ok" and "scoped" in result.detail
+    assert result.status == "ok" and "API token is configured" in result.detail and "not checked" in result.detail
 
 
 def test_the_global_api_key_in_cloudflare_ini_is_a_warning_that_names_the_fix(ctx: Context) -> None:
@@ -227,6 +227,12 @@ def test_a_value_reference_that_crashes_the_parser_is_a_failed_check_not_an_abor
     ctx.cloudflare_credentials.write_text("secret_list = a, b\ndns_cloudflare_api_token = %(secret_list)s\n")
     result = _by_name(run_preflight(ctx), "cloudflare-credentials")[0]
     assert result.status == "fail" and "secret_" not in result.detail
+
+
+def test_a_blank_token_fails_the_credentials_check(ctx: Context) -> None:
+    ctx.cloudflare_credentials.write_text('dns_cloudflare_api_token = " "\n')
+    result = _by_name(run_preflight(ctx), "cloudflare-credentials")[0]
+    assert result.status == "fail" and "blank dns_cloudflare_api_token" in result.detail
 
 
 def test_cloudflare_ini_that_is_not_a_regular_file_fails_the_credentials_check(ctx: Context) -> None:
