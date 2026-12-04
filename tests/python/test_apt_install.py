@@ -1,0 +1,158 @@
+"""`.github/ci/apt-install`: bounded retries of apt for CI, driven with stubbed sudo, timeout and apt-get.
+
+Nothing here touches the network or the package manager: `sudo` and `timeout` are stubs that run the rest of their
+command line, and `apt-get` is a stub that plays back scripted exit codes and output.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / ".github" / "ci" / "apt-install"
+CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
+
+# One line per call, in order: "<exit code>|<text printed>". The stub repeats the last line once the script runs out.
+_APT_GET = """#!/usr/bin/env bash
+n_file="$STUB_DIR/calls"
+echo "$*" >>"$n_file"
+n=$(wc -l <"$n_file")
+line=$(sed -n "${n}p" "$STUB_DIR/script")
+[[ -n "$line" ]] || line=$(tail -n 1 "$STUB_DIR/script")
+printf '%s\\n' "${line#*|}"
+exit "${line%%|*}"
+"""
+
+
+@pytest.fixture
+def stubs(tmp_path: Path) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sudo").write_text('#!/usr/bin/env bash\nexec "$@"\n')
+    # Drop `--kill-after=N <seconds>` and run the command, as timeout does when it does not expire.
+    (bin_dir / "timeout").write_text('#!/usr/bin/env bash\nshift 2\nexec "$@"\n')
+    (bin_dir / "apt-get").write_text(_APT_GET)
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+    return tmp_path
+
+
+def _run(
+    stubs: Path, script: list[str], *args: str, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    (stubs / "script").write_text("\n".join(script) + "\n")
+    (stubs / "calls").write_text("")
+    env = {
+        "PATH": f"{stubs / 'bin'}{os.pathsep}/usr/bin:/bin",
+        "HOME": str(stubs),
+        "STUB_DIR": str(stubs),
+        "APT_INSTALL_PAUSE": "0",
+        **(extra_env or {}),
+    }
+    bash = shutil.which("bash")
+    assert bash
+    return subprocess.run([bash, str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=env, check=False)
+
+
+def _calls(stubs: Path) -> list[str]:
+    return (stubs / "calls").read_text().splitlines()
+
+
+def test_a_healthy_mirror_installs_once(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok", "0|ok"], "nginx", "shellcheck")
+    assert result.returncode == 0, result.stderr
+    calls = _calls(stubs)
+    assert len(calls) == 2
+    assert calls[0].startswith("update") and calls[1].startswith("install")
+    assert "nginx shellcheck" in calls[1]
+    assert "RETRY" not in result.stderr
+
+
+def test_a_timeout_is_retried_and_then_succeeds(stubs: Path) -> None:
+    result = _run(stubs, ["124|", "0|ok", "0|ok"], "nginx")
+    assert result.returncode == 0, result.stderr
+    assert "NOTE: APT_INSTALL_RETRY attempt=1/3 reason=timeout" in result.stderr
+    assert len(_calls(stubs)) == 3  # a timed-out update, then a whole new update and install
+
+
+def test_a_fetch_error_from_the_mirror_is_retried(stubs: Path) -> None:
+    result = _run(
+        stubs, ["0|ok", "100|E: Failed to fetch http://mirror.example/x  Connection timed out", "0|ok", "0|ok"], "nginx"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "reason=fetch" in result.stderr
+
+
+def test_a_mirror_that_never_answers_fails_after_the_attempts_with_a_parseable_line(stubs: Path) -> None:
+    result = _run(stubs, ["124|"], "nginx", extra_env={"APT_INSTALL_ATTEMPTS": "3"})
+    assert result.returncode == 124
+    assert "ERROR: APT_INSTALL_FAILED attempt=3/3 exit=124 reason=timeout packages=nginx" in result.stderr
+    assert len(_calls(stubs)) == 3  # one timed-out update per attempt, never more than the attempts
+
+
+def test_a_permanent_apt_failure_is_not_retried(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok", "100|E: Unable to locate package nope"], "nope")
+    assert result.returncode == 100
+    assert "transient=0" in result.stderr and "RETRY" not in result.stderr
+    assert len(_calls(stubs)) == 2
+
+
+def test_a_spent_budget_stops_with_wait_timeout_before_touching_apt(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok"], "nginx", extra_env={"APT_INSTALL_BUDGET": "5", "APT_INSTALL_MIN_ATTEMPT": "20"})
+    assert result.returncode == 1
+    assert "ERROR: WAIT_TIMEOUT what=apt-install budget=5s attempts_made=0" in result.stderr
+    assert _calls(stubs) == []
+
+
+def test_the_timeouts_are_clamped_to_the_budget_left(stubs: Path) -> None:
+    (stubs / "bin" / "timeout").write_text(
+        '#!/usr/bin/env bash\necho "limit=$2" >>"$STUB_DIR/limits"\nshift 2\nexec "$@"\n'
+    )
+    result = _run(
+        stubs,
+        ["0|ok", "0|ok"],
+        "nginx",
+        extra_env={
+            "APT_INSTALL_BUDGET": "40",
+            "APT_INSTALL_UPDATE_TIMEOUT": "60",
+            "APT_INSTALL_INSTALL_TIMEOUT": "150",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    limits = [int(line.split("=")[1]) for line in (stubs / "limits").read_text().splitlines()]
+    assert len(limits) == 2 and all(limit <= 40 for limit in limits)
+
+
+def test_no_package_is_a_usage_error(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok"])
+    assert result.returncode == 2 and "Usage: apt-install" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["APT_INSTALL_ATTEMPTS", "APT_INSTALL_BUDGET", "APT_INSTALL_UPDATE_TIMEOUT"])
+def test_a_junk_setting_is_rejected(stubs: Path, name: str) -> None:
+    result = _run(stubs, ["0|ok"], "nginx", extra_env={name: "soon"})
+    assert result.returncode == 2 and name in result.stderr
+    assert _calls(stubs) == []
+
+
+def test_every_apt_step_of_the_workflow_goes_through_the_helper() -> None:
+    text = CI_WORKFLOW.read_text()
+    code_lines = [line for line in text.splitlines() if not line.strip().startswith("#")]
+    assert not [line for line in code_lines if "apt-get" in line], "call .github/ci/apt-install, not apt-get"
+    assert sum(".github/ci/apt-install" in line for line in code_lines) == 3
+
+
+def test_the_jobs_that_install_packages_have_room_for_the_whole_retry_budget() -> None:
+    import re
+
+    text = CI_WORKFLOW.read_text()
+    budget_minutes = 300 / 60
+    for job in ("validate", "catalog-render-validate", "dns-catalog-validate"):
+        match = re.search(rf"^  {job}:\n(?:.*\n)*?    timeout-minutes: (\d+)\n", text, re.M)
+        assert match, f"{job} has no timeout-minutes"
+        assert int(match.group(1)) > budget_minutes, f"{job} cannot fit apt-install's 300s budget"

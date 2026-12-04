@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# apt-install — install packages on a CI runner without letting a slow mirror eat the job.
+#
+# Usage: .github/ci/apt-install <package>...
+#
+# Runs `apt-get update` then `apt-get install` under `timeout`, and retries the pair when the failure looks
+# transient: a timeout (exit 124) or a fetch error from the mirror. Anything else (an unknown package, a broken
+# dependency) fails at once, because retrying would only repeat it. The retries are bounded three ways: a number of
+# attempts, a total budget in seconds that every attempt's timeouts are clamped to, and a pause between attempts.
+# A mirror that stalls then costs at most the budget, not the whole job or the merge queue's check window (#201, and
+# the install that overran its cap in the merge queue).
+#
+# Environment:
+#   APT_INSTALL_ATTEMPTS         Attempts (default 3)
+#   APT_INSTALL_BUDGET           Total seconds for all attempts together (default 300)
+#   APT_INSTALL_UPDATE_TIMEOUT   Cap on one `apt-get update`, in seconds (default 60)
+#   APT_INSTALL_INSTALL_TIMEOUT  Cap on one `apt-get install`, in seconds (default 150)
+#   APT_INSTALL_PAUSE            Seconds to pause before a retry (default 10)
+#   APT_INSTALL_MIN_ATTEMPT      Least budget worth starting an attempt with, in seconds (default 20)
+#
+# Machine-parseable output: `NOTE: APT_INSTALL_RETRY`, `ERROR: APT_INSTALL_FAILED` and `ERROR: WAIT_TIMEOUT`.
+
+set -euo pipefail
+
+apt_install_usage() {
+  echo "Usage: apt-install <package>..." >&2
+}
+
+# apt_install_positive <name> <value> — exit 2 unless the value is a positive integer.
+apt_install_positive() {
+  if [[ ! "${2}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "apt-install: ${1} must be a positive integer, got '${2}'" >&2
+    exit 2
+  fi
+}
+
+# apt_install_nonnegative <name> <value> — exit 2 unless the value is a non-negative integer.
+apt_install_nonnegative() {
+  if [[ ! "${2}" =~ ^[0-9]{1,9}$ ]]; then
+    echo "apt-install: ${1} must be a non-negative integer, got '${2}'" >&2
+    exit 2
+  fi
+}
+
+# apt_install_cap <seconds left> <cap> — the smaller of the two.
+apt_install_cap() {
+  if (("${1}" < "${2}")); then
+    echo "${1}"
+  else
+    echo "${2}"
+  fi
+}
+
+# apt_install_reason <exit code> <output> — "timeout" or "fetch" for a transient failure, nothing otherwise.
+apt_install_reason() {
+  local -r code="${1}"
+  local -r output="${2}"
+  if ((code == 124 || code == 137)); then
+    echo "timeout"
+    return 0
+  fi
+  if grep --quiet --extended-regexp --ignore-case \
+    'Failed to fetch|Temporary failure|Could not (connect|resolve)|Connection (timed out|failed|reset)|Hash Sum mismatch|Unable to connect|Some index files failed to download|404 +Not Found|Bad Gateway|Service Unavailable' \
+    <<<"${output}"; then
+    echo "fetch"
+  fi
+}
+
+main() {
+  if (($# == 0)); then
+    apt_install_usage
+    exit 2
+  fi
+
+  local -r attempts="${APT_INSTALL_ATTEMPTS:-3}"
+  local -r budget="${APT_INSTALL_BUDGET:-300}"
+  local -r update_cap="${APT_INSTALL_UPDATE_TIMEOUT:-60}"
+  local -r install_cap="${APT_INSTALL_INSTALL_TIMEOUT:-150}"
+  local -r pause="${APT_INSTALL_PAUSE:-10}"
+  local -r min_attempt="${APT_INSTALL_MIN_ATTEMPT:-20}"
+  apt_install_positive APT_INSTALL_ATTEMPTS "${attempts}"
+  apt_install_positive APT_INSTALL_BUDGET "${budget}"
+  apt_install_positive APT_INSTALL_UPDATE_TIMEOUT "${update_cap}"
+  apt_install_positive APT_INSTALL_INSTALL_TIMEOUT "${install_cap}"
+  apt_install_nonnegative APT_INSTALL_PAUSE "${pause}"
+  apt_install_positive APT_INSTALL_MIN_ATTEMPT "${min_attempt}"
+
+  local -r deadline=$((SECONDS + budget))
+  local attempt=1 code=0 output reason left limit
+  while ((attempt <= attempts)); do
+    left=$((deadline - SECONDS))
+    if ((left < min_attempt)); then
+      echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=$((attempt - 1)) packages=$*" >&2
+      return 1
+    fi
+    echo "apt-install: attempt ${attempt}/${attempts}, ${left}s of the ${budget}s budget left: $*"
+    code=0
+    limit="$(apt_install_cap "${left}" "${update_cap}")"
+    output="$(sudo timeout --kill-after=5 "${limit}" apt-get update --quiet --quiet 2>&1)" || code=$?
+    printf '%s\n' "${output}"
+    if ((code == 0)); then
+      left=$((deadline - SECONDS))
+      if ((left < 1)); then
+        echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt} packages=$*" >&2
+        return 1
+      fi
+      limit="$(apt_install_cap "${left}" "${install_cap}")"
+      output="$(sudo timeout --kill-after=5 "${limit}" apt-get install --yes --quiet --quiet \
+        --option DPkg::Lock::Timeout=60 --option Acquire::http::Timeout=30 --option Acquire::https::Timeout=30 \
+        --option Acquire::Retries=1 "$@" 2>&1)" || code=$?
+      printf '%s\n' "${output}"
+    fi
+    if ((code == 0)); then
+      return 0
+    fi
+    reason="$(apt_install_reason "${code}" "${output}")"
+    if [[ -z "${reason}" ]]; then
+      echo "ERROR: APT_INSTALL_FAILED attempt=${attempt}/${attempts} exit=${code} transient=0 packages=$*" >&2
+      return "${code}"
+    fi
+    if ((attempt == attempts)); then
+      echo "ERROR: APT_INSTALL_FAILED attempt=${attempt}/${attempts} exit=${code} reason=${reason} packages=$*" >&2
+      return "${code}"
+    fi
+    echo "NOTE: APT_INSTALL_RETRY attempt=${attempt}/${attempts} reason=${reason} pause=${pause}s" >&2
+    sleep "${pause}"
+    attempt=$((attempt + 1))
+  done
+}
+
+main "$@"
