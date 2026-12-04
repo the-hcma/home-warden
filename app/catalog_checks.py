@@ -234,6 +234,10 @@ def _cloudflare_credential_values(path: Path) -> dict[str, str]:
         ) from None
     except UnicodeDecodeError:
         raise ValueError(f"{path} is not valid UTF-8") from None
+    except (TypeError, AttributeError):
+        # ConfigObj raises these (not a ConfigObjError) when a value reference points at a list, or at nothing while a
+        # plain DEFAULT value exists. The message would quote the reference, so it is replaced.
+        raise ValueError(f"{path} has a value reference that certbot-dns-cloudflare cannot resolve") from None
     values: dict[str, str] = {}
     for key, value in found.items():
         if value is None:

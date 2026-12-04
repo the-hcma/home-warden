@@ -377,6 +377,18 @@ def test_a_bad_value_reference_is_an_error_that_does_not_print_the_reference(tmp
     assert "secret_name" not in str(exc.value)
 
 
+def test_a_reference_to_a_list_or_a_missing_reference_beside_a_default_is_an_error_not_a_crash(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    for text in (
+        "secret_list = a, b\ndns_cloudflare_api_token = %(secret_list)s\n",
+        "DEFAULT = plain\ndns_cloudflare_api_token = %(secret_missing)s\n",
+    ):
+        path.write_text(text)
+        with pytest.raises(ValueError, match="value reference") as exc:
+            cloudflare_credential_kind(path)
+        assert "secret_" not in str(exc.value)
+
+
 def test_a_file_that_is_not_utf8_is_rejected_as_such(tmp_path: Path) -> None:
     path = tmp_path / "cloudflare.ini"
     path.write_bytes("dns_cloudflare_api_token = tok\n".encode("utf-16"))
