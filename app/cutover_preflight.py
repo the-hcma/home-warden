@@ -363,6 +363,18 @@ def check_certbot_dry_run(ctx: Context, credentials_ok: bool = True) -> list[Res
                 "skipped: the cloudflare-credentials check failed, and certbot would log the unreadable line",
             )
         ]
+    if ctx.certbot_dry_run and (ctx.repo_dir / ".git").is_file():
+        # In a linked worktree cert-renewer first runs link-runtime-conf, which replaces a regular conf/cloudflare.ini
+        # with a symlink to the primary checkout's copy. The file checked above is then not the file certbot reads, and
+        # an unchecked, malformed one would be logged by certbot with its offending line.
+        return [
+            Result(
+                "certbot-dry-run",
+                "warn",
+                "skipped in a linked worktree: cert-renewer would relink conf/cloudflare.ini from the primary "
+                "checkout, so the file checked here is not necessarily the one certbot reads; run it from the primary",
+            )
+        ]
     if not ctx.certbot_dry_run:
         return [
             Result(

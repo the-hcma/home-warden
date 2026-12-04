@@ -259,6 +259,39 @@ def test_the_certbot_dry_run_is_skipped_when_the_credentials_check_fails_and_say
     assert not [cmd for cmd in started if cmd and cmd[0].endswith("cert-renewer")]
 
 
+def test_the_certbot_dry_run_is_skipped_in_a_linked_worktree_because_cert_renewer_would_relink_the_file(
+    ctx: Context,
+) -> None:
+    started: list[list[str]] = []
+    original = ctx.run
+
+    def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        started.append(cmd)
+        return original(cmd, timeout)
+
+    ctx.run = run
+    ctx.certbot_dry_run = True
+    (ctx.repo_dir / ".git").write_text("gitdir: /elsewhere/.git/worktrees/x\n")  # a linked worktree has a .git file
+    result = _by_name(run_preflight(ctx), "certbot-dry-run")[0]
+    assert result.status == "warn" and "linked worktree" in result.detail
+    assert not [cmd for cmd in started if cmd and cmd[0].endswith("cert-renewer")]
+
+
+def test_the_certbot_dry_run_still_runs_in_a_primary_checkout_whose_git_is_a_directory(ctx: Context) -> None:
+    started: list[list[str]] = []
+    original = ctx.run
+
+    def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        started.append(cmd)
+        return original(cmd, timeout)
+
+    ctx.run = run
+    ctx.certbot_dry_run = True
+    (ctx.repo_dir / ".git").mkdir()
+    run_preflight(ctx)
+    assert [cmd for cmd in started if cmd and cmd[0].endswith("cert-renewer")]
+
+
 def test_the_certbot_dry_run_still_runs_when_the_credentials_check_passes(ctx: Context) -> None:
     started: list[list[str]] = []
     original = ctx.run
