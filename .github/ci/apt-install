@@ -119,7 +119,7 @@ main() {
   local attempt=1 code=0 output update_output reason left limit
   while ((attempt <= attempts)); do
     left=$((deadline - SECONDS))
-    if ((left < min_attempt)); then
+    if ((left < min_attempt || left <= apt_install_kill_after)); then
       echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=$((attempt - 1)) packages=$*" >&2
       return 1
     fi

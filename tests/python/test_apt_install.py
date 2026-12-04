@@ -138,6 +138,13 @@ def test_a_spent_budget_stops_with_wait_timeout_before_touching_apt(stubs: Path)
     assert _calls(stubs) == []
 
 
+def test_a_budget_within_the_kill_grace_stops_before_the_update_even_with_a_tiny_minimum(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok"], "nginx", extra_env={"APT_INSTALL_BUDGET": "5", "APT_INSTALL_MIN_ATTEMPT": "1"})
+    assert result.returncode == 1
+    assert "ERROR: WAIT_TIMEOUT what=apt-install budget=5s attempts_made=0" in result.stderr
+    assert _calls(stubs) == []
+
+
 def test_the_timeouts_are_clamped_to_the_budget_left(stubs: Path) -> None:
     (stubs / "bin" / "timeout").write_text(
         '#!/usr/bin/env bash\necho "limit=$2" >>"$STUB_DIR/limits"\nshift 2\nexec "$@"\n'
