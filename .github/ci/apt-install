@@ -94,7 +94,7 @@ main() {
   apt_install_positive APT_INSTALL_MIN_ATTEMPT "${min_attempt}"
 
   local -r deadline=$((SECONDS + budget))
-  local attempt=1 code=0 output reason left limit
+  local attempt=1 code=0 output update_output reason left limit
   while ((attempt <= attempts)); do
     left=$((deadline - SECONDS))
     if ((left < min_attempt)); then
@@ -106,6 +106,9 @@ main() {
     limit="$(apt_install_cap "${left}" "${update_cap}")"
     output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" apt-get update --quiet --quiet 2>&1)" || code=$?
     printf '%s\n' "${output}"
+    # Kept for the classification below: an update that fetched nothing can still exit 0 with only a warning, and the
+    # install then fails with "Unable to locate package", which is the mirror's fault and worth a retry.
+    update_output="${output}"
     if ((code == 0)); then
       left=$((deadline - SECONDS))
       if ((left <= apt_install_kill_after)); then
@@ -122,7 +125,7 @@ main() {
     if ((code == 0)); then
       return 0
     fi
-    reason="$(apt_install_reason "${code}" "${output}")"
+    reason="$(apt_install_reason "${code}" "${update_output}"$'\n'"${output}")"
     if [[ -z "${reason}" ]]; then
       echo "ERROR: APT_INSTALL_FAILED attempt=${attempt}/${attempts} exit=${code} transient=0 packages=$*" >&2
       return "${code}"

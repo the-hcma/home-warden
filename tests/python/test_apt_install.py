@@ -95,6 +95,21 @@ def test_a_mirror_that_never_answers_fails_after_the_attempts_with_a_parseable_l
     assert len(_calls(stubs)) == 3  # one timed-out update per attempt, never more than the attempts
 
 
+def test_an_update_that_fetched_nothing_but_exited_zero_makes_the_failed_install_a_retry(stubs: Path) -> None:
+    result = _run(
+        stubs,
+        [
+            "0|W: Failed to fetch http://mirror.example/dists/x/InRelease  Temporary failure resolving",
+            "100|E: Unable to locate package nginx",
+            "0|ok",
+            "0|ok",
+        ],
+        "nginx",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "NOTE: APT_INSTALL_RETRY attempt=1/3 reason=fetch" in result.stderr
+
+
 def test_a_permanent_apt_failure_is_not_retried(stubs: Path) -> None:
     result = _run(stubs, ["0|ok", "100|E: Unable to locate package nope"], "nope")
     assert result.returncode == 100
