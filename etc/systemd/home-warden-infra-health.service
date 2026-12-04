@@ -26,13 +26,17 @@ Environment=PATH=@@HOME_DIR@@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbi
 Environment=HOME=@@HOME_DIR@@
 # The operator-saved SMTP settings live under $XDG_CONFIG_HOME (the web UI's Settings page writes them).
 Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"
-Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
+Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"
 Environment="HOME_REPO_DIR=@@HOME_REPO_DIR@@"
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env
 ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert
 # No SuccessExitStatus: a failed probe makes the unit fail (like catalog-heal), after this pass has mailed or logged
 # it, so `systemctl --failed` shows a check that found a problem, and no other exit can pass for a clean run.
-TimeoutStartSec=5min
+# The probes run one after another, so a pass takes up to (addresses to probe) x CATALOG_HEALTH_TIMEOUT_SEC when hosts
+# drop packets silently (alerts and the saved state come only after the last probe). 30 minutes covers the default 5 s
+# timeout with room to spare, and a raised CATALOG_HEALTH_TIMEOUT_SEC up to about a minute for a few dozen addresses;
+# for more, add a drop-in (`systemctl edit home-warden-infra-health.service`) with a larger TimeoutStartSec.
+TimeoutStartSec=30min
 TimeoutStopSec=1min
 StandardOutput=append:@@SCRATCH_DIR@@/infra-health.log
 StandardError=append:@@SCRATCH_DIR@@/infra-health.log

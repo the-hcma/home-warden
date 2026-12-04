@@ -37,6 +37,13 @@ def test_the_service_gets_the_home_checkout_and_the_smtp_settings_home() -> None
     assert "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env" in SERVICE
 
 
+def test_the_service_quotes_the_scratch_dir_and_leaves_the_probes_time_to_finish() -> None:
+    assert 'Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"' in SERVICE
+    assert not re.search(r"^Environment=SCRATCH_DIR=", SERVICE, re.M)
+    match = re.search(r"^TimeoutStartSec=(\d+)min$", SERVICE, re.M)
+    assert match and int(match.group(1)) >= 30
+
+
 def test_the_timer_starts_the_service_and_is_installed_by_the_timers_target() -> None:
     assert "Unit=home-warden-infra-health.service" in TIMER
     assert "WantedBy=timers.target" in TIMER and "Persistent=true" in TIMER
