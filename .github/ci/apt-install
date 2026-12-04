@@ -16,6 +16,10 @@
 # reserved inside each attempt's limit), not the whole job or the merge queue's check window (#201, and the install that
 # overran its cap in the merge queue).
 #
+# Layout: top to bottom in the order the pieces are used (constants and validators, the failure classifier, the dpkg
+# recovery, then main) instead of sorted by name, so the file reads as the flow it implements. Everything is defined
+# before the one `main` call at the end, so the order carries no initialization dependency.
+#
 # Environment:
 #   APT_INSTALL_ATTEMPTS         Attempts (default 3)
 #   APT_INSTALL_BUDGET           Total seconds for all attempts together (default 300)
@@ -175,6 +179,10 @@ main() {
   apt_install_positive APT_INSTALL_MIN_ATTEMPT "${min_attempt}"
 
   local -r deadline=$((SECONDS + budget))
+  # What the next attempt needs to be worth starting: the minimum, and more than the kill grace (the check at the top
+  # of the loop). Both the pause check and the recovery reservation use it, so neither spends time on a retry that the
+  # loop would then refuse.
+  local -r attempt_floor=$((min_attempt > apt_install_kill_after ? min_attempt : apt_install_kill_after + 1))
   local attempt=1 code=0 installing output update_output reason left limit delay doublings
   while ((attempt <= attempts)); do
     left=$((deadline - SECONDS))
@@ -223,7 +231,7 @@ main() {
     doublings=$((attempt > 11 ? 10 : attempt - 1))
     delay=$((pause * (1 << doublings) + RANDOM % (jitter_max + 1)))
     left=$((deadline - SECONDS))
-    if ((left - delay < min_attempt)); then
+    if ((left - delay < attempt_floor)); then
       # No time left for another attempt after the pause: say so now instead of sleeping into the same answer.
       echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt}" \
         "reason=${reason} packages=$*" >&2
@@ -233,7 +241,7 @@ main() {
     # An install killed by its timeout, or one apt says was interrupted, can leave a package half-configured; finish it
     # first, inside the budget that is left after the pause and one more attempt's minimum.
     if [[ "${reason}" == interrupted ]] || { ((installing)) && [[ "${reason}" == timeout ]]; }; then
-      apt_install_recover $((left - delay - min_attempt))
+      apt_install_recover $((left - delay - attempt_floor))
     fi
     sleep "${delay}"
     attempt=$((attempt + 1))
