@@ -284,6 +284,13 @@ def test_cloudflare_credential_kind_names_the_form_in_the_file(tmp_path: Path) -
         cloudflare_credential_kind(path)
 
 
+def test_quoted_empty_credential_values_count_as_unset_like_certbots_parser(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text('dns_cloudflare_api_token = "tok"\ndns_cloudflare_email = ""\ndns_cloudflare_api_key = \'\'\n')
+    assert cloudflare_credential_kind(path) == "token"
+    assert parse_cloudflare_credentials(path) == {"Authorization": "Bearer tok", "Content-Type": "application/json"}
+
+
 # --- candidate_zone_names -------------------------------------------------
 
 

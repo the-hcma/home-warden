@@ -174,6 +174,14 @@ def load_served_catalog(path: Path, config_file: Path | None = None) -> dict:
     return catalog_with_web_ui_service(load_catalog(path), load_config(config_path(config_file)))
 
 
+def _unquote(value: str) -> str:
+    """Drop one pair of matching surrounding quotes, as the configobj parser certbot reads the file with does, so
+    `dns_cloudflare_email = ""` is an empty (unset) value here too."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
 def _cloudflare_credential_values(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     for line in path.read_text().splitlines():
@@ -181,7 +189,7 @@ def _cloudflare_credential_values(path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, val = line.partition("=")
-        values[key.strip()] = val.strip()
+        values[key.strip()] = _unquote(val.strip())
     return values
 
 
