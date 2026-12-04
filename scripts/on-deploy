@@ -5,7 +5,8 @@
 #   1. Ensures scratch layout + durable conf/certs dirs + modules symlink + empty log files
 #   2. Optionally validates nginx config (sudo nginx -t when passwordless sudo works)
 #   3. Builds the web UI bundle (web/, esbuild) when the web UI is enabled (fqdn in config.toml) and the bundle is
-#      missing or older than its sources; a host without the web UI needs neither node nor repository-helpers
+#      missing, older than its sources or stamped with another commit than HEAD; a host without the web UI needs
+#      neither node nor repository-helpers
 #   4. Records the deployed git SHA under ~/scratch/home-warden/on-deploy-sha
 #
 # Exit code contract (consumed by scripts/setup-service):
@@ -159,7 +160,8 @@ build_web_ui_bundle() {
     return 2
   fi
   if hw_web_ui_bundle_stale "${repo_dir}"; then
-    echo "on-deploy: the web UI build ran but app/api/static/dist/main.js is still missing or old" >&2
+    echo "on-deploy: the web UI build ran but app/api/static/dist/main.js is still missing or old," \
+      "or its commit-sha stamp differs from HEAD" >&2
     return 2
   fi
   return 0
