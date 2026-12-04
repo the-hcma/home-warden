@@ -717,6 +717,12 @@ check_prerequisites() {
         "(install it: https://docs.astral.sh/uv/)" >&2
       missing=1
     fi
+    # The DNS probes run `dig`; without it every dns-auth/dns-recursor check would report a false outage.
+    if ! PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" command -v dig >/dev/null 2>&1; then
+      echo "ERROR: dig not found on the system PATH; the infra-health unit's DNS probes run it" \
+        "(install dnsutils on Debian/Ubuntu, bind-utils on RHEL)" >&2
+      missing=1
+    fi
     # These values go into the unit through sed, so they pass the same check as the web UI's paths.
     local infra_label infra_value infra_problem
     for infra_label in home_repo_dir XDG_CONFIG_HOME; do

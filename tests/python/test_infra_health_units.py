@@ -126,3 +126,9 @@ def test_setup_service_refuses_the_infra_timer_when_uv_is_not_where_the_unit_loo
     block = SETUP[SETUP.index("if ((infra_health_enabled)); then\n    if [[ ! -f") :]
     block = block[: block.index("if ((web_ui_enabled)); then")]
     assert '[[ ! -x "${HOME}/.local/bin/uv" ]]' in block and "uv not found" in block and "missing=1" in block
+
+
+def test_setup_service_refuses_the_infra_timer_when_dig_is_not_on_the_units_path() -> None:
+    block = SETUP[SETUP.index("if ((infra_health_enabled)); then\n    if [[ ! -f") :]
+    block = block[: block.index("if ((web_ui_enabled)); then")]
+    assert "command -v dig" in block and "dig not found" in block and "missing=1" in block
