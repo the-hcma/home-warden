@@ -71,8 +71,10 @@ apt_install_cap() {
 # The mirror trouble apt reports in its own words.
 apt_install_fetch_errors='Failed to fetch|Temporary failure|Could not (connect|resolve)'
 apt_install_fetch_errors+='|Connection (timed out|failed|reset)'
-apt_install_fetch_errors+='|Hash Sum mismatch|Unable to connect|Some index files failed to download|404 +Not Found'
+apt_install_fetch_errors+='|Hash Sum mismatch|Unable to connect|404 +Not Found'
 apt_install_fetch_errors+='|Bad Gateway|Service Unavailable'
+# "Some index files failed to download" is left out on purpose: apt adds it after any individual failure, an access
+# error included, so it says nothing about whether the failure was transient. The specific line before it decides.
 readonly apt_install_fetch_errors
 
 # Failures that look like fetch errors (apt prefixes them with "Failed to fetch") but that retrying cannot fix.

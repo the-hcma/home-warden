@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / ".github" / "ci" / "apt-install"
@@ -377,6 +378,24 @@ def test_a_403_for_one_package_does_not_hide_a_transient_failure_for_another_in_
     assert "reason=fetch" in result.stderr
 
 
+def test_the_aggregate_index_warning_is_not_evidence_that_an_access_error_was_transient(stubs: Path) -> None:
+    update = (
+        "W: Failed to fetch https://packages.example.net/dists/x/InRelease  403  Forbidden [IP: 192.0.2.1 443]\\n"
+        "W: Some index files failed to download. They have been ignored, or old ones used instead."
+    )
+    result = _run(stubs, [f"0|{update}", "100|E: Unable to locate package nginx"], "nginx")
+    assert result.returncode == 100
+    assert "transient=0" in result.stderr and "RETRY" not in result.stderr
+
+
+def test_the_workflow_timeout_test_notices_a_job_that_lost_its_own_timeout() -> None:
+    text = CI_WORKFLOW.read_text()
+    # Drop only validate's job-level timeout: the next job's value must not stand in for it.
+    broken = text.replace("    timeout-minutes: 10\n", "", 1)
+    jobs = yaml.safe_load(broken)["jobs"]
+    assert "timeout-minutes" not in jobs["validate"]
+
+
 def test_no_package_is_a_usage_error(stubs: Path) -> None:
     result = _run(stubs, ["0|ok"])
     assert result.returncode == 2 and "Usage: apt-install" in result.stderr
@@ -397,11 +416,8 @@ def test_every_apt_step_of_the_workflow_goes_through_the_helper() -> None:
 
 
 def test_the_jobs_that_install_packages_have_room_for_the_whole_retry_budget() -> None:
-    import re
-
-    text = CI_WORKFLOW.read_text()
+    jobs = yaml.safe_load(CI_WORKFLOW.read_text())["jobs"]
     budget_minutes = 300 / 60
     for job in ("validate", "catalog-render-validate", "dns-catalog-validate"):
-        match = re.search(rf"^  {job}:\n(?:.*\n)*?    timeout-minutes: (\d+)\n", text, re.M)
-        assert match, f"{job} has no timeout-minutes"
-        assert int(match.group(1)) > budget_minutes, f"{job} cannot fit apt-install's 300s budget"
+        assert "timeout-minutes" in jobs[job], f"{job} has no timeout-minutes of its own"
+        assert jobs[job]["timeout-minutes"] > budget_minutes, f"{job} cannot fit apt-install's 300s budget"
