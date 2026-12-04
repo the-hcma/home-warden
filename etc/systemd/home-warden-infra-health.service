@@ -30,10 +30,8 @@ Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
 Environment="HOME_REPO_DIR=@@HOME_REPO_DIR@@"
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env
 ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert
-# Exit 1 means only that a probe failed, which this pass has already mailed (or logged): that is the check working,
-# not the unit failing. Everything else, uv missing, a bad setting, an unreadable state file, another run holding the
-# lock or a bug, exits 2 (the wrapper and the CLI keep to that), and stays a failure.
-SuccessExitStatus=1
+# No SuccessExitStatus: a failed probe makes the unit fail (like catalog-heal), after this pass has mailed or logged
+# it, so `systemctl --failed` shows a check that found a problem, and no other exit can pass for a clean run.
 TimeoutStartSec=5min
 TimeoutStopSec=1min
 StandardOutput=append:@@SCRATCH_DIR@@/infra-health.log

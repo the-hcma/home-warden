@@ -25,9 +25,9 @@ def test_every_placeholder_of_the_units_is_one_setup_service_expands() -> None:
     assert _placeholders(SERVICE) | _placeholders(TIMER) <= expanded
 
 
-def test_the_service_runs_the_alert_pass_and_treats_a_failed_probe_as_success() -> None:
+def test_the_service_runs_the_alert_pass_and_a_failed_probe_fails_the_unit() -> None:
     assert re.search(r"^ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert$", SERVICE, re.M)
-    assert re.search(r"^SuccessExitStatus=1$", SERVICE, re.M)
+    assert not re.search(r"^SuccessExitStatus=", SERVICE, re.M)
     assert "Type=oneshot" in SERVICE and not re.search(r"^\[Install\]$", SERVICE, re.M)
 
 
