@@ -372,7 +372,7 @@ def test_a_wrapped_multiline_token_is_rejected_by_field_name_without_echoing_it(
 def test_a_bad_value_reference_is_an_error_that_does_not_print_the_reference(tmp_path: Path) -> None:
     path = tmp_path / "cloudflare.ini"
     path.write_text("dns_cloudflare_api_token = %(secret_name)s\n")
-    with pytest.raises(ValueError, match="certbot-dns-cloudflare can read") as exc:
+    with pytest.raises(ValueError, match="value reference in dns_cloudflare_api_token") as exc:
         cloudflare_credential_kind(path)
     assert "secret_name" not in str(exc.value)
 
@@ -417,6 +417,34 @@ def test_a_token_that_is_a_section_is_rejected_by_field_name(tmp_path: Path) -> 
     path = tmp_path / "cloudflare.ini"
     path.write_text("[dns_cloudflare_api_token]\nkey = value\n")
     with pytest.raises(ValueError, match="makes dns_cloudflare_api_token a section"):
+        cloudflare_credential_kind(path)
+
+
+def test_an_unreadable_reference_in_an_unused_legacy_field_only_makes_the_file_mixed(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    for legacy in (
+        "dns_cloudflare_email = %(secret_missing)s\n",
+        "secret_list = a, b\ndns_cloudflare_api_key = %(secret_list)s\n",
+        "DEFAULT = plain\ndns_cloudflare_email = %(secret_missing)s\n",
+    ):
+        path.write_text("dns_cloudflare_api_token = tok\n" + legacy)
+        assert cloudflare_credential_kind(path) == "mixed"
+        assert parse_cloudflare_credentials(path) == {"Authorization": "Bearer tok", "Content-Type": "application/json"}
+
+
+def test_an_unreadable_reference_in_the_global_key_fields_is_an_error_when_no_token_is_set(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("dns_cloudflare_email = ops@example.com\ndns_cloudflare_api_key = %(secret_missing)s\n")
+    with pytest.raises(ValueError, match="value reference in dns_cloudflare_api_key") as exc:
+        parse_cloudflare_credentials(path)
+    assert "secret_missing" not in str(exc.value)
+
+
+def test_a_byte_order_mark_counts_only_at_the_start_of_the_file_as_certbot_reads_it(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_bytes(b"# a comment\n\xef\xbb\xbfdns_cloudflare_api_token = tok\n")
+    # The mark belongs to the key on the second line, so certbot does not find the token and neither do we.
+    with pytest.raises(ValueError, match="no usable Cloudflare credentials"):
         cloudflare_credential_kind(path)
 
 
