@@ -216,6 +216,13 @@ def test_the_example_placeholder_and_a_repeated_key_fail_the_credentials_check(c
     assert _by_name(run_preflight(ctx), "cloudflare-credentials")[0].status == "fail"
 
 
+def test_a_wrapped_multiline_token_fails_the_credentials_check_without_echoing_it(ctx: Context) -> None:
+    ctx.cloudflare_credentials.write_text('dns_cloudflare_api_token = """secret-one\nsecret-two"""\n')
+    result = _by_name(run_preflight(ctx), "cloudflare-credentials")[0]
+    assert result.status == "fail" and "dns_cloudflare_api_token" in result.detail
+    assert "secret-" not in result.detail
+
+
 def test_cloudflare_ini_that_is_not_a_regular_file_fails_the_credentials_check(ctx: Context) -> None:
     ctx.cloudflare_credentials.unlink()
     ctx.cloudflare_credentials.mkdir(mode=0o700)

@@ -204,30 +204,42 @@ def _classify_cloudflare_credentials(path: Path) -> tuple[str, dict[str, str]] |
         )
     used = ("dns_cloudflare_api_token",) if kind != "global_key" else ("dns_cloudflare_email", "dns_cloudflare_api_key")
     for key in used:
+        if not values[key].isprintable():
+            # A wrapped (triple-quoted) value would otherwise pass here and then make the HTTP client reject the header
+            # with an error that quotes the credential.
+            raise ValueError(f"{path} has line breaks or control characters in {key}")
         if values[key].startswith(_CLOUDFLARE_PLACEHOLDER_PREFIX):
             raise ValueError(f"{path} still has the example placeholder for {key}; replace it with the real value")
     return kind, values
 
 
 def _cloudflare_credential_values(path: Path) -> dict[str, str]:
-    """Read the credentials file with ConfigObj, the parser certbot-dns-cloudflare itself uses, so quoting, inline
-    comments, a UTF-8 byte-order mark, quoted keys, repeated keys and section headers all mean here what they mean to
-    certbot. Whatever certbot would refuse (a malformed line, a repeated key, a [section], a value that is not one
-    string) is a ValueError that names the path and the line number or the key, and never a credential value.
+    """Read the three credential keys from the file with ConfigObj, the parser certbot-dns-cloudflare itself uses, so
+    quoting, inline comments, a UTF-8 byte-order mark, quoted keys and repeated keys all mean here what they mean to
+    certbot. Only those top-level keys are looked at, as certbot does: an unrelated section or list elsewhere in the
+    file is none of our business. Whatever certbot would refuse (a malformed line, a repeated key, a bad value
+    reference, a credential that is not one string) is a ValueError that names the path and the line number or the
+    key, never a credential value. A file that is not UTF-8 (UTF-16 included, which ConfigObj does not read either) is
+    rejected the same way.
     """
+    keys = ("dns_cloudflare_api_token", "dns_cloudflare_email", "dns_cloudflare_api_key")
     try:
         parsed = ConfigObj(str(path), encoding="utf-8-sig", file_error=True, raise_errors=True)
+        found = {key: parsed.get(key) for key in keys}
     except ConfigObjError as exc:
+        where = f" at line {exc.line_number}" if exc.line_number else ""
         raise ValueError(
             f"{path} is not a flat `key = value` file that certbot-dns-cloudflare can read "
-            f"({type(exc).__name__} at line {exc.line_number})"
+            f"({type(exc).__name__}{where})"
         ) from None
     except UnicodeDecodeError:
         raise ValueError(f"{path} is not valid UTF-8") from None
     values: dict[str, str] = {}
-    for key, value in parsed.items():
+    for key, value in found.items():
+        if value is None:
+            continue
         if isinstance(value, Section):
-            raise ValueError(f"{path} has a [{key}] section; certbot-dns-cloudflare reads only top-level keys")
+            raise ValueError(f"{path} makes {key} a section; certbot-dns-cloudflare reads it as a top-level value")
         if not isinstance(value, str):
             raise ValueError(f"{path} sets {key} to more than one value")
         values[key] = value

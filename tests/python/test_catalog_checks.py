@@ -345,10 +345,42 @@ def test_a_utf8_byte_order_mark_does_not_hide_the_first_key(tmp_path: Path) -> N
     assert cloudflare_credential_kind(path) == "mixed"
 
 
-def test_a_section_header_is_rejected_because_certbot_reads_only_top_level_keys(tmp_path: Path) -> None:
+def test_a_token_under_a_section_header_is_not_a_credential_because_certbot_reads_top_level_keys(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "cloudflare.ini"
     path.write_text("[cloudflare]\ndns_cloudflare_api_token = tok\n")
-    with pytest.raises(ValueError, match=r"\[cloudflare\] section"):
+    with pytest.raises(ValueError, match="no usable Cloudflare credentials"):
+        cloudflare_credential_kind(path)
+
+
+def test_an_unrelated_section_or_list_elsewhere_does_not_hide_a_valid_token(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("dns_cloudflare_api_token = tok\nnotes = a, b\n[other]\nkey = value\n")
+    assert cloudflare_credential_kind(path) == "token"
+
+
+def test_a_wrapped_multiline_token_is_rejected_by_field_name_without_echoing_it(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text('dns_cloudflare_api_token = """secret-part-one\nsecret-part-two"""\n')
+    for reader in (cloudflare_credential_kind, parse_cloudflare_credentials):
+        with pytest.raises(ValueError, match="line breaks or control characters in dns_cloudflare_api_token") as exc:
+            reader(path)
+        assert "secret-part" not in str(exc.value)
+
+
+def test_a_bad_value_reference_is_an_error_that_does_not_print_the_reference(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("dns_cloudflare_api_token = %(secret_name)s\n")
+    with pytest.raises(ValueError, match="certbot-dns-cloudflare can read") as exc:
+        cloudflare_credential_kind(path)
+    assert "secret_name" not in str(exc.value)
+
+
+def test_a_file_that_is_not_utf8_is_rejected_as_such(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_bytes("dns_cloudflare_api_token = tok\n".encode("utf-16"))
+    with pytest.raises(ValueError, match="not valid UTF-8"):
         cloudflare_credential_kind(path)
 
 
