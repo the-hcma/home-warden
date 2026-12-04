@@ -468,8 +468,9 @@ def _resolve_via_authoritative_ns(
     `wait_for_authoritative_answer`, which asks again).
 
     `tries` sets dig's `+tries`, and `+time` to the whole seconds of `timeout` (at least 1), so one query is one
-    attempt and, for a timeout of a second or more, dig's own timer ends it before the subprocess limit does; omitted,
-    dig keeps its own defaults (3 tries) and only the subprocess timeout bounds the call.
+    attempt. dig's own timer is about equal to the subprocess limit (a whole-number timeout makes them the same, and
+    dig's starts later), so either may end a slow query first; both give None. Omitted, dig keeps its own defaults
+    (3 tries) and only the subprocess timeout bounds the call.
 
     `port` targets a non-standard port (e.g. the local PowerDNS
     authoritative server's loopback:853, per #108) -- omitted (the
