@@ -459,13 +459,16 @@ def _load_pem_crls(data: bytes) -> list[x509.CertificateRevocationList]:
 
 
 def _resolve_via_authoritative_ns(
-    domain: str, record_type: str, nameserver: str, timeout: float, *, port: int | None = None
+    domain: str, record_type: str, nameserver: str, timeout: float, *, port: int | None = None, tries: int | None = None
 ) -> list[str] | None:
     """Query `nameserver` directly for `domain`'s `record_type` records via
     `dig`, bypassing any resolver cache -- a zone's own authoritative
     nameservers skip a public resolver's TTL caching, but they can still
     serve the old record for a moment after a write was accepted (see
     `wait_for_authoritative_answer`, which asks again).
+
+    `tries` sets dig's `+tries` (and `+time` to `timeout`, whole seconds, at least 1) so one query is one attempt;
+    omitted, dig keeps its own defaults (3 tries) and only the subprocess timeout bounds the call.
 
     `port` targets a non-standard port (e.g. the local PowerDNS
     authoritative server's loopback:853, per #108) -- omitted (the
@@ -478,6 +481,8 @@ def _resolve_via_authoritative_ns(
     from an empty list, which means "asked and got no answer" (NXDOMAIN).
     """
     cmd = ["dig", "+short"]
+    if tries is not None:
+        cmd += [f"+tries={tries}", f"+time={max(1, math.ceil(timeout))}"]
     if port is not None:
         cmd += ["-p", str(port)]
     cmd += [f"@{nameserver}", domain, record_type]

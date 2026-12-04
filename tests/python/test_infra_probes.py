@@ -27,12 +27,15 @@ class _FakeSocket:
     def __exit__(self, *exc) -> None:
         return None
 
-    def recvfrom(self, size: int):
+    def connect(self, address) -> None:
+        self.peer = address
+
+    def recv(self, size: int) -> bytes:
         if isinstance(self.reply, Exception):
             raise self.reply
-        return self.reply, ("192.0.2.10", 123)
+        return self.reply
 
-    def sendto(self, data: bytes, address) -> None:
+    def send(self, data: bytes) -> None:
         return None
 
     def settimeout(self, value: float) -> None:
@@ -59,6 +62,7 @@ def test_dns_ok_when_the_server_answers_the_name() -> None:
         result = probe_dns("192.0.2.10", "dns1.lan.example.test", ROLE_DNS_AUTH, 2.0)
     assert result.status == "ok" and "192.0.2.10" in result.detail
     assert dig.call_args.args == ("dns1.lan.example.test", "A", "192.0.2.10", 2.0)
+    assert dig.call_args.kwargs == {"tries": 1}
 
 
 def test_dns_fails_when_nothing_answers() -> None:
@@ -71,6 +75,13 @@ def test_dns_fails_when_the_answer_is_empty() -> None:
     with patch("app.infra_probes._resolve_via_authoritative_ns", return_value=[]):
         result = probe_dns("192.0.2.10", "dns1.lan.example.test", ROLE_DNS_AUTH, 2.0)
     assert result.status == "fail" and "no A record" in result.detail
+
+
+def test_ntp_asks_only_the_declared_address_on_a_connected_socket() -> None:
+    fake = _FakeSocket(_ntp_reply())
+    with patch("app.infra_probes.socket.socket", return_value=fake):
+        probe_ntp("192.0.2.10", 1.0, clock=lambda: 1_000_000.0)
+    assert fake.peer == ("192.0.2.10", 123)
 
 
 def test_ntp_ok_reports_stratum_and_offset() -> None:

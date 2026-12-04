@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.infra_catalog import (
     ROLE_DHCP4,
     ROLE_DHCP6,
@@ -13,7 +15,7 @@ from app.infra_catalog import (
     ROLE_SMTP_RELAY,
     read_infra_catalog,
 )
-from tests.python.infra_fixtures import make_home
+from tests.python.infra_fixtures import DHCP4, ZONES, make_home
 
 
 def _by_role(catalog):
@@ -81,3 +83,71 @@ def test_no_domain_name_means_no_smtp_relay_and_no_ntp_name(tmp_path: Path) -> N
 def test_services_come_back_sorted_by_role(tmp_path: Path) -> None:
     catalog = read_infra_catalog(make_home(tmp_path))
     assert [s.role for s in catalog.services] == sorted(s.role for s in catalog.services)
+
+
+def test_a_delegation_to_a_name_outside_the_zones_is_not_a_dns_server_of_the_house(tmp_path: Path) -> None:
+    zones = ZONES.replace(
+        "    - ns:\n        content: dns1.lan.example.test.\n",
+        "    - ns:\n        content: aaa.ns.provider.example.\n        ttl: 3600\n"
+        "    - ns:\n        content: dns1.lan.example.test.\n",
+    )
+    auth = _by_role(read_infra_catalog(make_home(tmp_path, zones=zones)))[ROLE_DNS_AUTH]
+    assert auth.hosts == ("dns1.lan.example.test", "dns2.lan.example.test")
+    assert auth.names[0] == "dns1.lan.example.test"
+
+
+def test_repeated_dhcp_options_are_all_read(tmp_path: Path) -> None:
+    subnet = (
+        "subnet 198.51.100.0 netmask 255.255.255.0 {\n"
+        "  option ntp-servers 198.51.100.7;\n"
+        "  option domain-name-servers 198.51.100.8;\n"
+        "}\n"
+    )
+    dhcp4 = DHCP4 + subnet
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    roles = _by_role(catalog)
+    assert catalog.problems == ()
+    assert "198.51.100.7" in roles[ROLE_NTP].addresses and "192.0.2.10" in roles[ROLE_NTP].addresses
+    assert "198.51.100.8" in roles[ROLE_DNS_RECURSOR].addresses and "192.0.2.20" in roles[ROLE_DNS_RECURSOR].addresses
+
+
+def test_a_hostname_in_a_dhcp_option_is_a_problem_not_a_missing_service(tmp_path: Path) -> None:
+    dhcp4 = 'option domain-name "lan.example.test";\noption ntp-servers ntp.lan.example.test, 192.0.2.10;\n'
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    assert any("ntp.lan.example.test" in problem and "not an IPv4 address" in problem for problem in catalog.problems)
+    assert "192.0.2.10" in _by_role(catalog)[ROLE_NTP].addresses
+
+
+def test_a_dhcp_statement_without_its_semicolon_is_a_problem(tmp_path: Path) -> None:
+    dhcp4 = 'option domain-name "lan.example.test";\noption ntp-servers 192.0.2.123\n'
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    assert any("ntp-servers is malformed" in problem for problem in catalog.problems)
+
+
+def test_an_option_that_is_simply_absent_is_not_a_problem(tmp_path: Path) -> None:
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4='option domain-name "lan.example.test";\n'))
+    assert catalog.problems == ()
+
+
+def test_ntp_addresses_from_the_zones_are_included_and_alone_make_the_service(tmp_path: Path) -> None:
+    only_zone = read_infra_catalog(make_home(tmp_path / "a", dhcp4='option domain-name "lan.example.test";\n'))
+    assert _by_role(only_zone)[ROLE_NTP].addresses == ("192.0.2.10", "192.0.2.20")
+    dhcp4 = 'option domain-name "lan.example.test";\noption ntp-servers 198.51.100.7;\n'
+    both = read_infra_catalog(make_home(tmp_path / "b", dhcp4=dhcp4))
+    assert _by_role(both)[ROLE_NTP].addresses == ("192.0.2.10", "192.0.2.20", "198.51.100.7")
+
+
+@pytest.mark.parametrize(
+    "zones",
+    [
+        "domains: {not: a list}\n",
+        "domains:\n- just a string\n",
+        "domains:\n- domain: x.example.test\n  records: []\n",
+        "domains:\n- domain: x.example.test\n  records:\n    owner: not-a-list\n",
+        "domains:\n- domain: x.example.test\n  records:\n    owner:\n    - not-a-mapping\n",
+    ],
+)
+def test_a_zones_file_of_the_wrong_shape_is_a_problem_and_not_a_crash(tmp_path: Path, zones: str) -> None:
+    catalog = read_infra_catalog(make_home(tmp_path, zones=zones))
+    assert any("does not have the shape" in problem for problem in catalog.problems)
+    assert ROLE_NTP in _by_role(catalog)  # the independent DHCP checks still ran

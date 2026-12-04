@@ -2,9 +2,13 @@
 
 Every probe asks one question of one address with an explicit timeout, never retries, and never changes anything:
 
-- `dns-auth` and `dns-recursor`: a DNS query (through `dig`) for the A record of a name the zones declare, which the
-  answer must contain.
-- `ntp`: one SNTP client request; the answer must be a synchronised server's, and the offset from this host's clock
+- `dns-auth` and `dns-recursor`: one DNS query (through `dig`, one attempt, recursion left on as a client's query
+  has it) on port 53 of the address for the A record of a name the zones declare for a nameserver; any A answer
+  passes. The two roles differ in where the address is declared (the zones' `ns` records, DHCP's resolver list), not
+  in the listener: a PowerDNS authoritative server that listens on loopback only is not reachable from here, so what
+  answers on port 53 is whatever the host runs there (usually the recursor in front of it).
+- `ntp`: one SNTP client request on a socket connected to that address (a reply from any other address is never
+  seen); the answer must be a synchronised server's, and the offset from this host's clock
   is reported (and fails the probe past `NTP_MAX_OFFSET_SECONDS`).
 - `smtp-relay`: connect on port 25 and read the `220` greeting, as the relay search of `app/smtp_suggestion.py` does.
 - `dhcp4` / `dhcp6`: not probed from here. Where the daemon runs is not declared, and a live lease probe needs a
@@ -64,7 +68,7 @@ def probe_catalog(catalog: InfraCatalog, *, timeout: float) -> list[InfraResult]
 
 def probe_dns(address: str, name: str, role: str, timeout: float) -> InfraResult:
     """Ask `address` for the A record of `name`; ok when the answer is a list that holds an address."""
-    answers = _resolve_via_authoritative_ns(name, "A", address, timeout)
+    answers = _resolve_via_authoritative_ns(name, "A", address, timeout, tries=1)
     if answers is None:
         return InfraResult(
             address, f"no answer to an A query for {name} (dig missing, or nothing replied)", role, "fail"
@@ -80,9 +84,11 @@ def probe_ntp(address: str, timeout: float, *, clock=time.time) -> InfraResult:
     try:
         with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(timeout)
+            # A connected UDP socket receives only from `address`: a reply from another host cannot pass for it.
+            sock.connect((address, NTP_PORT))
             sent = clock()
-            sock.sendto(request, (address, NTP_PORT))
-            data, _ = sock.recvfrom(512)
+            sock.send(request)
+            data = sock.recv(512)
             received = clock()
     except OSError as exc:
         return InfraResult(address, f"no NTP answer: {type(exc).__name__}", ROLE_NTP, "fail")

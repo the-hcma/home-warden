@@ -68,38 +68,50 @@ def _alert_on_changes(
         entry = state.setdefault(key, {})
         was_bad = entry.get("last_status") == "bad"
         is_bad = result.status == "fail"
-        entry["last_status"] = "bad" if is_bad else "good"
         entry["detail"] = result.detail
         label = f"{result.role} {result.address}".strip()
         stamp = format_timestamp(now)
+        # The recorded status moves only once the mail went out (or could only be logged, which is as far as an
+        # unconfigured relay or recipient goes): a send that failed leaves the state as it was, so the next run tries
+        # the same notice again instead of staying quiet for the resend interval.
         if is_bad:
             if was_bad and now - entry.get("last_alert_epoch", 0.0) < resend_seconds:
                 continue
-            _send_alert(
+            delivered = _send_alert(
                 subject=f"home-warden infrastructure: {label} is failing",
                 body=f"{result.detail}\n\nChecked {stamp}.",
                 smtp_config=smtp_config,
                 alert_to=alert_to,
             )
-            entry["last_alert_epoch"] = now
+            if delivered:
+                entry["last_alert_epoch"] = now
+                entry["last_status"] = "bad"
         elif was_bad:
-            _send_alert(
+            delivered = _send_alert(
                 subject=f"home-warden infrastructure: {label} recovered",
                 body=f"{result.detail}\n\nChecked {stamp}.",
                 smtp_config=smtp_config,
                 alert_to=alert_to,
             )
+            if delivered:
+                entry["last_status"] = "good"
+        else:
+            entry["last_status"] = "good"
     # A service that is no longer declared is dropped, so a later return is a new failure. A catalog problem that is
-    # gone is a recovery of that problem (nothing else reports it as fixed), so it is mailed before it is dropped.
+    # gone is a recovery of that problem (nothing else reports it as fixed), so it is mailed before it is dropped, and
+    # kept for another try when that mail failed.
     for key in [k for k in state if k not in seen]:
-        entry = state.pop(key)
+        entry = state[key]
         if key.startswith(f"{ROLE_CATALOG}:") and entry.get("last_status") == "bad":
-            _send_alert(
+            delivered = _send_alert(
                 subject="home-warden infrastructure: a problem reading the served config is resolved",
                 body=f"{entry.get('detail', '')}\n\nChecked {format_timestamp(now)}.",
                 smtp_config=smtp_config,
                 alert_to=alert_to,
             )
+            if not delivered:
+                continue
+        del state[key]
 
 
 def _key(result: InfraResult) -> str:
@@ -131,14 +143,16 @@ def _save_state(path: Path, state: dict) -> None:
     tmp.replace(path)
 
 
-def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None) -> None:
-    # Never raise out of alerting: a broken relay must not hide the rest of this run's report.
+def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None) -> bool:
+    """True when the mail was sent, or when nothing is configured to send it with (it is then only logged, so the
+    notice is not repeated on every run); False when sending failed. Never raises: a broken relay must not hide the
+    rest of this run's report."""
     if not alert_to:
         print(f"infra-health-check: ALERT (no INFRA_HEALTH_ALERT_TO configured): {subject}\n{body}", file=sys.stderr)
-        return
+        return True
     if smtp_config is None or not smtp_send_ready(smtp_config):
         print(f"infra-health-check: ALERT (SMTP not configured): {subject}\n{body}", file=sys.stderr)
-        return
+        return True
     params = SmtpConnectionParams(
         from_address=smtp_config.from_address,
         host=smtp_config.host,
@@ -155,3 +169,5 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
             f"infra-health-check: ALERT SEND FAILED ({smtp_friendly_error(exc, host=params.host)}): {subject}\n{body}",
             file=sys.stderr,
         )
+        return False
+    return True

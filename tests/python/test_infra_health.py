@@ -145,3 +145,73 @@ def test_a_failing_send_never_raises(capsys) -> None:
     ):
         _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test")
     assert "ALERT SEND FAILED" in capsys.readouterr().err
+
+
+def _run_with_send(home: Path, state: Path, results: list[InfraResult], *, now: float, delivered: bool):
+    with (
+        patch("app.infra_health.probe_catalog", return_value=results),
+        patch("app.infra_health._send_alert", return_value=delivered) as send,
+    ):
+        run_infra_health(
+            home,
+            alert=True,
+            alert_to="ops@example.test",
+            now=now,
+            resend_seconds=_RESEND,
+            smtp_config=None,
+            state_path=state,
+            timeout=1.0,
+        )
+    return send
+
+
+def test_a_failure_whose_mail_did_not_go_out_is_tried_again_on_the_next_run(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    bad = _results(("192.0.2.10", "fail"))
+    assert _run_with_send(home, state, bad, now=1.0, delivered=False).call_count == 1
+    assert _run_with_send(home, state, bad, now=2.0, delivered=True).call_count == 1
+    assert _run_with_send(home, state, bad, now=3.0, delivered=True).call_count == 0
+
+
+def test_a_recovery_whose_mail_did_not_go_out_is_tried_again(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    _run_with_send(home, state, _results(("192.0.2.10", "fail")), now=1.0, delivered=True)
+    good = _results(("192.0.2.10", "ok"))
+    assert _run_with_send(home, state, good, now=2.0, delivered=False).call_count == 1
+    assert _run_with_send(home, state, good, now=3.0, delivered=True).call_count == 1
+    assert _run_with_send(home, state, good, now=4.0, delivered=True).call_count == 0
+
+
+def test_a_resolved_catalog_problem_whose_mail_failed_is_kept_for_another_try(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    _run_with_send(make_home(tmp_path / "bad", zones=None), state, [], now=1.0, delivered=True)
+    healthy = make_home(tmp_path / "good")
+    assert _run_with_send(healthy, state, [], now=2.0, delivered=False).call_count == 1
+    assert _run_with_send(healthy, state, [], now=3.0, delivered=True).call_count == 1
+    assert _run_with_send(healthy, state, [], now=4.0, delivered=True).call_count == 0
+
+
+def test_send_alert_reports_whether_it_went_out(capsys) -> None:
+    from app.infra_health import _send_alert
+
+    assert _send_alert(subject="s", body="b", smtp_config=None, alert_to=None) is True
+    assert _send_alert(subject="s", body="b", smtp_config=None, alert_to="ops@example.test") is True
+    config = SmtpConfig(
+        from_address="hw@example.test",
+        host="smtp.example.test",
+        mail_domain="example.test",
+        password="x",
+        port=587,
+        username="u",
+    )
+    with (
+        patch("app.infra_health.smtp_send_ready", return_value=True),
+        patch("app.infra_health.send_email", side_effect=OSError("down")),
+    ):
+        assert _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test") is False
+    with (
+        patch("app.infra_health.smtp_send_ready", return_value=True),
+        patch("app.infra_health.send_email"),
+    ):
+        assert _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test") is True
+    capsys.readouterr()
