@@ -3,7 +3,7 @@
 # Expands etc/systemd templates into /etc/systemd/system/ with sudo.
 #
 # Placeholders: @@OWNER@@ @@SCRATCH_DIR@@ @@CONF_DIR@@ @@HOME_NGINX_CONF@@ @@HOME_DIR@@
-#               @@PDNS_ZONES_YAML@@ @@PDNS_ZONES_YAML_DIR@@ @@SERVICES_JSON_PATH@@
+#               @@PDNS_ZONES_YAML@@ @@PDNS_ZONES_YAML_DIR@@ @@SERVICES_JSON_PATH@@ @@HOME_REPO_DIR@@
 #               @@NGINX_EXTRA_READ_PATHS@@ @@SERVICE_USER@@ @@SERVICE_GROUP@@ @@CLIENT_PKI_STORE@@
 # Injects ConditionHost=|<machine-id> and ConditionHost=|<hostname> (OR).
 #
@@ -33,6 +33,11 @@
 #                       enables the catalog-heal timer (see AGENTS.md's
 #                       Catalog Auto-Healing section, #57) when set or when
 #                       the default path below exists; skipped otherwise
+#   HOME_REPO_DIR       Checkout of thehcma/home (default: ~/home) — opt-in:
+#                       enables the infrastructure-services check timer (see
+#                       AGENTS.md's Infrastructure Services section, #276)
+#                       when it holds dns/zones.yml or dhcp/dhcpd.conf;
+#                       skipped otherwise
 #   HOME_WARDEN_PKI_STORE  Client CA store (default: <repo>/conf/pki) — enables
 #                       the daily CRL refresh timer (docs/client-pki.md, #160)
 #                       once the store has a CA; skipped otherwise
@@ -119,6 +124,8 @@ ipv6_socket_dropins_changed=0
 rendered_units=()
 services_json="${SERVICES_JSON_PATH:-}"
 catalog_heal_enabled=0
+home_repo_dir="${HOME_REPO_DIR:-${HOME}/home}"
+infra_health_enabled=0
 web_ui_enabled=0
 client_pki_store="$(realpath --canonicalize-missing "${HOME_WARDEN_PKI_STORE:-${repo_dir}/conf/pki}")"
 readonly client_pki_store
@@ -162,7 +169,9 @@ plus certbot timer, conf-watch path unit, and healthcheck timer. Also installs
 the pdns zones.yml reload-on-edit path unit when PDNS_ZONES_YAML is set (or
 its default path exists) — skipped otherwise; see #108. Also installs the
 catalog-heal timer when SERVICES_JSON_PATH is set (or its default path
-exists) — skipped otherwise; see #57. Also installs the client CA CRL
+exists) — skipped otherwise; see #57. Also installs the infrastructure-services
+check timer when HOME_REPO_DIR (default ~/home) holds dns/zones.yml or
+dhcp/dhcpd.conf — skipped otherwise; see #276. Also installs the client CA CRL
 refresh timer once HOME_WARDEN_PKI_STORE (default conf/pki) has a CA; see
 #160. With pdns wiring on, PDNS_HOST_RESOLVER=1
 routes every zones.yml zone to the local recursor via a systemd-resolved
@@ -409,6 +418,16 @@ resolve_pdns_zones_yaml() {
   fi
   if [[ -f "${default_pdns_zones_yaml}" ]]; then
     printf '%s\n' "${default_pdns_zones_yaml}"
+    return 0
+  fi
+  return 1
+}
+
+# Opt-in: the infrastructure-services check reads the `home` checkout, so a host without one (or one that declares
+# neither zones nor DHCP) skips the wiring instead of failing; callers treat return 1 as "skip infra-health wiring".
+resolve_home_repo_dir() {
+  if [[ -f "${home_repo_dir}/dns/zones.yml" || -f "${home_repo_dir}/dhcp/dhcpd.conf" ]]; then
+    printf '%s\n' "${home_repo_dir}"
     return 0
   fi
   return 1
@@ -676,6 +695,29 @@ check_prerequisites() {
       missing=1
     fi
   fi
+  if ((infra_health_enabled)); then
+    if [[ ! -f "${unit_template_dir}/home-warden-infra-health.service" || ! -f "${unit_template_dir}/home-warden-infra-health.timer" ]]; then
+      echo "ERROR: missing infra-health unit templates under ${unit_template_dir}" >&2
+      missing=1
+    fi
+    if [[ ! -x "${repo_dir}/scripts/infra-health-check" ]]; then
+      echo "ERROR: scripts/infra-health-check missing or not executable" >&2
+      missing=1
+    fi
+    # These values go into the unit through sed, so they pass the same check as the web UI's paths.
+    local infra_label infra_value infra_problem
+    for infra_label in home_repo_dir XDG_CONFIG_HOME; do
+      case "${infra_label}" in
+        XDG_CONFIG_HOME) infra_value="${XDG_CONFIG_HOME:-${HOME}/.config}" ;;
+        *) infra_value="${!infra_label}" ;;
+      esac
+      if infra_problem="$(unit_path_problem "${infra_value}")"; then
+        echo "ERROR: ${infra_label} (${infra_value@Q}) ${infra_problem};" \
+          "the infra-health unit cannot be installed with it" >&2
+        missing=1
+      fi
+    done
+  fi
   if ((web_ui_enabled)); then
     if [[ ! -f "${unit_template_dir}/home-warden.service" ]]; then
       echo "ERROR: missing web UI unit template under ${unit_template_dir}" >&2
@@ -773,7 +815,7 @@ prepare_scratch() {
     run ln -sfn /usr/lib/nginx/modules "${scratch_dir}/modules"
   fi
   if ((dry_run)); then
-    echo "DRY-RUN: would touch ${scratch_dir}/{home-warden,cert-renewer,nginx-test-and-reload,healthcheck,catalog-heal,client-pki-crl,web}.log and logs/{error,access}.log"
+    echo "DRY-RUN: would touch ${scratch_dir}/{home-warden,cert-renewer,nginx-test-and-reload,healthcheck,catalog-heal,infra-health,client-pki-crl,web}.log and logs/{error,access}.log"
   else
     local log
     for log in \
@@ -782,6 +824,7 @@ prepare_scratch() {
       "${scratch_dir}/nginx-test-and-reload.log" \
       "${scratch_dir}/healthcheck.log" \
       "${scratch_dir}/catalog-heal.log" \
+      "${scratch_dir}/infra-health.log" \
       "${scratch_dir}/client-pki-crl.log" \
       "${scratch_dir}/web.log" \
       "${scratch_dir}/logs/error.log" \
@@ -847,6 +890,7 @@ expand_unit() {
       -e "s|@@SERVICES_JSON_PATH@@|${services_json}|g" \
       -e "s|@@WEB_SERVICES_JSON_PATH@@|${services_json:-${default_services_json}}|g" \
       -e "s|@@WEB_PDNS_ZONES_YAML@@|${pdns_zones_yaml:-${default_pdns_zones_yaml}}|g" \
+      -e "s|@@HOME_REPO_DIR@@|${home_repo_dir}|g" \
       -e "s|@@CLIENT_PKI_STORE@@|${client_pki_store}|g" \
       -e "s|@@CLIENT_PKI_KEY_CREDENTIAL@@|${key_credential}|g" \
       -e "s|@@REPO_DIR@@|${repo_dir}|g" \
@@ -1279,6 +1323,11 @@ print_status() {
     echo "  host resolver:   <no drop-in, local zones not routed to the recursor>"
   fi
   echo "  services.json:   ${services_json:-<unset, catalog-heal wiring skipped>}"
+  if resolve_home_repo_dir >/dev/null; then
+    echo "  home checkout:   ${home_repo_dir}"
+  else
+    echo "  home checkout:   <${home_repo_dir} has no dns/zones.yml or dhcp/dhcpd.conf, infra-health wiring skipped>"
+  fi
   if client_pki_store_has_ca; then
     echo "  client CA store: ${client_pki_store}"
     if client_pki_key_is_encrypted; then
@@ -1319,6 +1368,7 @@ print_status() {
       "pdns_reload_path:home-warden-pdns-reload.path" \
       "healthcheck_timer:home-warden-healthcheck.timer" \
       "catalog_heal_timer:home-warden-catalog-heal.timer" \
+      "infra_health_timer:home-warden-infra-health.timer" \
       "client_pki_crl_timer:home-warden-client-pki-crl.timer" \
       "web_ui:home-warden.service"; do
       label="${pair%%:*}"
@@ -1465,6 +1515,12 @@ main() {
     echo "services.json not found — skipping catalog-heal wiring (set SERVICES_JSON_PATH to enable, see #57)"
   fi
 
+  if resolve_home_repo_dir >/dev/null; then
+    infra_health_enabled=1
+  else
+    echo "home checkout not found at ${home_repo_dir} — skipping infra-health wiring (set HOME_REPO_DIR to enable, see #276)"
+  fi
+
   if client_pki_store_has_ca; then
     client_pki_crl_enabled=1
     if client_pki_key_is_encrypted && ! client_pki_key_secret_exists; then
@@ -1540,6 +1596,10 @@ main() {
     expand_unit "${unit_template_dir}/home-warden-catalog-heal.service" "${system_unit_dir}/home-warden-catalog-heal.service"
     expand_unit "${unit_template_dir}/home-warden-catalog-heal.timer" "${system_unit_dir}/home-warden-catalog-heal.timer"
   fi
+  if ((infra_health_enabled)); then
+    expand_unit "${unit_template_dir}/home-warden-infra-health.service" "${system_unit_dir}/home-warden-infra-health.service"
+    expand_unit "${unit_template_dir}/home-warden-infra-health.timer" "${system_unit_dir}/home-warden-infra-health.timer"
+  fi
   if ((client_pki_crl_enabled)); then
     expand_unit "${unit_template_dir}/home-warden-client-pki-crl.service" \
       "${system_unit_dir}/home-warden-client-pki-crl.service"
@@ -1590,6 +1650,9 @@ main() {
   run sudo systemctl enable --now home-warden-healthcheck.timer
   if ((catalog_heal_enabled)); then
     run sudo systemctl enable --now home-warden-catalog-heal.timer
+  fi
+  if ((infra_health_enabled)); then
+    run sudo systemctl enable --now home-warden-infra-health.timer
   fi
   if ((client_pki_crl_enabled)); then
     run sudo systemctl enable --now home-warden-client-pki-crl.timer
@@ -1645,6 +1708,9 @@ main() {
   if ((catalog_heal_enabled)); then
     echo "  tail --follow=name --retry ${scratch_dir}/catalog-heal.log"
   fi
+  if ((infra_health_enabled)); then
+    echo "  tail --follow=name --retry ${scratch_dir}/infra-health.log"
+  fi
   if ((client_pki_crl_enabled)); then
     echo "  tail --follow=name --retry ${scratch_dir}/client-pki-crl.log"
   fi
@@ -1659,6 +1725,10 @@ main() {
   if ((catalog_heal_enabled)); then
     echo "Catalog heal timer: systemctl list-timers home-warden-catalog-heal.timer"
     echo "Catalog heal mail:  ~/.config/home-warden-catalog-heal.env (see etc/home-warden-catalog-heal.env.example)"
+  fi
+  if ((infra_health_enabled)); then
+    echo "Infra health timer: systemctl list-timers home-warden-infra-health.timer"
+    echo "Infra health mail:  ~/.config/home-warden-infra-health.env (see etc/home-warden-infra-health.env.example)"
   fi
   if ((client_pki_crl_enabled)); then
     echo "CRL refresh timer: systemctl list-timers home-warden-client-pki-crl.timer"
