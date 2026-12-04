@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SERVICE = (REPO / "etc" / "systemd" / "home-warden-infra-health.service").read_text()
@@ -51,3 +56,60 @@ def test_the_unit_environment_names_are_the_ones_the_app_reads() -> None:
         assert name in settings
     example = (REPO / "etc" / "home-warden-infra-health.env.example").read_text()
     assert "INFRA_HEALTH_ALERT_TO" in example
+
+
+def _bash(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    bash = shutil.which("bash")
+    assert bash
+    return subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=20, env=env, check=False)
+
+
+def _setup_function(name: str) -> str:
+    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", SETUP, re.S | re.M)
+    assert match, f"{name} not found in setup-service"
+    return match.group(0)
+
+
+@pytest.mark.parametrize(
+    ("files", "wired"),
+    [(["dns/zones.yml"], True), (["dhcp/dhcpd.conf"], True), (["README.md"], False), ([], False)],
+)
+def test_the_wiring_is_opt_in_on_what_the_home_checkout_declares(tmp_path: Path, files: list[str], wired: bool) -> None:
+    for name in files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x\n")
+    script = f'home_repo_dir="{tmp_path}"\n{_setup_function("resolve_home_repo_dir")}\nresolve_home_repo_dir\n'
+    assert (_bash(script).returncode == 0) is wired
+
+
+def test_a_relative_home_repo_dir_becomes_the_same_absolute_path_everywhere(tmp_path: Path) -> None:
+    line = next(entry for entry in SETUP.splitlines() if entry.startswith("home_repo_dir=") and "realpath" in entry)
+    assert "readonly home_repo_dir" in SETUP
+    (tmp_path / "house").mkdir()
+    result = _bash(
+        f'HOME=/h\n{line}\nprintf "%s" "$home_repo_dir"',
+        env={"PATH": os.environ["PATH"], "HOME": "/h", "HOME_REPO_DIR": "house"},
+    )
+    assert Path(result.stdout).is_absolute()
+
+
+def test_an_unused_home_repo_dir_never_reaches_the_sed_that_renders_every_unit() -> None:
+    assert "s|@@HOME_REPO_DIR@@|${infra_unit_home_repo_dir}|g" in SETUP
+    assert 'infra_unit_home_repo_dir="${home_repo_dir}"' in SETUP
+    assert re.search(r'^infra_unit_home_repo_dir=""$', SETUP, re.M)
+
+
+def test_the_wrapper_exits_2_not_1_when_uv_is_missing(tmp_path: Path) -> None:
+    for tool in ("bash", "dirname"):  # what the wrapper needs, and nothing else: no uv
+        found = shutil.which(tool)
+        assert found
+        (tmp_path / tool).symlink_to(found)
+    result = subprocess.run(
+        [str(REPO / "scripts" / "infra-health-check")],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        env={"PATH": str(tmp_path), "HOME": str(tmp_path)},
+        check=False,
+    )
+    assert result.returncode == 2 and "install uv" in result.stderr

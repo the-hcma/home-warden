@@ -124,8 +124,14 @@ ipv6_socket_dropins_changed=0
 rendered_units=()
 services_json="${SERVICES_JSON_PATH:-}"
 catalog_heal_enabled=0
-home_repo_dir="${HOME_REPO_DIR:-${HOME}/home}"
+# Canonical, so a relative HOME_REPO_DIR means the same directory to the opt-in check below and to the unit, whose
+# working directory is the repo.
+home_repo_dir="$(realpath --canonicalize-missing "${HOME_REPO_DIR:-${HOME}/home}")"
+readonly home_repo_dir
 infra_health_enabled=0
+# What the unit templates get for @@HOME_REPO_DIR@@: the checkout only when the wiring is on and validated, so an odd
+# value of an unused HOME_REPO_DIR cannot break the sed expression that renders every other unit.
+infra_unit_home_repo_dir=""
 web_ui_enabled=0
 client_pki_store="$(realpath --canonicalize-missing "${HOME_WARDEN_PKI_STORE:-${repo_dir}/conf/pki}")"
 readonly client_pki_store
@@ -890,7 +896,7 @@ expand_unit() {
       -e "s|@@SERVICES_JSON_PATH@@|${services_json}|g" \
       -e "s|@@WEB_SERVICES_JSON_PATH@@|${services_json:-${default_services_json}}|g" \
       -e "s|@@WEB_PDNS_ZONES_YAML@@|${pdns_zones_yaml:-${default_pdns_zones_yaml}}|g" \
-      -e "s|@@HOME_REPO_DIR@@|${home_repo_dir}|g" \
+      -e "s|@@HOME_REPO_DIR@@|${infra_unit_home_repo_dir}|g" \
       -e "s|@@CLIENT_PKI_STORE@@|${client_pki_store}|g" \
       -e "s|@@CLIENT_PKI_KEY_CREDENTIAL@@|${key_credential}|g" \
       -e "s|@@REPO_DIR@@|${repo_dir}|g" \
@@ -1517,6 +1523,7 @@ main() {
 
   if resolve_home_repo_dir >/dev/null; then
     infra_health_enabled=1
+    infra_unit_home_repo_dir="${home_repo_dir}"
   else
     echo "home checkout not found at ${home_repo_dir} — skipping infra-health wiring (set HOME_REPO_DIR to enable, see #276)"
   fi

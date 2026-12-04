@@ -15,7 +15,7 @@ cd "${repo_dir}"
 
 if ! command -v uv >/dev/null 2>&1; then
   echo "infra-health-check: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
-  exit 1
+  exit 2
 fi
 
 exec uv run infra-health-check "$@"

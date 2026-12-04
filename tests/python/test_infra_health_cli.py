@@ -97,3 +97,14 @@ def test_an_invalid_environment_timeout_without_the_flag_is_exit_2(monkeypatch, 
     monkeypatch.setenv("CATALOG_HEALTH_TIMEOUT_SEC", "ten")
     code, _ = _main(monkeypatch, tmp_path, [], [InfraResult("192.0.2.10", "ok", "ntp", "ok")])
     assert code == 2
+
+
+def test_an_unexpected_error_is_exit_2_never_the_interpreters_exit_1(monkeypatch, tmp_path: Path, capsys) -> None:
+    monkeypatch.setenv("HOME_REPO_DIR", str(make_home(tmp_path / "home")))
+    monkeypatch.setattr("sys.argv", ["infra-health-check"])
+    with (
+        patch("app.infra_health_cli.enforce_host_guard", return_value=True),
+        patch("app.infra_health_cli.run_infra_health", side_effect=KeyError("boom")),
+    ):
+        assert infra_health_cli.main() == 2
+    assert "KeyError" in capsys.readouterr().err
