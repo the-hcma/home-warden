@@ -6,18 +6,19 @@ Every probe asks one question of one address with an explicit timeout, never ret
   has it) on port 53 of the address for the A record of a name the zones declare for a nameserver; any A answer
   passes. The two roles differ in where the address is declared (the zones' `ns` records, DHCP's resolver list), not
   in the listener: a PowerDNS authoritative server that listens on loopback only is not reachable from here, so what
-  answers on port 53 is whatever the host runs there (usually the recursor in front of it).
+  answers on port 53 is whatever the host runs there (usually the recursor in front of it). With no such name
+  declared (the zones are unreadable, or name no server the house runs) the address is a `skip` that says so: the
+  zones problem is reported on its own and is not charged to the resolvers.
 - `ntp`: one SNTP client request on a socket connected to that address (a reply from any other address is never
   seen); the answer must be a synchronised server's, and the offset from this host's clock
   is reported (and fails the probe past `NTP_MAX_OFFSET_SECONDS`).
 - `smtp-relay`: connect on port 25 and read the `220` greeting, as the relay search of `app/smtp_suggestion.py` does.
-  With no such name declared (the zones are unreadable, or name no server the house runs) the address is a `skip`
-  that says so: the zones problem is reported on its own and is not charged to the resolvers.
 - `dhcp4` / `dhcp6`: not probed from here. Where the daemon runs is not declared, and a live lease probe needs a
   client on the segment, so the result is a `skip` that says so.
 
 An address a probe cannot answer for (no `dig`, nothing listening) is a `fail`, not a `skip`: the service is declared,
-so not hearing from it is the signal. A `skip` is only for what this module does not probe at all.
+so not hearing from it is the signal. A `skip` is only for what this module does not probe at all (DHCP) or has
+nothing to probe with (a DNS address when no nameserver name is declared).
 """
 
 from __future__ import annotations
