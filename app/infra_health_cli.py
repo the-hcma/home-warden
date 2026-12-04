@@ -13,7 +13,8 @@ Environment: `HOME_REPO_DIR` (the served-config checkout, default `~/home`); `CA
 `INFRA_HEALTH_RESEND_SEC` (the re-alert interval for a failure that persists, 6 hours) and `INFRA_HEALTH_STATE_FILE`
 (default `$SCRATCH_DIR/infra-health.state.json`); the SMTP relay is the one saved in `config.toml`.
 
-Exit: 0 every probed service answered, 1 any failed, 2 usage/config error.
+Exit: 0 every probed service answered, 1 any failed, 2 any other error the run reports: usage, config, an
+unreadable state file, another run holding the state lock, an unexpected exception in the run.
 
 Refuses to run anywhere but the host pinned by `scripts/setup-service --confirm-host` (see scripts/lib/host-guard).
 """
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
 from dataclasses import asdict
 from pathlib import Path
 
@@ -71,6 +73,10 @@ def main() -> int:
         )
     except (OSError, ValueError) as e:
         print(f"infra-health-check: {e}", file=sys.stderr)
+        return 2
+    except Exception:
+        # Exit 1 means "a probe failed": an unexpected error in the run is told apart from it with exit 2.
+        traceback.print_exc()
         return 2
 
     if args.verbose:

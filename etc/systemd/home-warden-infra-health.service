@@ -1,0 +1,43 @@
+# Oneshot: probe the house's DNS, NTP and mail-relay services, read from the served-config repository, and mail on a
+# new failure, on recovery and on resend (home-warden#276).
+# Template: etc/systemd/home-warden-infra-health.service — expanded by scripts/setup-service.
+#
+# No [Install] — activated only by home-warden-infra-health.timer (or manual
+# `systemctl start home-warden-infra-health.service`).
+#
+# Optional env: ~/.config/home-warden-infra-health.env (see etc/home-warden-infra-health.env.example) --
+# INFRA_HEALTH_ALERT_TO (plus the operator-saved SMTP settings) to receive mail instead of log-only alerts.
+
+[Unit]
+Description=home-warden infrastructure services check (oneshot)
+Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/host-prerequisites.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@@OWNER@@
+Group=@@OWNER@@
+WorkingDirectory=@@REPO_DIR@@
+# @@HOME_DIR@@/.local/bin first: the astral.sh uv installer's default per-user install location.
+Environment=PATH=@@HOME_DIR@@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# %h resolves to the service *manager's* home (root, in system scope) not @@OWNER@@'s — set it explicitly so
+# scripts/lib/host-guard finds the pin under the operator's ~/.config, not /root/.config.
+Environment=HOME=@@HOME_DIR@@
+# The operator-saved SMTP settings live under $XDG_CONFIG_HOME (the web UI's Settings page writes them).
+Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"
+Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"
+Environment="HOME_REPO_DIR=@@HOME_REPO_DIR@@"
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env
+ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert
+# No SuccessExitStatus: a failed probe makes the unit fail (like catalog-heal), after this pass has mailed or logged
+# it, so `systemctl --failed` shows a check that found a problem, and no other exit can pass for a clean run.
+# The probes run one after another, so when hosts drop packets silently a pass takes up to (addresses to probe) x
+# CATALOG_HEALTH_TIMEOUT_SEC, and alerts and the saved state come only after the last probe. Keep that product under
+# 30 minutes, less a minute or two for start-up and the mail step: the default 5 s timeout leaves room for hundreds of
+# addresses, and a 60 s timeout for about 25. For more, add a drop-in (`systemctl edit
+# home-warden-infra-health.service`) with a larger TimeoutStartSec.
+TimeoutStartSec=30min
+TimeoutStopSec=1min
+StandardOutput=append:@@SCRATCH_DIR@@/infra-health.log
+StandardError=append:@@SCRATCH_DIR@@/infra-health.log
