@@ -193,13 +193,20 @@ def _dhcp_statements(text: str) -> list[tuple[str, str]]:
     current: list[str] = []
     quoted = False
     in_comment = False
+    escaped = False
     for char in text:
         if in_comment:
             if char == "\n":
                 in_comment = False
                 current.append(char)
             continue
-        if char == '"':
+        if escaped:  # the character after a backslash inside a string is string content, a `"` included
+            escaped = False
+            current.append(char)
+            continue
+        if quoted and char == "\\":
+            escaped = True
+        elif char == '"':
             quoted = not quoted
         elif char == "#" and not quoted:
             in_comment = True
@@ -293,7 +300,7 @@ def _is_ipv4(value: str) -> bool:
 def _split_at_options(statement: str) -> list[str]:
     """`statement` cut before every `option` keyword that is not its first word (outside double quotes), so a
     statement that lost its `;` does not swallow the one after it. Each piece but the last is unterminated."""
-    masked = re.sub(r'"[^"]*"', lambda match: "x" * len(match.group(0)), statement)
+    masked = re.sub(r'"(?:[^"\\]|\\.)*"', lambda match: "x" * len(match.group(0)), statement)
     cuts = [
         m.start()
         for m in re.finditer(r"(?<![\w-])option(?![\w-])", masked, re.IGNORECASE)
@@ -335,7 +342,6 @@ def _zones_shape_ok(data: dict) -> bool:
                 return False
             for entry in entries:
                 for record_type in ("a", "ns"):
-                    value = entry.get(record_type)
-                    if value is not None and _record_content(entry, record_type) is None:
+                    if record_type in entry and _record_content(entry, record_type) is None:
                         return False
     return True

@@ -365,3 +365,17 @@ def test_a_declaration_that_lost_its_semicolon_still_does_not_swallow_the_next(t
     dhcp = 'option ntp-servers 192.0.2.10\noption domain-name "lan.example.test";\n'
     catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp))
     assert any("malformed" in p for p in catalog.problems)
+
+
+@pytest.mark.parametrize("entry", ["- ns:\n", "- a:\n", "- ns: null\n"])
+def test_a_null_a_or_ns_value_is_a_problem(tmp_path: Path, entry: str) -> None:
+    zones = f"domains:\n- domain: lan.example.test\n  ttl: 3600\n  records:\n    lan.example.test:\n    {entry}"
+    assert read_infra_catalog(make_home(tmp_path, zones=zones)).problems
+
+
+def test_an_escaped_quote_inside_a_dhcp_string_does_not_hide_the_next_statement(tmp_path: Path) -> None:
+    dhcp = 'option host-name "a\\"b";\noption ntp-servers 198.51.100.7;\n'
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp))
+    assert not catalog.problems
+    [ntp] = [s for s in catalog.services if s.role == ROLE_NTP]
+    assert ntp.addresses == ("198.51.100.7",)

@@ -288,3 +288,17 @@ def test_the_lock_is_taken_before_anything_is_probed(tmp_path: Path) -> None:
         assert probe.call_count == 0
     finally:
         os.close(fd)
+
+
+def test_a_catalog_problem_is_not_resolved_while_another_problem_hides_the_catalog(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    bad_record = (
+        "domains:\n- domain: lan.example.test\n  ttl: 3600\n  records:\n"
+        "    ntp.lan.example.test:\n    - a: ntp1.example.test\n"
+    )
+    _run(make_home(tmp_path / "a", zones=bad_record), state, [], now=1.0)
+    # The file now fails to parse: the record-level problem is not observed, but it is not fixed either.
+    _, send = _run(make_home(tmp_path / "b", zones="domains: [\n"), state, [], now=2.0)
+    assert all("is resolved" not in call.kwargs["subject"] for call in send.call_args_list)
+    _, send = _run(make_home(tmp_path / "c"), state, [], now=3.0)
+    assert any("is resolved" in call.kwargs["subject"] for call in send.call_args_list)

@@ -108,12 +108,14 @@ def _alert_on_changes(
     # A service that is no longer declared is dropped, so a later return is a new failure. A catalog problem that is
     # gone is a recovery of that problem (nothing else reports it as fixed), so it is mailed before it is dropped, and
     # kept for another try when that mail failed.
-    # While the catalog is incomplete a service may be missing only because its file could not be read, so what the
-    # state holds for it is kept: the recovery or the still-failing notice then comes out right once the file reads.
+    # While the catalog is incomplete a service or a problem may be missing only because its file could not be read, so
+    # what the state holds is kept: the recovery or the still-failing notice then comes out right once the file reads.
     incomplete = any(result.role == ROLE_CATALOG for result in results)
     for key in [k for k in state if k not in seen]:
         entry = state[key]
-        if incomplete and not key.startswith(f"{ROLE_CATALOG}:"):
+        if incomplete:
+            # Catalog problems included: a problem missing from this run may only be hidden by a file that could not
+            # be read, so it is announced as resolved only by a run whose read of the catalog is complete.
             continue
         if key.startswith(f"{ROLE_CATALOG}:") and entry.get("last_status") == "bad":
             delivered = _send_alert(
