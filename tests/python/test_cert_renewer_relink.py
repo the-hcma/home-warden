@@ -47,6 +47,7 @@ def _run(tmp_path: Path, *, relink: str | None) -> subprocess.CompletedProcess[s
     env = {
         **os.environ,
         "CERTBOT": str(certbot),
+        "CERTBOT_CONFIG_DIR": str(tmp_path / "conf" / "certs"),  # the renewer prefers an exported one over CONF_DIR
         "CERTBOT_DOMAINS_FILE": str(domains),
         "CLOUDFLARE_CREDENTIALS": str(credentials),
         "CONF_DIR": str(tmp_path / "conf"),
