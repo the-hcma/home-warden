@@ -5,7 +5,7 @@
 dns_cloudflare_api_token = REPLACE_WITH_CLOUDFLARE_API_TOKEN
 #
 # B) Global API Key (legacy; can do anything on the whole account, certbot-dns-cloudflare warns about it, and
-#    cutover-preflight warns too). Do not mix with A: the token wins when both are present.
+#    cutover-preflight warns too). Do not mix with A: certbot-dns-cloudflare refuses a token next to the email or key, and cutover-preflight fails it.
 # dns_cloudflare_email = you@example.com
 # dns_cloudflare_api_key = REPLACE_WITH_CLOUDFLARE_GLOBAL_API_KEY
 #

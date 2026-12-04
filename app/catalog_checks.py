@@ -185,30 +185,43 @@ def _cloudflare_credential_values(path: Path) -> dict[str, str]:
     return values
 
 
-def cloudflare_credential_kind(path: Path) -> str | None:
-    """Which form of credentials the file holds: "token" (a scoped API token, which wins when both are present, as in
-    `parse_cloudflare_credentials`) or "global_key" (the account email plus the global API key, which can do anything
-    on the whole Cloudflare account). None when the file doesn't exist. Raises ValueError like
-    `parse_cloudflare_credentials` when it exists but holds neither.
+def _classify_cloudflare_credentials(path: Path) -> tuple[str, dict[str, str]] | None:
+    """Read the file once and name its form: "token", "global_key", or "mixed" (a token next to the email or the global
+    key). None when the file doesn't exist. Raises ValueError when it exists but holds no usable credentials.
     """
     if not path.is_file():
         return None
     values = _cloudflare_credential_values(path)
-    if values.get("dns_cloudflare_api_token"):
-        return "token"
-    if values.get("dns_cloudflare_email") and values.get("dns_cloudflare_api_key"):
-        return "global_key"
+    has_token = bool(values.get("dns_cloudflare_api_token"))
+    has_key = bool(values.get("dns_cloudflare_email") and values.get("dns_cloudflare_api_key"))
+    if has_token and (values.get("dns_cloudflare_email") or values.get("dns_cloudflare_api_key")):
+        return "mixed", values
+    if has_token:
+        return "token", values
+    if has_key:
+        return "global_key", values
     raise ValueError(
         f"{path} exists but has no usable Cloudflare credentials "
         "(expected dns_cloudflare_api_token, or dns_cloudflare_email + dns_cloudflare_api_key)"
     )
 
 
+def cloudflare_credential_kind(path: Path) -> str | None:
+    """Which form of credentials the file holds: "token" (a scoped API token), "global_key" (the account email plus
+    the global API key, which can do anything on the whole Cloudflare account) or "mixed" (a token next to the email
+    or the key: this module's API calls use the token, but certbot-dns-cloudflare refuses such a file). None when the
+    file doesn't exist. Raises ValueError like `parse_cloudflare_credentials` when it exists but holds neither form.
+    """
+    classified = _classify_cloudflare_credentials(path)
+    return None if classified is None else classified[0]
+
+
 def parse_cloudflare_credentials(path: Path) -> dict[str, str] | None:
     """Parse certbot-dns-cloudflare's flat `key = value` credentials file
     (conf/cloudflare.ini.example) into Cloudflare API auth headers.
 
-    A scoped API token is preferred over the global key when both are present.
+    A scoped API token is used over the global key when both are present (certbot-dns-cloudflare itself refuses
+    that mix; `cutover-preflight` fails it).
 
     Returns None only when the file doesn't exist at all -- that's a
     legitimate "DNS checks not configured" state. Raises ValueError when
@@ -216,11 +229,11 @@ def parse_cloudflare_credentials(path: Path) -> dict[str, str] | None:
     keys, an empty token): a config typo should fail loudly, not read as
     "not configured" and quietly skip the whole DNS dimension as healthy.
     """
-    kind = cloudflare_credential_kind(path)
-    if kind is None:
+    classified = _classify_cloudflare_credentials(path)
+    if classified is None:
         return None
-    values = _cloudflare_credential_values(path)
-    if kind == "token":
+    kind, values = classified
+    if kind in ("token", "mixed"):
         return {"Authorization": f"Bearer {values['dns_cloudflare_api_token']}", "Content-Type": "application/json"}
     return {
         "X-Auth-Email": values["dns_cloudflare_email"],

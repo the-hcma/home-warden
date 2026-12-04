@@ -200,9 +200,17 @@ def test_the_global_api_key_in_cloudflare_ini_is_a_warning_that_names_the_fix(ct
     assert "ops@example.com" not in result.detail
 
 
-def test_a_token_wins_over_the_global_key_when_both_are_present(ctx: Context) -> None:
-    ctx.cloudflare_credentials.write_text("dns_cloudflare_api_token = tok\ndns_cloudflare_email = a@example.com\n")
-    assert _by_name(run_preflight(ctx), "cloudflare-credentials")[0].status == "ok"
+def test_a_token_next_to_the_email_or_key_fails_because_certbot_refuses_the_mix(ctx: Context) -> None:
+    for extra in ("dns_cloudflare_email = a@example.com\n", "dns_cloudflare_api_key = k\n"):
+        ctx.cloudflare_credentials.write_text("dns_cloudflare_api_token = tok\n" + extra)
+        result = _by_name(run_preflight(ctx), "cloudflare-credentials")[0]
+        assert result.status == "fail" and "refuses that mix" in result.detail
+
+
+def test_cloudflare_ini_that_is_not_a_regular_file_fails_the_credentials_check(ctx: Context) -> None:
+    ctx.cloudflare_credentials.unlink()
+    ctx.cloudflare_credentials.mkdir(mode=0o700)
+    assert _by_name(run_preflight(ctx), "cloudflare-credentials")[0].status == "fail"
 
 
 def test_unusable_cloudflare_credentials_fail_the_preflight(ctx: Context) -> None:

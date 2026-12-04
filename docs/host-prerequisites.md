@@ -211,7 +211,7 @@ Under Zone Resources choose **Include, Specific zone** for each zone in use, not
 dns_cloudflare_api_token = REPLACE_WITH_CLOUDFLARE_API_TOKEN
 ```
 
-Keep the file at mode `0600`. When both forms are present the token wins (`parse_cloudflare_credentials`). Prove the token before retiring the key: `scripts/cert-renewer --dry-run` and `scripts/dns-sync --target <ip> --dry-run` both pass, and `scripts/cutover-preflight` reports `cloudflare-credentials` as `ok` (it warns while the file still uses the global key). Then regenerate the global key in the dashboard so a copy left in a backup or a log is dead, and update every host that carries a copy of the file (a replacement host gets one through docs/host-migration.md). Never paste the token or the key into an issue, a log or a pull request.
+Keep the file at mode `0600`, and do not leave the email or key lines next to the token: `certbot-dns-cloudflare` refuses that mix, so certificate issuance would fail, and `scripts/cutover-preflight` fails it. Prove the token before retiring the key: `scripts/cert-renewer --dry-run` and `scripts/dns-sync --target <ip> --dry-run` both pass, and `scripts/cutover-preflight` reports `cloudflare-credentials` as `ok` (it warns while the file still uses the global key). Then regenerate the global key in the dashboard so a copy left in a backup or a log is dead, and update every host that carries a copy of the file (a replacement host gets one through docs/host-migration.md). Never paste the token or the key into an issue, a log or a pull request.
 
 In a linked worktree, symlink those files from primary (also auto-run by `cert-renewer`):
 

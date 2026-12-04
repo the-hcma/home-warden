@@ -298,6 +298,15 @@ def _cloudflare_credential_result(path: Path) -> Result:
         kind = cloudflare_credential_kind(path)
     except (OSError, ValueError) as exc:
         return Result("cloudflare-credentials", "fail", str(exc))
+    if kind is None:
+        return Result("cloudflare-credentials", "fail", f"{path} is not a regular file")
+    if kind == "mixed":
+        return Result(
+            "cloudflare-credentials",
+            "fail",
+            "has dns_cloudflare_api_token next to the account email or global API key; certbot-dns-cloudflare "
+            "refuses that mix, so certificate issuance fails: remove the email and key lines",
+        )
     if kind == "global_key":
         return Result(
             "cloudflare-credentials",

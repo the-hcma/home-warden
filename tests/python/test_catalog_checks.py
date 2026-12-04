@@ -275,6 +275,9 @@ def test_cloudflare_credential_kind_names_the_form_in_the_file(tmp_path: Path) -
     path.write_text("dns_cloudflare_email = ops@example.com\ndns_cloudflare_api_key = abc\n")
     assert cloudflare_credential_kind(path) == "global_key"
     path.write_text("dns_cloudflare_api_token = tok\ndns_cloudflare_email = ops@example.com\n")
+    assert cloudflare_credential_kind(path) == "mixed"
+    assert parse_cloudflare_credentials(path) == {"Authorization": "Bearer tok", "Content-Type": "application/json"}
+    path.write_text("dns_cloudflare_api_token = tok\n")
     assert cloudflare_credential_kind(path) == "token"
     path.write_text("dns_cloudflare_api_token =\n")
     with pytest.raises(ValueError, match="no usable Cloudflare credentials"):
