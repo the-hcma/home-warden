@@ -113,3 +113,9 @@ def test_the_wrapper_exits_2_not_1_when_uv_is_missing(tmp_path: Path) -> None:
         check=False,
     )
     assert result.returncode == 2 and "install uv" in result.stderr
+
+
+def test_setup_service_refuses_the_infra_timer_when_uv_is_not_where_the_unit_looks() -> None:
+    block = SETUP[SETUP.index("if ((infra_health_enabled)); then\n    if [[ ! -f") :]
+    block = block[: block.index("if ((web_ui_enabled)); then")]
+    assert '[[ ! -x "${HOME}/.local/bin/uv" ]]' in block and "uv not found" in block and "missing=1" in block
