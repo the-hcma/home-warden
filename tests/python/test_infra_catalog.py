@@ -270,3 +270,18 @@ def test_an_option_keyword_inside_a_quoted_string_does_not_cut_a_statement(tmp_p
     catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
     assert catalog.problems == ()
     assert "192.0.2.5" in _by_role(catalog)[ROLE_NTP].addresses
+
+
+@pytest.mark.parametrize("owner", ["DNS1.lan.example.test", "dns1.lan.example.test.", "Dns1.LAN.example.test."])
+def test_zone_owner_keys_match_ignoring_case_and_a_trailing_dot(tmp_path: Path, owner: str) -> None:
+    zones = ZONES.replace("    dns1.lan.example.test:\n", f"    {owner}:\n")
+    roles = _by_role(read_infra_catalog(make_home(tmp_path, zones=zones)))
+    assert roles[ROLE_DNS_AUTH].hosts == ("dns1.lan.example.test", "dns2.lan.example.test")
+    assert roles[ROLE_DNS_AUTH].addresses == ("192.0.2.10", "192.0.2.20")
+
+
+def test_the_dhcp_domain_name_matches_the_zones_ignoring_case_and_a_trailing_dot(tmp_path: Path) -> None:
+    dhcp4 = 'option domain-name "LAN.Example.Test.";\n'
+    roles = _by_role(read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4)))
+    assert roles[ROLE_SMTP_RELAY].names == ("smtp.lan.example.test",)
+    assert roles[ROLE_NTP].names == ("ntp.lan.example.test",)

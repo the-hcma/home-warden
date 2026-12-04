@@ -56,7 +56,11 @@ def read_infra_catalog(home_dir: Path) -> InfraCatalog:
     zones = _read_zones(home_dir / "dns" / "zones.yml", problems)
     dhcp4 = _read_text(home_dir / "dhcp" / "dhcpd.conf", problems)
     dhcp6_present = (home_dir / "dhcp" / "dhcpd6.conf").is_file()
-    domains = _dhcp_string_options(dhcp4, "domain-name", problems) if dhcp4 is not None else ()
+    domains = tuple(
+        dict.fromkeys(_dns_name(d) for d in _dhcp_string_options(dhcp4, "domain-name", problems))
+        if dhcp4 is not None
+        else ()
+    )
 
     services: list[InfraService] = []
     if zones is not None:
@@ -103,12 +107,17 @@ def read_infra_catalog(home_dir: Path) -> InfraCatalog:
 
 
 def _a_records(zones: dict, owner: str) -> list[str]:
-    """The addresses of the `a` records of `owner`, in any zone."""
+    """The addresses of the `a` records of `owner`, in any zone. Names are compared as DNS does, ignoring case and a
+    trailing dot, on both sides: an owner key of `DNS1.lan.example.test.` is the owner `dns1.lan.example.test`."""
+    wanted = _dns_name(owner)
     found: list[str] = []
     for domain in zones.get("domains") or []:
         records = domain.get("records") if isinstance(domain, dict) else None
-        entries = records.get(owner) if isinstance(records, dict) else None
-        for entry in entries or []:
+        entries: list = []
+        for key, value in records.items() if isinstance(records, dict) else []:
+            if isinstance(key, str) and _dns_name(key) == wanted and isinstance(value, list):
+                entries.extend(value)
+        for entry in entries:
             content = (
                 entry.get("a", {}).get("content")
                 if isinstance(entry, dict) and isinstance(entry.get("a"), dict)
@@ -117,6 +126,10 @@ def _a_records(zones: dict, owner: str) -> list[str]:
             if isinstance(content, str):
                 found.append(content.strip())
     return found
+
+
+def _dns_name(name: str) -> str:
+    return name.strip().rstrip(".").lower()
 
 
 def _dhcp_address_list(text: str, option: str, problems: list[str]) -> tuple[str, ...]:
