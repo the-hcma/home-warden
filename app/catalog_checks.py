@@ -175,6 +175,9 @@ def load_served_catalog(path: Path, config_file: Path | None = None) -> dict:
     return catalog_with_web_ui_service(load_catalog(path), load_config(config_path(config_file)))
 
 
+# RFC 6750 b64token: what an Authorization: Bearer value may contain.
+_BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+
 _CLOUDFLARE_PLACEHOLDER_PREFIX = "REPLACE_WITH_"
 
 
@@ -233,8 +236,12 @@ def _classify_cloudflare_credentials(path: Path) -> tuple[str, dict[str, str]] |
         except UnicodeEncodeError:
             # An HTTP header carries Latin-1 only; anything else would fail every request before it is sent.
             raise ValueError(f"{path} has characters in {key} that an HTTP header cannot carry") from None
-        if value.startswith(_CLOUDFLARE_PLACEHOLDER_PREFIX):
+        if value.strip().startswith(_CLOUDFLARE_PLACEHOLDER_PREFIX):
             raise ValueError(f"{path} still has the example placeholder for {key}; replace it with the real value")
+        if key == "dns_cloudflare_api_token" and not _BEARER_TOKEN.fullmatch(value):
+            # Not echoed or rewritten: a token with a space or another character outside the Bearer syntax cannot
+            # authenticate, so say so by field name.
+            raise ValueError(f"{path} has a {key} that is not valid Bearer token syntax")
     return kind, checked
 
 

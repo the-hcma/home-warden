@@ -448,6 +448,28 @@ def test_a_byte_order_mark_counts_only_at_the_start_of_the_file_as_certbot_reads
         cloudflare_credential_kind(path)
 
 
+def test_a_token_with_a_space_is_not_bearer_syntax_and_is_rejected_without_echoing_it(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text('dns_cloudflare_api_token = "secret one"\n')
+    for reader in (cloudflare_credential_kind, parse_cloudflare_credentials):
+        with pytest.raises(ValueError, match="dns_cloudflare_api_token that is not valid Bearer token syntax") as exc:
+            reader(path)
+        assert "secret" not in str(exc.value)
+
+
+def test_a_token_using_every_character_of_the_bearer_syntax_is_accepted(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("dns_cloudflare_api_token = aZ09-._~+/abc==\n")
+    assert cloudflare_credential_kind(path) == "token"
+
+
+def test_a_quoted_placeholder_with_leading_spaces_is_still_the_placeholder(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text('dns_cloudflare_api_token = "  REPLACE_WITH_CLOUDFLARE_API_TOKEN"\n')
+    with pytest.raises(ValueError, match="example placeholder for dns_cloudflare_api_token"):
+        cloudflare_credential_kind(path)
+
+
 def test_a_file_that_is_not_utf8_is_rejected_as_such(tmp_path: Path) -> None:
     path = tmp_path / "cloudflare.ini"
     path.write_bytes("dns_cloudflare_api_token = tok\n".encode("utf-16"))

@@ -330,6 +330,8 @@ def check_secrets(ctx: Context) -> list[Result]:
     ):
         if not path.exists():
             out.append(Result(label, missing, f"{path} missing"))
+            if label == "cloudflare.ini":
+                out.append(_cloudflare_credential_result(path))  # same check name for missing, invalid and valid files
             continue
         issue = _mode_issue(path, 0o077)
         out.append(Result(label, "fail", issue) if issue else Result(label, "ok", "present, owner-only"))
@@ -350,7 +352,17 @@ def check_secrets(ctx: Context) -> list[Result]:
     return out
 
 
-def check_certbot_dry_run(ctx: Context) -> list[Result]:
+def check_certbot_dry_run(ctx: Context, credentials_ok: bool = True) -> list[Result]:
+    if ctx.certbot_dry_run and not credentials_ok:
+        # Certbot reads the same file, and when it cannot parse it the error it logs can include the offending line,
+        # which may hold a real token or key. Do not start it on a file this check has already rejected.
+        return [
+            Result(
+                "certbot-dry-run",
+                "warn",
+                "skipped: the cloudflare-credentials check failed, and certbot would log the unreadable line",
+            )
+        ]
     if not ctx.certbot_dry_run:
         return [
             Result(
@@ -377,6 +389,8 @@ def run_preflight(ctx: Context) -> list[Result]:
         results += check_upstreams(ctx, conf) + check_certs(ctx, conf) + check_domains(ctx, conf)
         if any("[::]" in listen for listen in conf.get("listens", ())):
             results.append(Result("ipv6", "ok", "conf has [::] listens; setup-service adds the matching sockets"))
-    results += check_secrets(ctx)
-    results += check_certbot_dry_run(ctx)
+    secrets = check_secrets(ctx)
+    results += secrets
+    credentials_ok = not any(r.name == "cloudflare-credentials" and r.status == "fail" for r in secrets)
+    results += check_certbot_dry_run(ctx, credentials_ok)
     return results

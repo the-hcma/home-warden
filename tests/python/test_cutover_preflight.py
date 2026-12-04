@@ -235,6 +235,44 @@ def test_a_blank_token_fails_the_credentials_check(ctx: Context) -> None:
     assert result.status == "fail" and "blank dns_cloudflare_api_token" in result.detail
 
 
+def test_a_missing_credentials_file_still_reports_the_credentials_check(ctx: Context) -> None:
+    ctx.cloudflare_credentials.unlink()
+    by = {r.name: r for r in run_preflight(ctx)}
+    assert by["cloudflare.ini"].status == "fail"
+    assert by["cloudflare-credentials"].status == "fail" and "missing" in by["cloudflare-credentials"].detail
+
+
+def test_the_certbot_dry_run_is_skipped_when_the_credentials_check_fails_and_says_why(ctx: Context) -> None:
+    started: list[list[str]] = []
+    original = ctx.run
+
+    def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        started.append(cmd)
+        return original(cmd, timeout)
+
+    ctx.run = run
+    ctx.certbot_dry_run = True
+    ctx.cloudflare_credentials.write_text('dns_cloudflare_api_token = "secret-tok" trailing\n')
+    by = {r.name: r for r in run_preflight(ctx)}
+    assert by["cloudflare-credentials"].status == "fail"
+    assert by["certbot-dry-run"].status == "warn" and "skipped" in by["certbot-dry-run"].detail
+    assert not [cmd for cmd in started if cmd and cmd[0].endswith("cert-renewer")]
+
+
+def test_the_certbot_dry_run_still_runs_when_the_credentials_check_passes(ctx: Context) -> None:
+    started: list[list[str]] = []
+    original = ctx.run
+
+    def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        started.append(cmd)
+        return original(cmd, timeout)
+
+    ctx.run = run
+    ctx.certbot_dry_run = True
+    run_preflight(ctx)
+    assert [cmd for cmd in started if cmd and cmd[0].endswith("cert-renewer")]
+
+
 def test_cloudflare_ini_that_is_not_a_regular_file_fails_the_credentials_check(ctx: Context) -> None:
     ctx.cloudflare_credentials.unlink()
     ctx.cloudflare_credentials.mkdir(mode=0o700)
