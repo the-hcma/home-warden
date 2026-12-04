@@ -55,13 +55,20 @@ PYEOF
 }
 
 # hw_web_ui_bundle_stale <repo_dir> — status 0 when app/api/static/dist/main.js is missing, empty or older than
-# the web/ inputs it is built from (web/src, web/build.mjs, web/package.json, web/pnpm-lock.yaml); status 1 when
-# it is current.
+# the web/ inputs it is built from (web/src, web/build.mjs, web/package.json, web/pnpm-lock.yaml), or stamped with a
+# commit other than the checkout's HEAD (app/api/static/dist/commit-sha, written by web/build.mjs: the About panel shows
+# the commit baked into the bundle, so a backend-only deploy has to re-stamp it, home-warden#307); status 1
+# when it is current. A checkout whose HEAD cannot be read (no .git) skips the commit comparison, as the build bakes
+# "unknown" there.
 hw_web_ui_bundle_stale() {
   local -r repo_dir="${1:?hw_web_ui_bundle_stale needs the repository directory}"
   local -r bundle="${repo_dir}/app/api/static/dist/main.js"
-  local newer
+  local newer head_sha stamped_sha
   [[ -s "${bundle}" ]] || return 0
+  if head_sha="$(git -C "${repo_dir}" rev-parse --short HEAD 2>/dev/null)" && [[ -n "${head_sha}" ]]; then
+    stamped_sha="$(tr -d '[:space:]' <"$(dirname "${bundle}")/commit-sha" 2>/dev/null || true)"
+    [[ "${stamped_sha}" == "${head_sha}" ]] || return 0
+  fi
   # A find that fails (an input missing or a directory that cannot be searched) has not shown the bundle to be current:
   # report it stale, so the worst case is a rebuild.
   if ! newer="$(find "${repo_dir}/web/src" "${repo_dir}/web/build.mjs" "${repo_dir}/web/package.json" \

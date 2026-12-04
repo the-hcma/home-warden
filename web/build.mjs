@@ -15,6 +15,7 @@
 
 import { build, context } from "esbuild";
 import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -37,6 +38,8 @@ function readCommitSha() {
   }
 }
 
+const commitSha = readCommitSha();
+
 /** @type {import("esbuild").BuildOptions} */
 const options = {
   entryPoints: [path.join(here, "src", "main.ts")],
@@ -54,9 +57,14 @@ const options = {
   // Hashing/cache-busting is a later-PR concern once there are real assets.
   entryNames: "[name]",
   define: {
-    __COMMIT_SHA__: JSON.stringify(readCommitSha()),
+    __COMMIT_SHA__: JSON.stringify(commitSha),
   },
 };
+
+// Record which commit the bundle was stamped with, next to the bundle. scripts/lib/web-ui-config compares it with the
+// checkout's HEAD, so a deploy that changes only the backend still rebuilds and the About panel shows the live commit.
+mkdirSync(outdir, { recursive: true });
+writeFileSync(path.join(outdir, "commit-sha"), `${commitSha}\n`);
 
 if (watch) {
   const ctx = await context(options);

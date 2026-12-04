@@ -76,6 +76,36 @@ def test_a_bundle_older_than_any_input_is_stale(tmp_path: Path, changed: str) ->
     assert _stale(tmp_path)
 
 
+def test_a_bundle_stamped_with_the_checkout_head_is_current(tmp_path: Path) -> None:
+    _stamped_git_tree(tmp_path)
+    assert not _stale(tmp_path)
+
+
+def test_a_backend_only_commit_makes_the_bundle_stale_so_the_stamp_is_refreshed(tmp_path: Path) -> None:
+    _stamped_git_tree(tmp_path)
+    _commit(tmp_path, "a commit that touches nothing under web/")
+    assert _stale(tmp_path)
+
+
+def test_a_bundle_with_no_commit_stamp_is_stale_in_a_git_checkout(tmp_path: Path) -> None:
+    _stamped_git_tree(tmp_path)
+    (tmp_path / "app" / "api" / "static" / "dist" / "commit-sha").unlink()
+    assert _stale(tmp_path)
+
+
+def test_a_bundle_stamped_with_another_commit_is_stale(tmp_path: Path) -> None:
+    _stamped_git_tree(tmp_path)
+    (tmp_path / "app" / "api" / "static" / "dist" / "commit-sha").write_text("deadbee\n")
+    assert _stale(tmp_path)
+
+
+def test_the_build_writes_the_stamp_the_check_compares_against() -> None:
+    build = (REPO / "web" / "build.mjs").read_text()
+    assert 'path.join(outdir, "commit-sha")' in build
+    assert "writeFileSync" in build and "commitSha" in build
+    assert "__COMMIT_SHA__: JSON.stringify(commitSha)" in build
+
+
 def test_a_config_in_a_directory_that_cannot_be_searched_is_an_error_not_an_unset_fqdn(tmp_path: Path) -> None:
     locked = tmp_path / "locked"
     locked.mkdir()
@@ -492,6 +522,37 @@ def _stale(repo: Path) -> bool:
     bash = shutil.which("bash")
     assert bash
     return subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=20, check=False).returncode == 0
+
+
+def _git(repo: Path, *args: str) -> str:
+    git = shutil.which("git")
+    assert git
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(repo),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    result = subprocess.run([git, "-C", str(repo), *args], capture_output=True, text=True, env=env, check=True)
+    return result.stdout.strip()
+
+
+def _commit(repo: Path, message: str) -> str:
+    _git(repo, "commit", "--allow-empty", "--no-gpg-sign", "-m", message)
+    return _git(repo, "rev-parse", "--short", "HEAD")
+
+
+def _stamped_git_tree(repo: Path) -> str:
+    """A checkout whose bundle is stamped with its HEAD; returns that short SHA."""
+    _web_tree(repo)
+    _git(repo, "init", "--quiet")
+    head = _commit(repo, "first")
+    (repo / "app" / "api" / "static" / "dist" / "commit-sha").write_text(f"{head}\n")
+    return head
 
 
 def _web_tree(repo: Path) -> Path:
