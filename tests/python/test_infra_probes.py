@@ -155,6 +155,14 @@ def test_ntp_fails_when_the_server_is_not_synchronised() -> None:
     assert _probe_ntp(_ntp_reply(stratum=16)).status == "fail"
 
 
+def test_ntp_fails_when_the_reply_is_not_in_server_mode() -> None:
+    echoed = bytearray(_ntp_reply())
+    echoed[0] = 0x23  # LI 0, version 4, mode 3: what a client sends
+    result = _probe_ntp(bytes(echoed))
+    assert result.status == "fail" and "server mode" in result.detail
+    assert _probe_ntp(_ntp_reply()).status == "ok"  # 0x24 is the valid server packet
+
+
 def test_ntp_fails_on_a_short_answer_and_on_a_timeout() -> None:
     assert "too short" in _probe_ntp(b"\x24" * 10).detail
     timed_out = _probe_ntp(TimeoutError())

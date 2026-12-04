@@ -103,6 +103,8 @@ def probe_ntp(address: str, timeout: float, *, clock=time.time) -> InfraResult:
         return InfraResult(address, f"no NTP answer: {type(exc).__name__}", ROLE_NTP, "fail")
     if len(data) < 48:
         return InfraResult(address, f"NTP answer of {len(data)} bytes is too short", ROLE_NTP, "fail")
+    if data[0] & 7 != 4:  # a unicast reply is in server mode (4); mode 3 is a client's own request echoed back
+        return InfraResult(address, f"reply is not in server mode (mode {data[0] & 7})", ROLE_NTP, "fail")
     leap, stratum = data[0] >> 6, data[1]
     if leap == 3 or stratum == 0 or stratum > 15:
         return InfraResult(address, f"not synchronised (leap {leap}, stratum {stratum})", ROLE_NTP, "fail")
