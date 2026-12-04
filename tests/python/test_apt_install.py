@@ -37,6 +37,9 @@ def stubs(tmp_path: Path) -> Path:
     # Drop `--kill-after=N <seconds>` and run the command, as timeout does when it does not expire.
     (bin_dir / "timeout").write_text('#!/usr/bin/env bash\nshift 2\nexec "$@"\n')
     (bin_dir / "apt-get").write_text(_APT_GET)
+    (bin_dir / "dpkg").write_text(
+        '#!/usr/bin/env bash\necho "$*" >>"$STUB_DIR/dpkg_calls"\nexit "${STUB_DPKG_RC:-0}"\n'
+    )
     for stub in bin_dir.iterdir():
         stub.chmod(0o755)
     return tmp_path
@@ -281,6 +284,74 @@ def test_an_access_error_is_permanent_even_though_apt_calls_it_a_failed_fetch(st
     assert result.returncode == 100
     assert "transient=0" in result.stderr and "RETRY" not in result.stderr
     assert len(_calls(stubs)) == 2
+
+
+def _dpkg_calls(stubs: Path) -> list[str]:
+    path = stubs / "dpkg_calls"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def test_an_install_killed_by_its_timeout_is_followed_by_a_dpkg_recovery_before_the_retry(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok", "124|", "0|ok", "0|ok"], "nginx")
+    assert result.returncode == 0, result.stderr
+    assert _dpkg_calls(stubs) == ["--configure --pending"]
+    assert "NOTE: APT_INSTALL_RECOVERED" in result.stderr
+
+
+def test_an_update_that_timed_out_needs_no_dpkg_recovery(stubs: Path) -> None:
+    result = _run(stubs, ["124|", "0|ok", "0|ok"], "nginx")
+    assert result.returncode == 0, result.stderr
+    assert _dpkg_calls(stubs) == []
+
+
+def test_an_interrupted_dpkg_is_recovered_and_retried_not_called_permanent(stubs: Path) -> None:
+    interrupted = "E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem."
+    result = _run(stubs, ["0|ok", f"100|{interrupted}", "0|ok", "0|ok"], "nginx")
+    assert result.returncode == 0, result.stderr
+    assert "reason=interrupted" in result.stderr
+    assert _dpkg_calls(stubs) == ["--configure --pending"]
+
+
+def test_a_failed_dpkg_recovery_is_reported_and_the_retry_still_happens(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok", "124|", "0|ok", "0|ok"], "nginx", extra_env={"STUB_DPKG_RC": "1"})
+    assert result.returncode == 0, result.stderr
+    assert "NOTE: APT_INSTALL_RECOVER_FAILED exit=1" in result.stderr
+
+
+def test_the_recovery_is_skipped_when_the_budget_cannot_give_it_a_real_limit(stubs: Path) -> None:
+    _record_sleeps(stubs)  # no real sleeping
+    result = _run(
+        stubs,
+        ["0|ok", "124|", "0|ok", "0|ok"],
+        "nginx",
+        extra_env={
+            "APT_INSTALL_BUDGET": "33",  # 33 - 10 (pause) - 20 (minimum attempt) leaves 3s, under the 5s kill grace
+            "APT_INSTALL_MIN_ATTEMPT": "20",
+            "APT_INSTALL_PAUSE": "10",
+            "APT_INSTALL_JITTER": "0",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "NOTE: APT_INSTALL_RECOVER_SKIPPED budget_left=3s" in result.stderr
+    assert _dpkg_calls(stubs) == []
+
+
+def test_an_access_error_in_an_update_warning_does_not_make_a_missing_index_a_retry(stubs: Path) -> None:
+    warning = "W: Failed to fetch https://packages.example.net/dists/x/InRelease  403  Forbidden [IP: 192.0.2.1 443]"
+    result = _run(stubs, [f"0|{warning}", "100|E: Unable to locate package nginx"], "nginx")
+    assert result.returncode == 100
+    assert "transient=0" in result.stderr and "RETRY" not in result.stderr
+    assert len(_calls(stubs)) == 2
+
+
+@pytest.mark.parametrize("status", ["401  Unauthorized", "403  Forbidden", "407  Proxy Authentication Required"])
+def test_an_update_that_itself_fails_with_an_access_error_is_permanent(stubs: Path, status: str) -> None:
+    result = _run(
+        stubs, [f"100|E: Failed to fetch http://mirror.example/dists/x/InRelease  {status} [IP: 192.0.2.1 80]"], "nginx"
+    )
+    assert result.returncode == 100
+    assert "transient=0" in result.stderr and "RETRY" not in result.stderr
+    assert [call.split()[0] for call in _calls(stubs)] == ["update"]
 
 
 def test_no_package_is_a_usage_error(stubs: Path) -> None:

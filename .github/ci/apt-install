@@ -5,7 +5,9 @@
 #
 # Runs `apt-get update` then `apt-get install` under `timeout`, and retries the pair when the failure looks
 # transient: a timeout (exit 124) or a fetch error from the mirror (including an update that could not fetch and left
-# the install without a package index). Anything else, such as a broken dependency, fails at once, because retrying
+# the install without a package index). After an install killed by its timeout, or one apt reports as interrupted,
+# it first runs `dpkg --configure --pending` (best effort, inside the budget) so the retry does not stop at a
+# half-configured package. Anything else, such as a broken dependency, fails at once, because retrying
 # would only repeat it. The one known cost: a misspelled package next to an update warning looks like a missing index,
 # so it is retried too, inside the same bounds. The retries are bounded three ways: a number of
 # attempts, a total budget in seconds that every attempt's timeouts are clamped to, and a pause between attempts.
@@ -92,6 +94,10 @@ apt_install_reason() {
     echo "timeout"
     return 0
   fi
+  if grep --quiet --ignore-case 'dpkg was interrupted' <<<"${install_output}"; then
+    echo "interrupted"
+    return 0
+  fi
   if grep --quiet --extended-regexp --ignore-case "${apt_install_permanent_errors}" <<<"${install_output}"; then
     return 0
   fi
@@ -103,6 +109,34 @@ apt_install_reason() {
     grep --quiet --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${update_output}" &&
     grep --quiet --extended-regexp --ignore-case "${apt_install_missing_index}" <<<"${install_output}"; then
     echo "fetch"
+  fi
+}
+
+# The most seconds one `dpkg --configure --pending` recovery may take.
+readonly apt_install_recover_cap=60
+
+# apt_install_recover <seconds it may use> — finish a package that a killed or interrupted install left
+# half-configured, so the next attempt does not stop at "dpkg was interrupted". Best effort: a failed recovery is
+# reported and the retry goes ahead, and nothing runs when too little of the budget is left to give it a real limit
+# plus the kill grace.
+apt_install_recover() {
+  local -r seconds="${1}"
+  local limit output
+  local code=0
+  if ((seconds <= apt_install_kill_after)); then
+    echo "NOTE: APT_INSTALL_RECOVER_SKIPPED budget_left=${seconds}s" >&2
+    return 0
+  fi
+  limit="$(apt_install_cap "${seconds}" "${apt_install_recover_cap}")"
+  output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" dpkg --configure --pending 2>&1)" ||
+    code=$?
+  if [[ -n "${output}" ]]; then
+    printf '%s\n' "${output}"
+  fi
+  if ((code == 0)); then
+    echo "NOTE: APT_INSTALL_RECOVERED dpkg --configure --pending" >&2
+  else
+    echo "NOTE: APT_INSTALL_RECOVER_FAILED exit=${code}" >&2
   fi
 }
 
@@ -128,7 +162,7 @@ main() {
   apt_install_positive APT_INSTALL_MIN_ATTEMPT "${min_attempt}"
 
   local -r deadline=$((SECONDS + budget))
-  local attempt=1 code=0 output update_output reason left limit delay doublings
+  local attempt=1 code=0 installing output update_output reason left limit delay doublings
   while ((attempt <= attempts)); do
     left=$((deadline - SECONDS))
     if ((left < min_attempt || left <= apt_install_kill_after)); then
@@ -137,6 +171,7 @@ main() {
     fi
     echo "apt-install: attempt ${attempt}/${attempts}, ${left}s of the ${budget}s budget left: $*"
     code=0
+    installing=0
     limit="$(apt_install_cap "${left}" "${update_cap}")"
     output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" \
       apt-get update --quiet --quiet 2>&1)" || code=$?
@@ -152,6 +187,7 @@ main() {
         return 1
       fi
       limit="$(apt_install_cap "${left}" "${install_cap}")"
+      installing=1
       output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" apt-get install --yes --quiet --quiet \
         --option DPkg::Lock::Timeout=60 --option Acquire::http::Timeout=30 --option Acquire::https::Timeout=30 \
         --option Acquire::Retries=1 "$@" 2>&1)" || code=$?
@@ -181,6 +217,11 @@ main() {
       return 1
     fi
     echo "NOTE: APT_INSTALL_RETRY attempt=${attempt}/${attempts} reason=${reason} pause=${delay}s" >&2
+    # An install killed by its timeout, or one apt says was interrupted, can leave a package half-configured; finish it
+    # first, inside the budget that is left after the pause and one more attempt's minimum.
+    if [[ "${reason}" == interrupted ]] || { ((installing)) && [[ "${reason}" == timeout ]]; }; then
+      apt_install_recover $((left - delay - min_attempt))
+    fi
     sleep "${delay}"
     attempt=$((attempt + 1))
   done
