@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from app.infra_catalog import ROLE_DNS_AUTH, ROLE_NTP, InfraCatalog, InfraService, read_infra_catalog
-from app.infra_probes import probe_catalog, probe_dns, probe_ntp, probe_smtp
+from app.infra_probes import InfraResult, probe_catalog, probe_dns, probe_ntp, probe_smtp
 from tests.python.infra_fixtures import make_home
 
 _NTP_EPOCH_OFFSET = 2208988800
@@ -214,7 +214,10 @@ def test_a_non_positive_timeout_is_rejected() -> None:
 def test_a_recursor_is_skipped_not_failed_when_the_zones_cannot_be_read(tmp_path: Path) -> None:
     catalog = read_infra_catalog(make_home(tmp_path, zones=None))
     assert catalog.problems
-    with patch("app.infra_probes._resolve_via_authoritative_ns") as dig:
+    with (
+        patch("app.infra_probes._resolve_via_authoritative_ns") as dig,
+        patch("app.infra_probes.probe_ntp", return_value=InfraResult("", "stub", "ntp", "ok")),
+    ):
         results = probe_catalog(catalog, timeout=1.0)
     recursors = [r for r in results if r.role == "dns-recursor"]
     assert [r.status for r in recursors] == ["skip", "skip"]

@@ -62,12 +62,12 @@ def main() -> int:
             args.home_dir,
             alert=args.alert,
             alert_to=infra_alert_to(),
-            resend_seconds=infra_alert_resend_seconds(),
+            resend_seconds=infra_alert_resend_seconds() if args.alert else 0.0,
             smtp_config=load_smtp_config() if args.alert else None,
             state_path=infra_state_path(),
             timeout=args.timeout,
         )
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         print(f"infra-health-check: {e}", file=sys.stderr)
         return 2
 

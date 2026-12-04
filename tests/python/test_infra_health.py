@@ -230,3 +230,28 @@ def test_state_of_a_service_is_kept_while_the_catalog_is_incomplete(tmp_path: Pa
     send = _run_with_send(good_home, state, _results(("192.0.2.10", "ok")), now=3.0, delivered=True)
     subjects = [call.kwargs["subject"] for call in send.call_args_list]
     assert any("ntp 192.0.2.10 recovered" in subject for subject in subjects)
+
+
+def test_an_unreadable_state_file_stops_the_run_before_any_mail(tmp_path: Path) -> None:
+    import pytest
+
+    state = tmp_path / "state.json"
+    state.mkdir()  # exists but cannot be read as a file
+    with pytest.raises(OSError):
+        _run(make_home(tmp_path / "h"), state, _results(("192.0.2.10", "fail")), now=0.0)
+
+
+def test_a_second_alert_run_on_the_same_state_file_is_refused(tmp_path: Path) -> None:
+    import fcntl
+    import os
+
+    import pytest
+
+    state = tmp_path / "state.json"
+    fd = os.open(tmp_path / "state.json.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(ValueError, match="another infra-health-check"):
+            _run(make_home(tmp_path / "h"), state, _results(("192.0.2.10", "fail")), now=0.0)
+    finally:
+        os.close(fd)

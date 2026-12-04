@@ -285,3 +285,22 @@ def test_the_dhcp_domain_name_matches_the_zones_ignoring_case_and_a_trailing_dot
     roles = _by_role(read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4)))
     assert roles[ROLE_SMTP_RELAY].names == ("smtp.lan.example.test",)
     assert roles[ROLE_NTP].names == ("ntp.lan.example.test",)
+
+
+def test_a_zones_file_without_domains_is_a_problem(tmp_path: Path) -> None:
+    catalog = read_infra_catalog(make_home(tmp_path, zones="ttl: 3600\n"))
+    assert catalog.problems
+
+
+def test_dhcp_keywords_match_without_regard_to_case(tmp_path: Path) -> None:
+    catalog = read_infra_catalog(
+        make_home(tmp_path, dhcp4='OPTION NTP-Servers 192.0.2.10;\nOption domain-name "lan.example.test";\n')
+    )
+    ntp = [s for s in catalog.services if s.role == ROLE_NTP]
+    assert ntp and "192.0.2.10" in ntp[0].addresses
+
+
+@pytest.mark.parametrize("value", ["", "192.0.2.10,", "192.0.2.10, , 192.0.2.20"])
+def test_an_empty_dhcp_address_value_or_list_element_is_a_problem(tmp_path: Path, value: str) -> None:
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=f"option ntp-servers {value};\n"))
+    assert any("empty" in p for p in catalog.problems)

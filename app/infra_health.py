@@ -10,6 +10,8 @@ missing file is mailed like any other failure.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import sys
@@ -42,11 +44,14 @@ def run_infra_health(
     results.extend(probe_catalog(catalog, timeout=timeout))
     if alert:
         moment = time.time() if now is None else now
-        state = _load_state(state_path)
-        _alert_on_changes(
-            results, state, alert_to=alert_to, now=moment, resend_seconds=resend_seconds, smtp_config=smtp_config
-        )
-        _save_state(state_path, state)
+        # One alert run at a time per state file: two overlapping runs would both mail the same transition and
+        # overwrite each other's state. The lock covers load, mail and save, and a busy lock fails, never waits.
+        with _state_lock(state_path):
+            state = _load_state(state_path)
+            _alert_on_changes(
+                results, state, alert_to=alert_to, now=moment, resend_seconds=resend_seconds, smtp_config=smtp_config
+            )
+            _save_state(state_path, state)
     return results
 
 
@@ -129,10 +134,28 @@ def _key(result: InfraResult) -> str:
     )
 
 
+@contextlib.contextmanager
+def _state_lock(path: Path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path.with_name(f"{path.name}.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(f"another infra-health-check --alert run holds the lock on {path}") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def _load_state(path: Path) -> dict:
+    """The saved state; none (a first run) when there is no file or it is not JSON. A file that exists but cannot be
+    read (permissions, a directory) raises, so the run stops before it mails instead of repeating notices."""
     try:
         data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
 

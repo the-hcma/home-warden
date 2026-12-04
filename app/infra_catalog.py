@@ -143,6 +143,8 @@ def _dhcp_address_list(text: str, option: str, problems: list[str]) -> tuple[str
                 found.append(item)
             elif item:
                 problems.append(f"dhcpd.conf: option {option} lists {item!r}, which is not an IPv4 address")
+            else:
+                problems.append(f"dhcpd.conf: option {option} has an empty value or list element")
     return _sorted_unique(found)
 
 
@@ -152,7 +154,7 @@ def _dhcp_option_values(text: str, option: str, problems: list[str]) -> list[str
     values: list[str] = []
     for statement, terminator in _dhcp_statements(text):
         tokens = statement.split(None, 2)
-        if len(tokens) < 2 or tokens[0] != "option" or tokens[1] != option:
+        if len(tokens) < 2 or tokens[0].lower() != "option" or tokens[1].lower() != option.lower():
             continue
         rest = tokens[2] if len(tokens) > 2 else ""
         if terminator != ";":
@@ -273,17 +275,15 @@ def _split_at_options(statement: str) -> list[str]:
     """`statement` cut before every `option` keyword that is not its first word (outside double quotes), so a
     statement that lost its `;` does not swallow the one after it. Each piece but the last is unterminated."""
     masked = re.sub(r'"[^"]*"', lambda match: "x" * len(match.group(0)), statement)
-    cuts = [m.start() for m in re.finditer(r"(?<![\w-])option(?![\w-])", masked) if m.start() > 0]
+    cuts = [m.start() for m in re.finditer(r"(?<![\w-])option(?![\w-])", masked, re.IGNORECASE) if m.start() > 0]
     bounds = [0, *cuts, len(statement)]
     return [statement[start:end].strip() for start, end in zip(bounds, bounds[1:], strict=False)]
 
 
 def _zones_shape_ok(data: dict) -> bool:
-    """Every domain is a mapping whose `records` is a mapping of owner to a list of one-key mappings, and every `a`
-    and `ns` entry a mapping with a string `content`: the shape the lookups above read."""
+    """A `domains` list (required), each domain a mapping whose `records` is a mapping of owner to a list of one-key
+    mappings, and every `a` and `ns` entry a mapping with a string `content`: the shape the lookups above read."""
     domains = data.get("domains")
-    if domains is None:
-        return True
     if not isinstance(domains, list):
         return False
     for domain in domains:
