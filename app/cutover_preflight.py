@@ -87,6 +87,8 @@ class Context:
     certbot_dry_run: bool = False
     timeout: float = 5.0
     catalog: dict = field(default_factory=dict)
+    # Problems with the raw path settings that a Path hides (see catalog_health_settings), keyed by check name.
+    override_problems: dict[str, str] = field(default_factory=dict)
 
 
 def _strip_comments(text: str) -> str:
@@ -352,6 +354,10 @@ def check_secrets(ctx: Context) -> list[Result]:
     return out
 
 
+def check_overrides(ctx: Context) -> list[Result]:
+    return [Result(check, "fail", problem) for check, problem in sorted(ctx.override_problems.items())]
+
+
 def check_certbot_dry_run(ctx: Context, credentials_ok: bool = True) -> list[Result]:
     if ctx.certbot_dry_run and not credentials_ok:
         # Certbot reads the same file, and when it cannot parse it the error it logs can include the offending line,
@@ -405,8 +411,11 @@ def run_preflight(ctx: Context) -> list[Result]:
         results += check_upstreams(ctx, conf) + check_certs(ctx, conf) + check_domains(ctx, conf)
         if any("[::]" in listen for listen in conf.get("listens", ())):
             results.append(Result("ipv6", "ok", "conf has [::] listens; setup-service adds the matching sockets"))
-    secrets = check_secrets(ctx)
-    results += secrets
-    credentials_ok = not any(r.name == "cloudflare-credentials" and r.status == "fail" for r in secrets)
+    results += check_overrides(ctx)
+    results += check_secrets(ctx)
+    # The staging run needs both files as checked, and the settings that name them as the scheduled renewer reads them.
+    credentials_ok = not ctx.override_problems and not any(
+        r.name == "cloudflare-credentials" and r.status == "fail" for r in results
+    )
     results += check_certbot_dry_run(ctx, credentials_ok)
     return results

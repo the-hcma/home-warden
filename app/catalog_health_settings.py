@@ -50,6 +50,25 @@ def cloudflare_credentials_path() -> Path:
     return Path(os.environ.get("CLOUDFLARE_CREDENTIALS") or str(REPO_ROOT / "conf" / "cloudflare.ini"))
 
 
+def raw_path_override_problems() -> dict[str, str]:
+    """Problems with the raw CLOUDFLARE_CREDENTIALS and CERTBOT_DOMAINS_FILE settings that a `Path` hides, keyed by the
+    preflight check they belong to. A value ending in `/` names a directory to the shell test cert-renewer applies, so
+    the scheduled renewer rejects it, while `Path` drops the slash and names a regular file, so a check on the Path
+    would pass."""
+    problems: dict[str, str] = {}
+    for variable, check in (
+        ("CLOUDFLARE_CREDENTIALS", "cloudflare-credentials"),
+        ("CERTBOT_DOMAINS_FILE", "certbot-domains"),
+    ):
+        raw = os.environ.get(variable)
+        if raw and raw.endswith("/"):
+            problems[check] = (
+                f"{variable} ends in '/', so cert-renewer reads it as a directory and rejects it: "
+                "remove the trailing slash"
+            )
+    return problems
+
+
 def dns_sync_target() -> str | None:
     """The IP/hostname every synced DNS record should point at -- no
     default, since every service shares this one value (home-warden fronts

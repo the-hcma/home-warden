@@ -298,6 +298,31 @@ def test_the_certbot_dry_run_turns_the_conf_relink_off_so_certbot_reads_the_file
     assert f"CERTBOT_DOMAINS_FILE={ctx.certbot_domains}" in renewer[0]
 
 
+def test_a_raw_path_override_the_renewer_would_reject_fails_its_check_and_skips_the_staging_run(ctx: Context) -> None:
+    started: list[list[str]] = []
+    original = ctx.run
+
+    def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        started.append(cmd)
+        return original(cmd, timeout)
+
+    ctx.run = run
+    ctx.certbot_dry_run = True
+    ctx.override_problems = {
+        "cloudflare-credentials": "CLOUDFLARE_CREDENTIALS ends in '/'",
+        "certbot-domains": "CERTBOT_DOMAINS_FILE ends in '/'",
+    }
+    by = {}
+    for result in run_preflight(ctx):
+        by.setdefault(result.name, []).append(result)
+    assert any(
+        r.status == "fail" and "CLOUDFLARE_CREDENTIALS ends in" in r.detail for r in by["cloudflare-credentials"]
+    )
+    assert any(r.status == "fail" and "CERTBOT_DOMAINS_FILE ends in" in r.detail for r in by["certbot-domains"])
+    assert by["certbot-dry-run"][0].status == "warn" and "skipped" in by["certbot-dry-run"][0].detail
+    assert not _ran_cert_renewer(started)
+
+
 def test_cloudflare_ini_that_is_not_a_regular_file_fails_the_credentials_check(ctx: Context) -> None:
     ctx.cloudflare_credentials.unlink()
     ctx.cloudflare_credentials.mkdir(mode=0o700)
