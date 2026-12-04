@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from app.catalog_health_settings import certs_live_dir, enforce_host_guard
+from app.catalog_health_settings import certs_live_dir, cloudflare_credentials_path, enforce_host_guard
 
 
 def test_enforce_host_guard_skip_env_short_circuits(monkeypatch) -> None:
@@ -65,3 +65,16 @@ def test_certs_live_dir_follows_the_directory_certbot_writes_to(
         monkeypatch.setenv(name, value)
 
     assert certs_live_dir() == Path(expected)
+
+
+def test_an_empty_cloudflare_credentials_setting_means_the_default_file_not_the_current_directory(monkeypatch) -> None:
+    monkeypatch.setenv("CLOUDFLARE_CREDENTIALS", "")
+    default = cloudflare_credentials_path()
+    assert default.name == "cloudflare.ini" and default != Path(".")
+    monkeypatch.delenv("CLOUDFLARE_CREDENTIALS")
+    assert cloudflare_credentials_path() == default
+
+
+def test_a_set_cloudflare_credentials_setting_is_used_as_given(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CLOUDFLARE_CREDENTIALS", str(tmp_path / "elsewhere.ini"))
+    assert cloudflare_credentials_path() == tmp_path / "elsewhere.ini"

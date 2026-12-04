@@ -182,7 +182,8 @@ def _classify_cloudflare_credentials(path: Path) -> tuple[str, dict[str, str]] |
     """Read the file once and name its form: "token", "global_key", or "mixed" (a token next to the email or the global
     key). None only when the path doesn't exist. Raises ValueError when it exists but is not a regular file, is not a
     file certbot-dns-cloudflare can read, holds no usable credentials, or still has the example placeholder in the
-    credentials it would use for authentication (an unused legacy field may keep it).
+    credentials it would use for authentication (an unused legacy field may keep it, and may hold any value: it only
+    makes the file "mixed"). Only the credentials in use must be one string.
     """
     if not path.exists():
         return None
@@ -203,31 +204,39 @@ def _classify_cloudflare_credentials(path: Path) -> tuple[str, dict[str, str]] |
             "(expected dns_cloudflare_api_token, or dns_cloudflare_email + dns_cloudflare_api_key)"
         )
     used = ("dns_cloudflare_api_token",) if kind != "global_key" else ("dns_cloudflare_email", "dns_cloudflare_api_key")
+    checked: dict[str, str] = {}
     for key in used:
-        if not values[key].isprintable():
+        value = values[key]
+        if isinstance(value, Section):
+            raise ValueError(f"{path} makes {key} a section; certbot-dns-cloudflare reads it as a top-level value")
+        if not isinstance(value, str):
+            raise ValueError(f"{path} sets {key} to more than one value")
+        checked[key] = value
+        if not value.isprintable():
             # A wrapped (triple-quoted) value would otherwise pass here and then make the HTTP client reject the header
             # with an error that quotes the credential.
             raise ValueError(f"{path} has line breaks or control characters in {key}")
-        if not values[key].strip():
+        if not value.strip():
             raise ValueError(f"{path} has a blank {key}")
         try:
-            values[key].encode("latin-1")
+            value.encode("latin-1")
         except UnicodeEncodeError:
             # An HTTP header carries Latin-1 only; anything else would fail every request before it is sent.
             raise ValueError(f"{path} has characters in {key} that an HTTP header cannot carry") from None
-        if values[key].startswith(_CLOUDFLARE_PLACEHOLDER_PREFIX):
+        if value.startswith(_CLOUDFLARE_PLACEHOLDER_PREFIX):
             raise ValueError(f"{path} still has the example placeholder for {key}; replace it with the real value")
-    return kind, values
+    return kind, checked
 
 
-def _cloudflare_credential_values(path: Path) -> dict[str, str]:
+def _cloudflare_credential_values(path: Path) -> dict[str, object]:
     """Read the three credential keys from the file with ConfigObj, the parser certbot-dns-cloudflare itself uses, so
     quoting, inline comments, a UTF-8 byte-order mark, quoted keys and repeated keys all mean here what they mean to
     certbot. Only those top-level keys are looked at, as certbot does: an unrelated section or list elsewhere in the
     file is none of our business. Whatever certbot would refuse (a malformed line, a repeated key, a bad value
-    reference, a credential that is not one string) is a ValueError that names the path and the line number or the
-    key, never a credential value. A file that is not UTF-8 (UTF-16 included, which ConfigObj does not read either) is
-    rejected the same way.
+    reference) is a ValueError that names the path and the line number, never a credential value. The values come
+    back as ConfigObj parsed them (a string, a list or a section); only the ones used for authentication are required
+    to be one string (see `_classify_cloudflare_credentials`). A file that is not UTF-8 (UTF-16 included, which
+    ConfigObj does not read either) is rejected the same way.
     """
     keys = ("dns_cloudflare_api_token", "dns_cloudflare_email", "dns_cloudflare_api_key")
     try:
@@ -245,16 +254,7 @@ def _cloudflare_credential_values(path: Path) -> dict[str, str]:
         # ConfigObj raises these (not a ConfigObjError) when a value reference points at a list, or at nothing while a
         # plain DEFAULT value exists. The message would quote the reference, so it is replaced.
         raise ValueError(f"{path} has a value reference that certbot-dns-cloudflare cannot resolve") from None
-    values: dict[str, str] = {}
-    for key, value in found.items():
-        if value is None:
-            continue
-        if isinstance(value, Section):
-            raise ValueError(f"{path} makes {key} a section; certbot-dns-cloudflare reads it as a top-level value")
-        if not isinstance(value, str):
-            raise ValueError(f"{path} sets {key} to more than one value")
-        values[key] = value
-    return values
+    return {key: value for key, value in found.items() if value is not None}
 
 
 def cloudflare_credential_kind(path: Path) -> str | None:

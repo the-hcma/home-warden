@@ -406,6 +406,20 @@ def test_a_credential_an_http_header_cannot_carry_is_rejected_without_echoing_it
         assert "secret" not in str(exc.value)
 
 
+def test_an_unused_legacy_field_may_hold_a_list_and_only_makes_the_file_mixed(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("dns_cloudflare_api_token = tok\ndns_cloudflare_email = old@example.com, other@example.com\n")
+    assert cloudflare_credential_kind(path) == "mixed"
+    assert parse_cloudflare_credentials(path) == {"Authorization": "Bearer tok", "Content-Type": "application/json"}
+
+
+def test_a_token_that_is_a_section_is_rejected_by_field_name(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("[dns_cloudflare_api_token]\nkey = value\n")
+    with pytest.raises(ValueError, match="makes dns_cloudflare_api_token a section"):
+        cloudflare_credential_kind(path)
+
+
 def test_a_file_that_is_not_utf8_is_rejected_as_such(tmp_path: Path) -> None:
     path = tmp_path / "cloudflare.ini"
     path.write_bytes("dns_cloudflare_api_token = tok\n".encode("utf-16"))

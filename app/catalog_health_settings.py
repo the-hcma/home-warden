@@ -44,7 +44,9 @@ def certs_live_dir() -> Path:
 
 
 def cloudflare_credentials_path() -> Path:
-    return Path(os.environ.get("CLOUDFLARE_CREDENTIALS", str(REPO_ROOT / "conf" / "cloudflare.ini")))
+    # An empty value counts as unset, as it does for cert-renewer (`${CLOUDFLARE_CREDENTIALS:-default}`), because
+    # Path("") is "." and would be rejected as a directory.
+    return Path(os.environ.get("CLOUDFLARE_CREDENTIALS") or str(REPO_ROOT / "conf" / "cloudflare.ini"))
 
 
 def dns_sync_target() -> str | None:
