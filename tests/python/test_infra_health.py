@@ -255,3 +255,36 @@ def test_a_second_alert_run_on_the_same_state_file_is_refused(tmp_path: Path) ->
             _run(make_home(tmp_path / "h"), state, _results(("192.0.2.10", "fail")), now=0.0)
     finally:
         os.close(fd)
+
+
+def test_a_skipped_address_keeps_its_recorded_state(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "h"), tmp_path / "state.json"
+    _run(home, state, _results(("192.0.2.10", "fail")), now=0.0)
+    _run(home, state, _results(("192.0.2.10", "skip")), now=10.0)
+    _, send = _run(home, state, _results(("192.0.2.10", "ok")), now=20.0)
+    assert send.call_count == 1  # the recovery is still announced
+
+
+def test_the_lock_is_taken_before_anything_is_probed(tmp_path: Path) -> None:
+    import fcntl
+    import os
+
+    import pytest
+
+    state = tmp_path / "state.json"
+    fd = os.open(tmp_path / "state.json.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with patch("app.infra_health.probe_catalog") as probe, pytest.raises(ValueError):
+            run_infra_health(
+                make_home(tmp_path / "h"),
+                alert=True,
+                alert_to=None,
+                resend_seconds=1.0,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        assert probe.call_count == 0
+    finally:
+        os.close(fd)

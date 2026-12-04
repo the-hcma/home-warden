@@ -210,7 +210,7 @@ def test_a_domain_name_that_is_not_a_quoted_string_is_a_problem(tmp_path: Path) 
 
 @pytest.mark.parametrize(
     "entry",
-    ["- a:\n        - 192.0.2.53\n", "- a:\n        ttl: 3600\n", "- ns: dns1.lan.example.test.\n"],
+    ["- a:\n        - 192.0.2.53\n", "- a:\n        ttl: 3600\n", "- ns:\n        - dns1.lan.example.test.\n"],
 )
 def test_an_a_or_ns_entry_of_the_wrong_shape_is_a_problem(tmp_path: Path, entry: str) -> None:
     zones = "domains:\n- domain: lan.example.test\n  records:\n    host.lan.example.test:\n    " + entry
@@ -304,3 +304,64 @@ def test_dhcp_keywords_match_without_regard_to_case(tmp_path: Path) -> None:
 def test_an_empty_dhcp_address_value_or_list_element_is_a_problem(tmp_path: Path, value: str) -> None:
     catalog = read_infra_catalog(make_home(tmp_path, dhcp4=f"option ntp-servers {value};\n"))
     assert any("empty" in p for p in catalog.problems)
+
+
+SCALAR_ZONES = """\
+domains:
+- domain: lan.example.test
+  ttl: 3600
+  records:
+    dns1.lan.example.test:
+    - a: 192.0.2.10
+    lan.example.test:
+    - ns: dns1.lan.example.test.
+    ntp.lan.example.test:
+    - a: 192.0.2.10
+    smtp.lan.example.test:
+    - a:
+        content: 192.0.2.10
+        ttl: 300
+"""
+
+
+def test_bare_a_and_ns_values_are_read_as_well_as_mappings_with_a_ttl(tmp_path: Path) -> None:
+    catalog = read_infra_catalog(make_home(tmp_path, zones=SCALAR_ZONES))
+    assert not catalog.problems
+    by_role = {s.role: s for s in catalog.services}
+    assert by_role[ROLE_DNS_AUTH].addresses == ("192.0.2.10",)
+    assert by_role[ROLE_SMTP_RELAY].addresses == ("192.0.2.10",)
+    assert "192.0.2.10" in by_role[ROLE_NTP].addresses
+
+
+def test_an_a_record_that_is_not_an_address_is_a_problem_and_is_never_probed(tmp_path: Path) -> None:
+    zones = SCALAR_ZONES.replace(
+        "ntp.lan.example.test:\n    - a: 192.0.2.10", "ntp.lan.example.test:\n    - a: ntp1.example.test"
+    )
+    catalog = read_infra_catalog(make_home(tmp_path, zones=zones))
+    assert any("not an IPv4 address" in p for p in catalog.problems)
+    assert all("ntp1.example.test" not in s.addresses for s in catalog.services)
+
+
+def test_a_single_label_nameserver_with_an_a_record_is_a_dns_auth_server(tmp_path: Path) -> None:
+    zones = (
+        "domains:\n- domain: lan.example.test\n  ttl: 3600\n  records:\n"
+        "    ns1:\n    - a: 192.0.2.10\n    lan.example.test:\n    - ns: ns1\n"
+    )
+    catalog = read_infra_catalog(make_home(tmp_path, zones=zones))
+    [auth] = [s for s in catalog.services if s.role == ROLE_DNS_AUTH]
+    assert auth.names == ("ns1",)
+
+
+def test_an_option_inside_a_dhcp_expression_is_not_split_into_a_declaration(tmp_path: Path) -> None:
+    dhcp = (
+        'option domain-name "lan.example.test";\n'
+        'if option domain-name = "lan.example.test" { option ntp-servers 192.0.2.10; }\n'
+    )
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp))
+    assert not catalog.problems
+
+
+def test_a_declaration_that_lost_its_semicolon_still_does_not_swallow_the_next(tmp_path: Path) -> None:
+    dhcp = 'option ntp-servers 192.0.2.10\noption domain-name "lan.example.test";\n'
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp))
+    assert any("malformed" in p for p in catalog.problems)

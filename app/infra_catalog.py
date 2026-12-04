@@ -64,6 +64,7 @@ def read_infra_catalog(home_dir: Path) -> InfraCatalog:
 
     services: list[InfraService] = []
     if zones is not None:
+        problems.extend(_non_ipv4_a_problems(zones))
         ns_names = [name for name in _ns_names(zones) if _a_records(zones, name)]
         if ns_names:
             services.append(
@@ -118,14 +119,33 @@ def _a_records(zones: dict, owner: str) -> list[str]:
             if isinstance(key, str) and _dns_name(key) == wanted and isinstance(value, list):
                 entries.extend(value)
         for entry in entries:
-            content = (
-                entry.get("a", {}).get("content")
-                if isinstance(entry, dict) and isinstance(entry.get("a"), dict)
-                else None
-            )
-            if isinstance(content, str):
-                found.append(content.strip())
+            content = _record_content(entry, "a")
+            if content is not None and _is_ipv4(content):
+                found.append(content)
     return found
+
+
+def _record_content(entry: object, record_type: str) -> str | None:
+    """The stripped content of an `a`/`ns` entry in either form the converter writes: a bare value (`- a: 192.0.2.10`,
+    the zone's default ttl applies) or a mapping with its own ttl (`- a: {content: 192.0.2.10, ttl: 300}`)."""
+    value = entry.get(record_type) if isinstance(entry, dict) else None
+    if isinstance(value, dict):
+        value = value.get("content")
+    return value.strip() if isinstance(value, str) else None
+
+
+def _non_ipv4_a_problems(zones: dict) -> list[str]:
+    """A problem for every `a` record whose content is not an IPv4 address (a name would be probed through the system
+    resolver, and could pass for an address the zone never declared)."""
+    problems: list[str] = []
+    for domain in zones.get("domains") or []:
+        records = domain.get("records") if isinstance(domain, dict) else None
+        for owner, entries in (records or {}).items():
+            for entry in entries or []:
+                content = _record_content(entry, "a")
+                if content is not None and not _is_ipv4(content):
+                    problems.append(f"zones.yml: {owner} has an a record {content!r}, which is not an IPv4 address")
+    return problems
 
 
 def _dns_name(name: str) -> str:
@@ -220,10 +240,9 @@ def _ns_names(zones: dict) -> list[str]:
         records = domain.get("records") if isinstance(domain, dict) else None
         for entries in (records or {}).values():
             for entry in entries or []:
-                ns = entry.get("ns") if isinstance(entry, dict) else None
-                content = ns.get("content") if isinstance(ns, dict) else None
-                if isinstance(content, str) and content.strip().rstrip(".") and "." in content.strip().rstrip("."):
-                    names.add(content.strip().rstrip(".").lower())
+                content = _record_content(entry, "ns")
+                if content is not None and _dns_name(content):
+                    names.add(_dns_name(content))
     return sorted(names)
 
 
@@ -275,9 +294,26 @@ def _split_at_options(statement: str) -> list[str]:
     """`statement` cut before every `option` keyword that is not its first word (outside double quotes), so a
     statement that lost its `;` does not swallow the one after it. Each piece but the last is unterminated."""
     masked = re.sub(r'"[^"]*"', lambda match: "x" * len(match.group(0)), statement)
-    cuts = [m.start() for m in re.finditer(r"(?<![\w-])option(?![\w-])", masked, re.IGNORECASE) if m.start() > 0]
+    cuts = [
+        m.start()
+        for m in re.finditer(r"(?<![\w-])option(?![\w-])", masked, re.IGNORECASE)
+        if m.start() > 0 and not _is_expression_operand(masked[: m.start()])
+    ]
     bounds = [0, *cuts, len(statement)]
     return [statement[start:end].strip() for start, end in zip(bounds, bounds[1:], strict=False)]
+
+
+_EXPRESSION_WORDS = frozenset({"and", "concat", "elsif", "exists", "if", "known", "not", "or", "while"})
+
+
+def _is_expression_operand(before: str) -> bool:
+    """True when an `option` that follows `before` reads a value inside an expression (`if option domain-name = "x"`,
+    `... and option ntp-servers ...`), not when it starts a declaration that lost its `;`."""
+    before = before.rstrip()
+    if before.endswith(("=", "(", ",", "!", "~")):
+        return True
+    words = re.findall(r"[\w-]+", before)
+    return bool(words) and words[-1].lower() in _EXPRESSION_WORDS
 
 
 def _zones_shape_ok(data: dict) -> bool:
@@ -300,6 +336,6 @@ def _zones_shape_ok(data: dict) -> bool:
             for entry in entries:
                 for record_type in ("a", "ns"):
                     value = entry.get(record_type)
-                    if value is not None and not (isinstance(value, dict) and isinstance(value.get("content"), str)):
+                    if value is not None and _record_content(entry, record_type) is None:
                         return False
     return True

@@ -39,14 +39,15 @@ def run_infra_health(
     timeout: float,
 ) -> list[InfraResult]:
     """All results, problems first; mails and records the state only when `alert` is set."""
-    catalog = read_infra_catalog(home_dir)
-    results = [InfraResult("", problem, ROLE_CATALOG, "fail") for problem in catalog.problems]
-    results.extend(probe_catalog(catalog, timeout=timeout))
-    if alert:
-        moment = time.time() if now is None else now
-        # One alert run at a time per state file: two overlapping runs would both mail the same transition and
-        # overwrite each other's state. The lock covers load, mail and save, and a busy lock fails, never waits.
-        with _state_lock(state_path):
+    # One alert run at a time per state file, from the first probe to the saved state: two overlapping runs would both
+    # mail the same transition, overwrite each other's state, or apply a result observed before the other run's
+    # recovery. A busy lock fails the run, it never waits.
+    with _state_lock(state_path) if alert else contextlib.nullcontext():
+        catalog = read_infra_catalog(home_dir)
+        results = [InfraResult("", problem, ROLE_CATALOG, "fail") for problem in catalog.problems]
+        results.extend(probe_catalog(catalog, timeout=timeout))
+        if alert:
+            moment = time.time() if now is None else now
             state = _load_state(state_path)
             _alert_on_changes(
                 results, state, alert_to=alert_to, now=moment, resend_seconds=resend_seconds, smtp_config=smtp_config
@@ -66,9 +67,11 @@ def _alert_on_changes(
 ) -> None:
     seen: set[str] = set()
     for result in results:
-        if result.status == "skip":
-            continue
         key = _key(result)
+        if result.status == "skip":
+            # Not probed this time: whatever was recorded for the address stays until a probe answers again.
+            seen.add(key)
+            continue
         seen.add(key)
         entry = state.setdefault(key, {})
         was_bad = entry.get("last_status") == "bad"

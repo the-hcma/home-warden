@@ -85,3 +85,15 @@ def test_the_smtp_settings_are_read_only_with_alert(monkeypatch, tmp_path: Path)
 def test_a_report_only_run_writes_no_state(monkeypatch, tmp_path: Path) -> None:
     _main(monkeypatch, tmp_path, [], [InfraResult("192.0.2.10", "down", "ntp", "fail")])
     assert not (tmp_path / "state.json").exists()
+
+
+def test_an_explicit_timeout_wins_over_an_invalid_environment_default(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CATALOG_HEALTH_TIMEOUT_SEC", "ten")
+    code, _ = _main(monkeypatch, tmp_path, ["--timeout", "1"], [InfraResult("192.0.2.10", "ok", "ntp", "ok")])
+    assert code == 0
+
+
+def test_an_invalid_environment_timeout_without_the_flag_is_exit_2(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CATALOG_HEALTH_TIMEOUT_SEC", "ten")
+    code, _ = _main(monkeypatch, tmp_path, [], [InfraResult("192.0.2.10", "ok", "ntp", "ok")])
+    assert code == 2

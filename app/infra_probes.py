@@ -75,7 +75,10 @@ def probe_dns(address: str, name: str, role: str, timeout: float) -> InfraResult
     answers = _resolve_via_authoritative_ns(name, "A", address, timeout, tries=1)
     if answers is None:
         return InfraResult(
-            address, f"no answer to an A query for {name} (dig missing, or nothing replied)", role, "fail"
+            address,
+            f"no usable answer to an A query for {name} within the probe limit (dig may be missing or have failed)",
+            role,
+            "fail",
         )
     # `dig +short` prints a CNAME target as well as addresses: only an IPv4 address is an A answer.
     addresses = [answer for answer in answers if _is_ipv4(answer)]

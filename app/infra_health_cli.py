@@ -42,7 +42,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Probe the house's DNS, NTP and mail-relay services.")
     parser.add_argument("--alert", action="store_true", help="mail on a new failure, on recovery and on resend")
     parser.add_argument("--home-dir", type=Path, default=home_repo_dir())
-    parser.add_argument("--timeout", type=float, default=timeout_seconds())
+    parser.add_argument(
+        "--timeout", type=float, default=None, help="seconds per probe (default CATALOG_HEALTH_TIMEOUT_SEC)"
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
     return parser
 
@@ -65,7 +67,7 @@ def main() -> int:
             resend_seconds=infra_alert_resend_seconds() if args.alert else 0.0,
             smtp_config=load_smtp_config() if args.alert else None,
             state_path=infra_state_path(),
-            timeout=args.timeout,
+            timeout=args.timeout if args.timeout is not None else timeout_seconds(),
         )
     except (OSError, ValueError) as e:
         print(f"infra-health-check: {e}", file=sys.stderr)

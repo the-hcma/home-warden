@@ -75,7 +75,7 @@ def test_dns_ok_when_the_server_answers_the_name() -> None:
 def test_dns_fails_when_nothing_answers() -> None:
     with patch("app.infra_probes._resolve_via_authoritative_ns", return_value=None):
         result = probe_dns("192.0.2.10", "dns1.lan.example.test", ROLE_DNS_AUTH, 2.0)
-    assert result.status == "fail" and "no answer" in result.detail
+    assert result.status == "fail" and "no usable answer" in result.detail
 
 
 def test_dns_fails_when_the_answer_is_only_a_cname() -> None:
