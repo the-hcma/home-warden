@@ -2096,7 +2096,7 @@ def test_resolve_via_authoritative_ns_with_tries_asks_dig_for_one_attempt() -> N
     completed = MagicMock(returncode=0, stdout="192.0.2.1\n")
     with patch("app.catalog_checks.subprocess.run", return_value=completed) as run:
         assert _resolve_via_authoritative_ns("a.example.test", "A", "192.0.2.53", 2.2, tries=1) == ["192.0.2.1"]
-    assert run.call_args.args[0] == ["dig", "+short", "+tries=1", "+time=3", "@192.0.2.53", "a.example.test", "A"]
+    assert run.call_args.args[0] == ["dig", "+short", "+tries=1", "+time=2", "@192.0.2.53", "a.example.test", "A"]
     with patch("app.catalog_checks.subprocess.run", return_value=completed) as run:
         _resolve_via_authoritative_ns("a.example.test", "A", "192.0.2.53", 2.0)
     assert run.call_args.args[0] == ["dig", "+short", "@192.0.2.53", "a.example.test", "A"]

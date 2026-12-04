@@ -11,6 +11,8 @@ Every probe asks one question of one address with an explicit timeout, never ret
   seen); the answer must be a synchronised server's, and the offset from this host's clock
   is reported (and fails the probe past `NTP_MAX_OFFSET_SECONDS`).
 - `smtp-relay`: connect on port 25 and read the `220` greeting, as the relay search of `app/smtp_suggestion.py` does.
+  With no such name declared (the zones are unreadable, or name no server the house runs) the address is a `skip`
+  that says so: the zones problem is reported on its own and is not charged to the resolvers.
 - `dhcp4` / `dhcp6`: not probed from here. Where the daemon runs is not declared, and a live lease probe needs a
   client on the segment, so the result is a `skip` that says so.
 
@@ -152,7 +154,11 @@ def _probe_service(service: InfraService, known_name: str | None, timeout: float
     for address in service.addresses:
         if service.role in (ROLE_DNS_AUTH, ROLE_DNS_RECURSOR):
             if known_name is None:
-                results.append(InfraResult(address, "no nameserver name is declared to ask for", service.role, "fail"))
+                # Nothing to ask with: the zones that would name a server could not be read (a problem of its own,
+                # reported by the catalog) or declare none the house runs. That is not this address failing.
+                results.append(
+                    InfraResult(address, "not probed: no nameserver name is declared to ask for", service.role, "skip")
+                )
                 continue
             results.append(probe_dns(address, known_name, service.role, timeout))
         elif service.role == ROLE_NTP:

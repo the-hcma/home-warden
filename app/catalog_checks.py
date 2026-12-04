@@ -467,8 +467,9 @@ def _resolve_via_authoritative_ns(
     serve the old record for a moment after a write was accepted (see
     `wait_for_authoritative_answer`, which asks again).
 
-    `tries` sets dig's `+tries` (and `+time` to `timeout`, whole seconds, at least 1) so one query is one attempt;
-    omitted, dig keeps its own defaults (3 tries) and only the subprocess timeout bounds the call.
+    `tries` sets dig's `+tries`, and `+time` to the whole seconds of `timeout` (at least 1), so one query is one
+    attempt and, for a timeout of a second or more, dig's own timer ends it before the subprocess limit does; omitted,
+    dig keeps its own defaults (3 tries) and only the subprocess timeout bounds the call.
 
     `port` targets a non-standard port (e.g. the local PowerDNS
     authoritative server's loopback:853, per #108) -- omitted (the
@@ -482,7 +483,7 @@ def _resolve_via_authoritative_ns(
     """
     cmd = ["dig", "+short"]
     if tries is not None:
-        cmd += [f"+tries={tries}", f"+time={max(1, math.ceil(timeout))}"]
+        cmd += [f"+tries={tries}", f"+time={max(1, math.floor(timeout))}"]
     if port is not None:
         cmd += ["-p", str(port)]
     cmd += [f"@{nameserver}", domain, record_type]

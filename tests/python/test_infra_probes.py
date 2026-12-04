@@ -198,14 +198,24 @@ def test_a_declared_service_with_no_address_fails() -> None:
     assert result.status == "fail"
 
 
-def test_dns_with_no_declared_name_fails() -> None:
+def test_dns_with_no_declared_name_is_a_skip_not_a_failure() -> None:
     catalog = InfraCatalog(
         problems=(), services=(InfraService(addresses=("192.0.2.10",), hosts=(), names=(), role="dns-recursor"),)
     )
     [result] = probe_catalog(catalog, timeout=1.0)
-    assert result.status == "fail" and "no nameserver name" in result.detail
+    assert result.status == "skip" and "no nameserver name" in result.detail
 
 
 def test_a_non_positive_timeout_is_rejected() -> None:
     with pytest.raises(ValueError):
         probe_catalog(InfraCatalog(problems=(), services=()), timeout=0)
+
+
+def test_a_recursor_is_skipped_not_failed_when_the_zones_cannot_be_read(tmp_path: Path) -> None:
+    catalog = read_infra_catalog(make_home(tmp_path, zones=None))
+    assert catalog.problems
+    with patch("app.infra_probes._resolve_via_authoritative_ns") as dig:
+        results = probe_catalog(catalog, timeout=1.0)
+    recursors = [r for r in results if r.role == "dns-recursor"]
+    assert [r.status for r in recursors] == ["skip", "skip"]
+    assert dig.call_count == 0
