@@ -1511,7 +1511,7 @@ main() {
   elif ((web_ui_enabled)) && hw_web_ui_bundle_stale "${repo_dir}"; then
     # on-deploy builds the bundle (gitignored, not checked in); without it the UI is a blank page behind a working
     # login, so nothing is installed or started until it exists and is current.
-    echo "ERROR: the web UI bundle ${repo_dir}/app/api/static/dist/main.js is missing or older than web/" \
+    echo "ERROR: the web UI bundle ${repo_dir}/app/api/static/dist/main.js is missing, older than web/ or stamped with a commit other than HEAD" \
       "after on-deploy; build it by hand and rerun:" >&2
     echo "  cd ${repo_dir}/web && pnpm install --frozen-lockfile && pnpm run build" >&2
     exit 1
