@@ -352,37 +352,6 @@ def check_secrets(ctx: Context) -> list[Result]:
     return out
 
 
-def _relink_state(ctx: Context) -> str:
-    """Whether cert-renewer's link-runtime-conf would replace the credentials file this preflight checked, decided as
-    that script decides it: "relink" in a linked worktree whose primary checkout has conf/cloudflare.ini while the
-    checked path is this checkout's own conf/cloudflare.ini, "safe" when it would leave the file alone (git missing, not
-    a worktree, the primary checkout itself, nothing to link from, or a credentials path elsewhere), and "unknown"
-    when git is a worktree but does not name the primary checkout. A primary clone made with --separate-git-dir also
-    has a .git file, so the comparison is of the checkouts, not of the .git entry."""
-    repo = ctx.repo_dir
-    if ctx.cloudflare_credentials != repo / "conf" / "cloudflare.ini":
-        return "safe"
-    try:
-        inside = ctx.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], ctx.timeout)
-    except OSError:
-        return "safe"
-    if inside.returncode != 0:
-        return "safe"
-    try:
-        listing = ctx.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], ctx.timeout)
-    except OSError:
-        return "unknown"
-    primary = next(
-        (line[len("worktree ") :] for line in listing.stdout.splitlines() if line.startswith("worktree ")), ""
-    )
-    if listing.returncode != 0 or not primary:
-        return "unknown"
-    if Path(primary).resolve() == repo.resolve():
-        return "safe"
-    source = Path(primary) / "conf" / "cloudflare.ini"
-    return "relink" if source.exists() or source.is_symlink() else "safe"
-
-
 def check_certbot_dry_run(ctx: Context, credentials_ok: bool = True) -> list[Result]:
     if ctx.certbot_dry_run and not credentials_ok:
         # Certbot reads the same file, and when it cannot parse it the error it logs can include the offending line,
@@ -394,30 +363,6 @@ def check_certbot_dry_run(ctx: Context, credentials_ok: bool = True) -> list[Res
                 "skipped: the cloudflare-credentials check failed, and certbot would log the unreadable line",
             )
         ]
-    if ctx.certbot_dry_run:
-        relink = _relink_state(ctx)
-        if relink == "relink":
-            # cert-renewer first runs link-runtime-conf, which replaces a regular conf/cloudflare.ini with a symlink
-            # to the primary checkout's copy. The file checked above is then not the file certbot reads, and an
-            # unchecked, malformed one would be logged by certbot with its offending line.
-            return [
-                Result(
-                    "certbot-dry-run",
-                    "warn",
-                    "skipped in a linked worktree: cert-renewer would relink conf/cloudflare.ini from the primary "
-                    "checkout, so the file checked here is not necessarily the one certbot reads; "
-                    "run it from the primary",
-                )
-            ]
-        if relink == "unknown":
-            return [
-                Result(
-                    "certbot-dry-run",
-                    "warn",
-                    "skipped: git did not say which checkout is the primary one, so it is not known whether "
-                    "cert-renewer would relink conf/cloudflare.ini from another checkout",
-                )
-            ]
     if not ctx.certbot_dry_run:
         return [
             Result(
@@ -426,7 +371,13 @@ def check_certbot_dry_run(ctx: Context, credentials_ok: bool = True) -> list[Res
                 "not run (opt in with --certbot-dry-run; needs a pinned host and talks to LE staging)",
             )
         ]
-    proc = ctx.run([str(ctx.repo_dir / "scripts" / "cert-renewer"), "--dry-run"], 900)
+    # CERT_RENEWER_RELINK_CONF=0: in a linked worktree cert-renewer would otherwise replace conf/cloudflare.ini (and
+    # conf/certbot-domains) with symlinks to the primary checkout's copies, and certbot would read files this
+    # preflight never checked, logging the offending line of a malformed one. With the relink off it reads exactly the
+    # files checked above.
+    proc = ctx.run(
+        ["env", "CERT_RENEWER_RELINK_CONF=0", str(ctx.repo_dir / "scripts" / "cert-renewer"), "--dry-run"], 900
+    )
     return [
         Result(
             "certbot-dry-run",

@@ -80,8 +80,6 @@ def ctx(tmp_path: Path) -> Context:
             return _proc(err="nginx version: nginx/1.28.3")
         if cmd[0] == "systemctl":
             return _proc(out="systemd 259 (259-1)")
-        if cmd[0] == "git":
-            return _proc(rc=128, err="fatal: not a git repository")
         if cmd[0] == "ss":
             return _proc(out="LISTEN 0 4096 0.0.0.0:22 0.0.0.0:*\n")
         return _proc()
@@ -258,101 +256,11 @@ def test_the_certbot_dry_run_is_skipped_when_the_credentials_check_fails_and_say
     by = {r.name: r for r in run_preflight(ctx)}
     assert by["cloudflare-credentials"].status == "fail"
     assert by["certbot-dry-run"].status == "warn" and "skipped" in by["certbot-dry-run"].detail
-    assert not [cmd for cmd in started if cmd and cmd[0].endswith("cert-renewer")]
-
-
-def _with_git(ctx: Context, answers: dict[str, subprocess.CompletedProcess[str] | Exception]) -> list[list[str]]:
-    """Make the preflight's own commands answer as given, keep the rest, and record what was started. The credentials
-    file sits where cert-renewer's link-runtime-conf would replace it (the checkout's own conf/cloudflare.ini)."""
-    started: list[list[str]] = []
-    original = ctx.run
-    conf = ctx.repo_dir / "conf"
-    conf.mkdir(exist_ok=True)
-    (conf / "cloudflare.ini").write_text("dns_cloudflare_api_token = tok\n")
-    (conf / "cloudflare.ini").chmod(0o600)
-    ctx.cloudflare_credentials = conf / "cloudflare.ini"
-    ctx.certbot_dry_run = True
-
-    def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        started.append(cmd)
-        if cmd[0] == "git":
-            answer = answers["worktree" if "worktree" in cmd else "inside"]
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
-        return original(cmd, timeout)
-
-    ctx.run = run
-    return started
+    assert not _ran_cert_renewer(started)
 
 
 def _ran_cert_renewer(started: list[list[str]]) -> bool:
-    return any(cmd and cmd[0].endswith("cert-renewer") for cmd in started)
-
-
-def test_the_certbot_dry_run_is_skipped_in_a_linked_worktree_whose_primary_has_the_file(
-    ctx: Context, tmp_path: Path
-) -> None:
-    primary = tmp_path / "primary"
-    (primary / "conf").mkdir(parents=True)
-    (primary / "conf" / "cloudflare.ini").write_text("x")
-    started = _with_git(
-        ctx,
-        {"inside": _proc(out="true\n"), "worktree": _proc(out=f"worktree {primary}\nHEAD abc\n\nworktree /other\n")},
-    )
-    result = _by_name(run_preflight(ctx), "certbot-dry-run")[0]
-    assert result.status == "warn" and "linked worktree" in result.detail
-    assert not _ran_cert_renewer(started)
-
-
-def test_a_primary_clone_with_a_separate_git_dir_still_gets_its_dry_run(ctx: Context) -> None:
-    # Its .git is a file, but git names this very checkout as the primary one.
-    started = _with_git(
-        ctx, {"inside": _proc(out="true\n"), "worktree": _proc(out=f"worktree {ctx.repo_dir}\nHEAD abc\n")}
-    )
-    run_preflight(ctx)
-    assert _ran_cert_renewer(started)
-
-
-def test_a_linked_worktree_whose_primary_has_no_credentials_file_still_gets_its_dry_run(
-    ctx: Context, tmp_path: Path
-) -> None:
-    primary = tmp_path / "primary"
-    primary.mkdir()
-    started = _with_git(ctx, {"inside": _proc(out="true\n"), "worktree": _proc(out=f"worktree {primary}\nHEAD abc\n")})
-    run_preflight(ctx)
-    assert _ran_cert_renewer(started)
-
-
-def test_a_credentials_file_elsewhere_is_not_touched_by_the_relink_so_the_dry_run_runs(
-    ctx: Context, tmp_path: Path
-) -> None:
-    primary = tmp_path / "primary"
-    (primary / "conf").mkdir(parents=True)
-    (primary / "conf" / "cloudflare.ini").write_text("x")
-    started = _with_git(ctx, {"inside": _proc(out="true\n"), "worktree": _proc(out=f"worktree {primary}\nHEAD abc\n")})
-    elsewhere = tmp_path / "elsewhere.ini"
-    elsewhere.write_text("dns_cloudflare_api_token = tok\n")
-    elsewhere.chmod(0o600)
-    ctx.cloudflare_credentials = elsewhere
-    run_preflight(ctx)
-    assert _ran_cert_renewer(started)
-
-
-def test_git_missing_or_not_a_worktree_means_no_relink_and_the_dry_run_runs(ctx: Context) -> None:
-    started = _with_git(ctx, {"inside": FileNotFoundError("git"), "worktree": _proc()})
-    run_preflight(ctx)
-    assert _ran_cert_renewer(started)
-    started = _with_git(ctx, {"inside": _proc(rc=128, err="fatal: not a git repository"), "worktree": _proc()})
-    run_preflight(ctx)
-    assert _ran_cert_renewer(started)
-
-
-def test_the_dry_run_is_skipped_with_a_reason_when_git_does_not_name_the_primary_checkout(ctx: Context) -> None:
-    started = _with_git(ctx, {"inside": _proc(out="true\n"), "worktree": _proc(out="")})
-    result = _by_name(run_preflight(ctx), "certbot-dry-run")[0]
-    assert result.status == "warn" and "did not say which checkout is the primary" in result.detail
-    assert not _ran_cert_renewer(started)
+    return any(part.endswith("cert-renewer") for cmd in started for part in cmd)
 
 
 def test_the_certbot_dry_run_still_runs_when_the_credentials_check_passes(ctx: Context) -> None:
@@ -366,7 +274,25 @@ def test_the_certbot_dry_run_still_runs_when_the_credentials_check_passes(ctx: C
     ctx.run = run
     ctx.certbot_dry_run = True
     run_preflight(ctx)
-    assert [cmd for cmd in started if cmd and cmd[0].endswith("cert-renewer")]
+    assert _ran_cert_renewer(started)
+
+
+def test_the_certbot_dry_run_turns_the_conf_relink_off_so_certbot_reads_the_files_that_were_checked(
+    ctx: Context,
+) -> None:
+    started: list[list[str]] = []
+    original = ctx.run
+
+    def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        started.append(cmd)
+        return original(cmd, timeout)
+
+    ctx.run = run
+    ctx.certbot_dry_run = True
+    run_preflight(ctx)
+    renewer = [cmd for cmd in started if _ran_cert_renewer([cmd])]
+    assert len(renewer) == 1
+    assert renewer[0][:2] == ["env", "CERT_RENEWER_RELINK_CONF=0"] and renewer[0][-1] == "--dry-run"
 
 
 def test_cloudflare_ini_that_is_not_a_regular_file_fails_the_credentials_check(ctx: Context) -> None:

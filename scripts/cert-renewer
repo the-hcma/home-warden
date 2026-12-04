@@ -13,6 +13,7 @@
 #   CERTBOT_EMAIL          default: admin@example.com (set a real address for LE)
 #   HOME_WARDEN_RELOAD     default: 1 (set 0 when systemd ExecStartPost reloads)
 #   CERTBOT_DOMAINS_FILE   default: $repo_dir/conf/certbot-domains
+#   CERT_RENEWER_RELINK_CONF  default: 1 (set 0 to skip scripts/link-runtime-conf in a linked worktree)
 #   DNS_CLOUDFLARE_PROPAGATION_SECONDS  default: 60 (plugin default 10 is often too short)
 #   CERTBOT_TIMEOUT_SEC    default: 600 — cap per certbot run (one domain); a run that
 #                          overruns is killed and fails the renewer, never retried here
@@ -63,7 +64,7 @@ Obtain or renew certificates listed in CERTBOT_DOMAINS_FILE (DNS-01 Cloudflare).
   --dry-run   Pass --dry-run to certbot (no lasting cert changes)
 
 In a linked git worktree, runs scripts/link-runtime-conf first so conf/
-secrets resolve from the primary clone.
+secrets resolve from the primary clone (unless CERT_RENEWER_RELINK_CONF=0).
 EOF
 }
 
@@ -83,8 +84,10 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-# Prefer primary-clone secrets when testing from a worktree.
-if [[ -x "${script_dir}/link-runtime-conf" ]]; then
+# Prefer primary-clone secrets when testing from a worktree. CERT_RENEWER_RELINK_CONF=0 skips this, so a caller that
+# has just checked conf/cloudflare.ini (cutover-preflight) runs certbot against exactly that file, and the domains file
+# it saw, instead of a symlink to another checkout's copy that nobody checked.
+if [[ "${CERT_RENEWER_RELINK_CONF:-1}" != "0" && -x "${script_dir}/link-runtime-conf" ]]; then
   "${script_dir}/link-runtime-conf" -q || true
 fi
 
