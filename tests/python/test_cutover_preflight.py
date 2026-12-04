@@ -293,6 +293,9 @@ def test_the_certbot_dry_run_turns_the_conf_relink_off_so_certbot_reads_the_file
     renewer = [cmd for cmd in started if _ran_cert_renewer([cmd])]
     assert len(renewer) == 1
     assert renewer[0][:2] == ["env", "CERT_RENEWER_RELINK_CONF=0"] and renewer[0][-1] == "--dry-run"
+    # The paths that were checked are passed explicitly, so the environment cannot send certbot elsewhere.
+    assert f"CLOUDFLARE_CREDENTIALS={ctx.cloudflare_credentials}" in renewer[0]
+    assert f"CERTBOT_DOMAINS_FILE={ctx.certbot_domains}" in renewer[0]
 
 
 def test_cloudflare_ini_that_is_not_a_regular_file_fails_the_credentials_check(ctx: Context) -> None:

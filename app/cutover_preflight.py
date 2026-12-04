@@ -375,8 +375,18 @@ def check_certbot_dry_run(ctx: Context, credentials_ok: bool = True) -> list[Res
     # conf/certbot-domains) with symlinks to the primary checkout's copies, and certbot would read files this
     # preflight never checked, logging the offending line of a malformed one. With the relink off it reads exactly the
     # files checked above.
+    # The two paths are passed explicitly too, as the ones this preflight checked, so that nothing in the environment
+    # (an empty or stale CLOUDFLARE_CREDENTIALS or CERTBOT_DOMAINS_FILE) sends certbot to a different file.
     proc = ctx.run(
-        ["env", "CERT_RENEWER_RELINK_CONF=0", str(ctx.repo_dir / "scripts" / "cert-renewer"), "--dry-run"], 900
+        [
+            "env",
+            "CERT_RENEWER_RELINK_CONF=0",
+            f"CLOUDFLARE_CREDENTIALS={ctx.cloudflare_credentials}",
+            f"CERTBOT_DOMAINS_FILE={ctx.certbot_domains}",
+            str(ctx.repo_dir / "scripts" / "cert-renewer"),
+            "--dry-run",
+        ],
+        900,
     )
     return [
         Result(

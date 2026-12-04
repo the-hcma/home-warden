@@ -54,7 +54,11 @@ def _run(tmp_path: Path, *, relink: str | None) -> subprocess.CompletedProcess[s
         "HOME_WARDEN_RELOAD": "0",
         "HOME_WARDEN_SKIP_HOST_GUARD": "1",
         "SCRATCH_DIR": str(tmp_path / "scratch"),
-        "SERVICE_GROUP": "",
+        # A non-empty group, because an empty one makes the renewer ask the host's systemd for the nginx unit's
+        # group, and a fixed timeout, because an exported CERTBOT_TIMEOUT_SEC (0 is a usage error) would otherwise
+        # reach the script.
+        "SERVICE_GROUP": "home-warden-test-group",
+        "CERTBOT_TIMEOUT_SEC": "60",
     }
     env.pop("CERT_RENEWER_RELINK_CONF", None)
     if relink is not None:

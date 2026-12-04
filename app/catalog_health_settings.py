@@ -27,7 +27,8 @@ def certbot_domains_path() -> Path:
     see #110's registration flow, which appends a newly-registered
     service's server_name here before invoking that script unchanged.
     """
-    return Path(os.environ.get("CERTBOT_DOMAINS_FILE", str(REPO_ROOT / "conf" / "certbot-domains")))
+    # An empty value counts as unset, as it does for cert-renewer (`${CERTBOT_DOMAINS_FILE:-default}`).
+    return Path(os.environ.get("CERTBOT_DOMAINS_FILE") or str(REPO_ROOT / "conf" / "certbot-domains"))
 
 
 def certs_live_dir() -> Path:

@@ -11,7 +11,12 @@ from pathlib import Path
 
 import pytest
 
-from app.catalog_health_settings import certs_live_dir, cloudflare_credentials_path, enforce_host_guard
+from app.catalog_health_settings import (
+    certbot_domains_path,
+    certs_live_dir,
+    cloudflare_credentials_path,
+    enforce_host_guard,
+)
 
 
 def test_enforce_host_guard_skip_env_short_circuits(monkeypatch) -> None:
@@ -78,3 +83,11 @@ def test_an_empty_cloudflare_credentials_setting_means_the_default_file_not_the_
 def test_a_set_cloudflare_credentials_setting_is_used_as_given(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("CLOUDFLARE_CREDENTIALS", str(tmp_path / "elsewhere.ini"))
     assert cloudflare_credentials_path() == tmp_path / "elsewhere.ini"
+
+
+def test_an_empty_certbot_domains_file_setting_means_the_default_file_not_the_current_directory(monkeypatch) -> None:
+    monkeypatch.setenv("CERTBOT_DOMAINS_FILE", "")
+    default = certbot_domains_path()
+    assert default.name == "certbot-domains" and default != Path(".")
+    monkeypatch.delenv("CERTBOT_DOMAINS_FILE")
+    assert certbot_domains_path() == default
