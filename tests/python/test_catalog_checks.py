@@ -304,7 +304,7 @@ def test_inline_comments_are_not_part_of_a_credential_value(tmp_path: Path) -> N
 def test_a_repeated_credential_key_is_rejected_without_echoing_values(tmp_path: Path) -> None:
     path = tmp_path / "cloudflare.ini"
     path.write_text("dns_cloudflare_api_token = secret-one\ndns_cloudflare_api_token = secret-two\n")
-    with pytest.raises(ValueError, match="more than once") as exc:
+    with pytest.raises(ValueError, match="DuplicateError at line 2") as exc:
         cloudflare_credential_kind(path)
     assert "secret-one" not in str(exc.value) and "secret-two" not in str(exc.value)
 
@@ -324,6 +324,62 @@ def test_the_placeholder_copied_from_the_example_file_is_not_a_credential(tmp_pa
     path.write_text(example.read_text())
     with pytest.raises(ValueError, match="example placeholder for dns_cloudflare_api_token"):
         cloudflare_credential_kind(path)
+
+
+def test_a_quoted_token_followed_by_text_or_an_unterminated_quote_is_rejected_without_echoing_it(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cloudflare.ini"
+    for text in ('dns_cloudflare_api_token = "secret-tok" rotated\n', 'dns_cloudflare_api_token = "secret-tok\n'):
+        path.write_text(text)
+        with pytest.raises(ValueError, match="certbot-dns-cloudflare can read") as exc:
+            cloudflare_credential_kind(path)
+        assert "secret-tok" not in str(exc.value)
+
+
+def test_a_utf8_byte_order_mark_does_not_hide_the_first_key(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_bytes(b"\xef\xbb\xbfdns_cloudflare_api_token = tok\n")
+    assert cloudflare_credential_kind(path) == "token"
+    path.write_bytes(b"\xef\xbb\xbfdns_cloudflare_email = ops@example.com\ndns_cloudflare_api_token = tok\n")
+    assert cloudflare_credential_kind(path) == "mixed"
+
+
+def test_a_section_header_is_rejected_because_certbot_reads_only_top_level_keys(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("[cloudflare]\ndns_cloudflare_api_token = tok\n")
+    with pytest.raises(ValueError, match=r"\[cloudflare\] section"):
+        cloudflare_credential_kind(path)
+
+
+def test_a_quoted_key_is_the_same_key_as_certbot_sees_it(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text('dns_cloudflare_api_token = tok\n"dns_cloudflare_email" = ops@example.com\n')
+    assert cloudflare_credential_kind(path) == "mixed"
+    path.write_text('dns_cloudflare_api_token = tok\n"dns_cloudflare_api_token" = tok\n')
+    with pytest.raises(ValueError, match="DuplicateError"):
+        cloudflare_credential_kind(path)
+
+
+def test_a_value_with_commas_is_not_one_credential(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text("dns_cloudflare_api_token = a, b\n")
+    with pytest.raises(ValueError, match="more than one value"):
+        cloudflare_credential_kind(path)
+
+
+def test_the_placeholder_is_checked_only_in_the_credentials_used_for_authentication(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text(
+        "dns_cloudflare_api_token = tok\n"
+        "dns_cloudflare_email = you@example.com\n"
+        "dns_cloudflare_api_key = REPLACE_WITH_CLOUDFLARE_GLOBAL_API_KEY\n"
+    )
+    # A usable token with a legacy placeholder left behind still authenticates; preflight fails the mix separately.
+    assert parse_cloudflare_credentials(path) == {"Authorization": "Bearer tok", "Content-Type": "application/json"}
+    path.write_text("dns_cloudflare_email = you@example.com\ndns_cloudflare_api_key = REPLACE_WITH_CLOUDFLARE_KEY\n")
+    with pytest.raises(ValueError, match="example placeholder for dns_cloudflare_api_key"):
+        parse_cloudflare_credentials(path)
 
 
 # --- candidate_zone_names -------------------------------------------------
