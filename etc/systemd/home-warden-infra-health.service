@@ -32,10 +32,11 @@ EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env
 ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert
 # No SuccessExitStatus: a failed probe makes the unit fail (like catalog-heal), after this pass has mailed or logged
 # it, so `systemctl --failed` shows a check that found a problem, and no other exit can pass for a clean run.
-# The probes run one after another, so a pass takes up to (addresses to probe) x CATALOG_HEALTH_TIMEOUT_SEC when hosts
-# drop packets silently (alerts and the saved state come only after the last probe). 30 minutes covers the default 5 s
-# timeout with room to spare, and a raised CATALOG_HEALTH_TIMEOUT_SEC up to about a minute for a few dozen addresses;
-# for more, add a drop-in (`systemctl edit home-warden-infra-health.service`) with a larger TimeoutStartSec.
+# The probes run one after another, so when hosts drop packets silently a pass takes up to (addresses to probe) x
+# CATALOG_HEALTH_TIMEOUT_SEC, and alerts and the saved state come only after the last probe. Keep that product under
+# 30 minutes, less a minute or two for start-up and the mail step: the default 5 s timeout leaves room for hundreds of
+# addresses, and a 60 s timeout for about 25. For more, add a drop-in (`systemctl edit
+# home-warden-infra-health.service`) with a larger TimeoutStartSec.
 TimeoutStartSec=30min
 TimeoutStopSec=1min
 StandardOutput=append:@@SCRATCH_DIR@@/infra-health.log
