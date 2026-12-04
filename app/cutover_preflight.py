@@ -411,11 +411,14 @@ def run_preflight(ctx: Context) -> list[Result]:
         results += check_upstreams(ctx, conf) + check_certs(ctx, conf) + check_domains(ctx, conf)
         if any("[::]" in listen for listen in conf.get("listens", ())):
             results.append(Result("ipv6", "ok", "conf has [::] listens; setup-service adds the matching sockets"))
-    results += check_overrides(ctx)
     results += check_secrets(ctx)
     # The staging run needs both files as checked, and the settings that name them as the scheduled renewer reads them.
     credentials_ok = not ctx.override_problems and not any(
         r.name == "cloudflare-credentials" and r.status == "fail" for r in results
     )
     results += check_certbot_dry_run(ctx, credentials_ok)
+    if ctx.override_problems:
+        # The raw setting is what the scheduled renewer reads, so its failure is the only result under that check name:
+        # a caller indexing results by name must not find a later "ok" for the normalized path.
+        results = [r for r in results if r.name not in ctx.override_problems] + check_overrides(ctx)
     return results

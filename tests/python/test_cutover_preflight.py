@@ -312,14 +312,15 @@ def test_a_raw_path_override_the_renewer_would_reject_fails_its_check_and_skips_
         "cloudflare-credentials": "CLOUDFLARE_CREDENTIALS ends in '/'",
         "certbot-domains": "CERTBOT_DOMAINS_FILE ends in '/'",
     }
-    by = {}
-    for result in run_preflight(ctx):
-        by.setdefault(result.name, []).append(result)
-    assert any(
-        r.status == "fail" and "CLOUDFLARE_CREDENTIALS ends in" in r.detail for r in by["cloudflare-credentials"]
-    )
-    assert any(r.status == "fail" and "CERTBOT_DOMAINS_FILE ends in" in r.detail for r in by["certbot-domains"])
-    assert by["certbot-dry-run"][0].status == "warn" and "skipped" in by["certbot-dry-run"][0].detail
+    results = run_preflight(ctx)
+    names = [r.name for r in results]
+    assert len(names) == len(set(names)), "exactly one result per check"
+    by = {r.name: r for r in results}
+    assert by["cloudflare-credentials"].status == "fail"
+    assert "CLOUDFLARE_CREDENTIALS ends in" in by["cloudflare-credentials"].detail
+    assert by["certbot-domains"].status == "fail"
+    assert "CERTBOT_DOMAINS_FILE ends in" in by["certbot-domains"].detail
+    assert by["certbot-dry-run"].status == "warn" and "skipped" in by["certbot-dry-run"].detail
     assert not _ran_cert_renewer(started)
 
 
