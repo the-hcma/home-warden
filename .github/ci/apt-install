@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# apt-install — install packages on a CI runner without letting a slow mirror eat the job.
+#
+# Usage: .github/ci/apt-install <package>...
+#
+# Runs `apt-get update` then `apt-get install` under `timeout`, and retries the pair when the failure looks
+# transient: a timeout (exit 124) or a fetch error from the mirror (including an update that could not fetch and left
+# the install without a package index). After an install killed by its timeout, or one apt reports as interrupted,
+# it first runs `dpkg --configure --pending` (best effort, inside the budget) so the retry does not stop at a
+# half-configured package. Anything else, such as a broken dependency, fails at once, because retrying
+# would only repeat it. Access errors (401, 403, 407) are matched per line, so they stop a retry only when no other
+# fetch line looks transient. The one known cost: a misspelled package next to an update fetch warning looks like a
+# missing index, so it is retried too, inside the same bounds. The retries are bounded three ways: a number of
+# attempts, a total budget in seconds that every attempt's timeouts are clamped to, and a pause between attempts.
+# A mirror that stalls then costs at most the budget (the few seconds `timeout` waits after TERM before it kills apt are
+# reserved inside each attempt's limit), not the whole job or the merge queue's check window (#201, and the install that
+# overran its cap in the merge queue).
+#
+# Layout: top to bottom in the order the pieces are used (constants and validators, the failure classifier, the dpkg
+# recovery, then main) instead of sorted by name, so the file reads as the flow it implements. Everything is defined
+# before the one `main` call at the end, so the order carries no initialization dependency.
+#
+# Environment:
+#   APT_INSTALL_ATTEMPTS         Attempts (default 3)
+#   APT_INSTALL_BUDGET           Total seconds for all attempts together (default 300)
+#   APT_INSTALL_UPDATE_TIMEOUT   Cap on one `apt-get update`, in seconds (default 60)
+#   APT_INSTALL_INSTALL_TIMEOUT  Cap on one `apt-get install`, in seconds (default 150)
+#   APT_INSTALL_PAUSE            Base seconds to pause before a retry; it doubles each retry (default 10)
+#   APT_INSTALL_JITTER           Most seconds of random jitter added to the pause (default: the pause itself)
+#   APT_INSTALL_MIN_ATTEMPT      Least budget worth starting an attempt with, in seconds (default 20)
+#
+# Machine-parseable output: `NOTE: APT_INSTALL_RETRY`, `NOTE: APT_INSTALL_RECOVERED`,
+# `NOTE: APT_INSTALL_RECOVER_FAILED`, `NOTE: APT_INSTALL_RECOVER_SKIPPED`, `ERROR: APT_INSTALL_FAILED` and
+# `ERROR: WAIT_TIMEOUT`.
+
+set -euo pipefail
+
+apt_install_usage() {
+  echo "Usage: apt-install <package>..." >&2
+}
+
+# apt_install_positive <name> <value> — exit 2 unless the value is a positive integer.
+apt_install_positive() {
+  if [[ ! "${2}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "apt-install: ${1} must be a positive integer, got '${2}'" >&2
+    exit 2
+  fi
+}
+
+# apt_install_nonnegative <name> <value> — exit 2 unless the value is a non-negative integer without leading zeros
+# (bash arithmetic reads 010 as octal while sleep reads it as decimal, so such a value would be counted wrongly).
+apt_install_nonnegative() {
+  if [[ ! "${2}" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+    echo "apt-install: ${1} must be a non-negative integer, got '${2}'" >&2
+    exit 2
+  fi
+}
+
+# The seconds `timeout` waits after TERM before it kills apt; reserved out of each attempt's limit so the budget holds.
+readonly apt_install_kill_after=5
+
+# apt_install_cap <seconds left> <cap> — the smaller of the cap and the seconds left less the kill grace (at least 1).
+apt_install_cap() {
+  local usable=$(("${1}" - apt_install_kill_after))
+  if ((usable < 1)); then
+    usable=1
+  fi
+  if ((usable < "${2}")); then
+    echo "${usable}"
+  else
+    echo "${2}"
+  fi
+}
+
+# The mirror trouble apt reports in its own words.
+apt_install_fetch_errors='Failed to fetch|Temporary failure|Could not (connect|resolve)'
+apt_install_fetch_errors+='|Connection (timed out|failed|reset)'
+apt_install_fetch_errors+='|Hash Sum mismatch|Unable to connect|404 +Not Found'
+apt_install_fetch_errors+='|Bad Gateway|Service Unavailable'
+# "Some index files failed to download" is left out on purpose: apt adds it after any individual failure, an access
+# error included, so it says nothing about whether the failure was transient. The specific line before it decides.
+readonly apt_install_fetch_errors
+
+# Failures that look like fetch errors (apt prefixes them with "Failed to fetch") but that retrying cannot fix.
+apt_install_permanent_errors='401 +Unauthorized|403 +Forbidden|407 +Proxy Authentication Required'
+readonly apt_install_permanent_errors
+
+# What apt says when the package index it needs is missing or stale.
+apt_install_missing_index='Unable to locate package|has no installation candidate'
+apt_install_missing_index+='|is not available, but is referred to'
+readonly apt_install_missing_index
+
+# apt_install_transient_fetch <output> — status 0 when some line of the output is a mirror fetch error that is not
+# itself an access error (401, 403, 407). Judged per line: a 403 from one unrelated repository must not cancel the retry
+# when another line shows a real transient failure from the main mirror, and a lone access error never retries.
+apt_install_transient_fetch() {
+  local lines
+  lines="$(grep --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${1}" || true)"
+  [[ -n "${lines}" ]] || return 1
+  grep --invert-match --extended-regexp --ignore-case "${apt_install_permanent_errors}" <<<"${lines}" >/dev/null
+}
+
+# apt_install_reason <exit code> <update output> <install output> — why a failure is worth a retry, nothing otherwise:
+#   timeout      the command ran out of time (exit 124, or 137 when it had to be killed)
+#   interrupted  apt says dpkg was interrupted; the caller recovers the package database before retrying
+#   fetch        a mirror fetch error (see apt_install_transient_fetch) in the install output, or in the update output
+#                when the install then misses its package index (Unable to locate package and the like), because an
+#                update that fetched nothing can still exit 0 with only a warning
+# Anything else, including a failure whose only fetch errors are access errors (401, 403, 407), prints nothing.
+apt_install_reason() {
+  local -r code="${1}"
+  local -r update_output="${2}"
+  local -r install_output="${3}"
+  if ((code == 124 || code == 137)); then
+    echo "timeout"
+    return 0
+  fi
+  if grep --quiet --ignore-case 'dpkg was interrupted' <<<"${install_output}"; then
+    echo "interrupted"
+    return 0
+  fi
+  if apt_install_transient_fetch "${install_output}"; then
+    echo "fetch"
+    return 0
+  fi
+  if apt_install_transient_fetch "${update_output}" &&
+    grep --quiet --extended-regexp --ignore-case "${apt_install_missing_index}" <<<"${install_output}"; then
+    echo "fetch"
+  fi
+}
+
+# The most seconds one `dpkg --configure --pending` recovery may take.
+readonly apt_install_recover_cap=60
+
+# apt_install_recover <seconds it may use> — finish a package that a killed or interrupted install left
+# half-configured, so the next attempt does not stop at "dpkg was interrupted". Best effort: a failed recovery is
+# reported and the retry goes ahead, and nothing runs when too little of the budget is left to give it a real limit
+# plus the kill grace.
+apt_install_recover() {
+  local -r seconds="${1}"
+  local limit output
+  local code=0
+  if ((seconds <= apt_install_kill_after)); then
+    echo "NOTE: APT_INSTALL_RECOVER_SKIPPED budget_left=${seconds}s" >&2
+    return 0
+  fi
+  limit="$(apt_install_cap "${seconds}" "${apt_install_recover_cap}")"
+  output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" dpkg --configure --pending 2>&1)" ||
+    code=$?
+  if [[ -n "${output}" ]]; then
+    printf '%s\n' "${output}"
+  fi
+  if ((code == 0)); then
+    echo "NOTE: APT_INSTALL_RECOVERED dpkg --configure --pending" >&2
+  else
+    echo "NOTE: APT_INSTALL_RECOVER_FAILED exit=${code}" >&2
+  fi
+}
+
+main() {
+  if (($# == 0)); then
+    apt_install_usage
+    exit 2
+  fi
+
+  local -r attempts="${APT_INSTALL_ATTEMPTS:-3}"
+  local -r budget="${APT_INSTALL_BUDGET:-300}"
+  local -r update_cap="${APT_INSTALL_UPDATE_TIMEOUT:-60}"
+  local -r install_cap="${APT_INSTALL_INSTALL_TIMEOUT:-150}"
+  local -r pause="${APT_INSTALL_PAUSE:-10}"
+  local -r jitter_max="${APT_INSTALL_JITTER:-${pause}}"
+  local -r min_attempt="${APT_INSTALL_MIN_ATTEMPT:-20}"
+  apt_install_positive APT_INSTALL_ATTEMPTS "${attempts}"
+  apt_install_positive APT_INSTALL_BUDGET "${budget}"
+  apt_install_positive APT_INSTALL_UPDATE_TIMEOUT "${update_cap}"
+  apt_install_positive APT_INSTALL_INSTALL_TIMEOUT "${install_cap}"
+  apt_install_nonnegative APT_INSTALL_PAUSE "${pause}"
+  apt_install_nonnegative APT_INSTALL_JITTER "${jitter_max}"
+  apt_install_positive APT_INSTALL_MIN_ATTEMPT "${min_attempt}"
+
+  local -r deadline=$((SECONDS + budget))
+  # What the next attempt needs to be worth starting: the minimum, and more than the kill grace (the check at the top
+  # of the loop). Both the pause check and the recovery reservation use it, so neither spends time on a retry that the
+  # loop would then refuse.
+  local -r attempt_floor=$((min_attempt > apt_install_kill_after ? min_attempt : apt_install_kill_after + 1))
+  local attempt=1 code=0 installing output update_output reason left limit delay doublings
+  while ((attempt <= attempts)); do
+    left=$((deadline - SECONDS))
+    if ((left < min_attempt || left <= apt_install_kill_after)); then
+      echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=$((attempt - 1)) packages=$*" >&2
+      return 1
+    fi
+    echo "apt-install: attempt ${attempt}/${attempts}, ${left}s of the ${budget}s budget left: $*"
+    code=0
+    installing=0
+    limit="$(apt_install_cap "${left}" "${update_cap}")"
+    output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" \
+      apt-get update --quiet --quiet 2>&1)" || code=$?
+    printf '%s\n' "${output}"
+    # Kept for the classification below: an update that fetched nothing can still exit 0 with only a warning, and the
+    # install then fails with "Unable to locate package", which is the mirror's fault and worth a retry.
+    update_output="${output}"
+    if ((code == 0)); then
+      left=$((deadline - SECONDS))
+      if ((left <= apt_install_kill_after)); then
+        # Not enough budget left to give the install a real limit plus its kill grace: stop instead of overshooting.
+        echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt} packages=$*" >&2
+        return 1
+      fi
+      limit="$(apt_install_cap "${left}" "${install_cap}")"
+      installing=1
+      output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" apt-get install --yes --quiet --quiet \
+        --option DPkg::Lock::Timeout=60 --option Acquire::http::Timeout=30 --option Acquire::https::Timeout=30 \
+        --option Acquire::Retries=1 "$@" 2>&1)" || code=$?
+      printf '%s\n' "${output}"
+    fi
+    if ((code == 0)); then
+      return 0
+    fi
+    reason="$(apt_install_reason "${code}" "${update_output}" "${output}")"
+    if [[ -z "${reason}" ]]; then
+      echo "ERROR: APT_INSTALL_FAILED attempt=${attempt}/${attempts} exit=${code} transient=0 packages=$*" >&2
+      return "${code}"
+    fi
+    if ((attempt == attempts)); then
+      echo "ERROR: APT_INSTALL_FAILED attempt=${attempt}/${attempts} exit=${code} reason=${reason} packages=$*" >&2
+      return "${code}"
+    fi
+    # Exponential backoff with jitter, so the jobs that share a mirror do not retry it in step. One delay serves the
+    # budget check, the log line and the sleep.
+    doublings=$((attempt > 11 ? 10 : attempt - 1))
+    delay=$((pause * (1 << doublings) + RANDOM % (jitter_max + 1)))
+    left=$((deadline - SECONDS))
+    if ((left - delay < attempt_floor)); then
+      # No time left for another attempt after the pause: say so now instead of sleeping into the same answer.
+      echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt}" \
+        "reason=${reason} packages=$*" >&2
+      return 1
+    fi
+    echo "NOTE: APT_INSTALL_RETRY attempt=${attempt}/${attempts} reason=${reason} pause=${delay}s" >&2
+    # An install killed by its timeout, or one apt says was interrupted, can leave a package half-configured; finish it
+    # first, inside the budget that is left after the pause and one more attempt's minimum.
+    if [[ "${reason}" == interrupted ]] || { ((installing)) && [[ "${reason}" == timeout ]]; }; then
+      apt_install_recover $((left - delay - attempt_floor))
+    fi
+    sleep "${delay}"
+    attempt=$((attempt + 1))
+  done
+}
+
+main "$@"

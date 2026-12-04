@@ -285,6 +285,8 @@ CI lives in `.github/workflows/ci.yml`:
 - pdns reload gate test (`.github/ci/pdns-reload-gate-test` — runs `scripts/pdns-test-and-reload` against stub `systemctl`/`pdns_control` binaries to pin its fail-closed ordering, see Local DNS above)
 - Web (`.github/ci/web-build` — pnpm typecheck + esbuild build, see Web UI above)
 
+Package installs in workflows go through `.github/ci/apt-install`, never a bare `apt-get`: it retries a timeout or a mirror fetch error with doubling, jittered pauses inside a total budget (default 300s, so the jobs that install packages have `timeout-minutes` above it), fails a permanent apt error at once, and prints `NOTE: APT_INSTALL_RETRY`, `ERROR: APT_INSTALL_FAILED` and `ERROR: WAIT_TIMEOUT` lines. A mirror stall had failed the merge queue and PR checks more than once (#201), and `tests/python/test_apt_install.py` pins both the helper and that the workflow uses it.
+
 No PR may be merged with a failing CI check.
 
 ---

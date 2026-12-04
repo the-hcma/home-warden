@@ -96,9 +96,10 @@ jobs:
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    # The work is ~15s, but the apt steps below sit on a mirror that is sometimes slow: give them room
-    # (a 20s `apt-get update` cap failed with exit 124 in the merge queue, #201) and keep the job bounded.
-    timeout-minutes: 4
+    # The work is ~15s, but the apt step below sits on a mirror that is sometimes slow: .github/ci/apt-install retries it
+    # inside a 300s budget (a 20s `apt-get update` cap failed with exit 124 in the merge queue, #201), so the job and the
+    # step get that budget plus the work, and stay bounded.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -118,14 +119,11 @@ jobs:
       - name: nginx -t + shellcheck
         env:
           DEBIAN_FRONTEND: noninteractive
-        # Step work was ~11s; the rest is apt. Bounded below, so a hung mirror fails instead of hanging.
-        timeout-minutes: 3
+        # Step work was ~11s; the rest is apt, bounded by apt-install's 300s budget, so a hung mirror fails instead of hanging.
+        timeout-minutes: 7
         run: |
           set -euo pipefail
-          sudo timeout 60 apt-get update -qq
-          sudo timeout 120 apt-get install -y -qq \
-            -o DPkg::Lock::Timeout=60 \
-            nginx shellcheck
+          .github/ci/apt-install nginx shellcheck
           nginx -t -c "$PWD/nginx/nginx.conf"
           ./scripts/ci-shellcheck
 
@@ -179,8 +177,9 @@ jobs:
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    # apt on a slow mirror dominates; same bounds as the other install steps (#201).
-    timeout-minutes: 5
+    # apt on a slow mirror dominates; .github/ci/apt-install retries inside its 300s budget (#201), so the job gets that
+    # budget plus the fixture run.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -196,8 +195,7 @@ jobs:
         # "unknown directive stream" against the plain nginx package).
         run: |
           set -euo pipefail
-          sudo timeout 60 apt-get update -qq
-          sudo timeout 120 apt-get install -y -qq -o DPkg::Lock::Timeout=60 nginx-full
+          .github/ci/apt-install nginx-full
       - name: Render catalog fixture + nginx -t + Gixy-Next
         run: bash .github/ci/catalog-render-validate
       # The Pytest job has no nginx, so this test skips there; here it must run.
@@ -213,9 +211,10 @@ jobs:
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    # The install step alone measured ~35-60s (pdns-backend-geoip pulls geoip-database); the job cap leaves
-    # room for it plus the fixture run (#201).
-    timeout-minutes: 5
+    # The install step alone measured ~35-60s (pdns-backend-geoip pulls geoip-database) and can stall on a slow
+    # mirror; .github/ci/apt-install retries inside its 300s budget (#201), so the job gets that budget plus the
+    # fixture run.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -229,9 +228,7 @@ jobs:
         # still bounded, so a hung mirror fails the job in minutes instead of hanging it.
         run: |
           set -euo pipefail
-          sudo timeout 60 apt-get update -qq
-          sudo timeout 150 apt-get install -y -qq -o DPkg::Lock::Timeout=60 \
-            pdns-server pdns-backend-geoip dnsutils
+          .github/ci/apt-install pdns-server pdns-backend-geoip dnsutils
       - name: Convert tinydns fixture + pdns_server + dig
         run: bash .github/ci/dns-catalog-validate
 
