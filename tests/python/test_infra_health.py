@@ -1,0 +1,304 @@
+"""app.infra_health: mail once on a failure, on resend and on recovery; a dry run writes nothing (#276)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from app.infra_health import run_infra_health
+from app.infra_probes import InfraResult
+from app.smtp_config import SmtpConfig
+from tests.python.infra_fixtures import make_home
+
+_RESEND = 3600.0
+
+
+def _results(*pairs: tuple[str, str]) -> list[InfraResult]:
+    return [InfraResult(address, f"detail {status}", "ntp", status) for address, status in pairs]
+
+
+def _run(
+    home: Path, state: Path, results: list[InfraResult], *, now: float, alert: bool = True, alert_to="ops@example.test"
+):
+    with (
+        patch("app.infra_health.probe_catalog", return_value=results),
+        patch("app.infra_health._send_alert") as send,
+    ):
+        out = run_infra_health(
+            home,
+            alert=alert,
+            alert_to=alert_to,
+            now=now,
+            resend_seconds=_RESEND,
+            smtp_config=None,
+            state_path=state,
+            timeout=1.0,
+        )
+    return out, send
+
+
+def test_first_failure_mails_once_then_stays_quiet_until_the_resend(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    bad = _results(("192.0.2.10", "fail"))
+    _, send = _run(home, state, bad, now=1000.0)
+    assert send.call_count == 1
+    assert "ntp 192.0.2.10 is failing" in send.call_args.kwargs["subject"]
+    _, send = _run(home, state, bad, now=1000.0 + _RESEND - 1)
+    assert send.call_count == 0
+    _, send = _run(home, state, bad, now=1000.0 + _RESEND)
+    assert send.call_count == 1
+
+
+def test_recovery_mails_once(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    _run(home, state, _results(("192.0.2.10", "fail")), now=1000.0)
+    _, send = _run(home, state, _results(("192.0.2.10", "ok")), now=1100.0)
+    assert send.call_count == 1
+    assert "recovered" in send.call_args.kwargs["subject"]
+    _, send = _run(home, state, _results(("192.0.2.10", "ok")), now=1200.0)
+    assert send.call_count == 0
+
+
+def test_a_healthy_first_run_mails_nothing(tmp_path: Path) -> None:
+    _, send = _run(make_home(tmp_path / "home"), tmp_path / "state.json", _results(("192.0.2.10", "ok")), now=1.0)
+    assert send.call_count == 0
+
+
+def test_each_address_is_its_own_alert(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    _, send = _run(home, state, _results(("192.0.2.10", "fail"), ("192.0.2.20", "fail")), now=1.0)
+    assert send.call_count == 2
+    _, send = _run(home, state, _results(("192.0.2.10", "fail"), ("192.0.2.20", "ok")), now=2.0)
+    assert send.call_count == 1 and "recovered" in send.call_args.kwargs["subject"]
+
+
+def test_a_skipped_service_is_never_alerted_or_recorded(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    _, send = _run(home, state, [InfraResult("", "not probed", "dhcp4", "skip")], now=1.0)
+    assert send.call_count == 0
+    assert json.loads(state.read_text()) == {}
+
+
+def test_a_service_that_is_no_longer_declared_is_forgotten(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    _run(home, state, _results(("192.0.2.10", "fail")), now=1.0)
+    _run(home, state, _results(("192.0.2.20", "ok")), now=2.0)
+    _, send = _run(home, state, _results(("192.0.2.10", "fail")), now=3.0)
+    assert send.call_count == 1 and "is failing" in send.call_args.kwargs["subject"]
+
+
+def test_a_dry_run_mails_nothing_and_writes_no_state(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    results, send = _run(home, state, _results(("192.0.2.10", "fail")), now=1.0, alert=False)
+    assert send.call_count == 0 and not state.exists()
+    assert [r.status for r in results if r.role == "ntp"] == ["fail"]
+
+
+def test_a_problem_reading_the_repository_is_a_failing_catalog_result_and_is_mailed(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home", zones=None), tmp_path / "state.json"
+    results, send = _run(home, state, [], now=1.0)
+    problems = [r for r in results if r.role == "catalog"]
+    assert len(problems) == 1 and problems[0].status == "fail" and "zones.yml" in problems[0].detail
+    assert send.call_count == 1
+    _, send = _run(make_home(tmp_path / "home"), state, [], now=2.0)
+    assert send.call_count == 1 and "is resolved" in send.call_args.kwargs["subject"]
+    _, send = _run(make_home(tmp_path / "home"), state, [], now=3.0)
+    assert send.call_count == 0
+
+
+def test_state_file_is_private(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "scratch" / "state.json"
+    _run(home, state, _results(("192.0.2.10", "fail")), now=1.0)
+    assert state.stat().st_mode & 0o777 == 0o600
+    assert state.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_without_a_recipient_the_alert_goes_to_stderr(tmp_path: Path, capsys) -> None:
+    from app.infra_health import _send_alert
+
+    _send_alert(subject="s", body="b", smtp_config=None, alert_to=None)
+    assert "no INFRA_HEALTH_ALERT_TO" in capsys.readouterr().err
+
+
+def test_without_smtp_the_alert_goes_to_stderr(capsys) -> None:
+    from app.infra_health import _send_alert
+
+    _send_alert(subject="s", body="b", smtp_config=None, alert_to="ops@example.test")
+    assert "SMTP not configured" in capsys.readouterr().err
+
+
+def test_a_failing_send_never_raises(capsys) -> None:
+    from app.infra_health import _send_alert
+
+    config = SmtpConfig(
+        from_address="hw@example.test",
+        host="smtp.example.test",
+        mail_domain="example.test",
+        password="x",
+        port=587,
+        username="u",
+    )
+    with (
+        patch("app.infra_health.smtp_send_ready", return_value=True),
+        patch("app.infra_health.send_email", side_effect=OSError("down")),
+    ):
+        _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test")
+    assert "ALERT SEND FAILED" in capsys.readouterr().err
+
+
+def _run_with_send(home: Path, state: Path, results: list[InfraResult], *, now: float, delivered: bool):
+    with (
+        patch("app.infra_health.probe_catalog", return_value=results),
+        patch("app.infra_health._send_alert", return_value=delivered) as send,
+    ):
+        run_infra_health(
+            home,
+            alert=True,
+            alert_to="ops@example.test",
+            now=now,
+            resend_seconds=_RESEND,
+            smtp_config=None,
+            state_path=state,
+            timeout=1.0,
+        )
+    return send
+
+
+def test_a_failure_whose_mail_did_not_go_out_is_tried_again_on_the_next_run(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    bad = _results(("192.0.2.10", "fail"))
+    assert _run_with_send(home, state, bad, now=1.0, delivered=False).call_count == 1
+    assert _run_with_send(home, state, bad, now=2.0, delivered=True).call_count == 1
+    assert _run_with_send(home, state, bad, now=3.0, delivered=True).call_count == 0
+
+
+def test_a_recovery_whose_mail_did_not_go_out_is_tried_again(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    _run_with_send(home, state, _results(("192.0.2.10", "fail")), now=1.0, delivered=True)
+    good = _results(("192.0.2.10", "ok"))
+    assert _run_with_send(home, state, good, now=2.0, delivered=False).call_count == 1
+    assert _run_with_send(home, state, good, now=3.0, delivered=True).call_count == 1
+    assert _run_with_send(home, state, good, now=4.0, delivered=True).call_count == 0
+
+
+def test_a_resolved_catalog_problem_whose_mail_failed_is_kept_for_another_try(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    _run_with_send(make_home(tmp_path / "bad", zones=None), state, [], now=1.0, delivered=True)
+    healthy = make_home(tmp_path / "good")
+    assert _run_with_send(healthy, state, [], now=2.0, delivered=False).call_count == 1
+    assert _run_with_send(healthy, state, [], now=3.0, delivered=True).call_count == 1
+    assert _run_with_send(healthy, state, [], now=4.0, delivered=True).call_count == 0
+
+
+def test_send_alert_reports_whether_it_went_out(capsys) -> None:
+    from app.infra_health import _send_alert
+
+    assert _send_alert(subject="s", body="b", smtp_config=None, alert_to=None) is True
+    assert _send_alert(subject="s", body="b", smtp_config=None, alert_to="ops@example.test") is True
+    config = SmtpConfig(
+        from_address="hw@example.test",
+        host="smtp.example.test",
+        mail_domain="example.test",
+        password="x",
+        port=587,
+        username="u",
+    )
+    with (
+        patch("app.infra_health.smtp_send_ready", return_value=True),
+        patch("app.infra_health.send_email", side_effect=OSError("down")),
+    ):
+        assert _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test") is False
+    with (
+        patch("app.infra_health.smtp_send_ready", return_value=True),
+        patch("app.infra_health.send_email"),
+    ):
+        assert _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test") is True
+    capsys.readouterr()
+
+
+def test_state_of_a_service_is_kept_while_the_catalog_is_incomplete(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    good_home = make_home(tmp_path / "good")
+    bad = _results(("192.0.2.10", "fail"))
+    _run_with_send(good_home, state, bad, now=1.0, delivered=True)
+    # zones.yml becomes unreadable: the ntp service is missing from the probes, its state must survive
+    broken_home = make_home(tmp_path / "broken", zones=None)
+    _run_with_send(broken_home, state, [], now=2.0, delivered=True)
+    assert "ntp:192.0.2.10" in json.loads(state.read_text())
+    # readable again and the service has recovered: the recovery notice still comes out
+    send = _run_with_send(good_home, state, _results(("192.0.2.10", "ok")), now=3.0, delivered=True)
+    subjects = [call.kwargs["subject"] for call in send.call_args_list]
+    assert any("ntp 192.0.2.10 recovered" in subject for subject in subjects)
+
+
+def test_an_unreadable_state_file_stops_the_run_before_any_mail(tmp_path: Path) -> None:
+    import pytest
+
+    state = tmp_path / "state.json"
+    state.mkdir()  # exists but cannot be read as a file
+    with pytest.raises(OSError):
+        _run(make_home(tmp_path / "h"), state, _results(("192.0.2.10", "fail")), now=0.0)
+
+
+def test_a_second_alert_run_on_the_same_state_file_is_refused(tmp_path: Path) -> None:
+    import fcntl
+    import os
+
+    import pytest
+
+    state = tmp_path / "state.json"
+    fd = os.open(tmp_path / "state.json.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(ValueError, match="another infra-health-check"):
+            _run(make_home(tmp_path / "h"), state, _results(("192.0.2.10", "fail")), now=0.0)
+    finally:
+        os.close(fd)
+
+
+def test_a_skipped_address_keeps_its_recorded_state(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "h"), tmp_path / "state.json"
+    _run(home, state, _results(("192.0.2.10", "fail")), now=0.0)
+    _run(home, state, _results(("192.0.2.10", "skip")), now=10.0)
+    _, send = _run(home, state, _results(("192.0.2.10", "ok")), now=20.0)
+    assert send.call_count == 1  # the recovery is still announced
+
+
+def test_the_lock_is_taken_before_anything_is_probed(tmp_path: Path) -> None:
+    import fcntl
+    import os
+
+    import pytest
+
+    state = tmp_path / "state.json"
+    fd = os.open(tmp_path / "state.json.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with patch("app.infra_health.probe_catalog") as probe, pytest.raises(ValueError):
+            run_infra_health(
+                make_home(tmp_path / "h"),
+                alert=True,
+                alert_to=None,
+                resend_seconds=1.0,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        assert probe.call_count == 0
+    finally:
+        os.close(fd)
+
+
+def test_a_catalog_problem_is_not_resolved_while_another_problem_hides_the_catalog(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    bad_record = (
+        "domains:\n- domain: lan.example.test\n  ttl: 3600\n  records:\n"
+        "    ntp.lan.example.test:\n    - a: ntp1.example.test\n"
+    )
+    _run(make_home(tmp_path / "a", zones=bad_record), state, [], now=1.0)
+    # The file now fails to parse: the record-level problem is not observed, but it is not fixed either.
+    _, send = _run(make_home(tmp_path / "b", zones="domains: [\n"), state, [], now=2.0)
+    assert all("is resolved" not in call.kwargs["subject"] for call in send.call_args_list)
+    _, send = _run(make_home(tmp_path / "c"), state, [], now=3.0)
+    assert any("is resolved" in call.kwargs["subject"] for call in send.call_args_list)

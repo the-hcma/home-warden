@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Probe the house's DNS, NTP and mail-relay services, read from the served-config repository (home-warden#276).
+# Thin wrapper around the app.infra_health_cli console script -- see that module's docstring for env vars, flags,
+# and exit codes.
+#
+# Usage:
+#   ./scripts/infra-health-check
+#   ./scripts/infra-health-check --alert     # mail on a new failure, on recovery and on resend
+#   ./scripts/infra-health-check --verbose
+
+set -euo pipefail
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${repo_dir}"
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "infra-health-check: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
+  exit 1
+fi
+
+exec uv run infra-health-check "$@"

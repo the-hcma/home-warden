@@ -181,6 +181,28 @@ def heal_alert_to() -> str | None:
     return os.environ.get("CATALOG_HEAL_ALERT_TO") or None
 
 
+def home_repo_dir() -> Path:
+    """The served-config repository's checkout, where the infrastructure services are declared (#276):
+    `HOME_REPO_DIR`, else `~/home`. An empty value counts as unset."""
+    return Path(os.environ.get("HOME_REPO_DIR") or str(Path.home() / "home"))
+
+
+def infra_alert_resend_seconds() -> float:
+    """How often an ongoing infrastructure failure re-alerts (`INFRA_HEALTH_RESEND_SEC`, default 6 hours)."""
+    return float(os.environ.get("INFRA_HEALTH_RESEND_SEC", str(6 * 3600)))
+
+
+def infra_alert_to() -> str | None:
+    """Operator address the infrastructure check emails (`INFRA_HEALTH_ALERT_TO`); no default, as for
+    `heal_alert_to`."""
+    return os.environ.get("INFRA_HEALTH_ALERT_TO") or None
+
+
+def infra_state_path() -> Path:
+    """Per-service alert state of `infra-health-check` (`INFRA_HEALTH_STATE_FILE`)."""
+    return Path(os.environ.get("INFRA_HEALTH_STATE_FILE", str(scratch_dir() / "infra-health.state.json")))
+
+
 def enforce_host_guard(caller: str) -> bool:
     """Refuse to act anywhere but the host pinned by
     `scripts/setup-service --confirm-host` -- shells out to the existing
