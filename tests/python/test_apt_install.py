@@ -110,6 +110,20 @@ def test_an_update_that_fetched_nothing_but_exited_zero_makes_the_failed_install
     assert "NOTE: APT_INSTALL_RETRY attempt=1/3 reason=fetch" in result.stderr
 
 
+def test_an_unrelated_update_warning_does_not_turn_a_broken_dependency_into_a_retry(stubs: Path) -> None:
+    result = _run(
+        stubs,
+        [
+            "0|W: Failed to fetch https://packages.example.net/dists/x/InRelease  Could not resolve host",
+            "100|E: Unable to correct problems, you have held broken packages.",
+        ],
+        "nginx",
+    )
+    assert result.returncode == 100
+    assert "transient=0" in result.stderr and "RETRY" not in result.stderr
+    assert len(_calls(stubs)) == 2
+
+
 def test_a_permanent_apt_failure_is_not_retried(stubs: Path) -> None:
     result = _run(stubs, ["0|ok", "100|E: Unable to locate package nope"], "nope")
     assert result.returncode == 100

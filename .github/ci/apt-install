@@ -4,8 +4,10 @@
 # Usage: .github/ci/apt-install <package>...
 #
 # Runs `apt-get update` then `apt-get install` under `timeout`, and retries the pair when the failure looks
-# transient: a timeout (exit 124) or a fetch error from the mirror. Anything else (an unknown package, a broken
-# dependency) fails at once, because retrying would only repeat it. The retries are bounded three ways: a number of
+# transient: a timeout (exit 124) or a fetch error from the mirror (including an update that could not fetch and left
+# the install without a package index). Anything else, such as a broken dependency, fails at once, because retrying
+# would only repeat it. The one known cost: a misspelled package next to an update warning looks like a missing index,
+# so it is retried too, inside the same bounds. The retries are bounded three ways: a number of
 # attempts, a total budget in seconds that every attempt's timeouts are clamped to, and a pause between attempts.
 # A mirror that stalls then costs at most the budget (the few seconds `timeout` waits after TERM before it kills apt are
 # reserved inside each attempt's limit), not the whole job or the merge queue's check window (#201, and the install that
@@ -59,17 +61,37 @@ apt_install_cap() {
   fi
 }
 
-# apt_install_reason <exit code> <output> — "timeout" or "fetch" for a transient failure, nothing otherwise.
+# The mirror trouble apt reports in its own words.
+apt_install_fetch_errors='Failed to fetch|Temporary failure|Could not (connect|resolve)'
+apt_install_fetch_errors+='|Connection (timed out|failed|reset)'
+apt_install_fetch_errors+='|Hash Sum mismatch|Unable to connect|Some index files failed to download|404 +Not Found'
+apt_install_fetch_errors+='|Bad Gateway|Service Unavailable'
+readonly apt_install_fetch_errors
+
+# What apt says when the package index it needs is missing or stale.
+apt_install_missing_index='Unable to locate package|has no installation candidate'
+apt_install_missing_index+='|is not available, but is referred to'
+readonly apt_install_missing_index
+
+# apt_install_reason <exit code> <update output> <install output> — "timeout" or "fetch" for a transient failure,
+# nothing otherwise. A fetch error in the install output is transient. One in the update output only makes an install
+# failure transient when that failure is the missing-index kind: an update that could not reach the mirror may still
+# exit 0 with just a warning and leave the install without an index, but a warning about some unrelated repository
+# must not turn a broken dependency into a retry.
 apt_install_reason() {
   local -r code="${1}"
-  local -r output="${2}"
+  local -r update_output="${2}"
+  local -r install_output="${3}"
   if ((code == 124 || code == 137)); then
     echo "timeout"
     return 0
   fi
-  if grep --quiet --extended-regexp --ignore-case \
-    'Failed to fetch|Temporary failure|Could not (connect|resolve)|Connection (timed out|failed|reset)|Hash Sum mismatch|Unable to connect|Some index files failed to download|404 +Not Found|Bad Gateway|Service Unavailable' \
-    <<<"${output}"; then
+  if grep --quiet --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${install_output}"; then
+    echo "fetch"
+    return 0
+  fi
+  if grep --quiet --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${update_output}" &&
+    grep --quiet --extended-regexp --ignore-case "${apt_install_missing_index}" <<<"${install_output}"; then
     echo "fetch"
   fi
 }
@@ -104,7 +126,8 @@ main() {
     echo "apt-install: attempt ${attempt}/${attempts}, ${left}s of the ${budget}s budget left: $*"
     code=0
     limit="$(apt_install_cap "${left}" "${update_cap}")"
-    output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" apt-get update --quiet --quiet 2>&1)" || code=$?
+    output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" \
+      apt-get update --quiet --quiet 2>&1)" || code=$?
     printf '%s\n' "${output}"
     # Kept for the classification below: an update that fetched nothing can still exit 0 with only a warning, and the
     # install then fails with "Unable to locate package", which is the mirror's fault and worth a retry.
@@ -125,7 +148,7 @@ main() {
     if ((code == 0)); then
       return 0
     fi
-    reason="$(apt_install_reason "${code}" "${update_output}"$'\n'"${output}")"
+    reason="$(apt_install_reason "${code}" "${update_output}" "${output}")"
     if [[ -z "${reason}" ]]; then
       echo "ERROR: APT_INSTALL_FAILED attempt=${attempt}/${attempts} exit=${code} transient=0 packages=$*" >&2
       return "${code}"
@@ -137,7 +160,8 @@ main() {
     left=$((deadline - SECONDS))
     if ((left - pause < min_attempt)); then
       # No time left for another attempt after the pause: say so now instead of sleeping into the same answer.
-      echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt} reason=${reason} packages=$*" >&2
+      echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt}" \
+        "reason=${reason} packages=$*" >&2
       return 1
     fi
     echo "NOTE: APT_INSTALL_RETRY attempt=${attempt}/${attempts} reason=${reason} pause=${pause}s" >&2
