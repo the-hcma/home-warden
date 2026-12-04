@@ -7,9 +7,9 @@
 # transient: a timeout (exit 124) or a fetch error from the mirror. Anything else (an unknown package, a broken
 # dependency) fails at once, because retrying would only repeat it. The retries are bounded three ways: a number of
 # attempts, a total budget in seconds that every attempt's timeouts are clamped to, and a pause between attempts.
-# A mirror that stalls then costs about the budget (plus the few seconds `timeout` waits after TERM before it kills
-# apt), not the whole job or the merge queue's check window (#201, and the install that overran its cap in the merge
-# queue).
+# A mirror that stalls then costs at most the budget (the few seconds `timeout` waits after TERM before it kills apt are
+# reserved inside each attempt's limit), not the whole job or the merge queue's check window (#201, and the install that
+# overran its cap in the merge queue).
 #
 # Environment:
 #   APT_INSTALL_ATTEMPTS         Attempts (default 3)
@@ -108,7 +108,8 @@ main() {
     printf '%s\n' "${output}"
     if ((code == 0)); then
       left=$((deadline - SECONDS))
-      if ((left < 1)); then
+      if ((left <= apt_install_kill_after)); then
+        # Not enough budget left to give the install a real limit plus its kill grace: stop instead of overshooting.
         echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt} packages=$*" >&2
         return 1
       fi

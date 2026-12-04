@@ -155,6 +155,45 @@ def test_the_kill_grace_is_reserved_out_of_each_attempts_limit(stubs: Path) -> N
         assert grace == "--kill-after=5" and int(limit) <= 35
 
 
+def test_a_timeout_in_the_install_phase_is_retried_with_a_fresh_update(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok", "124|", "0|ok", "0|ok"], "nginx")
+    assert result.returncode == 0, result.stderr
+    assert "NOTE: APT_INSTALL_RETRY attempt=1/3 reason=timeout" in result.stderr
+    assert [call.split()[0] for call in _calls(stubs)] == ["update", "install", "update", "install"]
+
+
+def test_a_killed_apt_is_treated_as_a_timeout(stubs: Path) -> None:
+    result = _run(stubs, ["137|", "0|ok", "0|ok"], "nginx")
+    assert result.returncode == 0, result.stderr
+    assert "reason=timeout" in result.stderr
+
+
+def test_one_attempt_means_no_retry(stubs: Path) -> None:
+    result = _run(stubs, ["124|"], "nginx", extra_env={"APT_INSTALL_ATTEMPTS": "1"})
+    assert result.returncode == 124
+    assert "ERROR: APT_INSTALL_FAILED attempt=1/1" in result.stderr and "RETRY" not in result.stderr
+    assert len(_calls(stubs)) == 1
+
+
+def test_a_budget_spent_by_the_update_stops_before_the_install(stubs: Path) -> None:
+    # The update stub takes 4s of an 8s budget, which leaves less than the 5s kill grace for an install.
+    (stubs / "bin" / "timeout").write_text(
+        '#!/usr/bin/env bash\nshift 2\nif [[ "$2" == update ]]; then sleep 4; fi\nexec "$@"\n'
+    )
+    result = _run(
+        stubs, ["0|ok", "0|ok"], "nginx", extra_env={"APT_INSTALL_BUDGET": "8", "APT_INSTALL_MIN_ATTEMPT": "1"}
+    )
+    assert result.returncode == 1
+    assert "ERROR: WAIT_TIMEOUT what=apt-install budget=8s attempts_made=1" in result.stderr
+    assert [call.split()[0] for call in _calls(stubs)] == ["update"]
+
+
+def test_a_junk_pause_is_rejected_and_zero_is_allowed(stubs: Path) -> None:
+    result = _run(stubs, ["0|ok"], "nginx", extra_env={"APT_INSTALL_PAUSE": "-1"})
+    assert result.returncode == 2 and "APT_INSTALL_PAUSE" in result.stderr
+    assert _run(stubs, ["0|ok", "0|ok"], "nginx", extra_env={"APT_INSTALL_PAUSE": "0"}).returncode == 0
+
+
 def test_no_package_is_a_usage_error(stubs: Path) -> None:
     result = _run(stubs, ["0|ok"])
     assert result.returncode == 2 and "Usage: apt-install" in result.stderr
