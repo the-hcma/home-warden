@@ -26,6 +26,7 @@ classifiers = [
 ]
 dependencies = [
     "certifi>=2026.11.20",
+    "configobj>=5.0.9",
     "crossplane>=0.5.8",
     "cryptography>=50.0.2",
     "fastapi>=0.165.0",

@@ -27,7 +27,8 @@ def certbot_domains_path() -> Path:
     see #110's registration flow, which appends a newly-registered
     service's server_name here before invoking that script unchanged.
     """
-    return Path(os.environ.get("CERTBOT_DOMAINS_FILE", str(REPO_ROOT / "conf" / "certbot-domains")))
+    # An empty value counts as unset, as it does for cert-renewer (`${CERTBOT_DOMAINS_FILE:-default}`).
+    return Path(os.environ.get("CERTBOT_DOMAINS_FILE") or str(REPO_ROOT / "conf" / "certbot-domains"))
 
 
 def certs_live_dir() -> Path:
@@ -44,7 +45,28 @@ def certs_live_dir() -> Path:
 
 
 def cloudflare_credentials_path() -> Path:
-    return Path(os.environ.get("CLOUDFLARE_CREDENTIALS", str(REPO_ROOT / "conf" / "cloudflare.ini")))
+    # An empty value counts as unset, as it does for cert-renewer (`${CLOUDFLARE_CREDENTIALS:-default}`), because
+    # Path("") is "." and would be rejected as a directory.
+    return Path(os.environ.get("CLOUDFLARE_CREDENTIALS") or str(REPO_ROOT / "conf" / "cloudflare.ini"))
+
+
+def raw_path_override_problems() -> dict[str, str]:
+    """Problems with the raw CLOUDFLARE_CREDENTIALS and CERTBOT_DOMAINS_FILE settings that a `Path` hides, keyed by the
+    preflight check they belong to. A value ending in `/` names a directory to the shell test cert-renewer applies, so
+    the scheduled renewer rejects it, while `Path` drops the slash and names a regular file, so a check on the Path
+    would pass."""
+    problems: dict[str, str] = {}
+    for variable, check in (
+        ("CLOUDFLARE_CREDENTIALS", "cloudflare-credentials"),
+        ("CERTBOT_DOMAINS_FILE", "certbot-domains"),
+    ):
+        raw = os.environ.get(variable)
+        if raw and raw.endswith("/"):
+            problems[check] = (
+                f"{variable} ends in '/', so cert-renewer reads it as a directory and rejects it: "
+                "remove the trailing slash"
+            )
+    return problems
 
 
 def dns_sync_target() -> str | None:

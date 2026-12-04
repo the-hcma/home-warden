@@ -24,6 +24,7 @@ from app.catalog_health_settings import (
     certbot_domains_path,
     client_pki_store,
     cloudflare_credentials_path,
+    raw_path_override_problems,
     scratch_dir,
     services_json_path,
 )
@@ -72,6 +73,7 @@ def main() -> int:
         certbot_dry_run=args.certbot_dry_run,
         scratch_dir=scratch_dir(),
         catalog=catalog,
+        override_problems=raw_path_override_problems(),
     )
     results = run_preflight(ctx)
     failed = 0

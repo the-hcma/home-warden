@@ -26,6 +26,7 @@ from pathlib import Path
 
 from cryptography import x509
 
+from app.catalog_checks import cloudflare_credential_kind
 from app.timefmt import format_timestamp
 
 _TOOLS = ("nginx", "dig", "uv", "gpg", "openssl")
@@ -86,6 +87,8 @@ class Context:
     certbot_dry_run: bool = False
     timeout: float = 5.0
     catalog: dict = field(default_factory=dict)
+    # Problems with the raw path settings that a Path hides (see catalog_health_settings), keyed by check name.
+    override_problems: dict[str, str] = field(default_factory=dict)
 
 
 def _strip_comments(text: str) -> str:
@@ -291,6 +294,35 @@ def check_domains(ctx: Context, conf: dict[str, set[str]]) -> list[Result]:
     return out
 
 
+def _cloudflare_credential_result(path: Path) -> Result:
+    """A scoped token is the goal; the global key still works but can do anything on the Cloudflare account."""
+    try:
+        kind = cloudflare_credential_kind(path)
+    except (OSError, ValueError) as exc:
+        return Result("cloudflare-credentials", "fail", str(exc))
+    if kind is None:
+        return Result("cloudflare-credentials", "fail", f"{path} is missing")
+    if kind == "mixed":
+        return Result(
+            "cloudflare-credentials",
+            "fail",
+            "has dns_cloudflare_api_token next to the account email or global API key; certbot-dns-cloudflare "
+            "refuses that mix, so certificate issuance fails: remove the email and key lines",
+        )
+    if kind == "global_key":
+        return Result(
+            "cloudflare-credentials",
+            "warn",
+            "uses the account email and global API key; replace them with a scoped dns_cloudflare_api_token "
+            "(docs/host-prerequisites.md, Cloudflare API token)",
+        )
+    return Result(
+        "cloudflare-credentials",
+        "ok",
+        "an API token is configured (its zones and permissions are not checked here; see docs/host-prerequisites.md)",
+    )
+
+
 def check_secrets(ctx: Context) -> list[Result]:
     out = []
     # cloudflare.ini drives cert issuance; the session secret belongs to the opt-in web UI and is created on demand.
@@ -300,9 +332,13 @@ def check_secrets(ctx: Context) -> list[Result]:
     ):
         if not path.exists():
             out.append(Result(label, missing, f"{path} missing"))
+            if label == "cloudflare.ini":
+                out.append(_cloudflare_credential_result(path))  # same check name for missing, invalid and valid files
             continue
         issue = _mode_issue(path, 0o077)
         out.append(Result(label, "fail", issue) if issue else Result(label, "ok", "present, owner-only"))
+        if label == "cloudflare.ini":
+            out.append(_cloudflare_credential_result(path))
     ca_dir = ctx.pki_store / "ca"
     if ca_dir.exists():
         issue = _mode_issue(ca_dir, 0o077)
@@ -318,7 +354,21 @@ def check_secrets(ctx: Context) -> list[Result]:
     return out
 
 
-def check_certbot_dry_run(ctx: Context) -> list[Result]:
+def check_overrides(ctx: Context) -> list[Result]:
+    return [Result(check, "fail", problem) for check, problem in sorted(ctx.override_problems.items())]
+
+
+def check_certbot_dry_run(ctx: Context, credentials_ok: bool = True) -> list[Result]:
+    if ctx.certbot_dry_run and not credentials_ok:
+        # Certbot reads the same file, and when it cannot parse it the error it logs can include the offending line,
+        # which may hold a real token or key. Do not start it on a file this check has already rejected.
+        return [
+            Result(
+                "certbot-dry-run",
+                "warn",
+                "skipped: the cloudflare-credentials check failed, and certbot would log the unreadable line",
+            )
+        ]
     if not ctx.certbot_dry_run:
         return [
             Result(
@@ -327,7 +377,23 @@ def check_certbot_dry_run(ctx: Context) -> list[Result]:
                 "not run (opt in with --certbot-dry-run; needs a pinned host and talks to LE staging)",
             )
         ]
-    proc = ctx.run([str(ctx.repo_dir / "scripts" / "cert-renewer"), "--dry-run"], 900)
+    # CERT_RENEWER_RELINK_CONF=0: in a linked worktree cert-renewer would otherwise replace conf/cloudflare.ini (and
+    # conf/certbot-domains) with symlinks to the primary checkout's copies, and certbot would read files this
+    # preflight never checked, logging the offending line of a malformed one. With the relink off it reads exactly the
+    # files checked above.
+    # The two paths are passed explicitly too, as the ones this preflight checked, so that nothing in the environment
+    # (an empty or stale CLOUDFLARE_CREDENTIALS or CERTBOT_DOMAINS_FILE) sends certbot to a different file.
+    proc = ctx.run(
+        [
+            "env",
+            "CERT_RENEWER_RELINK_CONF=0",
+            f"CLOUDFLARE_CREDENTIALS={ctx.cloudflare_credentials}",
+            f"CERTBOT_DOMAINS_FILE={ctx.certbot_domains}",
+            str(ctx.repo_dir / "scripts" / "cert-renewer"),
+            "--dry-run",
+        ],
+        900,
+    )
     return [
         Result(
             "certbot-dry-run",
@@ -346,5 +412,13 @@ def run_preflight(ctx: Context) -> list[Result]:
         if any("[::]" in listen for listen in conf.get("listens", ())):
             results.append(Result("ipv6", "ok", "conf has [::] listens; setup-service adds the matching sockets"))
     results += check_secrets(ctx)
-    results += check_certbot_dry_run(ctx)
+    # The staging run needs both files as checked, and the settings that name them as the scheduled renewer reads them.
+    credentials_ok = not ctx.override_problems and not any(
+        r.name == "cloudflare-credentials" and r.status == "fail" for r in results
+    )
+    results += check_certbot_dry_run(ctx, credentials_ok)
+    if ctx.override_problems:
+        # The raw setting is what the scheduled renewer reads, so its failure is the only result under that check name:
+        # a caller indexing results by name must not find a later "ok" for the normalized path.
+        results = [r for r in results if r.name not in ctx.override_problems] + check_overrides(ctx)
     return results

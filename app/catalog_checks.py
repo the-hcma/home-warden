@@ -48,6 +48,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from configobj import ConfigObj, ConfigObjError, Section
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
@@ -174,9 +175,129 @@ def load_served_catalog(path: Path, config_file: Path | None = None) -> dict:
     return catalog_with_web_ui_service(load_catalog(path), load_config(config_path(config_file)))
 
 
+# RFC 6750 b64token: what an Authorization: Bearer value may contain.
+_BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+
+_CLOUDFLARE_PLACEHOLDER_PREFIX = "REPLACE_WITH_"
+
+
+class _UnreadableValue:
+    """A credential whose value reference ConfigObj could not resolve. It counts as present (so a token next to it
+    makes the file mixed) and is an error only when it is one of the credentials used for authentication."""
+
+    def __bool__(self) -> bool:
+        return True
+
+
+def _classify_cloudflare_credentials(path: Path) -> tuple[str, dict[str, str]] | None:
+    """Read the file once and name its form: "token", "global_key", or "mixed" (a token next to the email or the global
+    key). None only when the path doesn't exist. Raises ValueError when it exists but is not a regular file, is not a
+    file certbot-dns-cloudflare can read, holds no usable credentials, or still has the example placeholder in the
+    credentials it would use for authentication (an unused legacy field may keep it, and may hold any value: it only
+    makes the file "mixed"). Only the credentials in use must be one string.
+    """
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError(f"{path} exists but is not a regular file")
+    values = _cloudflare_credential_values(path)
+    has_token = bool(values.get("dns_cloudflare_api_token"))
+    has_key = bool(values.get("dns_cloudflare_email") and values.get("dns_cloudflare_api_key"))
+    if has_token and (values.get("dns_cloudflare_email") or values.get("dns_cloudflare_api_key")):
+        kind = "mixed"
+    elif has_token:
+        kind = "token"
+    elif has_key:
+        kind = "global_key"
+    else:
+        raise ValueError(
+            f"{path} exists but has no usable Cloudflare credentials "
+            "(expected dns_cloudflare_api_token, or dns_cloudflare_email + dns_cloudflare_api_key)"
+        )
+    used = ("dns_cloudflare_api_token",) if kind != "global_key" else ("dns_cloudflare_email", "dns_cloudflare_api_key")
+    checked: dict[str, str] = {}
+    for key in used:
+        value = values[key]
+        if isinstance(value, _UnreadableValue):
+            raise ValueError(f"{path} has a value reference in {key} that certbot-dns-cloudflare cannot resolve")
+        if isinstance(value, Section):
+            raise ValueError(f"{path} makes {key} a section; certbot-dns-cloudflare reads it as a top-level value")
+        if not isinstance(value, str):
+            raise ValueError(f"{path} sets {key} to more than one value")
+        checked[key] = value
+        if not value.isprintable():
+            # A wrapped (triple-quoted) value would otherwise pass here and then make the HTTP client reject the header
+            # with an error that quotes the credential.
+            raise ValueError(f"{path} has line breaks or control characters in {key}")
+        if not value.strip():
+            raise ValueError(f"{path} has a blank {key}")
+        try:
+            value.encode("latin-1")
+        except UnicodeEncodeError:
+            # An HTTP header carries Latin-1 only; anything else would fail every request before it is sent.
+            raise ValueError(f"{path} has characters in {key} that an HTTP header cannot carry") from None
+        if value.strip().startswith(_CLOUDFLARE_PLACEHOLDER_PREFIX):
+            raise ValueError(f"{path} still has the example placeholder for {key}; replace it with the real value")
+        if key == "dns_cloudflare_api_token" and not _BEARER_TOKEN.fullmatch(value):
+            # Not echoed or rewritten: a token with a space or another character outside the Bearer syntax cannot
+            # authenticate, so say so by field name.
+            raise ValueError(f"{path} has a {key} that is not valid Bearer token syntax")
+    return kind, checked
+
+
+def _cloudflare_credential_values(path: Path) -> dict[str, object]:
+    """Read the three credential keys from the file with ConfigObj, the parser certbot-dns-cloudflare itself uses, so
+    quoting, inline comments, quoted keys and repeated keys all mean here what they mean to certbot, and so does a
+    UTF-8 byte-order mark: honored at the start of the file only, not at the start of any later line. Only the three
+    top-level keys are looked at, as certbot does: an unrelated section or list elsewhere in the file is none of our
+    business. Whatever certbot would refuse (a malformed line, a repeated key) is a ValueError that names the path and
+    the line number, never a credential value. The values come back as ConfigObj parsed them (a string, a list or a
+    section), and one whose value reference cannot be resolved comes back as an `_UnreadableValue`; only the ones used
+    for authentication are required to be one readable string (see `_classify_cloudflare_credentials`). A file that is
+    not UTF-8 (UTF-16 included, which ConfigObj does not read either) is rejected the same way.
+    """
+    keys = ("dns_cloudflare_api_token", "dns_cloudflare_email", "dns_cloudflare_api_key")
+    try:
+        parsed = ConfigObj(str(path), encoding="utf-8", file_error=True, raise_errors=True)
+    except ConfigObjError as exc:
+        where = f" at line {exc.line_number}" if exc.line_number else ""
+        raise ValueError(
+            f"{path} is not a flat `key = value` file that certbot-dns-cloudflare can read "
+            f"({type(exc).__name__}{where})"
+        ) from None
+    except UnicodeDecodeError:
+        raise ValueError(f"{path} is not valid UTF-8") from None
+    found: dict[str, object] = {}
+    for key in keys:
+        try:
+            value = parsed.get(key)
+        except (ConfigObjError, TypeError, AttributeError):
+            # A value reference that cannot be resolved (it points at nothing, at a list, or at nothing while a plain
+            # DEFAULT exists). The message would quote the reference, so it is replaced by a marker: a field that
+            # cannot be read still counts as present, and only fails the file when it is used for authentication.
+            found[key] = _UnreadableValue()
+            continue
+        if value is not None:
+            found[key] = value
+    return found
+
+
+def cloudflare_credential_kind(path: Path) -> str | None:
+    """Which form of credentials the file holds: "token" (a scoped API token), "global_key" (the account email plus
+    the global API key, which can do anything on the whole Cloudflare account) or "mixed" (a token next to the email
+    or the key: this module's API calls use the token, but certbot-dns-cloudflare refuses such a file). None when the
+    file doesn't exist. Raises ValueError like `parse_cloudflare_credentials` when it exists but holds neither form.
+    """
+    classified = _classify_cloudflare_credentials(path)
+    return None if classified is None else classified[0]
+
+
 def parse_cloudflare_credentials(path: Path) -> dict[str, str] | None:
     """Parse certbot-dns-cloudflare's flat `key = value` credentials file
     (conf/cloudflare.ini.example) into Cloudflare API auth headers.
+
+    A scoped API token is used over the global key when both are present (certbot-dns-cloudflare itself refuses
+    that mix; `cutover-preflight` fails it).
 
     Returns None only when the file doesn't exist at all -- that's a
     legitimate "DNS checks not configured" state. Raises ValueError when
@@ -184,28 +305,17 @@ def parse_cloudflare_credentials(path: Path) -> dict[str, str] | None:
     keys, an empty token): a config typo should fail loudly, not read as
     "not configured" and quietly skip the whole DNS dimension as healthy.
     """
-    if not path.is_file():
+    classified = _classify_cloudflare_credentials(path)
+    if classified is None:
         return None
-    values: dict[str, str] = {}
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        values[key.strip()] = val.strip()
-
-    token = values.get("dns_cloudflare_api_token")
-    email = values.get("dns_cloudflare_email")
-    api_key = values.get("dns_cloudflare_api_key")
-
-    if token:
-        return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    if email and api_key:
-        return {"X-Auth-Email": email, "X-Auth-Key": api_key, "Content-Type": "application/json"}
-    raise ValueError(
-        f"{path} exists but has no usable Cloudflare credentials "
-        "(expected dns_cloudflare_api_token, or dns_cloudflare_email + dns_cloudflare_api_key)"
-    )
+    kind, values = classified
+    if kind in ("token", "mixed"):
+        return {"Authorization": f"Bearer {values['dns_cloudflare_api_token']}", "Content-Type": "application/json"}
+    return {
+        "X-Auth-Email": values["dns_cloudflare_email"],
+        "X-Auth-Key": values["dns_cloudflare_api_key"],
+        "Content-Type": "application/json",
+    }
 
 
 _ANSWER_DELAY_MAX_S = 30.0

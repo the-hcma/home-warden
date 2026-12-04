@@ -194,6 +194,27 @@ Local (gitignored) configuration — copy from examples under `conf/` **in the p
 | `conf/certbot-domains.example` | `conf/certbot-domains` |
 | `conf/cloudflare.ini.example` | `conf/cloudflare.ini` |
 
+### Cloudflare API token
+
+`conf/cloudflare.ini` should hold a **scoped API token**, not the account email and global API key. The global key can do anything on the whole Cloudflare account, `certbot-dns-cloudflare` warns about it on every run (`PendingDeprecationWarning`), and `cert-renewer`, `catalog-dns-sync`, `catalog-heal` and the health checks all read this file.
+
+Create the token in the Cloudflare dashboard (My Profile, API Tokens, Create Token) with:
+
+| Permission | Why |
+| --- | --- |
+| `Zone` / `DNS` / `Edit` | the certbot DNS-01 challenge writes TXT records, and the DNS sync writes A, AAAA and CNAME records |
+| `Zone` / `Zone` / `Read` | the DNS lookups resolve a name to its zone |
+
+Under Zone Resources choose **Include, Specific zone** for each zone in use, not "All zones". Put it in the file and remove the email and key lines:
+
+```ini
+dns_cloudflare_api_token = REPLACE_WITH_CLOUDFLARE_API_TOKEN
+```
+
+Keep the file at mode `0600`, and do not leave the email or key lines next to the token: `certbot-dns-cloudflare` refuses that mix, so certificate issuance would fail, and `scripts/cutover-preflight` fails it. `cutover-preflight` only reports that an API token is configured (and warns while the file still uses the global key): it never checks the token's zones or permissions.
+
+Roll the token out to every consumer and prove it where it will be used before the global key is regenerated, because regenerating it breaks certificate renewal and DNS sync on any host or unit that still uses it. The scheduled units are system units that run as the owner and load their own env files (`home-warden-certbot.service` and the web service use `~/.config/home-warden-certbot.env`, the catalog healer uses `~/.config/home-warden-catalog-heal.env`), and an env file can set `CLOUDFLARE_CREDENTIALS` to a different file, so a dry run from your shell can pass while a scheduled unit still uses the old key. Read each unit with `systemctl cat <unit>`, make sure the file it actually reads holds the token, and run the checks as that unit would (same user, working directory and environment). For every zone you manage, including the catalog's and any named in declared public records or DNS-only records, confirm that the token's Zone Resources include it, that `cert-renewer --dry-run` succeeded and ran a DNS-01 challenge for each certificate domain (both are needed: the exit status does not show that a challenge ran, and certbot logs the challenge before the DNS plugin runs, so a log entry alone does not show that it worked), and that `dns-sync --dry-run` reads the zone. A scripted version of this check is tracked in [#317](https://github.com/the-hcma/home-warden/issues/317). Once every consumer on every host has been verified, regenerate the global key in the Cloudflare dashboard, so that the old key is dead and a copy left in a backup or a log can no longer be used.
+
 In a linked worktree, symlink those files from primary (also auto-run by `cert-renewer`):
 
 ```bash
