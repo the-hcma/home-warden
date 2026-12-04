@@ -103,6 +103,7 @@ def test_the_build_writes_the_stamp_the_check_compares_against() -> None:
     build = (REPO / "web" / "build.mjs").read_text()
     assert 'path.join(outdir, "commit-sha")' in build
     assert "writeFileSync" in build and "commitSha" in build
+    assert "result.errors.length === 0" in build and "plugins: [commitStampPlugin]" in build
     assert "__COMMIT_SHA__: JSON.stringify(commitSha)" in build
 
 

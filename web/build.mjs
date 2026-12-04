@@ -40,6 +40,23 @@ function readCommitSha() {
 
 const commitSha = readCommitSha();
 
+// Record which commit the bundle was stamped with, next to the bundle. scripts/lib/web-ui-config compares it with the
+// checkout's HEAD, so a deploy that changes only the backend still rebuilds and the About panel shows the live commit.
+// Written by a plugin when a build ends without errors, so a failed or interrupted build never leaves an old bundle
+// under a new stamp, in one-shot and watch mode alike.
+/** @type {import("esbuild").Plugin} */
+const commitStampPlugin = {
+  name: "commit-stamp",
+  setup(b) {
+    b.onEnd((result) => {
+      if (result.errors.length === 0) {
+        mkdirSync(outdir, { recursive: true });
+        writeFileSync(path.join(outdir, "commit-sha"), `${commitSha}\n`);
+      }
+    });
+  },
+};
+
 /** @type {import("esbuild").BuildOptions} */
 const options = {
   entryPoints: [path.join(here, "src", "main.ts")],
@@ -52,6 +69,7 @@ const options = {
   sourcemap: true,
   minify: !watch,
   logLevel: "info",
+  plugins: [commitStampPlugin],
   legalComments: "none",
   // Stable filename; index.html refers to /static/dist/main.js by name.
   // Hashing/cache-busting is a later-PR concern once there are real assets.
@@ -61,22 +79,11 @@ const options = {
   },
 };
 
-// Record which commit the bundle was stamped with, next to the bundle. scripts/lib/web-ui-config compares it with the
-// checkout's HEAD, so a deploy that changes only the backend still rebuilds and the About panel shows the live commit.
-// Written only once the bundle exists, so an interrupted build never leaves an old bundle under a new stamp.
-function writeCommitStamp() {
-  mkdirSync(outdir, { recursive: true });
-  writeFileSync(path.join(outdir, "commit-sha"), `${commitSha}\n`);
-}
-
 if (watch) {
   const ctx = await context(options);
-  await ctx.rebuild();
-  writeCommitStamp();
   await ctx.watch();
   console.log(`[esbuild] watching → ${path.relative(repoRoot, outdir)}`);
 } else {
   await build(options);
-  writeCommitStamp();
   console.log(`[esbuild] built → ${path.relative(repoRoot, outdir)}`);
 }
