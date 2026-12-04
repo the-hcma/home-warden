@@ -18,7 +18,8 @@
 #   APT_INSTALL_BUDGET           Total seconds for all attempts together (default 300)
 #   APT_INSTALL_UPDATE_TIMEOUT   Cap on one `apt-get update`, in seconds (default 60)
 #   APT_INSTALL_INSTALL_TIMEOUT  Cap on one `apt-get install`, in seconds (default 150)
-#   APT_INSTALL_PAUSE            Seconds to pause before a retry (default 10)
+#   APT_INSTALL_PAUSE            Base seconds to pause before a retry; it doubles each retry (default 10)
+#   APT_INSTALL_JITTER           Most seconds of random jitter added to the pause (default: the pause itself)
 #   APT_INSTALL_MIN_ATTEMPT      Least budget worth starting an attempt with, in seconds (default 20)
 #
 # Machine-parseable output: `NOTE: APT_INSTALL_RETRY`, `ERROR: APT_INSTALL_FAILED` and `ERROR: WAIT_TIMEOUT`.
@@ -37,9 +38,10 @@ apt_install_positive() {
   fi
 }
 
-# apt_install_nonnegative <name> <value> — exit 2 unless the value is a non-negative integer.
+# apt_install_nonnegative <name> <value> — exit 2 unless the value is a non-negative integer without leading zeros
+# (bash arithmetic reads 010 as octal while sleep reads it as decimal, so such a value would be counted wrongly).
 apt_install_nonnegative() {
-  if [[ ! "${2}" =~ ^[0-9]{1,9}$ ]]; then
+  if [[ ! "${2}" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
     echo "apt-install: ${1} must be a non-negative integer, got '${2}'" >&2
     exit 2
   fi
@@ -68,6 +70,10 @@ apt_install_fetch_errors+='|Hash Sum mismatch|Unable to connect|Some index files
 apt_install_fetch_errors+='|Bad Gateway|Service Unavailable'
 readonly apt_install_fetch_errors
 
+# Failures that look like fetch errors (apt prefixes them with "Failed to fetch") but that retrying cannot fix.
+apt_install_permanent_errors='401 +Unauthorized|403 +Forbidden|407 +Proxy Authentication Required'
+readonly apt_install_permanent_errors
+
 # What apt says when the package index it needs is missing or stale.
 apt_install_missing_index='Unable to locate package|has no installation candidate'
 apt_install_missing_index+='|is not available, but is referred to'
@@ -86,11 +92,15 @@ apt_install_reason() {
     echo "timeout"
     return 0
   fi
+  if grep --quiet --extended-regexp --ignore-case "${apt_install_permanent_errors}" <<<"${install_output}"; then
+    return 0
+  fi
   if grep --quiet --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${install_output}"; then
     echo "fetch"
     return 0
   fi
-  if grep --quiet --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${update_output}" &&
+  if ! grep --quiet --extended-regexp --ignore-case "${apt_install_permanent_errors}" <<<"${update_output}" &&
+    grep --quiet --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${update_output}" &&
     grep --quiet --extended-regexp --ignore-case "${apt_install_missing_index}" <<<"${install_output}"; then
     echo "fetch"
   fi
@@ -107,16 +117,18 @@ main() {
   local -r update_cap="${APT_INSTALL_UPDATE_TIMEOUT:-60}"
   local -r install_cap="${APT_INSTALL_INSTALL_TIMEOUT:-150}"
   local -r pause="${APT_INSTALL_PAUSE:-10}"
+  local -r jitter_max="${APT_INSTALL_JITTER:-${pause}}"
   local -r min_attempt="${APT_INSTALL_MIN_ATTEMPT:-20}"
   apt_install_positive APT_INSTALL_ATTEMPTS "${attempts}"
   apt_install_positive APT_INSTALL_BUDGET "${budget}"
   apt_install_positive APT_INSTALL_UPDATE_TIMEOUT "${update_cap}"
   apt_install_positive APT_INSTALL_INSTALL_TIMEOUT "${install_cap}"
   apt_install_nonnegative APT_INSTALL_PAUSE "${pause}"
+  apt_install_nonnegative APT_INSTALL_JITTER "${jitter_max}"
   apt_install_positive APT_INSTALL_MIN_ATTEMPT "${min_attempt}"
 
   local -r deadline=$((SECONDS + budget))
-  local attempt=1 code=0 output update_output reason left limit
+  local attempt=1 code=0 output update_output reason left limit delay doublings
   while ((attempt <= attempts)); do
     left=$((deadline - SECONDS))
     if ((left < min_attempt || left <= apt_install_kill_after)); then
@@ -157,15 +169,19 @@ main() {
       echo "ERROR: APT_INSTALL_FAILED attempt=${attempt}/${attempts} exit=${code} reason=${reason} packages=$*" >&2
       return "${code}"
     fi
+    # Exponential backoff with jitter, so the jobs that share a mirror do not retry it in step. One delay serves the
+    # budget check, the log line and the sleep.
+    doublings=$((attempt > 11 ? 10 : attempt - 1))
+    delay=$((pause * (1 << doublings) + RANDOM % (jitter_max + 1)))
     left=$((deadline - SECONDS))
-    if ((left - pause < min_attempt)); then
+    if ((left - delay < min_attempt)); then
       # No time left for another attempt after the pause: say so now instead of sleeping into the same answer.
       echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt}" \
         "reason=${reason} packages=$*" >&2
       return 1
     fi
-    echo "NOTE: APT_INSTALL_RETRY attempt=${attempt}/${attempts} reason=${reason} pause=${pause}s" >&2
-    sleep "${pause}"
+    echo "NOTE: APT_INSTALL_RETRY attempt=${attempt}/${attempts} reason=${reason} pause=${delay}s" >&2
+    sleep "${delay}"
     attempt=$((attempt + 1))
   done
 }

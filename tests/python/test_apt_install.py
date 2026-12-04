@@ -230,6 +230,59 @@ def test_a_junk_pause_is_rejected_and_zero_is_allowed(stubs: Path) -> None:
     assert _run(stubs, ["0|ok", "0|ok"], "nginx", extra_env={"APT_INSTALL_PAUSE": "0"}).returncode == 0
 
 
+def _record_sleeps(stubs: Path) -> Path:
+    sleeps = stubs / "sleeps"
+    (stubs / "bin" / "sleep").write_text(f'#!/usr/bin/env bash\necho "$1" >>"{sleeps}"\n')
+    (stubs / "bin" / "sleep").chmod(0o755)
+    return sleeps
+
+
+def test_the_pause_doubles_on_each_retry(stubs: Path) -> None:
+    sleeps = _record_sleeps(stubs)
+    result = _run(
+        stubs,
+        ["124|"],
+        "nginx",
+        extra_env={"APT_INSTALL_PAUSE": "2", "APT_INSTALL_JITTER": "0", "APT_INSTALL_ATTEMPTS": "3"},
+    )
+    assert result.returncode == 124
+    assert sleeps.read_text().split() == ["2", "4"]
+    assert "pause=2s" in result.stderr and "pause=4s" in result.stderr
+
+
+def test_the_jitter_stays_within_its_bound_and_the_log_shows_the_delay_slept(stubs: Path) -> None:
+    sleeps = _record_sleeps(stubs)
+    result = _run(
+        stubs,
+        ["124|"],
+        "nginx",
+        extra_env={"APT_INSTALL_PAUSE": "2", "APT_INSTALL_JITTER": "3", "APT_INSTALL_ATTEMPTS": "3"},
+    )
+    first, second = (int(value) for value in sleeps.read_text().split())
+    assert 2 <= first <= 5 and 4 <= second <= 7
+    assert f"pause={first}s" in result.stderr and f"pause={second}s" in result.stderr
+
+
+@pytest.mark.parametrize("value", ["010", "00", "000001000"])
+def test_a_zero_padded_number_is_rejected_because_bash_would_read_it_as_octal(stubs: Path, value: str) -> None:
+    for name in ("APT_INSTALL_PAUSE", "APT_INSTALL_JITTER"):
+        result = _run(stubs, ["0|ok"], "nginx", extra_env={name: value})
+        assert result.returncode == 2 and name in result.stderr
+        assert _calls(stubs) == []
+
+
+@pytest.mark.parametrize("status", ["401  Unauthorized", "403  Forbidden", "407  Proxy Authentication Required"])
+def test_an_access_error_is_permanent_even_though_apt_calls_it_a_failed_fetch(stubs: Path, status: str) -> None:
+    result = _run(
+        stubs,
+        ["0|ok", f"100|E: Failed to fetch http://mirror.example/pool/x.deb  {status} [IP: 192.0.2.1 80]"],
+        "nginx",
+    )
+    assert result.returncode == 100
+    assert "transient=0" in result.stderr and "RETRY" not in result.stderr
+    assert len(_calls(stubs)) == 2
+
+
 def test_no_package_is_a_usage_error(stubs: Path) -> None:
     result = _run(stubs, ["0|ok"])
     assert result.returncode == 2 and "Usage: apt-install" in result.stderr
