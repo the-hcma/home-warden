@@ -20,6 +20,7 @@ so not hearing from it is the signal. A `skip` is only for what this module does
 
 from __future__ import annotations
 
+import re
 import socket
 import struct
 import time
@@ -73,9 +74,11 @@ def probe_dns(address: str, name: str, role: str, timeout: float) -> InfraResult
         return InfraResult(
             address, f"no answer to an A query for {name} (dig missing, or nothing replied)", role, "fail"
         )
-    if not answers:
+    # `dig +short` prints a CNAME target as well as addresses: only an IPv4 address is an A answer.
+    addresses = [answer for answer in answers if _IPV4.fullmatch(answer)]
+    if not addresses:
         return InfraResult(address, f"answered, but with no A record for {name}", role, "fail")
-    return InfraResult(address, f"{name} A {', '.join(answers)}", role, "ok")
+    return InfraResult(address, f"{name} A {', '.join(addresses)}", role, "ok")
 
 
 def probe_ntp(address: str, timeout: float, *, clock=time.time) -> InfraResult:
@@ -97,9 +100,11 @@ def probe_ntp(address: str, timeout: float, *, clock=time.time) -> InfraResult:
     leap, stratum = data[0] >> 6, data[1]
     if leap == 3 or stratum == 0 or stratum > 15:
         return InfraResult(address, f"not synchronised (leap {leap}, stratum {stratum})", ROLE_NTP, "fail")
-    seconds, fraction = struct.unpack("!II", data[40:48])
-    server_time = seconds - _NTP_EPOCH_OFFSET + fraction / 2**32
-    offset = server_time - (sent + received) / 2
+    # RFC 4330: offset = ((T2 - T1) + (T3 - T4)) / 2, with T2 the server's receive and T3 its transmit time, so the
+    # time the server held the request is not counted as clock offset.
+    received_by_server = _ntp_timestamp(data[32:40])
+    transmitted_by_server = _ntp_timestamp(data[40:48])
+    offset = ((received_by_server - sent) + (transmitted_by_server - received)) / 2
     detail = f"stratum {stratum}, offset {offset:+.3f}s"
     if abs(offset) > NTP_MAX_OFFSET_SECONDS:
         return InfraResult(address, f"{detail} (more than {NTP_MAX_OFFSET_SECONDS:g}s)", ROLE_NTP, "fail")
@@ -114,8 +119,16 @@ def probe_smtp(address: str, timeout: float) -> InfraResult:
     return InfraResult(address, banner, ROLE_SMTP_RELAY, "ok")
 
 
+_IPV4 = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
+
+
 # Seconds from the NTP epoch (1900) to the Unix epoch (1970).
 _NTP_EPOCH_OFFSET = 2208988800
+
+
+def _ntp_timestamp(field: bytes) -> float:
+    seconds, fraction = struct.unpack("!II", field)
+    return seconds - _NTP_EPOCH_OFFSET + fraction / 2**32
 
 
 def _probe_service(service: InfraService, known_name: str | None, timeout: float) -> list[InfraResult]:

@@ -11,11 +11,12 @@ served-config repository, and this module only reads them.
 - `ntp`: the `ntp-servers` DHCP hands out together with the `a` records of `ntp.<domain-name>`, when either exists.
 - `smtp-relay`: the `a` records of `smtp.<domain-name>`, when the zones hold them.
 
-`<domain-name>` is DHCP's own `option domain-name`. An option may repeat (per subnet or host); every statement is
-read. A DHCP option the reader needs that is malformed (no `;`) or lists a name instead of an address is a problem,
-never a silently missing service. Nothing here is generated, written or validated: a file that is
-missing or does not parse is reported in `InfraCatalog.problems` and the services that depend on it are left out,
-so one broken file cannot make the others disappear from a report.
+`<domain-name>` is each `option domain-name` DHCP declares (they can differ per subnet). An option may repeat (per
+subnet or host), and every statement is read wherever it sits: DHCP's statements end at `;`, not at a line end. A DHCP
+option the reader needs that is malformed (no `;`) or lists a name instead of an address is a problem, never a silently
+missing service. Nothing here is generated, written or validated: a file that is missing or does not parse is reported
+in `InfraCatalog.problems` and the services that depend on it are left out, so one broken file cannot make the others
+disappear from a report.
 """
 
 from __future__ import annotations
@@ -54,7 +55,7 @@ def read_infra_catalog(home_dir: Path) -> InfraCatalog:
     zones = _read_zones(home_dir / "dns" / "zones.yml", problems)
     dhcp4 = _read_text(home_dir / "dhcp" / "dhcpd.conf", problems)
     dhcp6_present = (home_dir / "dhcp" / "dhcpd6.conf").is_file()
-    domain = _dhcp_string_option(dhcp4, "domain-name") if dhcp4 is not None else None
+    domains = _dhcp_string_options(dhcp4, "domain-name", problems) if dhcp4 is not None else ()
 
     services: list[InfraService] = []
     if zones is not None:
@@ -74,28 +75,29 @@ def read_infra_catalog(home_dir: Path) -> InfraCatalog:
         if resolvers:
             services.append(InfraService(addresses=resolvers, hosts=(), names=(), role=ROLE_DNS_RECURSOR))
     ntp_addresses = _dhcp_address_list(dhcp4, "ntp-servers", problems) if dhcp4 is not None else ()
-    ntp_name = f"ntp.{domain}" if domain else None
-    zone_ntp = _a_records(zones, ntp_name) if zones is not None and ntp_name else []
+    ntp_names = [f"ntp.{d}" for d in domains if zones is not None and _a_records(zones, f"ntp.{d}")]
+    zone_ntp = [a for name in ntp_names for a in _a_records(zones or {}, name)]
     if ntp_addresses or zone_ntp:
         services.append(
             InfraService(
                 addresses=_sorted_unique([*ntp_addresses, *zone_ntp]),
                 hosts=(),
-                names=(ntp_name,) if ntp_name and zone_ntp else (),
+                names=tuple(ntp_names),
                 role=ROLE_NTP,
             )
         )
     if dhcp6_present:
         services.append(InfraService(addresses=(), hosts=(), names=(), role=ROLE_DHCP6))
-    if zones is not None and domain:
-        smtp_name = f"smtp.{domain}"
-        smtp_addresses = _a_records(zones, smtp_name)
-        if smtp_addresses:
-            services.append(
-                InfraService(
-                    addresses=_sorted_unique(smtp_addresses), hosts=(), names=(smtp_name,), role=ROLE_SMTP_RELAY
-                )
+    smtp_names = [f"smtp.{d}" for d in domains if zones is not None and _a_records(zones, f"smtp.{d}")]
+    if smtp_names:
+        services.append(
+            InfraService(
+                addresses=_sorted_unique(a for name in smtp_names for a in _a_records(zones or {}, name)),
+                hosts=(),
+                names=tuple(smtp_names),
+                role=ROLE_SMTP_RELAY,
             )
+        )
     return InfraCatalog(problems=tuple(problems), services=tuple(sorted(services, key=lambda s: s.role)))
 
 
@@ -121,14 +123,10 @@ def _a_records(zones: dict, owner: str) -> list[str]:
 
 def _dhcp_address_list(text: str, option: str, problems: list[str]) -> tuple[str, ...]:
     """The IPv4 addresses of every `option <option> a, b;` statement, or () when the option is absent. A statement
-    without its `;`, or one that lists anything but addresses (dhcpd allows names), is a problem, and what it does
-    list is still returned."""
-    statements = re.findall(rf"(?m)^[ \t]*option[ \t]+{re.escape(option)}\b[^;\n]*(;?)", text)
-    complete = re.findall(rf"(?m)^[ \t]*option[ \t]+{re.escape(option)}[ \t]+([^;]+);", text)
-    if len(statements) != len(complete):
-        problems.append(f"dhcpd.conf: option {option} is malformed (a statement has no ';')")
+    that is malformed, or that lists anything but addresses (dhcpd allows names), is a problem, and the addresses of
+    the others are still returned."""
     found: list[str] = []
-    for value in complete:
+    for value in _dhcp_option_values(text, option, problems):
         for item in (part.strip() for part in value.split(",")):
             if _ADDRESS_ONLY.fullmatch(item):
                 found.append(item)
@@ -137,9 +135,54 @@ def _dhcp_address_list(text: str, option: str, problems: list[str]) -> tuple[str
     return _sorted_unique(found)
 
 
-def _dhcp_string_option(text: str, option: str) -> str | None:
-    match = re.search(rf'(?m)^\s*option {re.escape(option)}\s+"([^"]+)"\s*;', text)
-    return match.group(1) if match else None
+def _dhcp_option_values(text: str, option: str, problems: list[str]) -> list[str]:
+    """The value text of every well-formed `option <option> ...;` statement; a malformed one (no `;` before the next
+    statement or block, or running into another `option`) is a problem and is left out."""
+    values: list[str] = []
+    for statement, terminator in _dhcp_statements(text):
+        tokens = statement.split(None, 2)
+        if len(tokens) < 2 or tokens[0] != "option" or tokens[1] != option:
+            continue
+        rest = tokens[2] if len(tokens) > 2 else ""
+        if terminator != ";" or re.search(r"(?<![\w\"-])option(?![\w-])", re.sub(r'"[^"]*"', "", rest)):
+            problems.append(f"dhcpd.conf: option {option} is malformed (a statement has no ';')")
+            continue
+        values.append(rest)
+    return values
+
+
+def _dhcp_statements(text: str) -> list[tuple[str, str]]:
+    """The text split into (statement, terminator) pairs, where the terminator is the `;`, `{` or `}` that ended it
+    (an empty string at the end of the text), ignoring any of those inside double quotes. Statements do not depend
+    on line breaks, as in dhcpd.conf itself."""
+    statements: list[tuple[str, str]] = []
+    current: list[str] = []
+    quoted = False
+    for char in text:
+        if char == '"':
+            quoted = not quoted
+        if not quoted and char in ";{}":
+            statements.append(("".join(current).strip(), char))
+            current = []
+        else:
+            current.append(char)
+    tail = "".join(current).strip()
+    if tail:
+        statements.append((tail, ""))
+    return [(statement, terminator) for statement, terminator in statements if statement]
+
+
+def _dhcp_string_options(text: str, option: str, problems: list[str]) -> tuple[str, ...]:
+    """The distinct values of every `option <option> "value";` statement (in order), or () when it is absent. A value
+    that is not a double-quoted string is a problem."""
+    found: list[str] = []
+    for value in _dhcp_option_values(text, option, problems):
+        match = re.fullmatch(r'"([^"]+)"', value.strip())
+        if match is None:
+            problems.append(f"dhcpd.conf: option {option} is not a quoted string")
+        elif match.group(1) not in found:
+            found.append(match.group(1))
+    return tuple(found)
 
 
 def _ns_names(zones: dict) -> list[str]:
@@ -192,8 +235,8 @@ def _sorted_unique(values) -> tuple[str, ...]:
 
 
 def _zones_shape_ok(data: dict) -> bool:
-    """Every domain is a mapping whose `records` is a mapping of owner to a list of one-key mappings: the shape the
-    lookups above read."""
+    """Every domain is a mapping whose `records` is a mapping of owner to a list of one-key mappings, and every `a`
+    and `ns` entry a mapping with a string `content`: the shape the lookups above read."""
     domains = data.get("domains")
     if domains is None:
         return True
@@ -210,4 +253,9 @@ def _zones_shape_ok(data: dict) -> bool:
         for entries in records.values():
             if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
                 return False
+            for entry in entries:
+                for record_type in ("a", "ns"):
+                    value = entry.get(record_type)
+                    if value is not None and not (isinstance(value, dict) and isinstance(value.get("content"), str)):
+                        return False
     return True

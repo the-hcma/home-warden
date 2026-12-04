@@ -151,3 +151,67 @@ def test_a_zones_file_of_the_wrong_shape_is_a_problem_and_not_a_crash(tmp_path: 
     catalog = read_infra_catalog(make_home(tmp_path, zones=zones))
     assert any("does not have the shape" in problem for problem in catalog.problems)
     assert ROLE_NTP in _by_role(catalog)  # the independent DHCP checks still ran
+
+
+def test_a_statement_spread_over_lines_is_read(tmp_path: Path) -> None:
+    dhcp4 = 'option domain-name "lan.example.test";\noption domain-name-servers\n    192.0.2.53,\n    192.0.2.54;\n'
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    assert catalog.problems == ()
+    assert _by_role(catalog)[ROLE_DNS_RECURSOR].addresses == ("192.0.2.53", "192.0.2.54")
+
+
+def test_a_statement_after_a_brace_on_the_same_line_is_read(tmp_path: Path) -> None:
+    dhcp4 = (
+        'option domain-name "lan.example.test";\n'
+        "subnet 198.51.100.0 netmask 255.255.255.0 { option ntp-servers 198.51.100.7; }\n"
+    )
+    assert "198.51.100.7" in _by_role(read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4)))[ROLE_NTP].addresses
+
+
+def test_an_unterminated_option_followed_by_another_statement_is_a_problem_and_swallows_neither(tmp_path: Path) -> None:
+    dhcp4 = (
+        'option domain-name "lan.example.test";\n'
+        "option ntp-servers 192.0.2.1\n"
+        "option domain-name-servers 192.0.2.10, 192.0.2.20;\n"
+    )
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    assert any("ntp-servers is malformed" in problem for problem in catalog.problems)
+    assert not any("not an IPv4 address" in problem for problem in catalog.problems)
+    assert "192.0.2.1" not in _by_role(catalog)[ROLE_NTP].addresses
+
+
+def test_every_declared_domain_name_is_used(tmp_path: Path) -> None:
+    zones = ZONES + (
+        "- domain: other.example.test\n"
+        "  ttl: 3600\n"
+        "  records:\n"
+        "    smtp.other.example.test:\n"
+        "    - a:\n"
+        "        content: 192.0.2.99\n"
+        "        ttl: 3600\n"
+    )
+    dhcp4 = DHCP4 + 'subnet 198.51.100.0 netmask 255.255.255.0 { option domain-name "other.example.test"; }\n'
+    catalog = read_infra_catalog(make_home(tmp_path, zones=zones, dhcp4=dhcp4))
+    smtp = _by_role(catalog)[ROLE_SMTP_RELAY]
+    assert smtp.names == ("smtp.lan.example.test", "smtp.other.example.test")
+    assert "192.0.2.99" in smtp.addresses and "192.0.2.10" in smtp.addresses
+
+
+def test_a_malformed_domain_name_statement_is_a_problem(tmp_path: Path) -> None:
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4='option domain-name "lan.example.test"\n'))
+    assert any("domain-name is malformed" in problem for problem in catalog.problems)
+
+
+def test_a_domain_name_that_is_not_a_quoted_string_is_a_problem(tmp_path: Path) -> None:
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4="option domain-name lan.example.test;\n"))
+    assert any("not a quoted string" in problem for problem in catalog.problems)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["- a:\n        - 192.0.2.53\n", "- a:\n        ttl: 3600\n", "- ns: dns1.lan.example.test.\n"],
+)
+def test_an_a_or_ns_entry_of_the_wrong_shape_is_a_problem(tmp_path: Path, entry: str) -> None:
+    zones = "domains:\n- domain: lan.example.test\n  records:\n    host.lan.example.test:\n    " + entry
+    catalog = read_infra_catalog(make_home(tmp_path, zones=zones))
+    assert any("does not have the shape" in problem for problem in catalog.problems)

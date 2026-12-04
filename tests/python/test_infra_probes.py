@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 from pathlib import Path
 from unittest.mock import patch
@@ -42,13 +43,19 @@ class _FakeSocket:
         assert value > 0
 
 
-def _ntp_reply(*, leap: int = 0, stratum: int = 2, server_time: float = 1_000_000.0) -> bytes:
-    seconds = int(server_time) + _NTP_EPOCH_OFFSET
-    fraction = int((server_time - int(server_time)) * 2**32)
+def _ntp_stamp(value: float) -> bytes:
+    return struct.pack("!II", int(value) + _NTP_EPOCH_OFFSET, int((value - int(value)) * 2**32))
+
+
+def _ntp_reply(
+    *, leap: int = 0, stratum: int = 2, server_time: float = 1_000_000.0, receive_time: float | None = None
+) -> bytes:
+    """A reply: transmit time (T3) is `server_time`, receive time (T2) is `receive_time` or else the same."""
     packet = bytearray(48)
     packet[0] = (leap << 6) | (4 << 3) | 4
     packet[1] = stratum
-    packet[40:48] = struct.pack("!II", seconds, fraction)
+    packet[32:40] = _ntp_stamp(server_time if receive_time is None else receive_time)
+    packet[40:48] = _ntp_stamp(server_time)
     return bytes(packet)
 
 
@@ -71,6 +78,37 @@ def test_dns_fails_when_nothing_answers() -> None:
     assert result.status == "fail" and "no answer" in result.detail
 
 
+def test_dns_fails_when_the_answer_is_only_a_cname() -> None:
+    with patch("app.infra_probes._resolve_via_authoritative_ns", return_value=["other.lan.example.test."]):
+        result = probe_dns("192.0.2.10", "dns1.lan.example.test", ROLE_DNS_AUTH, 2.0)
+    assert result.status == "fail" and "no A record" in result.detail
+
+
+def test_dns_reports_only_the_addresses_of_a_mixed_answer() -> None:
+    with patch("app.infra_probes._resolve_via_authoritative_ns", return_value=["alias.example.test.", "192.0.2.7"]):
+        result = probe_dns("192.0.2.10", "dns1.lan.example.test", ROLE_DNS_AUTH, 2.0)
+    assert result.status == "ok" and result.detail.endswith("A 192.0.2.7")
+
+
+def test_smtp_does_not_accept_a_refusal_as_a_greeting() -> None:
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            return None
+
+        def settimeout(self, value: float) -> None:
+            return None
+
+        def recv(self, size: int) -> bytes:
+            return b"421 4.3.2 Service not available\r\n"
+
+    with patch("app.smtp_suggestion.socket.create_connection", return_value=_Conn()):
+        result = probe_smtp("192.0.2.10", 2.0)
+    assert result.status == "fail"
+
+
 def test_dns_fails_when_the_answer_is_empty() -> None:
     with patch("app.infra_probes._resolve_via_authoritative_ns", return_value=[]):
         result = probe_dns("192.0.2.10", "dns1.lan.example.test", ROLE_DNS_AUTH, 2.0)
@@ -88,6 +126,16 @@ def test_ntp_ok_reports_stratum_and_offset() -> None:
     result = _probe_ntp(_ntp_reply(server_time=1_000_000.25))
     assert result.status == "ok"
     assert "stratum 2" in result.detail and "+0.250s" in result.detail
+
+
+def test_ntp_does_not_count_the_servers_holding_time_as_offset() -> None:
+    # T1 = 0, T2 = 0.01, T3 = 3.01, T4 = 3.02 (clocks agree, the server held the request for 3 seconds)
+    with patch(
+        "app.infra_probes.socket.socket", return_value=_FakeSocket(_ntp_reply(receive_time=0.01, server_time=3.01))
+    ):
+        ticks = iter([0.0, 3.02])
+        result = probe_ntp("192.0.2.10", 5.0, clock=lambda: next(ticks))
+    assert result.status == "ok" and re.search(r"offset [+-]0\.000s", result.detail)
 
 
 def test_ntp_fails_past_the_offset_limit() -> None:

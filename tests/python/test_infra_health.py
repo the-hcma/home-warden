@@ -215,3 +215,18 @@ def test_send_alert_reports_whether_it_went_out(capsys) -> None:
     ):
         assert _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test") is True
     capsys.readouterr()
+
+
+def test_state_of_a_service_is_kept_while_the_catalog_is_incomplete(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    good_home = make_home(tmp_path / "good")
+    bad = _results(("192.0.2.10", "fail"))
+    _run_with_send(good_home, state, bad, now=1.0, delivered=True)
+    # zones.yml becomes unreadable: the ntp service is missing from the probes, its state must survive
+    broken_home = make_home(tmp_path / "broken", zones=None)
+    _run_with_send(broken_home, state, [], now=2.0, delivered=True)
+    assert "ntp:192.0.2.10" in json.loads(state.read_text())
+    # readable again and the service has recovered: the recovery notice still comes out
+    send = _run_with_send(good_home, state, _results(("192.0.2.10", "ok")), now=3.0, delivered=True)
+    subjects = [call.kwargs["subject"] for call in send.call_args_list]
+    assert any("ntp 192.0.2.10 recovered" in subject for subject in subjects)
