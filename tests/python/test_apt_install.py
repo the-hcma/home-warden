@@ -128,6 +128,33 @@ def test_the_timeouts_are_clamped_to_the_budget_left(stubs: Path) -> None:
     assert len(limits) == 2 and all(limit <= 40 for limit in limits)
 
 
+def test_a_retry_that_the_budget_cannot_hold_stops_at_once_instead_of_sleeping(stubs: Path) -> None:
+    sleeps = stubs / "sleeps"
+    (stubs / "bin" / "sleep").write_text(f'#!/usr/bin/env bash\necho "$1" >>"{sleeps}"\n')
+    (stubs / "bin" / "sleep").chmod(0o755)
+    result = _run(
+        stubs,
+        ["124|"],
+        "nginx",
+        extra_env={"APT_INSTALL_BUDGET": "30", "APT_INSTALL_MIN_ATTEMPT": "20", "APT_INSTALL_PAUSE": "25"},
+    )
+    assert result.returncode == 1
+    assert "ERROR: WAIT_TIMEOUT what=apt-install budget=30s attempts_made=1 reason=timeout" in result.stderr
+    assert not sleeps.exists(), "it slept although no attempt could follow"
+    assert len(_calls(stubs)) == 1
+
+
+def test_the_kill_grace_is_reserved_out_of_each_attempts_limit(stubs: Path) -> None:
+    (stubs / "bin" / "timeout").write_text(
+        '#!/usr/bin/env bash\necho "$1 $2" >>"$STUB_DIR/limits"\nshift 2\nexec "$@"\n'
+    )
+    result = _run(stubs, ["0|ok", "0|ok"], "nginx", extra_env={"APT_INSTALL_BUDGET": "40"})
+    assert result.returncode == 0, result.stderr
+    for line in (stubs / "limits").read_text().splitlines():
+        grace, limit = line.split()
+        assert grace == "--kill-after=5" and int(limit) <= 35
+
+
 def test_no_package_is_a_usage_error(stubs: Path) -> None:
     result = _run(stubs, ["0|ok"])
     assert result.returncode == 2 and "Usage: apt-install" in result.stderr

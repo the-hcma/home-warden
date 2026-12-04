@@ -7,8 +7,9 @@
 # transient: a timeout (exit 124) or a fetch error from the mirror. Anything else (an unknown package, a broken
 # dependency) fails at once, because retrying would only repeat it. The retries are bounded three ways: a number of
 # attempts, a total budget in seconds that every attempt's timeouts are clamped to, and a pause between attempts.
-# A mirror that stalls then costs at most the budget, not the whole job or the merge queue's check window (#201, and
-# the install that overran its cap in the merge queue).
+# A mirror that stalls then costs about the budget (plus the few seconds `timeout` waits after TERM before it kills
+# apt), not the whole job or the merge queue's check window (#201, and the install that overran its cap in the merge
+# queue).
 #
 # Environment:
 #   APT_INSTALL_ATTEMPTS         Attempts (default 3)
@@ -42,10 +43,17 @@ apt_install_nonnegative() {
   fi
 }
 
-# apt_install_cap <seconds left> <cap> — the smaller of the two.
+# The seconds `timeout` waits after TERM before it kills apt; reserved out of each attempt's limit so the budget holds.
+readonly apt_install_kill_after=5
+
+# apt_install_cap <seconds left> <cap> — the smaller of the cap and the seconds left less the kill grace (at least 1).
 apt_install_cap() {
-  if (("${1}" < "${2}")); then
-    echo "${1}"
+  local usable=$(("${1}" - apt_install_kill_after))
+  if ((usable < 1)); then
+    usable=1
+  fi
+  if ((usable < "${2}")); then
+    echo "${usable}"
   else
     echo "${2}"
   fi
@@ -96,7 +104,7 @@ main() {
     echo "apt-install: attempt ${attempt}/${attempts}, ${left}s of the ${budget}s budget left: $*"
     code=0
     limit="$(apt_install_cap "${left}" "${update_cap}")"
-    output="$(sudo timeout --kill-after=5 "${limit}" apt-get update --quiet --quiet 2>&1)" || code=$?
+    output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" apt-get update --quiet --quiet 2>&1)" || code=$?
     printf '%s\n' "${output}"
     if ((code == 0)); then
       left=$((deadline - SECONDS))
@@ -105,7 +113,7 @@ main() {
         return 1
       fi
       limit="$(apt_install_cap "${left}" "${install_cap}")"
-      output="$(sudo timeout --kill-after=5 "${limit}" apt-get install --yes --quiet --quiet \
+      output="$(sudo timeout --kill-after="${apt_install_kill_after}" "${limit}" apt-get install --yes --quiet --quiet \
         --option DPkg::Lock::Timeout=60 --option Acquire::http::Timeout=30 --option Acquire::https::Timeout=30 \
         --option Acquire::Retries=1 "$@" 2>&1)" || code=$?
       printf '%s\n' "${output}"
@@ -121,6 +129,12 @@ main() {
     if ((attempt == attempts)); then
       echo "ERROR: APT_INSTALL_FAILED attempt=${attempt}/${attempts} exit=${code} reason=${reason} packages=$*" >&2
       return "${code}"
+    fi
+    left=$((deadline - SECONDS))
+    if ((left - pause < min_attempt)); then
+      # No time left for another attempt after the pause: say so now instead of sleeping into the same answer.
+      echo "ERROR: WAIT_TIMEOUT what=apt-install budget=${budget}s attempts_made=${attempt} reason=${reason} packages=$*" >&2
+      return 1
     fi
     echo "NOTE: APT_INSTALL_RETRY attempt=${attempt}/${attempts} reason=${reason} pause=${pause}s" >&2
     sleep "${pause}"
