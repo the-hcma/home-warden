@@ -159,7 +159,7 @@ build_web_ui_bundle() {
     return 2
   fi
   if hw_web_ui_bundle_stale "${repo_dir}"; then
-    echo "on-deploy: the web UI build ran but app/api/static/dist/main.js is still missing or old" >&2
+    echo "on-deploy: the web UI build ran but app/api/static/dist/main.js is still missing or old, or its commit-sha stamp differs from HEAD" >&2
     return 2
   fi
   return 0

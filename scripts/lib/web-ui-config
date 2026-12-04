@@ -66,7 +66,10 @@ hw_web_ui_bundle_stale() {
   local newer head_sha stamped_sha
   [[ -s "${bundle}" ]] || return 0
   if head_sha="$(git -C "${repo_dir}" rev-parse --short HEAD 2>/dev/null)" && [[ -n "${head_sha}" ]]; then
-    stamped_sha="$(tr -d '[:space:]' <"$(dirname "${bundle}")/commit-sha" 2>/dev/null || true)"
+    stamped_sha=""
+    if [[ -r "$(dirname "${bundle}")/commit-sha" ]]; then
+      stamped_sha="$(tr -d '[:space:]' <"$(dirname "${bundle}")/commit-sha" || true)"
+    fi
     [[ "${stamped_sha}" == "${head_sha}" ]] || return 0
   fi
   # A find that fails (an input missing or a directory that cannot be searched) has not shown the bundle to be current:

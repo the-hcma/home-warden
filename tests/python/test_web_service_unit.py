@@ -521,13 +521,16 @@ def _stale(repo: Path) -> bool:
     script = f'{_bash_function("hw_web_ui_bundle_stale")}\nhw_web_ui_bundle_stale "{repo}"\n'
     bash = shutil.which("bash")
     assert bash
-    return subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=20, check=False).returncode == 0
+    env = _isolated_git_env(repo)
+    result = subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=20, env=env, check=False)
+    assert "No such file" not in result.stderr, result.stderr
+    return result.returncode == 0
 
 
-def _git(repo: Path, *args: str) -> str:
-    git = shutil.which("git")
-    assert git
-    env = {
+def _isolated_git_env(repo: Path) -> dict[str, str]:
+    """An environment with no inherited GIT_* variables (a hook sets GIT_DIR) and no user git configuration (a
+    global core.abbrev changes the length of a short SHA), shared by the fixture and the staleness check."""
+    return {
         "PATH": os.environ["PATH"],
         "HOME": str(repo),
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -537,6 +540,12 @@ def _git(repo: Path, *args: str) -> str:
         "GIT_COMMITTER_NAME": "t",
         "GIT_COMMITTER_EMAIL": "t@example.com",
     }
+
+
+def _git(repo: Path, *args: str) -> str:
+    git = shutil.which("git")
+    assert git
+    env = _isolated_git_env(repo)
     result = subprocess.run([git, "-C", str(repo), *args], capture_output=True, text=True, env=env, check=True)
     return result.stdout.strip()
 
