@@ -168,7 +168,7 @@ def test_a_statement_after_a_brace_on_the_same_line_is_read(tmp_path: Path) -> N
     assert "198.51.100.7" in _by_role(read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4)))[ROLE_NTP].addresses
 
 
-def test_an_unterminated_option_followed_by_another_statement_is_a_problem_and_swallows_neither(tmp_path: Path) -> None:
+def test_an_unterminated_option_is_a_problem_and_the_next_statement_is_still_read(tmp_path: Path) -> None:
     dhcp4 = (
         'option domain-name "lan.example.test";\n'
         "option ntp-servers 192.0.2.1\n"
@@ -178,6 +178,7 @@ def test_an_unterminated_option_followed_by_another_statement_is_a_problem_and_s
     assert any("ntp-servers is malformed" in problem for problem in catalog.problems)
     assert not any("not an IPv4 address" in problem for problem in catalog.problems)
     assert "192.0.2.1" not in _by_role(catalog)[ROLE_NTP].addresses
+    assert _by_role(catalog)[ROLE_DNS_RECURSOR].addresses == ("192.0.2.10", "192.0.2.20")
 
 
 def test_every_declared_domain_name_is_used(tmp_path: Path) -> None:
@@ -254,3 +255,18 @@ def test_a_commented_out_statement_with_a_semicolon_is_not_read(tmp_path: Path) 
     dhcp4 = 'option domain-name "lan.example.test";\n#option ntp-servers 198.51.100.1;\noption ntp-servers 192.0.2.5;\n'
     addresses = _by_role(read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4)))[ROLE_NTP].addresses
     assert "192.0.2.5" in addresses and "198.51.100.1" not in addresses
+
+
+@pytest.mark.parametrize("value", ["999.1.1.1", "192.0.2", "192.0.2.1.5", "01.2.3.4"])
+def test_a_dotted_quad_that_is_not_an_address_is_a_problem(tmp_path: Path, value: str) -> None:
+    dhcp4 = f'option domain-name "lan.example.test";\noption ntp-servers {value};\n'
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    assert any(value in problem and "not an IPv4 address" in problem for problem in catalog.problems)
+    assert value not in _by_role(catalog)[ROLE_NTP].addresses
+
+
+def test_an_option_keyword_inside_a_quoted_string_does_not_cut_a_statement(tmp_path: Path) -> None:
+    dhcp4 = 'option domain-name "an option here.example.test";\noption ntp-servers 192.0.2.5;\n'
+    catalog = read_infra_catalog(make_home(tmp_path, dhcp4=dhcp4))
+    assert catalog.problems == ()
+    assert "192.0.2.5" in _by_role(catalog)[ROLE_NTP].addresses

@@ -21,6 +21,7 @@ disappear from a report.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,9 +102,6 @@ def read_infra_catalog(home_dir: Path) -> InfraCatalog:
     return InfraCatalog(problems=tuple(problems), services=tuple(sorted(services, key=lambda s: s.role)))
 
 
-_ADDRESS_ONLY = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
-
-
 def _a_records(zones: dict, owner: str) -> list[str]:
     """The addresses of the `a` records of `owner`, in any zone."""
     found: list[str] = []
@@ -128,7 +126,7 @@ def _dhcp_address_list(text: str, option: str, problems: list[str]) -> tuple[str
     found: list[str] = []
     for value in _dhcp_option_values(text, option, problems):
         for item in (part.strip() for part in value.split(",")):
-            if _ADDRESS_ONLY.fullmatch(item):
+            if _is_ipv4(item):
                 found.append(item)
             elif item:
                 problems.append(f"dhcpd.conf: option {option} lists {item!r}, which is not an IPv4 address")
@@ -137,14 +135,14 @@ def _dhcp_address_list(text: str, option: str, problems: list[str]) -> tuple[str
 
 def _dhcp_option_values(text: str, option: str, problems: list[str]) -> list[str]:
     """The value text of every well-formed `option <option> ...;` statement; a malformed one (no `;` before the next
-    statement or block, or running into another `option`) is a problem and is left out."""
+    option, statement or block) is a problem and is left out, and the statements after it are still read."""
     values: list[str] = []
     for statement, terminator in _dhcp_statements(text):
         tokens = statement.split(None, 2)
         if len(tokens) < 2 or tokens[0] != "option" or tokens[1] != option:
             continue
         rest = tokens[2] if len(tokens) > 2 else ""
-        if terminator != ";" or re.search(r"(?<![\w\"-])option(?![\w-])", re.sub(r'"[^"]*"', "", rest)):
+        if terminator != ";":
             problems.append(f"dhcpd.conf: option {option} is malformed (a statement has no ';')")
             continue
         values.append(rest)
@@ -179,7 +177,12 @@ def _dhcp_statements(text: str) -> list[tuple[str, str]]:
     tail = "".join(current).strip()
     if tail:
         statements.append((tail, ""))
-    return [(statement, terminator) for statement, terminator in statements if statement]
+    split: list[tuple[str, str]] = []
+    for statement, terminator in statements:
+        pieces = _split_at_options(statement)
+        split.extend((piece, "") for piece in pieces[:-1])
+        split.append((pieces[-1], terminator))
+    return [(statement, terminator) for statement, terminator in split if statement]
 
 
 def _dhcp_string_options(text: str, option: str, problems: list[str]) -> tuple[str, ...]:
@@ -243,6 +246,23 @@ def _read_zones(path: Path, problems: list[str]) -> dict | None:
 
 def _sorted_unique(values) -> tuple[str, ...]:
     return tuple(sorted(set(values)))
+
+
+def _is_ipv4(value: str) -> bool:
+    try:
+        ipaddress.IPv4Address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _split_at_options(statement: str) -> list[str]:
+    """`statement` cut before every `option` keyword that is not its first word (outside double quotes), so a
+    statement that lost its `;` does not swallow the one after it. Each piece but the last is unterminated."""
+    masked = re.sub(r'"[^"]*"', lambda match: "x" * len(match.group(0)), statement)
+    cuts = [m.start() for m in re.finditer(r"(?<![\w-])option(?![\w-])", masked) if m.start() > 0]
+    bounds = [0, *cuts, len(statement)]
+    return [statement[start:end].strip() for start, end in zip(bounds, bounds[1:], strict=False)]
 
 
 def _zones_shape_ok(data: dict) -> bool:

@@ -20,7 +20,7 @@ so not hearing from it is the signal. A `skip` is only for what this module does
 
 from __future__ import annotations
 
-import re
+import ipaddress
 import socket
 import struct
 import time
@@ -75,7 +75,7 @@ def probe_dns(address: str, name: str, role: str, timeout: float) -> InfraResult
             address, f"no answer to an A query for {name} (dig missing, or nothing replied)", role, "fail"
         )
     # `dig +short` prints a CNAME target as well as addresses: only an IPv4 address is an A answer.
-    addresses = [answer for answer in answers if _IPV4.fullmatch(answer)]
+    addresses = [answer for answer in answers if _is_ipv4(answer)]
     if not addresses:
         return InfraResult(address, f"answered, but with no A record for {name}", role, "fail")
     return InfraResult(address, f"{name} A {', '.join(addresses)}", role, "ok")
@@ -119,11 +119,16 @@ def probe_smtp(address: str, timeout: float) -> InfraResult:
     return InfraResult(address, banner, ROLE_SMTP_RELAY, "ok")
 
 
-_IPV4 = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
-
-
 # Seconds from the NTP epoch (1900) to the Unix epoch (1970).
 _NTP_EPOCH_OFFSET = 2208988800
+
+
+def _is_ipv4(value: str) -> bool:
+    try:
+        ipaddress.IPv4Address(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _ntp_timestamp(field: bytes) -> float:

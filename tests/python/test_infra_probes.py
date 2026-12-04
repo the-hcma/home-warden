@@ -84,6 +84,12 @@ def test_dns_fails_when_the_answer_is_only_a_cname() -> None:
     assert result.status == "fail" and "no A record" in result.detail
 
 
+def test_dns_does_not_take_a_malformed_dotted_quad_for_an_address() -> None:
+    with patch("app.infra_probes._resolve_via_authoritative_ns", return_value=["999.1.1.1"]):
+        result = probe_dns("192.0.2.10", "dns1.lan.example.test", ROLE_DNS_AUTH, 2.0)
+    assert result.status == "fail"
+
+
 def test_dns_reports_only_the_addresses_of_a_mixed_answer() -> None:
     with patch("app.infra_probes._resolve_via_authoritative_ns", return_value=["alias.example.test.", "192.0.2.7"]):
         result = probe_dns("192.0.2.10", "dns1.lan.example.test", ROLE_DNS_AUTH, 2.0)
