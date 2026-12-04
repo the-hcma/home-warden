@@ -217,6 +217,17 @@ home-warden's first-party admin web UI ([#55](https://github.com/the-hcma/home-w
 
 ---
 
+## Infrastructure Services
+
+`app/infra_catalog.py` reads the house's infrastructure services from the served-config repository (`HOME_REPO_DIR`, default `~/home`) and `app/infra_probes.py` probes each address once ([#276](https://github.com/the-hcma/home-warden/issues/276), phase 1: know and watch). The served-config repository stays the single source of truth: home-warden reads it and never writes it, and there is no second list.
+
+- **Where each role comes from**: `dns-auth` is the names in the `ns` records of `dns/zones.yml` with their `a` records; `dns-recursor` is DHCP's `domain-name-servers`; `ntp` is DHCP's `ntp-servers` (and the name `ntp.<domain-name>` when the zones hold it); `smtp-relay` is the `a` records of `smtp.<domain-name>`; `dhcp4` and `dhcp6` are listed when `dhcp/dhcpd.conf` and `dhcp/dhcpd6.conf` exist. `<domain-name>` is DHCP's own `option domain-name`. A file that is missing or does not parse is a problem (role `catalog`, a failing result of its own) and only the services that depend on it are left out.
+- **Probes** (read-only, explicit timeout, no retry): DNS asks each server for the A record of a name the zones declare for a nameserver, so a recursor also proves it reaches the authoritative server; NTP sends one SNTP request and fails an unsynchronised server or an offset past one second; SMTP reads the port 25 greeting and never authenticates or sends mail. An address that does not answer is a `fail`, not a `skip`: it is declared, so silence is the signal. DHCP is a `skip` that says why, because where the daemon runs is not declared and a lease probe needs a client on the segment.
+- **Entry points**: `scripts/infra-health-check` (`app/infra_health_cli.py`; exit 1 on any failure) reports only. `--alert` is the scheduled pass: it mails `INFRA_HEALTH_ALERT_TO` once when an address starts failing, again every `INFRA_HEALTH_RESEND_SEC` (default 6 hours) while it keeps failing, and once on recovery, with the state in `INFRA_HEALTH_STATE_FILE` (default `$SCRATCH_DIR/infra-health.state.json`); a catalog problem that goes away is mailed as resolved. SMTP not configured or no recipient is a loud stderr line, never silent. `GET /health/infrastructure` returns the same checks and problems, read-only.
+- **Not yet**: the web view and the systemd timer for the scheduled pass (the next PR of #276), the checks that the facts agree with each other (phase 2) and actions (phase 3).
+
+---
+
 ## Private Client CA
 
 home-warden's private CA issues mTLS client certificates only, never server certificates, which stay with Let's Encrypt. The certificate is the **first gate**: a gated vhost (`client_cert.mode: required`, the admin web UI first) rejects any device without one in nginx, before the request reaches the service, whose own login is the second gate. Purpose, threat model, scale, lifecycle, and non-goals: [docs/client-pki.md](./docs/client-pki.md). Epic: [#49](https://github.com/the-hcma/home-warden/issues/49).

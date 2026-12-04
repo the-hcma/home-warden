@@ -1,0 +1,157 @@
+"""Check the infrastructure services and mail on a change (#276, phase 1).
+
+`run_infra_health` reads the services from the served-config repository (`app.infra_catalog`), probes each address
+(`app.infra_probes`) and, for a real run, mails the operator once when a service starts failing, again every
+`resend_seconds` while it keeps failing, and once when it recovers: the same transition and resend shape as
+`scripts/healthcheck` and `app.catalog_heal`. A dry run (`alert=False`) reports and writes nothing, not even the state.
+A problem reading the served-config repository is a failing result of its own (role `catalog`), so a broken or
+missing file is mailed like any other failure.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from app.infra_catalog import read_infra_catalog
+from app.infra_probes import InfraResult, probe_catalog
+from app.smtp_config import SmtpConfig, smtp_send_ready
+from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
+from app.timefmt import format_timestamp
+
+ROLE_CATALOG = "catalog"
+
+
+def run_infra_health(
+    home_dir: Path,
+    *,
+    alert: bool,
+    alert_to: str | None,
+    now: float | None = None,
+    resend_seconds: float,
+    smtp_config: SmtpConfig | None,
+    state_path: Path,
+    timeout: float,
+) -> list[InfraResult]:
+    """All results, problems first; mails and records the state only when `alert` is set."""
+    catalog = read_infra_catalog(home_dir)
+    results = [InfraResult("", problem, ROLE_CATALOG, "fail") for problem in catalog.problems]
+    results.extend(probe_catalog(catalog, timeout=timeout))
+    if alert:
+        moment = time.time() if now is None else now
+        state = _load_state(state_path)
+        _alert_on_changes(
+            results, state, alert_to=alert_to, now=moment, resend_seconds=resend_seconds, smtp_config=smtp_config
+        )
+        _save_state(state_path, state)
+    return results
+
+
+def _alert_on_changes(
+    results: list[InfraResult],
+    state: dict,
+    *,
+    alert_to: str | None,
+    now: float,
+    resend_seconds: float,
+    smtp_config: SmtpConfig | None,
+) -> None:
+    seen: set[str] = set()
+    for result in results:
+        if result.status == "skip":
+            continue
+        key = _key(result)
+        seen.add(key)
+        entry = state.setdefault(key, {})
+        was_bad = entry.get("last_status") == "bad"
+        is_bad = result.status == "fail"
+        entry["last_status"] = "bad" if is_bad else "good"
+        entry["detail"] = result.detail
+        label = f"{result.role} {result.address}".strip()
+        stamp = format_timestamp(now)
+        if is_bad:
+            if was_bad and now - entry.get("last_alert_epoch", 0.0) < resend_seconds:
+                continue
+            _send_alert(
+                subject=f"home-warden infrastructure: {label} is failing",
+                body=f"{result.detail}\n\nChecked {stamp}.",
+                smtp_config=smtp_config,
+                alert_to=alert_to,
+            )
+            entry["last_alert_epoch"] = now
+        elif was_bad:
+            _send_alert(
+                subject=f"home-warden infrastructure: {label} recovered",
+                body=f"{result.detail}\n\nChecked {stamp}.",
+                smtp_config=smtp_config,
+                alert_to=alert_to,
+            )
+    # A service that is no longer declared is dropped, so a later return is a new failure. A catalog problem that is
+    # gone is a recovery of that problem (nothing else reports it as fixed), so it is mailed before it is dropped.
+    for key in [k for k in state if k not in seen]:
+        entry = state.pop(key)
+        if key.startswith(f"{ROLE_CATALOG}:") and entry.get("last_status") == "bad":
+            _send_alert(
+                subject="home-warden infrastructure: a problem reading the served config is resolved",
+                body=f"{entry.get('detail', '')}\n\nChecked {format_timestamp(now)}.",
+                smtp_config=smtp_config,
+                alert_to=alert_to,
+            )
+
+
+def _key(result: InfraResult) -> str:
+    # The detail is part of the key for a catalog problem: two problems are two things to fix, and one going away is a
+    # recovery of that problem, not of the other.
+    return (
+        f"{result.role}:{result.address}:{result.detail}"
+        if result.role == ROLE_CATALOG
+        else f"{result.role}:{result.address}"
+    )
+
+
+def _load_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(state, indent=2).encode("utf-8"))
+    finally:
+        os.close(fd)
+    tmp.replace(path)
+
+
+def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None) -> None:
+    # Never raise out of alerting: a broken relay must not hide the rest of this run's report.
+    if not alert_to:
+        print(f"infra-health-check: ALERT (no INFRA_HEALTH_ALERT_TO configured): {subject}\n{body}", file=sys.stderr)
+        return
+    if smtp_config is None or not smtp_send_ready(smtp_config):
+        print(f"infra-health-check: ALERT (SMTP not configured): {subject}\n{body}", file=sys.stderr)
+        return
+    params = SmtpConnectionParams(
+        from_address=smtp_config.from_address,
+        host=smtp_config.host,
+        mail_domain=smtp_config.mail_domain,
+        password=smtp_config.password,
+        port=smtp_config.port,
+        username=smtp_config.username,
+    )
+    message = build_message(from_address=params.from_address, subject=subject, body=body, to_address=alert_to)
+    try:
+        send_email(params, message)
+    except Exception as exc:
+        print(
+            f"infra-health-check: ALERT SEND FAILED ({smtp_friendly_error(exc, host=params.host)}): {subject}\n{body}",
+            file=sys.stderr,
+        )

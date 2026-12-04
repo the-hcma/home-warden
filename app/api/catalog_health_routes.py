@@ -21,12 +21,15 @@ from app.catalog_health_settings import (
     client_crl_alert_days,
     cloudflare_credentials_path,
     enforce_host_guard,
+    home_repo_dir,
     local_pdns_port,
     max_retries,
     services_json_path,
     timeout_seconds,
 )
 from app.cert_inventory import list_managed_certificates, read_certbot_domains
+from app.infra_catalog import read_infra_catalog
+from app.infra_probes import probe_catalog
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -110,3 +113,26 @@ def get_catalog_health(
 
     healthy = not any(r.status == "fail" for r in results)
     return {"healthy": healthy, "checks": [asdict(r) for r in results]}
+
+
+@router.get("/infrastructure")
+def get_infrastructure_health() -> dict:
+    """The house's DNS, NTP and mail-relay services, read from the served-config repository and probed once each
+    (#276). Read-only: it asks questions, mails nothing and writes nothing (`infra-health-check --alert` is the
+    scheduled pass that mails)."""
+    if not enforce_host_guard("infrastructure-api"):
+        raise HTTPException(
+            status_code=503,
+            detail="this host is not the designated home-warden host (see scripts/lib/host-guard)",
+        )
+    try:
+        catalog = read_infra_catalog(home_repo_dir())
+        results = probe_catalog(catalog, timeout=timeout_seconds())
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    checks = [asdict(r) for r in results]
+    return {
+        "checks": checks,
+        "healthy": not catalog.problems and not any(r.status == "fail" for r in results),
+        "problems": list(catalog.problems),
+    }

@@ -1,0 +1,138 @@
+"""Read-only probes of the infrastructure services (#276, phase 1): one answer per service address.
+
+Every probe asks one question of one address with an explicit timeout, never retries, and never changes anything:
+
+- `dns-auth` and `dns-recursor`: a DNS query (through `dig`) for the A record of a name the zones declare, which the
+  answer must contain.
+- `ntp`: one SNTP client request; the answer must be a synchronised server's, and the offset from this host's clock
+  is reported (and fails the probe past `NTP_MAX_OFFSET_SECONDS`).
+- `smtp-relay`: connect on port 25 and read the `220` greeting, as the relay search of `app/smtp_suggestion.py` does.
+- `dhcp4` / `dhcp6`: not probed from here. Where the daemon runs is not declared, and a live lease probe needs a
+  client on the segment, so the result is a `skip` that says so.
+
+An address a probe cannot answer for (no `dig`, nothing listening) is a `fail`, not a `skip`: the service is declared,
+so not hearing from it is the signal. A `skip` is only for what this module does not probe at all.
+"""
+
+from __future__ import annotations
+
+import socket
+import struct
+import time
+from dataclasses import dataclass
+
+from app.catalog_checks import _resolve_via_authoritative_ns
+from app.infra_catalog import (
+    ROLE_DHCP4,
+    ROLE_DHCP6,
+    ROLE_DNS_AUTH,
+    ROLE_DNS_RECURSOR,
+    ROLE_NTP,
+    ROLE_SMTP_RELAY,
+    InfraCatalog,
+    InfraService,
+)
+from app.smtp_suggestion import _probe_address
+
+NTP_MAX_OFFSET_SECONDS = 1.0
+NTP_PORT = 123
+SMTP_PORT = 25
+
+
+@dataclass(frozen=True)
+class InfraResult:
+    address: str
+    detail: str
+    role: str
+    status: str  # "ok" | "fail" | "skip"
+
+
+def probe_catalog(catalog: InfraCatalog, *, timeout: float) -> list[InfraResult]:
+    """One result per service address (one per service for a role that is not probed).
+
+    Every DNS server, authoritative or recursive, is asked for the first name the zones declare for a nameserver, so
+    a recursor is also shown to reach the authoritative server behind it.
+    """
+    if timeout <= 0:
+        raise ValueError(f"timeout must be positive, got {timeout}")
+    known_name = next((s.names[0] for s in catalog.services if s.role == ROLE_DNS_AUTH and s.names), None)
+    results: list[InfraResult] = []
+    for service in catalog.services:
+        results.extend(_probe_service(service, known_name, timeout))
+    return results
+
+
+def probe_dns(address: str, name: str, role: str, timeout: float) -> InfraResult:
+    """Ask `address` for the A record of `name`; ok when the answer is a list that holds an address."""
+    answers = _resolve_via_authoritative_ns(name, "A", address, timeout)
+    if answers is None:
+        return InfraResult(
+            address, f"no answer to an A query for {name} (dig missing, or nothing replied)", role, "fail"
+        )
+    if not answers:
+        return InfraResult(address, f"answered, but with no A record for {name}", role, "fail")
+    return InfraResult(address, f"{name} A {', '.join(answers)}", role, "ok")
+
+
+def probe_ntp(address: str, timeout: float, *, clock=time.time) -> InfraResult:
+    """One SNTP request to `address`: its offset from this host's clock, or why it is not a usable time source."""
+    request = b"\x23" + 47 * b"\x00"  # LI 0, version 4, mode 3 (client)
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sent = clock()
+            sock.sendto(request, (address, NTP_PORT))
+            data, _ = sock.recvfrom(512)
+            received = clock()
+    except OSError as exc:
+        return InfraResult(address, f"no NTP answer: {type(exc).__name__}", ROLE_NTP, "fail")
+    if len(data) < 48:
+        return InfraResult(address, f"NTP answer of {len(data)} bytes is too short", ROLE_NTP, "fail")
+    leap, stratum = data[0] >> 6, data[1]
+    if leap == 3 or stratum == 0 or stratum > 15:
+        return InfraResult(address, f"not synchronised (leap {leap}, stratum {stratum})", ROLE_NTP, "fail")
+    seconds, fraction = struct.unpack("!II", data[40:48])
+    server_time = seconds - _NTP_EPOCH_OFFSET + fraction / 2**32
+    offset = server_time - (sent + received) / 2
+    detail = f"stratum {stratum}, offset {offset:+.3f}s"
+    if abs(offset) > NTP_MAX_OFFSET_SECONDS:
+        return InfraResult(address, f"{detail} (more than {NTP_MAX_OFFSET_SECONDS:g}s)", ROLE_NTP, "fail")
+    return InfraResult(address, detail, ROLE_NTP, "ok")
+
+
+def probe_smtp(address: str, timeout: float) -> InfraResult:
+    """Connect to `address` on port 25 and read the greeting (it never authenticates and never sends mail)."""
+    banner = _probe_address(address, address, SMTP_PORT, timeout)
+    if banner is None:
+        return InfraResult(address, f"no 220 greeting on port {SMTP_PORT}", ROLE_SMTP_RELAY, "fail")
+    return InfraResult(address, banner, ROLE_SMTP_RELAY, "ok")
+
+
+# Seconds from the NTP epoch (1900) to the Unix epoch (1970).
+_NTP_EPOCH_OFFSET = 2208988800
+
+
+def _probe_service(service: InfraService, known_name: str | None, timeout: float) -> list[InfraResult]:
+    if service.role in (ROLE_DHCP4, ROLE_DHCP6):
+        return [
+            InfraResult(
+                "",
+                "not probed from here: where the daemon runs is not declared, and a lease probe needs a client",
+                service.role,
+                "skip",
+            )
+        ]
+    if not service.addresses:
+        return [InfraResult("", "declared with no address to ask", service.role, "fail")]
+    results: list[InfraResult] = []
+    for address in service.addresses:
+        if service.role in (ROLE_DNS_AUTH, ROLE_DNS_RECURSOR):
+            if known_name is None:
+                results.append(InfraResult(address, "no nameserver name is declared to ask for", service.role, "fail"))
+                continue
+            results.append(probe_dns(address, known_name, service.role, timeout))
+        elif service.role == ROLE_NTP:
+            results.append(probe_ntp(address, timeout))
+        elif service.role == ROLE_SMTP_RELAY:
+            results.append(probe_smtp(address, timeout))
+    return results

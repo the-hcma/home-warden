@@ -241,3 +241,52 @@ def test_health_catalog_reserved_name_collision_is_a_500(tmp_path: Path, monkeyp
 
     assert resp.status_code == 500
     assert "reserved" in resp.json()["detail"]
+
+
+def test_health_infrastructure_requires_session() -> None:
+    client = TestClient(create_app(session_secret="test-session-secret"), base_url="https://testserver")
+    assert client.get("/health/infrastructure").status_code == 401
+
+
+def test_health_infrastructure_host_guard_refused() -> None:
+    client = make_client()
+    with patch("app.api.catalog_health_routes.enforce_host_guard", return_value=False):
+        assert client.get("/health/infrastructure").status_code == 503
+
+
+def test_health_infrastructure_reports_checks_and_problems(tmp_path: Path) -> None:
+    from app.infra_probes import InfraResult
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    results = [InfraResult("192.0.2.10", "stratum 2, offset +0.001s", "ntp", "ok")]
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path, zones=None)),
+        patch("app.api.catalog_health_routes.probe_catalog", return_value=results),
+    ):
+        resp = client.get("/health/infrastructure")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["healthy"] is False
+    assert any("zones.yml" in problem for problem in body["problems"])
+    assert body["checks"] == [
+        {"address": "192.0.2.10", "detail": "stratum 2, offset +0.001s", "role": "ntp", "status": "ok"}
+    ]
+
+
+def test_health_infrastructure_healthy_when_every_probe_is_ok(tmp_path: Path) -> None:
+    from app.infra_probes import InfraResult
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
+        patch(
+            "app.api.catalog_health_routes.probe_catalog",
+            return_value=[InfraResult("192.0.2.10", "x", "ntp", "ok"), InfraResult("", "n", "dhcp4", "skip")],
+        ),
+    ):
+        body = client.get("/health/infrastructure").json()
+    assert body["healthy"] is True and body["problems"] == []
