@@ -8,8 +8,9 @@
 # the install without a package index). After an install killed by its timeout, or one apt reports as interrupted,
 # it first runs `dpkg --configure --pending` (best effort, inside the budget) so the retry does not stop at a
 # half-configured package. Anything else, such as a broken dependency, fails at once, because retrying
-# would only repeat it. The one known cost: a misspelled package next to an update warning looks like a missing index,
-# so it is retried too, inside the same bounds. The retries are bounded three ways: a number of
+# would only repeat it. Access errors (401, 403, 407) are matched per line, so they stop a retry only when no other
+# fetch line looks transient. The one known cost: a misspelled package next to an update fetch warning looks like a
+# missing index, so it is retried too, inside the same bounds. The retries are bounded three ways: a number of
 # attempts, a total budget in seconds that every attempt's timeouts are clamped to, and a pause between attempts.
 # A mirror that stalls then costs at most the budget (the few seconds `timeout` waits after TERM before it kills apt are
 # reserved inside each attempt's limit), not the whole job or the merge queue's check window (#201, and the install that
@@ -24,7 +25,9 @@
 #   APT_INSTALL_JITTER           Most seconds of random jitter added to the pause (default: the pause itself)
 #   APT_INSTALL_MIN_ATTEMPT      Least budget worth starting an attempt with, in seconds (default 20)
 #
-# Machine-parseable output: `NOTE: APT_INSTALL_RETRY`, `ERROR: APT_INSTALL_FAILED` and `ERROR: WAIT_TIMEOUT`.
+# Machine-parseable output: `NOTE: APT_INSTALL_RETRY`, `NOTE: APT_INSTALL_RECOVERED`,
+# `NOTE: APT_INSTALL_RECOVER_FAILED`, `NOTE: APT_INSTALL_RECOVER_SKIPPED`, `ERROR: APT_INSTALL_FAILED` and
+# `ERROR: WAIT_TIMEOUT`.
 
 set -euo pipefail
 
@@ -81,11 +84,23 @@ apt_install_missing_index='Unable to locate package|has no installation candidat
 apt_install_missing_index+='|is not available, but is referred to'
 readonly apt_install_missing_index
 
-# apt_install_reason <exit code> <update output> <install output> — "timeout" or "fetch" for a transient failure,
-# nothing otherwise. A fetch error in the install output is transient. One in the update output only makes an install
-# failure transient when that failure is the missing-index kind: an update that could not reach the mirror may still
-# exit 0 with just a warning and leave the install without an index, but a warning about some unrelated repository
-# must not turn a broken dependency into a retry.
+# apt_install_transient_fetch <output> — status 0 when some line of the output is a mirror fetch error that is not
+# itself an access error (401, 403, 407). Judged per line: a 403 from one unrelated repository must not cancel the retry
+# when another line shows a real transient failure from the main mirror, and a lone access error never retries.
+apt_install_transient_fetch() {
+  local lines
+  lines="$(grep --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${1}" || true)"
+  [[ -n "${lines}" ]] || return 1
+  grep --invert-match --extended-regexp --ignore-case "${apt_install_permanent_errors}" <<<"${lines}" >/dev/null
+}
+
+# apt_install_reason <exit code> <update output> <install output> — why a failure is worth a retry, nothing otherwise:
+#   timeout      the command ran out of time (exit 124, or 137 when it had to be killed)
+#   interrupted  apt says dpkg was interrupted; the caller recovers the package database before retrying
+#   fetch        a mirror fetch error (see apt_install_transient_fetch) in the install output, or in the update output
+#                when the install then misses its package index (Unable to locate package and the like), because an
+#                update that fetched nothing can still exit 0 with only a warning
+# Anything else, including a failure whose only fetch errors are access errors (401, 403, 407), prints nothing.
 apt_install_reason() {
   local -r code="${1}"
   local -r update_output="${2}"
@@ -98,15 +113,11 @@ apt_install_reason() {
     echo "interrupted"
     return 0
   fi
-  if grep --quiet --extended-regexp --ignore-case "${apt_install_permanent_errors}" <<<"${install_output}"; then
-    return 0
-  fi
-  if grep --quiet --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${install_output}"; then
+  if apt_install_transient_fetch "${install_output}"; then
     echo "fetch"
     return 0
   fi
-  if ! grep --quiet --extended-regexp --ignore-case "${apt_install_permanent_errors}" <<<"${update_output}" &&
-    grep --quiet --extended-regexp --ignore-case "${apt_install_fetch_errors}" <<<"${update_output}" &&
+  if apt_install_transient_fetch "${update_output}" &&
     grep --quiet --extended-regexp --ignore-case "${apt_install_missing_index}" <<<"${install_output}"; then
     echo "fetch"
   fi

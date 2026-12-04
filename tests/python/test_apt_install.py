@@ -7,6 +7,7 @@ command line, and `apt-get` is a stub that plays back scripted exit codes and ou
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -24,7 +25,7 @@ echo "$*" >>"$n_file"
 n=$(wc -l <"$n_file")
 line=$(sed -n "${n}p" "$STUB_DIR/script")
 [[ -n "$line" ]] || line=$(tail -n 1 "$STUB_DIR/script")
-printf '%s\\n' "${line#*|}"
+printf '%b\\n' "${line#*|}"
 exit "${line%%|*}"
 """
 
@@ -332,7 +333,9 @@ def test_the_recovery_is_skipped_when_the_budget_cannot_give_it_a_real_limit(stu
         },
     )
     assert result.returncode == 0, result.stderr
-    assert "NOTE: APT_INSTALL_RECOVER_SKIPPED budget_left=3s" in result.stderr
+    # SECONDS counts whole seconds, so a boundary can fall mid-run: the value is only required to be within the grace.
+    match = re.search(r"NOTE: APT_INSTALL_RECOVER_SKIPPED budget_left=(\d+)s", result.stderr)
+    assert match and int(match.group(1)) <= 5
     assert _dpkg_calls(stubs) == []
 
 
@@ -352,6 +355,26 @@ def test_an_update_that_itself_fails_with_an_access_error_is_permanent(stubs: Pa
     assert result.returncode == 100
     assert "transient=0" in result.stderr and "RETRY" not in result.stderr
     assert [call.split()[0] for call in _calls(stubs)] == ["update"]
+
+
+def test_a_403_from_an_unrelated_repository_does_not_cancel_a_retry_for_a_real_transient_failure(stubs: Path) -> None:
+    update = (
+        "W: Failed to fetch https://packages.example.net/dists/x/InRelease  403  Forbidden [IP: 192.0.2.1 443]\\n"
+        "W: Failed to fetch http://archive.example/dists/y/InRelease  Connection timed out [IP: 192.0.2.2 80]"
+    )
+    result = _run(stubs, [f"0|{update}", "100|E: Unable to locate package nginx", "0|ok", "0|ok"], "nginx")
+    assert result.returncode == 0, result.stderr
+    assert "reason=fetch" in result.stderr
+
+
+def test_a_403_for_one_package_does_not_hide_a_transient_failure_for_another_in_the_install(stubs: Path) -> None:
+    install = (
+        "E: Failed to fetch http://mirror.example/pool/a.deb  403  Forbidden [IP: 192.0.2.1 80]\\n"
+        "E: Failed to fetch http://mirror.example/pool/b.deb  Connection timed out [IP: 192.0.2.1 80]"
+    )
+    result = _run(stubs, ["0|ok", f"100|{install}", "0|ok", "0|ok"], "nginx")
+    assert result.returncode == 0, result.stderr
+    assert "reason=fetch" in result.stderr
 
 
 def test_no_package_is_a_usage_error(stubs: Path) -> None:
