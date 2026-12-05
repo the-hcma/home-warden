@@ -188,7 +188,8 @@ def _dhcp_statements(text: str) -> list[tuple[str, str]]:
     """The text split into (statement, terminator) pairs, where the terminator is the `;`, `{` or `}` that ended it
     (an empty string at the end of the text). Statements do not depend on line breaks, as in dhcpd.conf itself. A `#`
     outside double quotes starts a comment that runs to the end of the line, whether it has the line to itself or
-    follows a statement, and a `;`, `{`, `}` or `"` inside a comment means nothing."""
+    follows a statement, and a `;`, `{`, `}` or `"` inside a comment means nothing. A `}` with no text before it is kept
+    as an empty statement, so a caller can see where a block ends."""
     statements: list[tuple[str, str]] = []
     current: list[str] = []
     quoted = False
@@ -224,7 +225,8 @@ def _dhcp_statements(text: str) -> list[tuple[str, str]]:
         pieces = _split_at_options(statement)
         split.extend((piece, "") for piece in pieces[:-1])
         split.append((pieces[-1], terminator))
-    return [(statement, terminator) for statement, terminator in split if statement]
+    # A lone `}` has no text but still ends a block, so callers that track scopes see it.
+    return [(statement, terminator) for statement, terminator in split if statement or terminator == "}"]
 
 
 def _dhcp_string_options(text: str, option: str, problems: list[str]) -> tuple[str, ...]:

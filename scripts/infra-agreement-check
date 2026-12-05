@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Check that the served-config repository's facts (DNS zones, DHCP) agree with each other (home-warden#276, phase 2).
+# Thin wrapper around the app.infra_agreement_cli console script -- see that module's docstring for env vars, flags,
+# and exit codes.
+#
+# Usage:
+#   ./scripts/infra-agreement-check
+#   ./scripts/infra-agreement-check --home-dir /path/to/home
+
+set -euo pipefail
+
+# No `cd`: a relative --home-dir (the served-config repository's CI runs from its own checkout) must keep meaning the
+# caller's directory, so uv is pointed at this repository with --project instead.
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "infra-agreement-check: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
+  exit 2
+fi
+
+# Prepare the environment in its own step: uv exits 1 for a dependency or sync failure, and 1 means "a check failed" here,
+# so a caller could not tell a broken environment from a disagreement. --no-sync keeps the run itself from syncing again.
+if ! uv sync --quiet --project "${repo_dir}"; then
+  echo "infra-agreement-check: uv could not prepare the environment in ${repo_dir}" >&2
+  exit 2
+fi
+
+exec uv run --no-sync --project "${repo_dir}" infra-agreement-check "$@"

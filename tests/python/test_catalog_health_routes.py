@@ -305,3 +305,25 @@ def test_infrastructure_health_probes_the_services_concurrently(tmp_path) -> Non
         resp = client.get("/health/infrastructure")
     assert resp.status_code == 200
     assert probe.call_args.kwargs["workers"] == INFRA_PROBE_WORKERS > 1
+
+
+def test_infrastructure_agreement_reports_the_checks_and_whether_any_failed(tmp_path) -> None:
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path, dhcp4=None)),
+    ):
+        resp = client.get("/health/infrastructure/agreement")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["healthy"] is False
+    assert {c["check"]: c["status"] for c in body["checks"]}["catalog-readable"] == "fail"
+
+
+def test_infrastructure_agreement_is_refused_on_a_host_that_is_not_the_designated_one() -> None:
+    client = make_client()
+    with patch("app.api.catalog_health_routes.enforce_host_guard", return_value=False):
+        resp = client.get("/health/infrastructure/agreement")
+    assert resp.status_code == 503
