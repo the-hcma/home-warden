@@ -301,3 +301,42 @@ def test_a_service_name_that_is_only_a_cname_is_reported_without_mentioning_a_re
     assert status == "fail"
     assert "smtp.lan.example.test has cname record(s) and no a record" in detail
     assert "besides" not in detail
+
+
+def test_a_domain_whose_block_inherits_no_ntp_servers_fails_even_when_a_sibling_block_hands_them_out(
+    tmp_path: Path,
+) -> None:
+    dhcp = """\
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option domain-name "lan.example.test";
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+}
+subnet 198.51.100.0 netmask 255.255.255.0 {
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "fail"
+    assert "ntp.lan.example.test but DHCP hands out no option ntp-servers in lan.example.test" in detail
+
+
+@pytest.mark.parametrize("extra", ["txt", "mx"])
+def test_a_txt_or_mx_record_on_a_service_name_is_left_alone(tmp_path: Path, extra: str) -> None:
+    content = '"v=spf1 a -all"' if extra == "txt" else "10 dns1.lan.example.test."
+    zones = ZONES.replace(
+        "    smtp.lan.example.test:\n",
+        f"    smtp.lan.example.test:\n    - {extra}:\n        content: {content}\n        ttl: 3600\n",
+    )
+    assert zones != ZONES
+    status, detail = _by_check(tmp_path, zones=zones, dhcp4=AGREEING_DHCP4)[CHECK_NAMES_ARE_PLAIN]
+    assert status == "ok", detail
+
+
+def test_a_fixed_address_name_with_unreadable_zones_blames_the_zones_file_not_the_names(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4.replace("fixed-address 192.0.2.20;", "fixed-address dns2.lan.example.test;")
+    status, detail = _by_check(tmp_path, zones=None, dhcp4=dhcp)[CHECK_RESERVED]
+    assert status == "fail"
+    assert "dns/zones.yml could not be read" in detail and "dns2.lan.example.test" in detail
+    assert "are not in the zones" not in detail

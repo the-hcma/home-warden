@@ -16,14 +16,15 @@ IPv4 addresses) and the checks that need it are skipped, so one broken file does
 - `ntp-name-matches-dhcp`: DHCP options are scoped (a subnet, a group, a host inherits what encloses it), so each
   `domain-name` is paired with the `ntp-servers` in effect in the same scope, and those servers are exactly the `a`
   records of `ntp.<that domain-name>`; a domain DHCP hands NTP servers to without such a name, and an `ntp.<domain>`
-  that no scope hands NTP servers for, both fail. When no scope has both options, every `ntp-servers` declared is
-  compared with every `ntp.<domain>` name.
+  that no scope hands NTP servers for (including one whose `domain-name` sits in a block that inherits no
+  `ntp-servers`), both fail.
 - `resolvers-are-nameservers`: every resolver DHCP hands out (`option domain-name-servers`) is the address of a
   nameserver the zones declare (an `ns` name that has an `a` record).
 - `service-addresses-are-reserved`: every address of a nameserver, a DHCP resolver, an NTP server and an SMTP relay
   is a `fixed-address` of a DHCP host reservation, so DHCP never gives it to another device.
-- `service-names-are-plain-a-records`: `ntp.<domain-name>` and `smtp.<domain-name>` hold `a` records only: a CNAME
-  or an AAAA record would send a client to an address that may not run the service.
+- `service-names-are-plain-a-records`: `ntp.<domain-name>` and `smtp.<domain-name>` have no CNAME and no AAAA record,
+  which would send a client to an address that may not run the service (other types, a TXT for SPF or an MX, do not
+  change where a client connects and are left alone).
 """
 
 from __future__ import annotations
@@ -51,6 +52,9 @@ CHECK_NTP_MATCHES = "ntp-name-matches-dhcp"
 CHECK_READABLE = "catalog-readable"
 CHECK_RESERVED = "service-addresses-are-reserved"
 CHECK_RESOLVERS = "resolvers-are-nameservers"
+
+# Record types that send a client to another address than the name's `a` records give it.
+_ADDRESS_CHANGING_TYPES = frozenset({"aaaa", "cname"})
 
 
 @dataclass(frozen=True)
@@ -141,11 +145,18 @@ def _addresses_are_reserved(
     missing = sorted(address for address in wanted if address not in reserved)
     if missing:
         detail = "; ".join(f"{address} ({', '.join(dict.fromkeys(wanted[address]))})" for address in missing)
-        note = (
-            f" (these fixed-address names are not in the zones, so they could not be resolved: {', '.join(unresolved)})"
-            if unresolved
-            else ""
-        )
+        if not unresolved:
+            note = ""
+        elif zones is None:
+            note = (
+                " (dns/zones.yml could not be read, so these fixed-address names could not be resolved: "
+                f"{', '.join(unresolved)})"
+            )
+        else:
+            note = (
+                " (these fixed-address names are not in the zones, so they could not be resolved: "
+                f"{', '.join(unresolved)})"
+            )
         return AgreementResult(
             CHECK_RESERVED, f"not a fixed-address of any DHCP host reservation: {detail}{note}", "fail"
         )
@@ -174,7 +185,7 @@ def _names_are_plain(zones: dict | None, domains: tuple[str, ...], have_dhcp: bo
             if not types:
                 continue
             checked.append(name)
-            extra = sorted(types - {"a"})
+            extra = sorted(types & _ADDRESS_CHANGING_TYPES)
             if extra:
                 bad.append(
                     f"{name} has {', '.join(extra)} record(s) besides its a records"
@@ -185,7 +196,7 @@ def _names_are_plain(zones: dict | None, domains: tuple[str, ...], have_dhcp: bo
         return AgreementResult(CHECK_NAMES_ARE_PLAIN, "no ntp.<domain> or smtp.<domain> name is declared", "skip")
     if bad:
         return AgreementResult(CHECK_NAMES_ARE_PLAIN, "; ".join(bad), "fail")
-    return AgreementResult(CHECK_NAMES_ARE_PLAIN, f"{', '.join(checked)}: a records only", "ok")
+    return AgreementResult(CHECK_NAMES_ARE_PLAIN, f"{', '.join(checked)}: no cname or aaaa record", "ok")
 
 
 def _ntp_matches(
@@ -213,8 +224,6 @@ def _ntp_matches(
             f"the zones declare {', '.join(named)} but DHCP hands out no option ntp-servers",
             "fail",
         )
-    if not scopes:  # no scope pairs a domain-name with ntp-servers: every name is compared with everything handed out
-        scopes = tuple((name.removeprefix("ntp."), dhcp_servers) for name in named)
     problems: list[str] = []
     handed_out: dict[str, set[tuple[str, ...]]] = {}
     for domain, servers in scopes:
