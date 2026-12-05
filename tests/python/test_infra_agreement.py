@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -121,25 +120,35 @@ def test_no_dhcp_file_skips_the_checks_that_need_it(tmp_path: Path) -> None:
     assert status == "skip" and "needs both dns/zones.yml and dhcp/dhcpd.conf" in detail
 
 
-def test_the_cli_exits_zero_when_the_files_agree_and_one_when_a_check_fails(tmp_path: Path) -> None:
+def test_the_cli_exits_zero_when_the_files_agree_and_one_when_a_check_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app.infra_agreement_cli import main
+
     good = make_home(tmp_path / "good", dhcp4=AGREEING_DHCP4)
     bad = make_home(
         tmp_path / "bad",
         dhcp4=AGREEING_DHCP4.replace("domain-name-servers 192.0.2.10, 192.0.2.20", "domain-name-servers 192.0.2.99"),
     )
-    run = lambda home: subprocess.run(  # noqa: E731
-        [sys.executable, "-m", "app.infra_agreement_cli", "--home-dir", str(home)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    ok = run(good)
-    assert ok.returncode == 0, ok.stderr
-    assert {r["check"]: r["status"] for r in json.loads(ok.stdout)}[CHECK_RESOLVERS] == "ok"
-    failed = run(bad)
-    assert failed.returncode == 1
-    assert "FAIL" in failed.stderr and CHECK_RESOLVERS in failed.stderr
+    monkeypatch.setattr(sys, "argv", ["infra-agreement-check", "--home-dir", str(good)])
+    assert main() == 0
+    captured = capsys.readouterr()
+    assert {r["check"]: r["status"] for r in json.loads(captured.out)}[CHECK_RESOLVERS] == "ok"
+    monkeypatch.setattr(sys, "argv", ["infra-agreement-check", "--home-dir", str(bad)])
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert "FAIL" in captured.err and CHECK_RESOLVERS in captured.err
+
+
+def test_the_cli_exits_two_on_an_unexpected_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from app import infra_agreement_cli
+
+    def boom(_home: Path) -> list:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sys, "argv", ["infra-agreement-check", "--home-dir", str(tmp_path)])
+    monkeypatch.setattr(infra_agreement_cli, "check_agreement", boom)
+    assert infra_agreement_cli.main() == 2
 
 
 TWO_DOMAIN_ZONES = (
@@ -217,20 +226,31 @@ def test_an_a_record_that_is_not_an_ipv4_address_is_a_catalog_failure(tmp_path: 
     assert status == "fail" and "somehost" in detail and "not an IPv4 address" in detail
 
 
-@pytest.mark.skipif(shutil.which("uv") is None, reason="the wrapper runs through uv")
-def test_the_wrapper_keeps_a_relative_home_dir_relative_to_the_callers_directory(tmp_path: Path) -> None:
-    make_home(tmp_path / "checkout", dhcp4=AGREEING_DHCP4)
+def test_the_wrapper_keeps_the_callers_directory_and_points_uv_at_this_repository(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    record = tmp_path / "uv-call"
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(f'#!/bin/bash\n{{ pwd; printf "%s\\n" "$@"; }} > "{record}"\n')
+    fake_uv.chmod(0o755)
+    caller = tmp_path / "caller"
+    caller.mkdir()
     wrapper = Path(__file__).resolve().parents[2] / "scripts" / "infra-agreement-check"
     result = subprocess.run(
         [str(wrapper), "--home-dir", "checkout"],
         capture_output=True,
-        cwd=tmp_path,
+        cwd=caller,
+        env={"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path)},
         text=True,
-        timeout=180,
+        timeout=30,
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert {r["check"]: r["status"] for r in json.loads(result.stdout)}[CHECK_RESOLVERS] == "ok"
+    lines = record.read_text().splitlines()
+    assert Path(lines[0]).resolve() == caller.resolve()  # no cd: a relative --home-dir keeps its meaning
+    assert lines[1:3] == ["run", "--project"]
+    assert Path(lines[3]).resolve() == wrapper.parents[1].resolve()
+    assert lines[4:] == ["infra-agreement-check", "--home-dir", "checkout"]
 
 
 def test_a_global_ntp_option_written_after_the_subnets_still_reaches_them(tmp_path: Path) -> None:
@@ -418,7 +438,7 @@ def test_a_client_specific_block_that_sets_an_ntp_option_is_reported_not_guessed
     dhcp = AGREEING_DHCP4 + f"{block} special {{ option {option} {value}; }}\n"
     status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
     assert status == "fail"
-    assert f"a {block} block sets {option}" in detail and "does not model" in detail
+    assert f"a '{block}' block sets {option}" in detail and "does not model" in detail
 
 
 def test_a_root_domain_that_every_subnet_overrides_is_not_compared(tmp_path: Path) -> None:
@@ -473,3 +493,103 @@ def test_an_unterminated_fixed_address_is_a_catalog_failure_and_is_not_a_reserva
     assert checks[CHECK_READABLE][0] == "fail" and "fixed-address statement has no ';'" in checks[CHECK_READABLE][1]
     status, detail = checks[CHECK_RESERVED]
     assert status == "fail" and "192.0.2.20" in detail
+
+
+def test_a_group_that_sets_ntp_servers_for_its_hosts_is_reported(tmp_path: Path) -> None:
+    dhcp = (
+        AGREEING_DHCP4
+        + "group {\n  option ntp-servers 192.0.2.99;\n  host plain { hardware ethernet 00:00:5e:00:53:09; }\n}\n"
+    )
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "fail" and "a 'group' block sets ntp-servers" in detail
+
+
+def test_a_group_that_encloses_the_subnets_is_not_an_override(tmp_path: Path) -> None:
+    dhcp = """\
+group {
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+  subnet 192.0.2.0 netmask 255.255.255.0 {
+    option domain-name "lan.example.test";
+    option domain-name-servers 192.0.2.10, 192.0.2.20;
+  }
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "ok", detail
+
+
+def test_an_if_block_that_sets_ntp_servers_in_a_subnet_is_reported(tmp_path: Path) -> None:
+    dhcp = """\
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option domain-name "lan.example.test";
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+  if exists user-class {
+    option ntp-servers 192.0.2.99;
+  }
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "fail" and "a 'if' block sets ntp-servers" in detail
+
+
+@pytest.mark.parametrize("mangle", ["drop", "extra"])
+def test_unbalanced_dhcp_blocks_are_a_catalog_failure(tmp_path: Path, mangle: str) -> None:
+    dhcp = AGREEING_DHCP4.rstrip().removesuffix("}") + "\n" if mangle == "drop" else AGREEING_DHCP4 + "}\n"
+    assert dhcp != AGREEING_DHCP4
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_READABLE]
+    assert status == "fail"
+    assert ("is not closed" if mangle == "drop" else "closes no block") in detail
+
+
+def test_a_value_a_subnet_overrides_is_not_held_to_the_reservation_check(tmp_path: Path) -> None:
+    dhcp = """\
+option ntp-servers 192.0.2.99;
+option domain-name-servers 192.0.2.98;
+option domain-name "unused.example.test";
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option domain-name "lan.example.test";
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    zones = (
+        ZONES
+        + """\
+- domain: unused.example.test
+  ttl: 3600
+  records:
+    smtp.unused.example.test:
+    - a:
+        content: 192.0.2.77
+        ttl: 3600
+"""
+    )
+    checks = _by_check(tmp_path, zones=zones, dhcp4=dhcp)
+    assert checks[CHECK_RESERVED][0] == "ok", checks[CHECK_RESERVED][1]
+    assert checks[CHECK_RESOLVERS][0] == "ok", checks[CHECK_RESOLVERS][1]
+    assert checks[CHECK_NTP_MATCHES][0] == "ok", checks[CHECK_NTP_MATCHES][1]
+
+
+def test_a_service_address_inside_a_dynamic_range_fails_even_when_it_is_reserved(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4.replace(
+        'option domain-name "lan.example.test";',
+        'option domain-name "lan.example.test";\nrange 192.0.2.15 192.0.2.30;',
+    )
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_RESERVED]
+    assert status == "fail"
+    assert "192.0.2.20 (in the dynamic range 192.0.2.15-192.0.2.30)" in detail and "192.0.2.10 (" not in detail
+
+
+def test_service_addresses_outside_every_dynamic_range_pass(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4.replace(
+        'option domain-name "lan.example.test";',
+        'option domain-name "lan.example.test";\nrange 192.0.2.100 192.0.2.200;',
+    )
+    assert _by_check(tmp_path, dhcp4=dhcp)[CHECK_RESERVED][0] == "ok"

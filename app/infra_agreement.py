@@ -12,20 +12,26 @@ already failed on: a missing file is a failure, never a skip, so a checkout with
 cannot be read or parsed is one `fail` of its own (`catalog-readable`, which also lists the `a` records that are not
 IPv4 addresses) and the checks that need it are skipped, so one broken file does not hide the others.
 
-- `catalog-readable`: `dns/zones.yml` and `dhcp/dhcpd.conf` parse, and the values the checks read are well formed.
+- `catalog-readable`: `dns/zones.yml` and `dhcp/dhcpd.conf` parse (blocks balanced, statements ended with `;`), and the
+  values the checks read are well formed.
 - `ntp-name-matches-dhcp`: DHCP options are scoped (a subnet, a group, a host inherits what encloses it), so each
   `domain-name` is paired with the `ntp-servers` in effect in the same scope, and those servers are exactly the `a`
   records of `ntp.<that domain-name>`. The clients live in the `subnet` blocks (the file itself stands in when it has
   none), so a subnet that gets a `domain-name` and no `ntp-servers` fails, even when another subnet of the domain has
   them, and so do a domain DHCP hands NTP servers to without such a name, an `ntp.<domain>` that no subnet hands NTP
   servers for, and NTP servers with no `domain-name` to derive the name from.
-  A `host`, `pool` or `class` block that sets `domain-name` or `ntp-servers` itself is a failure of its own: what it
-  hands out depends on dhcpd's lookup order across subnets, which the check does not model, so it reports the block and
-  does not guess. Only the domains in effect in a subnet are compared with the zones.
+  A block that sets `domain-name` or `ntp-servers` itself and is not a `subnet`, a `shared-network` or something that
+  encloses a subnet (a `host`, a `pool`, a `class`, a `group` of hosts, an `if`) is a failure of its own: what it hands
+  out depends on dhcpd's lookup order across subnets, which the check does not model, so it reports the block and does
+  not guess.
+
+  Every check works from the values in effect in the subnets, not from every value written in the file: a global value
+  that every subnet overrides, or a global `domain-name` no subnet uses, adds no requirement.
 - `resolvers-are-nameservers`: every resolver DHCP hands out (`option domain-name-servers`) is the address of a
   nameserver the zones declare (an `ns` name that has an `a` record); resolvers with no such nameserver declared fail.
 - `service-addresses-are-reserved`: every address of a nameserver, a DHCP resolver, an NTP server and an SMTP relay
-  is a `fixed-address` of a DHCP host reservation, so DHCP never gives it to another device.
+  is a `fixed-address` of a DHCP host reservation and outside every dynamic `range` (dhcpd does not keep a
+  reserved address out of a range, so a client that matches no reservation could be given it).
 - `service-names-are-plain-a-records`: `ntp.<domain-name>` and `smtp.<domain-name>` have no CNAME and no AAAA record,
   which would send a client to an address that may not run the service (other types, a TXT for SPF or an MX, do not
   change where a client connects and are left alone).
@@ -33,6 +39,7 @@ IPv4 addresses) and the checks that need it are skipped, so one broken file does
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,7 +66,7 @@ CHECK_RESOLVERS = "resolvers-are-nameservers"
 
 # Record types that send a client to another address than the name's `a` records give it.
 _ADDRESS_CHANGING_TYPES = frozenset({"aaaa", "cname"})
-_CLIENT_SPECIFIC_BLOCKS = frozenset({"class", "host", "pool", "subclass"})
+_NOT_CLIENT_SPECIFIC_BLOCKS = frozenset({"root", "shared-network", "subnet"})
 
 
 @dataclass(frozen=True)
@@ -74,23 +81,22 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
     problems: list[str] = []
     zones = _read_zones(home_dir / "dns" / "zones.yml", problems)
     dhcp4 = _read_text(home_dir / "dhcp" / "dhcpd.conf", problems)
-    domains: tuple[str, ...] = ()
-    resolvers: tuple[str, ...] = ()
-    ntp_servers: tuple[str, ...] = ()
-    ntp_scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()
-    ntp_overrides: tuple[str, ...] = ()
+    view = _DhcpView()
     ntp_unreadable = False
     reserved: set[str] = set()
     unresolved: tuple[str, ...] = ()
     if zones is not None:
         problems.extend(_non_ipv4_a_problems(zones))
     if dhcp4 is not None:
-        domains = tuple(dict.fromkeys(_dns_name(d) for d in _dhcp_string_options(dhcp4, "domain-name", problems)))
-        resolvers = _dhcp_address_list(dhcp4, "domain-name-servers", problems)
+        # These reads report what is malformed (a name where an address belongs, a missing ';'); the checks below use
+        # the values in effect, which `_dhcp_view` works out.
+        _dhcp_string_options(dhcp4, "domain-name", problems)
+        _dhcp_address_list(dhcp4, "domain-name-servers", problems)
         before = len(problems)
-        ntp_servers = _dhcp_address_list(dhcp4, "ntp-servers", problems)
+        _dhcp_address_list(dhcp4, "ntp-servers", problems)
         ntp_unreadable = len(problems) > before
-        ntp_scopes, ntp_overrides = _ntp_scopes(dhcp4)
+        view = _dhcp_view(dhcp4)
+        problems.extend(view.problems)
         reserved, unresolved = _reserved_addresses(dhcp4, zones, problems)
 
     results = [
@@ -98,15 +104,26 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
         if problems
         else AgreementResult(CHECK_READABLE, "dns/zones.yml and dhcp/dhcpd.conf were read", "ok")
     ]
-    results.append(
-        _ntp_matches(zones, domains, ntp_servers, ntp_scopes, ntp_overrides, ntp_unreadable, dhcp4 is not None)
-    )
-    results.append(_resolvers_are_nameservers(zones, resolvers, dhcp4 is not None))
-    results.append(
-        _addresses_are_reserved(zones, domains, resolvers, ntp_servers, reserved, unresolved, dhcp4 is not None)
-    )
-    results.append(_names_are_plain(zones, domains, dhcp4 is not None))
+    have_dhcp = dhcp4 is not None
+    results.append(_ntp_matches(zones, view.ntp_servers, view.ntp_pairs, view.overrides, ntp_unreadable, have_dhcp))
+    results.append(_resolvers_are_nameservers(zones, view.resolvers, have_dhcp))
+    results.append(_addresses_are_reserved(zones, view, reserved, unresolved, have_dhcp))
+    results.append(_names_are_plain(zones, view.domains, have_dhcp))
     return results
+
+
+class _DhcpView:
+    """What `dhcpd.conf` hands to its clients, read once: the values in effect in the client scopes (the `subnet`
+    blocks, or the file itself when it has none), not every value written anywhere in the file."""
+
+    def __init__(self) -> None:
+        self.domains: tuple[str, ...] = ()
+        self.ntp_pairs: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        self.ntp_servers: tuple[str, ...] = ()
+        self.overrides: tuple[str, ...] = ()
+        self.problems: tuple[str, ...] = ()
+        self.ranges: tuple[tuple[ipaddress.IPv4Address, ipaddress.IPv4Address], ...] = ()
+        self.resolvers: tuple[str, ...] = ()
 
 
 class _Scope:
@@ -118,6 +135,7 @@ class _Scope:
         self.kind = kind
         self.ntp: tuple[str, ...] | None = None
         self.parent = parent
+        self.resolvers: tuple[str, ...] | None = None
 
     def effective(self, key: str) -> object:
         scope: _Scope | None = self
@@ -131,9 +149,7 @@ class _Scope:
 
 def _addresses_are_reserved(
     zones: dict | None,
-    domains: tuple[str, ...],
-    resolvers: tuple[str, ...],
-    ntp_servers: tuple[str, ...],
+    view: _DhcpView,
     reserved: set[str],
     unresolved: tuple[str, ...],
     have_dhcp: bool,
@@ -141,15 +157,15 @@ def _addresses_are_reserved(
     if not have_dhcp:
         return AgreementResult(CHECK_RESERVED, "dhcp/dhcpd.conf is not readable, so no reservation is known", "skip")
     wanted: dict[str, list[str]] = {}
-    for address in resolvers:
+    for address in view.resolvers:
         wanted.setdefault(address, []).append("a DHCP resolver")
-    for address in ntp_servers:
+    for address in view.ntp_servers:
         wanted.setdefault(address, []).append("a DHCP NTP server")
     if zones is not None:
         for name in _ns_names(zones):
             for address in _a_records(zones, name):
                 wanted.setdefault(address, []).append(f"nameserver {name}")
-        for domain in domains:
+        for domain in view.domains:
             for label in ("ntp", "smtp"):
                 for address in _a_records(zones, f"{label}.{domain}"):
                     wanted.setdefault(address, []).append(f"{label}.{domain}")
@@ -172,6 +188,19 @@ def _addresses_are_reserved(
             )
         return AgreementResult(
             CHECK_RESERVED, f"not a fixed-address of any DHCP host reservation: {detail}{note}", "fail"
+        )
+    in_range = sorted(
+        f"{address} (in the dynamic range {low}-{high})"
+        for address in wanted
+        for low, high in view.ranges
+        if low <= ipaddress.IPv4Address(address) <= high
+    )
+    if in_range:
+        return AgreementResult(
+            CHECK_RESERVED,
+            f"a service address is reserved but also inside a dynamic range, which dhcpd does not exclude it from: "
+            f"{'; '.join(in_range)}",
+            "fail",
         )
     return AgreementResult(CHECK_RESERVED, f"{len(wanted)} service address(es) are all reserved", "ok")
 
@@ -214,7 +243,6 @@ def _names_are_plain(zones: dict | None, domains: tuple[str, ...], have_dhcp: bo
 
 def _ntp_matches(
     zones: dict | None,
-    domains: tuple[str, ...],
     dhcp_servers: tuple[str, ...],
     scopes: tuple[tuple[str, tuple[str, ...]], ...],
     overrides: tuple[str, ...],
@@ -234,7 +262,7 @@ def _ntp_matches(
             "what a host, pool or class hands out instead, so set them in the subnet or extend the check",
             "fail",
         )
-    in_effect = tuple(dict.fromkeys(domain for domain, _ in scopes if domain)) or domains
+    in_effect = tuple(dict.fromkeys(domain for domain, _ in scopes if domain))
     named = {f"ntp.{d}": _sorted_unique(_a_records(zones, f"ntp.{d}")) for d in in_effect}
     named = {name: addresses for name, addresses in named.items() if addresses}
     if not dhcp_servers and not named:
@@ -288,18 +316,33 @@ def _ntp_matches(
     )
 
 
-def _ntp_scopes(dhcp4: str) -> tuple[tuple[tuple[str, tuple[str, ...]], ...], tuple[str, ...]]:
-    """The (domain-name, ntp-servers) pairs in effect for the clients of `dhcpd.conf`, one per distinct pair; the
-    servers are () for a scope that gets a domain-name and no ntp-servers, and the domain is "" for one that gets
-    ntp-servers and no domain-name. The clients live in the `subnet` blocks (the
-    file itself stands in when it has none), and a scope inherits the options of the scopes around it, the nearest
-    declaration winning. An option applies to its whole scope, wherever in it the statement is written, so the scopes
-    are read into a tree first and the options in effect are worked out afterwards. The second value lists the
-    client-specific blocks (`host`, `pool`, `class`, `subclass`) that set either option themselves: what such a block
-    hands out depends on dhcpd's own lookup order across subnets, which this module does not model, so the caller
-    reports them and does not guess."""
+def _ancestors(scope: _Scope) -> list[_Scope]:
+    """The scopes that enclose `scope`, nearest first."""
+    found: list[_Scope] = []
+    parent = scope.parent
+    while parent is not None:
+        found.append(parent)
+        parent = parent.parent
+    return found
+
+
+def _dhcp_view(dhcp4: str) -> _DhcpView:
+    """Read `dhcpd.conf` into the values its clients get. The clients live in the `subnet` blocks (the file itself
+    stands in when it has none), and a scope inherits the options of the scopes around it, the nearest declaration
+    winning. An option applies to its whole scope, wherever in it the statement is written, so the scopes are read into
+    a tree first and the options in effect are worked out afterwards.
+
+    `ntp_pairs` holds one (domain-name, ntp-servers) pair per distinct combination in effect: the servers are () for a
+    scope that gets a domain-name and no ntp-servers, and the domain is "" for one that gets ntp-servers and no
+    domain-name. `overrides` lists the blocks that set either option themselves and are not an ancestor of a subnet
+    (a `host`, `pool`, `class`, `group` of hosts, an `if`): what they hand out depends on dhcpd's lookup order across
+    subnets, which this module does not model, so the caller reports them and does not guess. `problems` lists blocks
+    that are not balanced."""
+    view = _DhcpView()
+    problems: list[str] = []
     scopes: list[_Scope] = [_Scope(parent=None, kind="root")]
     current = scopes[0]
+    ranges: list[tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]] = []
     for statement, terminator in _dhcp_statements(dhcp4):
         tokens = statement.split(None, 2)
         if terminator == ";" and len(tokens) == 3 and tokens[0].lower() == "option":
@@ -312,26 +355,53 @@ def _ntp_scopes(dhcp4: str) -> tuple[tuple[tuple[str, tuple[str, ...]], ...], tu
                     current.domain = _dns_name(match.group(1))
             elif option == "ntp-servers":
                 current.ntp = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
+            elif option == "domain-name-servers":
+                current.resolvers = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
+        elif terminator == ";" and tokens and tokens[0].lower() == "range":
+            found = [t for t in statement.split()[1:] if _is_ipv4(t)]
+            if found:
+                low, high = ipaddress.IPv4Address(found[0]), ipaddress.IPv4Address(found[-1])
+                ranges.append((min(low, high), max(low, high)))
         elif terminator == "{":
             current = _Scope(parent=current, kind=tokens[0].lower() if tokens else "")
             scopes.append(current)
-        elif terminator == "}" and current.parent is not None:
-            current = current.parent
+        elif terminator == "}":
+            if current.parent is None:
+                problems.append("dhcpd.conf: a '}' closes no block")
+            else:
+                current = current.parent
+    if current.parent is not None:
+        problems.append("dhcpd.conf: a block is not closed with '}'")
+    subnets = [scope for scope in scopes if scope.kind == "subnet"]
+    enclosing = {id(parent) for subnet in subnets for parent in _ancestors(subnet)}
     overrides = tuple(
-        f"a {scope.kind} block sets {option}"
+        f"a {scope.kind!r} block sets {option}"
         for scope in scopes
-        if scope.kind in _CLIENT_SPECIFIC_BLOCKS
+        if scope.kind not in _NOT_CLIENT_SPECIFIC_BLOCKS and id(scope) not in enclosing
         for option in sorted(scope.declared)
     )
-    clients = [scope for scope in scopes if scope.kind == "subnet"] or scopes[:1]
+    clients = subnets or scopes[:1]
     pairs: set[tuple[str, tuple[str, ...]]] = set()
+    handed_ntp: list[str] = []
+    handed_resolvers: list[str] = []
     for scope in clients:
-        domain, servers = scope.effective("domain"), scope.effective("ntp")
+        domain, servers, resolvers = scope.effective("domain"), scope.effective("ntp"), scope.effective("resolvers")
         if isinstance(domain, str):
             pairs.add((domain, servers if isinstance(servers, tuple) else ()))
         elif isinstance(servers, tuple) and servers:
             pairs.add(("", servers))  # NTP servers in a scope with no domain-name to name them by
-    return tuple(sorted(pairs)), tuple(dict.fromkeys(overrides))
+        if isinstance(servers, tuple):
+            handed_ntp.extend(servers)
+        if isinstance(resolvers, tuple):
+            handed_resolvers.extend(resolvers)
+    view.domains = tuple(dict.fromkeys(domain for domain, _ in sorted(pairs) if domain))
+    view.ntp_pairs = tuple(sorted(pairs))
+    view.ntp_servers = _sorted_unique(handed_ntp)
+    view.overrides = tuple(dict.fromkeys(overrides))
+    view.problems = tuple(problems)
+    view.ranges = tuple(ranges)
+    view.resolvers = _sorted_unique(handed_resolvers)
+    return view
 
 
 def _record_types(zones: dict, owner: str) -> set[str]:
