@@ -288,3 +288,16 @@ def test_without_a_dhcp_domain_name_the_plain_names_check_says_so_instead_of_cla
     dhcp = AGREEING_DHCP4.replace('option domain-name "lan.example.test";\n', "")
     status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NAMES_ARE_PLAIN]
     assert status == "skip" and "DHCP declares no domain-name" in detail
+
+
+def test_a_service_name_that_is_only_a_cname_is_reported_without_mentioning_a_records_it_lacks(tmp_path: Path) -> None:
+    zones = ZONES.replace(
+        "    smtp.lan.example.test:\n    - a:\n        content: 192.0.2.10\n        ttl: 3600\n"
+        "    - a:\n        content: 192.0.2.20\n        ttl: 3600\n",
+        "    smtp.lan.example.test:\n    - cname:\n        content: dns1.lan.example.test.\n        ttl: 3600\n",
+    )
+    assert zones != ZONES
+    status, detail = _by_check(tmp_path, zones=zones, dhcp4=AGREEING_DHCP4)[CHECK_NAMES_ARE_PLAIN]
+    assert status == "fail"
+    assert "smtp.lan.example.test has cname record(s) and no a record" in detail
+    assert "besides" not in detail

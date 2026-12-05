@@ -176,7 +176,11 @@ def _names_are_plain(zones: dict | None, domains: tuple[str, ...], have_dhcp: bo
             checked.append(name)
             extra = sorted(types - {"a"})
             if extra:
-                bad.append(f"{name} has {', '.join(extra)} record(s) besides its a records")
+                bad.append(
+                    f"{name} has {', '.join(extra)} record(s) besides its a records"
+                    if "a" in types
+                    else f"{name} has {', '.join(extra)} record(s) and no a record"
+                )
     if not checked:
         return AgreementResult(CHECK_NAMES_ARE_PLAIN, "no ntp.<domain> or smtp.<domain> name is declared", "skip")
     if bad:
