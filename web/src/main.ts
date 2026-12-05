@@ -2031,6 +2031,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
   const state: InfraViewState = {
     agreement: null,
     agreementError: null,
+    agreementPending: true,
     data: null,
     error: null,
     loading: true,
@@ -2059,17 +2060,20 @@ function mountInfrastructureView(root: HTMLElement): () => void {
 
     // The agreement checks only read files, so they come back at once and never wait on the probes; a failure of one
     // request does not hide the other.
+    state.agreementPending = true;
     void readInfrastructureAgreement().then(
       (agreement) => {
         if (!disposed && currentRequest === requestVersion) {
           state.agreement = agreement;
           state.agreementError = null;
+          state.agreementPending = false;
           safeRender();
         }
       },
       (error: unknown) => {
         if (!disposed && currentRequest === requestVersion) {
           state.agreementError = error instanceof Error ? error.message : "Failed to load the agreement checks";
+          state.agreementPending = false;
           safeRender();
         }
       },
@@ -2113,8 +2117,8 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     heading.textContent = "Infrastructure services";
     controls.append(heading);
 
-    refreshButton.disabled = state.loading || state.refreshing;
-    refreshButton.textContent = state.refreshing ? "Checking…" : "Check now";
+    refreshButton.disabled = state.loading || state.refreshing || state.agreementPending;
+    refreshButton.textContent = state.refreshing || state.agreementPending ? "Checking…" : "Check now";
     refreshButton.type = "button";
     refreshButton.addEventListener("click", () => {
       void refresh("manual");
@@ -2138,7 +2142,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     if (state.loading && !state.data) {
       const loadingNode = document.createElement("p");
       loadingNode.textContent = "Probing the infrastructure services…";
-      container.append(controls, loadingNode);
+      container.append(controls, renderAgreementSection(), loadingNode);
       root.replaceChildren(container);
       return;
     }
@@ -2146,7 +2150,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     if (!state.data) {
       const emptyNode = document.createElement("p");
       emptyNode.textContent = "Infrastructure check data is not available yet.";
-      container.append(controls, emptyNode);
+      container.append(controls, renderAgreementSection(), emptyNode);
       root.replaceChildren(container);
       return;
     }
