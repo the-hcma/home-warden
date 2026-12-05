@@ -8,7 +8,7 @@
 // available (e.g. a packaged checkout).
 declare const __COMMIT_SHA__: string;
 
-type AppView = "about" | "catalog" | "dns" | "health" | "pki" | "settings";
+type AppView = "about" | "catalog" | "dns" | "health" | "infrastructure" | "pki" | "settings";
 type CatalogAction = "create" | "delete" | "update";
 type ServiceKind = "proxy" | "static";
 type SessionResponse = {
@@ -236,6 +236,23 @@ type DnsServiceEntry = {
 };
 type DnsRecordsResponse = {
   services: DnsServiceEntry[];
+};
+type InfraCheck = {
+  address: string;
+  detail: string;
+  role: string;
+  status: "fail" | "ok" | "skip";
+};
+type InfraResponse = {
+  checks: InfraCheck[];
+  healthy: boolean;
+  problems: string[];
+};
+type InfraViewState = {
+  data: InfraResponse | null;
+  error: string | null;
+  loading: boolean;
+  refreshing: boolean;
 };
 type DnsViewState = {
   data: DnsRecordsResponse | null;
@@ -552,6 +569,11 @@ function cloneJson<T extends JsonValue>(value: T): T {
 // refresh controls are released and the error shown instead of hanging.
 const CERTIFICATES_TIMEOUT_MS = 30_000;
 const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+// The server probes the services concurrently, so with nothing answering (the case this page exists to show) it takes
+// about the longest service's addresses x CATALOG_HEALTH_TIMEOUT_SEC (5 s by default). nginx cuts a proxied request
+// off at 60 s unless proxy_read_timeout says otherwise, so this stays just under it: the browser then reports a timeout
+// itself and releases "Check now" with the last good result kept, and not a bare 504.
+const INFRASTRUCTURE_TIMEOUT_MS = 55_000;
 // The server bounds its relay search at 10 s; a response later than this is lost, and the form never waits on it.
 const SMTP_SUGGESTION_TIMEOUT_MS = 15_000;
 
@@ -1994,6 +2016,192 @@ function mountHealthDashboard(root: HTMLElement): () => void {
   }
 }
 
+function mountInfrastructureView(root: HTMLElement): () => void {
+  const state: InfraViewState = {
+    data: null,
+    error: null,
+    loading: true,
+    refreshing: false,
+  };
+  let disposed = false;
+  let requestVersion = 0;
+
+  void refresh("initial");
+  render();
+
+  return () => {
+    disposed = true;
+    root.replaceChildren();
+  };
+
+  async function refresh(source: "initial" | "manual"): Promise<void> {
+    const currentRequest = requestVersion + 1;
+    const hasData = state.data !== null;
+
+    requestVersion = currentRequest;
+    state.error = null;
+    state.loading = !hasData;
+    state.refreshing = hasData;
+    safeRender();
+
+    try {
+      const data = await readInfrastructureHealth();
+      if (disposed || currentRequest !== requestVersion) {
+        return;
+      }
+      state.data = data;
+      state.error = null;
+    } catch (error: unknown) {
+      if (disposed || currentRequest !== requestVersion) {
+        return;
+      }
+      const message =
+        error instanceof DOMException && error.name === "TimeoutError"
+          ? "Timed out waiting for the infrastructure checks"
+          : error instanceof Error
+            ? error.message
+            : "Failed to load the infrastructure checks";
+      state.error = hasData && source !== "initial" ? `Refresh failed: ${message}` : message;
+    }
+
+    if (disposed || currentRequest !== requestVersion) {
+      return;
+    }
+    state.loading = false;
+    state.refreshing = false;
+    safeRender();
+  }
+
+  function render(): void {
+    const container = document.createElement("div");
+    const controls = document.createElement("div");
+    const heading = document.createElement("h2");
+    const refreshButton = document.createElement("button");
+    const note = document.createElement("p");
+
+    heading.textContent = "Infrastructure services";
+    controls.append(heading);
+
+    refreshButton.disabled = state.loading || state.refreshing;
+    refreshButton.textContent = state.refreshing ? "Checking…" : "Check now";
+    refreshButton.type = "button";
+    refreshButton.addEventListener("click", () => {
+      void refresh("manual");
+    });
+    controls.append(refreshButton);
+
+    // No auto-poll: every load probes the live DNS, NTP and mail-relay hosts once each, and the scheduled
+    // `home-warden-infra-health.timer` already does that every five minutes and mails on a change.
+    note.classList.add("message");
+    note.textContent =
+      "The DNS, NTP and mail-relay addresses declared in the home repository, each probed once when this page loads or when you press Check now. A row shows SKIP when it is listed but not probed: DHCP services, and a DNS address when the zones declare no nameserver name to ask it for. Read-only.";
+    controls.append(note);
+
+    if (state.error) {
+      const errorNode = document.createElement("p");
+      errorNode.classList.add("error-banner");
+      errorNode.textContent = state.data ? `${state.error}. Showing last successful response.` : state.error;
+      controls.append(errorNode);
+    }
+
+    if (state.loading && !state.data) {
+      const loadingNode = document.createElement("p");
+      loadingNode.textContent = "Probing the infrastructure services…";
+      container.append(controls, loadingNode);
+      root.replaceChildren(container);
+      return;
+    }
+
+    if (!state.data) {
+      const emptyNode = document.createElement("p");
+      emptyNode.textContent = "Infrastructure check data is not available yet.";
+      container.append(controls, emptyNode);
+      root.replaceChildren(container);
+      return;
+    }
+
+    container.append(controls, renderInfraSummary(state.data), renderInfraTable(state.data.checks));
+    root.replaceChildren(container);
+  }
+
+  function renderInfraSummary(data: InfraResponse): HTMLElement {
+    const section = document.createElement("div");
+    const headline = document.createElement("p");
+
+    const answered = data.checks.filter((check) => check.status === "ok").length;
+    const notProbed = data.checks.filter((check) => check.status === "skip").length;
+    const suffix = notProbed > 0 ? `; ${notProbed} listed but not probed` : "";
+
+    headline.textContent = data.healthy
+      ? `Every probed infrastructure address answered (${answered}${suffix}).`
+      : "Something is wrong with the infrastructure services, or with how they are declared.";
+    headline.classList.add(data.healthy ? "message" : "error-banner");
+    section.append(headline);
+
+    if (data.problems.length > 0) {
+      const list = document.createElement("ul");
+
+      for (const problem of data.problems) {
+        const item = document.createElement("li");
+        item.textContent = problem;
+        list.append(item);
+      }
+      section.append(list);
+    }
+    return section;
+  }
+
+  function renderInfraTable(checks: InfraCheck[]): HTMLElement {
+    const rows = [...checks].sort(
+      (left, right) => left.role.localeCompare(right.role) || left.address.localeCompare(right.address),
+    );
+
+    if (rows.length === 0) {
+      const empty = document.createElement("p");
+      empty.textContent = "No infrastructure checks were returned.";
+      return empty;
+    }
+
+    const table = document.createElement("table");
+    const headerRow = document.createElement("tr");
+
+    styleTable(table);
+    for (const title of ["Role", "Address", "Status", "Detail"]) {
+      const cell = document.createElement("th");
+      cell.textContent = title;
+      styleTableCell(cell, true);
+      headerRow.append(cell);
+    }
+    table.append(headerRow);
+
+    for (const check of rows) {
+      const row = document.createElement("tr");
+      const roleCell = document.createElement("td");
+      const addressCell = document.createElement("td");
+      const statusCell = document.createElement("td");
+      const detailCell = document.createElement("td");
+
+      roleCell.textContent = check.role;
+      addressCell.textContent = check.address;
+      statusCell.append(buildStatusBadge(check.status));
+      detailCell.textContent = check.detail;
+      for (const cell of [roleCell, addressCell, statusCell, detailCell]) {
+        styleTableCell(cell);
+      }
+      row.append(roleCell, addressCell, statusCell, detailCell);
+      table.append(row);
+    }
+
+    return table;
+  }
+
+  function safeRender(): void {
+    if (!disposed) {
+      render();
+    }
+  }
+}
+
 function mountLoginForm(root: HTMLElement): void {
   root.classList.add("login-shell");
   let errorNode: HTMLParagraphElement | null = null;
@@ -2972,6 +3180,13 @@ async function readCatalogHealth(): Promise<HealthResponse> {
   });
 }
 
+async function readInfrastructureHealth(): Promise<InfraResponse> {
+  return fetchJson<InfraResponse>("/health/infrastructure", {
+    method: "GET",
+    signal: AbortSignal.timeout(INFRASTRUCTURE_TIMEOUT_MS),
+  });
+}
+
 async function readDnsRecords(): Promise<DnsRecordsResponse> {
   return fetchJson<DnsRecordsResponse>("/dns/records", {
     method: "GET",
@@ -3089,6 +3304,7 @@ async function renderAppShell(root: HTMLElement): Promise<void> {
   const aboutButton = document.createElement("button");
   const catalogButton = document.createElement("button");
   const dnsButton = document.createElement("button");
+  const infraButton = document.createElement("button");
   const pkiButton = document.createElement("button");
   const healthButton = document.createElement("button");
   const settingsButton = document.createElement("button");
@@ -3119,6 +3335,13 @@ async function renderAppShell(root: HTMLElement): Promise<void> {
   dnsButton.type = "button";
   dnsButton.addEventListener("click", () => {
     mountView("dns");
+    closeMenu();
+  });
+
+  infraButton.textContent = "Infrastructure";
+  infraButton.type = "button";
+  infraButton.addEventListener("click", () => {
+    mountView("infrastructure");
     closeMenu();
   });
 
@@ -3168,7 +3391,7 @@ async function renderAppShell(root: HTMLElement): Promise<void> {
 
   menuPanel.classList.add("menu-panel");
   menuPanel.hidden = true;
-  menuPanel.append(healthButton, catalogButton, dnsButton, pkiButton, settingsButton, aboutButton);
+  menuPanel.append(healthButton, catalogButton, dnsButton, infraButton, pkiButton, settingsButton, aboutButton);
 
   menu.classList.add("menu");
   menu.append(menuButton, menuPanel);
@@ -3212,6 +3435,7 @@ async function renderAppShell(root: HTMLElement): Promise<void> {
     catalogButton.disabled = activeView === "catalog";
     dnsButton.disabled = activeView === "dns";
     healthButton.disabled = activeView === "health";
+    infraButton.disabled = activeView === "infrastructure";
     pkiButton.disabled = activeView === "pki";
     settingsButton.disabled = activeView === "settings";
     unmountCurrentView =
@@ -3223,9 +3447,11 @@ async function renderAppShell(root: HTMLElement): Promise<void> {
             ? mountSettingsPanel(shell)
             : activeView === "dns"
               ? mountDnsView(shell)
-              : activeView === "pki"
-                ? mountPkiView(shell)
-                : mountHealthDashboard(shell);
+              : activeView === "infrastructure"
+                ? mountInfrastructureView(shell)
+                : activeView === "pki"
+                  ? mountPkiView(shell)
+                  : mountHealthDashboard(shell);
   }
 }
 
