@@ -27,6 +27,7 @@ import ipaddress
 import socket
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from app.catalog_checks import _resolve_via_authoritative_ns
@@ -55,19 +56,28 @@ class InfraResult:
     status: str  # "ok" | "fail" | "skip"
 
 
-def probe_catalog(catalog: InfraCatalog, *, timeout: float) -> list[InfraResult]:
+def probe_catalog(catalog: InfraCatalog, *, timeout: float, workers: int = 1) -> list[InfraResult]:
     """One result per service address (one per service for a role that is not probed).
+
+    The services are probed one after another by default (the scheduled pass has a long deadline). With `workers`
+    above 1 they are probed concurrently, one service per worker, so a request that must answer within a proxy's
+    read timeout takes about the longest service's addresses x `timeout` and not the sum over the catalog. The
+    results come back in the catalog's order either way.
 
     Every DNS server, authoritative or recursive, is asked for the first name the zones declare for a nameserver, so
     a recursor is also shown to reach the authoritative server behind it.
     """
     if timeout <= 0:
         raise ValueError(f"timeout must be positive, got {timeout}")
+    if workers < 1:
+        raise ValueError(f"workers must be at least 1, got {workers}")
     known_name = next((s.names[0] for s in catalog.services if s.role == ROLE_DNS_AUTH and s.names), None)
-    results: list[InfraResult] = []
-    for service in catalog.services:
-        results.extend(_probe_service(service, known_name, timeout))
-    return results
+    if workers == 1 or len(catalog.services) < 2:
+        per_service = [_probe_service(service, known_name, timeout) for service in catalog.services]
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(catalog.services))) as pool:
+            per_service = list(pool.map(lambda service: _probe_service(service, known_name, timeout), catalog.services))
+    return [result for results in per_service for result in results]
 
 
 def probe_dns(address: str, name: str, role: str, timeout: float) -> InfraResult:

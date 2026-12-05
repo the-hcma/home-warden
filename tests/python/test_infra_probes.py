@@ -230,3 +230,35 @@ def test_a_recursor_is_skipped_not_failed_when_the_zones_cannot_be_read(tmp_path
     recursors = [r for r in results if r.role == "dns-recursor"]
     assert [r.status for r in recursors] == ["skip", "skip"]
     assert dig.call_count == 0
+
+
+def test_probing_with_workers_returns_the_same_results_in_the_same_order_and_uses_several_threads() -> None:
+    import threading
+
+    services = tuple(InfraService(addresses=(f"192.0.2.{n}",), hosts=(), names=(), role=ROLE_NTP) for n in range(1, 7))
+    catalog = InfraCatalog(problems=(), services=services)
+    threads: set[int] = set()
+    barrier = threading.Barrier(3, timeout=5)
+
+    def fake_ntp(address: str, timeout: float) -> InfraResult:
+        threads.add(threading.get_ident())
+        try:
+            barrier.wait()  # only passes when three probes run at the same time
+        except threading.BrokenBarrierError:
+            pass
+        return InfraResult(address, "stub", ROLE_NTP, "ok")
+
+    with patch("app.infra_probes.probe_ntp", side_effect=fake_ntp):
+        concurrent = probe_catalog(catalog, timeout=1.0, workers=3)
+    with patch(
+        "app.infra_probes.probe_ntp", side_effect=lambda address, timeout: InfraResult(address, "stub", ROLE_NTP, "ok")
+    ):
+        sequential = probe_catalog(catalog, timeout=1.0)
+    assert concurrent == sequential
+    assert [r.address for r in concurrent] == [f"192.0.2.{n}" for n in range(1, 7)]
+    assert len(threads) >= 3
+
+
+def test_zero_workers_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        probe_catalog(InfraCatalog(problems=(), services=()), timeout=1.0, workers=0)

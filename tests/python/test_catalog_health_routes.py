@@ -290,3 +290,18 @@ def test_health_infrastructure_healthy_when_every_probe_is_ok(tmp_path: Path) ->
     ):
         body = client.get("/health/infrastructure").json()
     assert body["healthy"] is True and body["problems"] == []
+
+
+def test_infrastructure_health_probes_the_services_concurrently(tmp_path) -> None:
+    from app.api.catalog_health_routes import INFRA_PROBE_WORKERS
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
+        patch("app.api.catalog_health_routes.probe_catalog", return_value=[]) as probe,
+    ):
+        resp = client.get("/health/infrastructure")
+    assert resp.status_code == 200
+    assert probe.call_args.kwargs["workers"] == INFRA_PROBE_WORKERS > 1

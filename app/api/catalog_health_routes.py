@@ -31,6 +31,10 @@ from app.cert_inventory import list_managed_certificates, read_certbot_domains
 from app.infra_catalog import read_infra_catalog
 from app.infra_probes import probe_catalog
 
+# The infrastructure page is read through nginx, whose proxy_read_timeout defaults to 60 s: the services are probed
+# concurrently so a full outage costs about the longest service's addresses x the probe timeout, not the sum.
+INFRA_PROBE_WORKERS = 8
+
 router = APIRouter(prefix="/health", tags=["health"])
 
 
@@ -127,7 +131,7 @@ def get_infrastructure_health() -> dict:
         )
     try:
         catalog = read_infra_catalog(home_repo_dir())
-        results = probe_catalog(catalog, timeout=timeout_seconds())
+        results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     checks = [asdict(r) for r in results]

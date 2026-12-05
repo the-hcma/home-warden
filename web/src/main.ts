@@ -569,11 +569,11 @@ function cloneJson<T extends JsonValue>(value: T): T {
 // refresh controls are released and the error shown instead of hanging.
 const CERTIFICATES_TIMEOUT_MS = 30_000;
 const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
-// The server probes the declared addresses one after another, each bounded by CATALOG_HEALTH_TIMEOUT_SEC (5 s by
-// default), so with nothing answering (the case this page exists to show) it needs rows x 5 s: 5 minutes covers 60
-// rows at the default. A larger catalog or a larger CATALOG_HEALTH_TIMEOUT_SEC needs this raised with it. A request
-// that outlasts it fails, the last good result stays and "Check now" is released.
-const INFRASTRUCTURE_TIMEOUT_MS = 300_000;
+// The server probes the services concurrently, so with nothing answering (the case this page exists to show) it takes
+// about the longest service's addresses x CATALOG_HEALTH_TIMEOUT_SEC (5 s by default). nginx cuts a proxied request
+// off at 60 s unless proxy_read_timeout says otherwise, so this stays just under it: the browser then reports a timeout
+// itself and releases "Check now" with the last good result kept, and not a bare 504.
+const INFRASTRUCTURE_TIMEOUT_MS = 55_000;
 // The server bounds its relay search at 10 s; a response later than this is lost, and the form never waits on it.
 const SMTP_SUGGESTION_TIMEOUT_MS = 15_000;
 
