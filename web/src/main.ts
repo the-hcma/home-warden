@@ -2148,7 +2148,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
 
     if (rows.length === 0) {
       const empty = document.createElement("p");
-      empty.textContent = "No infrastructure services are declared in the home repository.";
+      empty.textContent = "No infrastructure checks were returned.";
       return empty;
     }
 
