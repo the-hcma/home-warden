@@ -570,9 +570,10 @@ function cloneJson<T extends JsonValue>(value: T): T {
 const CERTIFICATES_TIMEOUT_MS = 30_000;
 const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
 // The server probes the declared addresses one after another, each bounded by CATALOG_HEALTH_TIMEOUT_SEC (5 s by
-// default), so a catalog of a few dozen addresses answers well inside this; a request that outlasts it fails, the
-// last good result stays and "Check now" is released.
-const INFRASTRUCTURE_TIMEOUT_MS = 120_000;
+// default), so with nothing answering (the case this page exists to show) it needs rows x 5 s: 5 minutes covers 60
+// rows at the default. A larger catalog or a larger CATALOG_HEALTH_TIMEOUT_SEC needs this raised with it. A request
+// that outlasts it fails, the last good result stays and "Check now" is released.
+const INFRASTRUCTURE_TIMEOUT_MS = 300_000;
 // The server bounds its relay search at 10 s; a response later than this is lost, and the form never waits on it.
 const SMTP_SUGGESTION_TIMEOUT_MS = 15_000;
 
@@ -2054,7 +2055,12 @@ function mountInfrastructureView(root: HTMLElement): () => void {
       if (disposed || currentRequest !== requestVersion) {
         return;
       }
-      const message = error instanceof Error ? error.message : "Failed to load the infrastructure checks";
+      const message =
+        error instanceof DOMException && error.name === "TimeoutError"
+          ? "Timed out waiting for the infrastructure checks"
+          : error instanceof Error
+            ? error.message
+            : "Failed to load the infrastructure checks";
       state.error = hasData && source !== "initial" ? `Refresh failed: ${message}` : message;
     }
 
