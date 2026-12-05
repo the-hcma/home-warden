@@ -260,6 +260,7 @@ type AgreementResponse = {
 type InfraViewState = {
   agreement: AgreementResponse | null;
   agreementError: string | null;
+  agreementPending: boolean;
   data: InfraResponse | null;
   error: string | null;
   loading: boolean;
