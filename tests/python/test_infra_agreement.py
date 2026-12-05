@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -56,7 +57,7 @@ def test_dhcp_handing_out_an_ntp_server_the_name_does_not_have_fails(tmp_path: P
 def test_ntp_in_dhcp_without_a_name_and_a_name_without_dhcp_each_fail(tmp_path: Path) -> None:
     no_name = ZONES.replace("ntp.lan.example.test:", "ntpx.lan.example.test:")
     status, detail = _by_check(tmp_path / "a", zones=no_name, dhcp4=AGREEING_DHCP4)[CHECK_NTP_MATCHES]
-    assert status == "fail" and "declare no ntp.<domain-name>" in detail
+    assert status == "fail" and "the zones declare no ntp.lan.example.test" in detail
     dhcp = AGREEING_DHCP4.replace("option ntp-servers 192.0.2.10, 192.0.2.20;\n", "")
     status, detail = _by_check(tmp_path / "b", dhcp4=dhcp)[CHECK_NTP_MATCHES]
     assert status == "fail" and "hands out no option ntp-servers" in detail
@@ -137,3 +138,94 @@ def test_the_cli_exits_zero_when_the_files_agree_and_one_when_a_check_fails(tmp_
     failed = run(bad)
     assert failed.returncode == 1
     assert "FAIL" in failed.stderr and CHECK_RESOLVERS in failed.stderr
+
+
+TWO_DOMAIN_ZONES = (
+    ZONES
+    + """\
+- domain: other.example.test
+  ttl: 3600
+  records:
+    ntp.other.example.test:
+    - a:
+        content: 192.0.2.30
+        ttl: 3600
+"""
+)
+
+TWO_SUBNETS = """\
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option domain-name "lan.example.test";
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+}
+subnet 198.51.100.0 netmask 255.255.255.0 {
+  option domain-name "other.example.test";
+  option ntp-servers 192.0.2.30;
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+host third { hardware ethernet 00:00:5e:00:53:03; fixed-address 192.0.2.30; }
+"""
+
+
+def test_each_subnet_is_compared_with_its_own_domains_ntp_name(tmp_path: Path) -> None:
+    status, detail = _by_check(tmp_path, zones=TWO_DOMAIN_ZONES, dhcp4=TWO_SUBNETS)[CHECK_NTP_MATCHES]
+    assert status == "ok", detail
+
+
+def test_a_domain_that_gets_ntp_servers_without_an_ntp_name_fails(tmp_path: Path) -> None:
+    zones = TWO_DOMAIN_ZONES.replace("ntp.other.example.test:", "ntpx.other.example.test:")
+    status, detail = _by_check(tmp_path, zones=zones, dhcp4=TWO_SUBNETS)[CHECK_NTP_MATCHES]
+    assert (
+        status == "fail"
+        and "192.0.2.30 in other.example.test but the zones declare no ntp.other.example.test" in detail
+    )
+
+
+def test_ntp_servers_in_one_domain_that_differ_from_its_name_fail_even_when_another_domain_agrees(
+    tmp_path: Path,
+) -> None:
+    dhcp = TWO_SUBNETS.replace("option ntp-servers 192.0.2.30;", "option ntp-servers 192.0.2.10;")
+    status, detail = _by_check(tmp_path, zones=TWO_DOMAIN_ZONES, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "fail" and "ntp.other.example.test is 192.0.2.30 but DHCP hands out 192.0.2.10" in detail
+
+
+def test_ntp_servers_declared_globally_reach_the_subnets_domain(tmp_path: Path) -> None:
+    dhcp = """\
+option ntp-servers 192.0.2.10, 192.0.2.20;
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option domain-name "lan.example.test";
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "ok", detail
+
+
+def test_an_a_record_that_is_not_an_ipv4_address_is_a_catalog_failure(tmp_path: Path) -> None:
+    zones = ZONES.replace(
+        "content: 192.0.2.20\n        ttl: 3600\n    lan.example.test:",
+        "content: somehost\n        ttl: 3600\n    lan.example.test:",
+    )
+    assert zones != ZONES
+    status, detail = _by_check(tmp_path, zones=zones, dhcp4=AGREEING_DHCP4)[CHECK_READABLE]
+    assert status == "fail" and "somehost" in detail and "not an IPv4 address" in detail
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="the wrapper runs through uv")
+def test_the_wrapper_keeps_a_relative_home_dir_relative_to_the_callers_directory(tmp_path: Path) -> None:
+    make_home(tmp_path / "checkout", dhcp4=AGREEING_DHCP4)
+    wrapper = Path(__file__).resolve().parents[2] / "scripts" / "infra-agreement-check"
+    result = subprocess.run(
+        [str(wrapper), "--home-dir", "checkout"],
+        capture_output=True,
+        cwd=tmp_path,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert {r["check"]: r["status"] for r in json.loads(result.stdout)}[CHECK_RESOLVERS] == "ok"

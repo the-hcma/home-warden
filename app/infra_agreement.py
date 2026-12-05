@@ -6,14 +6,18 @@ whose AAAA record reaches a host that refuses the port, a service address is not
 another device. The checks here read the same files as `app/infra_catalog.py` and compare them; none of them names a
 host, so they hold for whichever servers the files declare. Nothing is generated, written or probed over the network.
 
-Each check is one `AgreementResult`: `ok` (the facts agree), `fail` (they do not, the detail says how) or `skip` (a
-file the check needs is not there, or it declares nothing to compare, the detail says which). A file that cannot be
-read or parsed is one `fail` of its own (`catalog-readable`) and the checks that need it are skipped, so one broken
-file does not hide the others.
+Each check is one `AgreementResult`: `ok` (the facts agree), `fail` (they do not, the detail says how) or `skip` (the
+files declare nothing for the check to compare, or a file it needs could not be read, which `catalog-readable` has
+already failed on: a missing file is a failure, never a skip, so a checkout without one cannot pass). A file that
+cannot be read or parsed is one `fail` of its own (`catalog-readable`, which also lists the `a` records that are not
+IPv4 addresses) and the checks that need it are skipped, so one broken file does not hide the others.
 
 - `catalog-readable`: `dns/zones.yml` and `dhcp/dhcpd.conf` parse, and the values the checks read are well formed.
-- `ntp-name-matches-dhcp`: the NTP servers DHCP hands out (`option ntp-servers`) are exactly the `a` records of each
-  `ntp.<domain-name>` the zones declare, and neither exists without the other.
+- `ntp-name-matches-dhcp`: DHCP options are scoped (a subnet, a group, a host inherits what encloses it), so each
+  `domain-name` is paired with the `ntp-servers` in effect in the same scope, and those servers are exactly the `a`
+  records of `ntp.<that domain-name>`; a domain DHCP hands NTP servers to without such a name, and an `ntp.<domain>`
+  that no scope hands NTP servers for, both fail. When no scope has both options, every `ntp-servers` declared is
+  compared with every `ntp.<domain>` name.
 - `resolvers-are-nameservers`: every resolver DHCP hands out (`option domain-name-servers`) is the address of a
   nameserver the zones declare (an `ns` name that has an `a` record).
 - `service-addresses-are-reserved`: every address of a nameserver, a DHCP resolver, an NTP server and an SMTP relay
@@ -24,6 +28,7 @@ file does not hide the others.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +39,7 @@ from app.infra_catalog import (
     _dhcp_string_options,
     _dns_name,
     _is_ipv4,
+    _non_ipv4_a_problems,
     _ns_names,
     _read_text,
     _read_zones,
@@ -62,11 +68,15 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
     domains: tuple[str, ...] = ()
     resolvers: tuple[str, ...] = ()
     ntp_servers: tuple[str, ...] = ()
+    ntp_scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     reserved: set[str] = set()
+    if zones is not None:
+        problems.extend(_non_ipv4_a_problems(zones))
     if dhcp4 is not None:
         domains = tuple(dict.fromkeys(_dns_name(d) for d in _dhcp_string_options(dhcp4, "domain-name", problems)))
         resolvers = _dhcp_address_list(dhcp4, "domain-name-servers", problems)
         ntp_servers = _dhcp_address_list(dhcp4, "ntp-servers", problems)
+        ntp_scopes = _ntp_scopes(dhcp4)
         reserved = _reserved_addresses(dhcp4)
 
     results = [
@@ -74,7 +84,7 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
         if problems
         else AgreementResult(CHECK_READABLE, "dns/zones.yml and dhcp/dhcpd.conf were read", "ok")
     ]
-    results.append(_ntp_matches(zones, domains, ntp_servers, dhcp4 is not None))
+    results.append(_ntp_matches(zones, domains, ntp_servers, ntp_scopes, dhcp4 is not None))
     results.append(_resolvers_are_nameservers(zones, resolvers, dhcp4 is not None))
     results.append(_addresses_are_reserved(zones, domains, resolvers, ntp_servers, reserved, dhcp4 is not None))
     results.append(_names_are_plain(zones, domains))
@@ -136,7 +146,11 @@ def _names_are_plain(zones: dict | None, domains: tuple[str, ...]) -> AgreementR
 
 
 def _ntp_matches(
-    zones: dict | None, domains: tuple[str, ...], dhcp_servers: tuple[str, ...], have_dhcp: bool
+    zones: dict | None,
+    domains: tuple[str, ...],
+    dhcp_servers: tuple[str, ...],
+    scopes: tuple[tuple[str, tuple[str, ...]], ...],
+    have_dhcp: bool,
 ) -> AgreementResult:
     if zones is None or not have_dhcp:
         return AgreementResult(CHECK_NTP_MATCHES, "needs both dns/zones.yml and dhcp/dhcpd.conf", "skip")
@@ -144,7 +158,7 @@ def _ntp_matches(
     named = {name: addresses for name, addresses in named.items() if addresses}
     if not dhcp_servers and not named:
         return AgreementResult(CHECK_NTP_MATCHES, "no NTP server is declared in DHCP or the zones", "skip")
-    if dhcp_servers and not named:
+    if dhcp_servers and not named and not scopes:
         return AgreementResult(
             CHECK_NTP_MATCHES,
             f"DHCP hands out NTP servers {', '.join(dhcp_servers)} but the zones declare no ntp.<domain-name>",
@@ -156,16 +170,72 @@ def _ntp_matches(
             f"the zones declare {', '.join(named)} but DHCP hands out no option ntp-servers",
             "fail",
         )
-    differing = [
-        f"{name} is {', '.join(addresses)} but DHCP hands out {', '.join(dhcp_servers)}"
-        for name, addresses in named.items()
-        if addresses != dhcp_servers
-    ]
-    if differing:
-        return AgreementResult(CHECK_NTP_MATCHES, "; ".join(differing), "fail")
-    return AgreementResult(
-        CHECK_NTP_MATCHES, f"{', '.join(named)} is {', '.join(dhcp_servers)}, as DHCP hands out", "ok"
+    if not scopes:  # no scope pairs a domain-name with ntp-servers: every name is compared with everything handed out
+        scopes = tuple((name.removeprefix("ntp."), dhcp_servers) for name in named)
+    problems: list[str] = []
+    handed_out: dict[str, set[tuple[str, ...]]] = {}
+    for domain, servers in scopes:
+        handed_out.setdefault(domain, set()).add(servers)
+    for domain, server_sets in sorted(handed_out.items()):
+        name = f"ntp.{domain}"
+        for servers in sorted(server_sets):
+            if name not in named:
+                problems.append(
+                    f"DHCP hands out NTP servers {', '.join(servers)} in {domain} but the zones declare no {name}"
+                )
+            elif named[name] != servers:
+                problems.append(
+                    f"{name} is {', '.join(named[name])} but DHCP hands out {', '.join(servers)} in {domain}"
+                )
+    problems.extend(
+        f"the zones declare {name} but DHCP hands out no option ntp-servers in {name.removeprefix('ntp.')}"
+        for name in named
+        if name.removeprefix("ntp.") not in handed_out
     )
+    if problems:
+        return AgreementResult(CHECK_NTP_MATCHES, "; ".join(problems), "fail")
+    return AgreementResult(
+        CHECK_NTP_MATCHES,
+        "; ".join(f"{name} is {', '.join(addresses)}, as DHCP hands out" for name, addresses in named.items()),
+        "ok",
+    )
+
+
+def _ntp_scopes(dhcp4: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The (domain-name, ntp-servers) pairs in effect, one per scope of `dhcpd.conf` that has both. A scope is the file
+    itself or a `{ ... }` block (subnet, shared-network, group, host, pool), and it inherits the options of the scopes
+    around it, the nearest declaration winning."""
+    pairs: set[tuple[str, tuple[str, ...]]] = set()
+    stack: list[dict[str, object]] = [{}]
+
+    def effective(key: str) -> object:
+        for frame in reversed(stack):
+            if key in frame:
+                return frame[key]
+        return None
+
+    def record() -> None:
+        domain, servers = effective("domain"), effective("ntp")
+        if isinstance(domain, str) and isinstance(servers, tuple) and servers:
+            pairs.add((domain, servers))
+
+    for statement, terminator in _dhcp_statements(dhcp4):
+        tokens = statement.split(None, 2)
+        if terminator == ";" and len(tokens) == 3 and tokens[0].lower() == "option":
+            option, value = tokens[1].lower(), tokens[2]
+            if option == "domain-name":
+                match = re.fullmatch(r'"([^"]+)"', value.strip())
+                if match:
+                    stack[-1]["domain"] = _dns_name(match.group(1))
+            elif option == "ntp-servers":
+                stack[-1]["ntp"] = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
+        elif terminator == "{":
+            stack.append({})
+        elif terminator == "}" and len(stack) > 1:
+            record()
+            stack.pop()
+    record()
+    return tuple(sorted(pairs))
 
 
 def _record_types(zones: dict, owner: str) -> set[str]:

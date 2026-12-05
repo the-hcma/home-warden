@@ -379,3 +379,15 @@ def test_an_escaped_quote_inside_a_dhcp_string_does_not_hide_the_next_statement(
     assert not catalog.problems
     [ntp] = [s for s in catalog.services if s.role == ROLE_NTP]
     assert ntp.addresses == ("198.51.100.7",)
+
+
+def test_the_dhcp_scanner_keeps_a_closing_brace_so_callers_see_where_a_block_ends() -> None:
+    from app.infra_catalog import _dhcp_statements
+
+    assert _dhcp_statements('subnet 192.0.2.0 netmask 255.255.255.0 { option domain-name "x"; }\nhost h { }') == [
+        ("subnet 192.0.2.0 netmask 255.255.255.0", "{"),
+        ('option domain-name "x"', ";"),
+        ("", "}"),
+        ("host h", "{"),
+        ("", "}"),
+    ]
