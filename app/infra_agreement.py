@@ -90,7 +90,7 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
     results.append(
         _addresses_are_reserved(zones, domains, resolvers, ntp_servers, reserved, unresolved, dhcp4 is not None)
     )
-    results.append(_names_are_plain(zones, domains))
+    results.append(_names_are_plain(zones, domains, dhcp4 is not None))
     return results
 
 
@@ -152,9 +152,19 @@ def _addresses_are_reserved(
     return AgreementResult(CHECK_RESERVED, f"{len(wanted)} service address(es) are all reserved", "ok")
 
 
-def _names_are_plain(zones: dict | None, domains: tuple[str, ...]) -> AgreementResult:
-    if zones is None:
-        return AgreementResult(CHECK_NAMES_ARE_PLAIN, "dns/zones.yml is not readable", "skip")
+def _names_are_plain(zones: dict | None, domains: tuple[str, ...], have_dhcp: bool) -> AgreementResult:
+    if zones is None or not have_dhcp:
+        return AgreementResult(
+            CHECK_NAMES_ARE_PLAIN,
+            "needs both dns/zones.yml and dhcp/dhcpd.conf (the domains come from DHCP's domain-name)",
+            "skip",
+        )
+    if not domains:
+        return AgreementResult(
+            CHECK_NAMES_ARE_PLAIN,
+            "DHCP declares no domain-name, so no ntp.<domain> or smtp.<domain> name can be derived",
+            "skip",
+        )
     checked: list[str] = []
     bad: list[str] = []
     for domain in domains:

@@ -117,6 +117,8 @@ def test_no_dhcp_file_skips_the_checks_that_need_it(tmp_path: Path) -> None:
     checks = _by_check(tmp_path, dhcp4=None)
     assert checks[CHECK_READABLE][0] == "fail"
     assert checks[CHECK_RESERVED][0] == "skip" and checks[CHECK_RESOLVERS][0] == "skip"
+    status, detail = checks[CHECK_NAMES_ARE_PLAIN]
+    assert status == "skip" and "needs both dns/zones.yml and dhcp/dhcpd.conf" in detail
 
 
 def test_the_cli_exits_zero_when_the_files_agree_and_one_when_a_check_fails(tmp_path: Path) -> None:
@@ -278,3 +280,11 @@ def test_a_fixed_address_name_the_zones_do_not_have_is_named_in_the_failure(tmp_
     status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_RESERVED]
     assert status == "fail"
     assert "192.0.2.20" in detail and "elsewhere.example.org" in detail and "could not be resolved" in detail
+
+
+def test_without_a_dhcp_domain_name_the_plain_names_check_says_so_instead_of_claiming_no_name_is_declared(
+    tmp_path: Path,
+) -> None:
+    dhcp = AGREEING_DHCP4.replace('option domain-name "lan.example.test";\n', "")
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NAMES_ARE_PLAIN]
+    assert status == "skip" and "DHCP declares no domain-name" in detail
