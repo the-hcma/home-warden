@@ -70,6 +70,7 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
     ntp_servers: tuple[str, ...] = ()
     ntp_scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     reserved: set[str] = set()
+    unresolved: tuple[str, ...] = ()
     if zones is not None:
         problems.extend(_non_ipv4_a_problems(zones))
     if dhcp4 is not None:
@@ -77,7 +78,7 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
         resolvers = _dhcp_address_list(dhcp4, "domain-name-servers", problems)
         ntp_servers = _dhcp_address_list(dhcp4, "ntp-servers", problems)
         ntp_scopes = _ntp_scopes(dhcp4)
-        reserved = _reserved_addresses(dhcp4)
+        reserved, unresolved = _reserved_addresses(dhcp4, zones)
 
     results = [
         AgreementResult(CHECK_READABLE, "; ".join(problems), "fail")
@@ -86,9 +87,29 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
     ]
     results.append(_ntp_matches(zones, domains, ntp_servers, ntp_scopes, dhcp4 is not None))
     results.append(_resolvers_are_nameservers(zones, resolvers, dhcp4 is not None))
-    results.append(_addresses_are_reserved(zones, domains, resolvers, ntp_servers, reserved, dhcp4 is not None))
+    results.append(
+        _addresses_are_reserved(zones, domains, resolvers, ntp_servers, reserved, unresolved, dhcp4 is not None)
+    )
     results.append(_names_are_plain(zones, domains))
     return results
+
+
+class _Scope:
+    """One scope of `dhcpd.conf`: the options it declares itself and the scope that encloses it."""
+
+    def __init__(self, parent: _Scope | None) -> None:
+        self.domain: str | None = None
+        self.ntp: tuple[str, ...] | None = None
+        self.parent = parent
+
+    def effective(self, key: str) -> object:
+        scope: _Scope | None = self
+        while scope is not None:
+            value = getattr(scope, key)
+            if value is not None:
+                return value
+            scope = scope.parent
+        return None
 
 
 def _addresses_are_reserved(
@@ -97,6 +118,7 @@ def _addresses_are_reserved(
     resolvers: tuple[str, ...],
     ntp_servers: tuple[str, ...],
     reserved: set[str],
+    unresolved: tuple[str, ...],
     have_dhcp: bool,
 ) -> AgreementResult:
     if not have_dhcp:
@@ -119,7 +141,14 @@ def _addresses_are_reserved(
     missing = sorted(address for address in wanted if address not in reserved)
     if missing:
         detail = "; ".join(f"{address} ({', '.join(dict.fromkeys(wanted[address]))})" for address in missing)
-        return AgreementResult(CHECK_RESERVED, f"not a fixed-address of any DHCP host reservation: {detail}", "fail")
+        note = (
+            f" (these fixed-address names are not in the zones, so they could not be resolved: {', '.join(unresolved)})"
+            if unresolved
+            else ""
+        )
+        return AgreementResult(
+            CHECK_RESERVED, f"not a fixed-address of any DHCP host reservation: {detail}{note}", "fail"
+        )
     return AgreementResult(CHECK_RESERVED, f"{len(wanted)} service address(es) are all reserved", "ok")
 
 
@@ -204,21 +233,10 @@ def _ntp_matches(
 def _ntp_scopes(dhcp4: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """The (domain-name, ntp-servers) pairs in effect, one per scope of `dhcpd.conf` that has both. A scope is the file
     itself or a `{ ... }` block (subnet, shared-network, group, host, pool), and it inherits the options of the scopes
-    around it, the nearest declaration winning."""
-    pairs: set[tuple[str, tuple[str, ...]]] = set()
-    stack: list[dict[str, object]] = [{}]
-
-    def effective(key: str) -> object:
-        for frame in reversed(stack):
-            if key in frame:
-                return frame[key]
-        return None
-
-    def record() -> None:
-        domain, servers = effective("domain"), effective("ntp")
-        if isinstance(domain, str) and isinstance(servers, tuple) and servers:
-            pairs.add((domain, servers))
-
+    around it, the nearest declaration winning. An option applies to its whole scope, wherever in it the statement is
+    written, so the scopes are read into a tree first and the options in effect are worked out afterwards."""
+    scopes: list[_Scope] = [_Scope(parent=None)]
+    current = scopes[0]
     for statement, terminator in _dhcp_statements(dhcp4):
         tokens = statement.split(None, 2)
         if terminator == ";" and len(tokens) == 3 and tokens[0].lower() == "option":
@@ -226,15 +244,19 @@ def _ntp_scopes(dhcp4: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
             if option == "domain-name":
                 match = re.fullmatch(r'"([^"]+)"', value.strip())
                 if match:
-                    stack[-1]["domain"] = _dns_name(match.group(1))
+                    current.domain = _dns_name(match.group(1))
             elif option == "ntp-servers":
-                stack[-1]["ntp"] = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
+                current.ntp = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
         elif terminator == "{":
-            stack.append({})
-        elif terminator == "}" and len(stack) > 1:
-            record()
-            stack.pop()
-    record()
+            current = _Scope(parent=current)
+            scopes.append(current)
+        elif terminator == "}" and current.parent is not None:
+            current = current.parent
+    pairs: set[tuple[str, tuple[str, ...]]] = set()
+    for scope in scopes:
+        domain, servers = scope.effective("domain"), scope.effective("ntp")
+        if isinstance(domain, str) and isinstance(servers, tuple) and servers:
+            pairs.add((domain, servers))
     return tuple(sorted(pairs))
 
 
@@ -253,14 +275,25 @@ def _record_types(zones: dict, owner: str) -> set[str]:
     return types
 
 
-def _reserved_addresses(dhcp4: str) -> set[str]:
-    """The IPv4 addresses of every `fixed-address` statement (a host reservation)."""
+def _reserved_addresses(dhcp4: str, zones: dict | None) -> tuple[set[str], tuple[str, ...]]:
+    """The IPv4 addresses of every `fixed-address` statement (a host reservation), and the names among them that the
+    zones could not resolve. dhcpd accepts a host name there and resolves it itself, so a name is read through the
+    `a` records of the zones."""
     found: set[str] = set()
+    unresolved: list[str] = []
     for statement, _terminator in _dhcp_statements(dhcp4):
         tokens = statement.split(None, 1)
-        if len(tokens) == 2 and tokens[0].lower() == "fixed-address":
-            found.update(item.strip() for item in tokens[1].split(",") if _is_ipv4(item.strip()))
-    return found
+        if len(tokens) != 2 or tokens[0].lower() != "fixed-address":
+            continue
+        for item in (part.strip() for part in tokens[1].split(",")):
+            if _is_ipv4(item):
+                found.add(item)
+            elif item:
+                addresses = _a_records(zones, item) if zones is not None else []
+                found.update(addresses)
+                if not addresses:
+                    unresolved.append(item)
+    return found, tuple(dict.fromkeys(unresolved))
 
 
 def _resolvers_are_nameservers(zones: dict | None, resolvers: tuple[str, ...], have_dhcp: bool) -> AgreementResult:
