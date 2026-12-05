@@ -569,6 +569,10 @@ function cloneJson<T extends JsonValue>(value: T): T {
 // refresh controls are released and the error shown instead of hanging.
 const CERTIFICATES_TIMEOUT_MS = 30_000;
 const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+// The server probes the declared addresses one after another, each bounded by CATALOG_HEALTH_TIMEOUT_SEC (5 s by
+// default), so a catalog of a few dozen addresses answers well inside this; a request that outlasts it fails, the
+// last good result stays and "Check now" is released.
+const INFRASTRUCTURE_TIMEOUT_MS = 120_000;
 // The server bounds its relay search at 10 s; a response later than this is lost, and the form never waits on it.
 const SMTP_SUGGESTION_TIMEOUT_MS = 15_000;
 
@@ -3173,6 +3177,7 @@ async function readCatalogHealth(): Promise<HealthResponse> {
 async function readInfrastructureHealth(): Promise<InfraResponse> {
   return fetchJson<InfraResponse>("/health/infrastructure", {
     method: "GET",
+    signal: AbortSignal.timeout(INFRASTRUCTURE_TIMEOUT_MS),
   });
 }
 
