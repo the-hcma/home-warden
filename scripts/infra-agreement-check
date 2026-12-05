@@ -18,4 +18,11 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 2
 fi
 
-exec uv run --project "${repo_dir}" infra-agreement-check "$@"
+# Prepare the environment in its own step: uv exits 1 for a dependency or sync failure, and 1 means "a check failed" here,
+# so a caller could not tell a broken environment from a disagreement. --no-sync keeps the run itself from syncing again.
+if ! uv sync --quiet --project "${repo_dir}"; then
+  echo "infra-agreement-check: uv could not prepare the environment in ${repo_dir}" >&2
+  exit 2
+fi
+
+exec uv run --no-sync --project "${repo_dir}" infra-agreement-check "$@"

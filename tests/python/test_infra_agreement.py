@@ -231,7 +231,7 @@ def test_the_wrapper_keeps_the_callers_directory_and_points_uv_at_this_repositor
     fake_bin.mkdir()
     record = tmp_path / "uv-call"
     fake_uv = fake_bin / "uv"
-    fake_uv.write_text(f'#!/bin/bash\n{{ pwd; printf "%s\\n" "$@"; }} > "{record}"\n')
+    fake_uv.write_text(f'#!/bin/bash\n[ "$1" = sync ] && exit 0\n{{ pwd; printf "%s\\n" "$@"; }} > "{record}"\n')
     fake_uv.chmod(0o755)
     caller = tmp_path / "caller"
     caller.mkdir()
@@ -248,9 +248,9 @@ def test_the_wrapper_keeps_the_callers_directory_and_points_uv_at_this_repositor
     assert result.returncode == 0, result.stderr
     lines = record.read_text().splitlines()
     assert Path(lines[0]).resolve() == caller.resolve()  # no cd: a relative --home-dir keeps its meaning
-    assert lines[1:3] == ["run", "--project"]
-    assert Path(lines[3]).resolve() == wrapper.parents[1].resolve()
-    assert lines[4:] == ["infra-agreement-check", "--home-dir", "checkout"]
+    assert lines[1:4] == ["run", "--no-sync", "--project"]
+    assert Path(lines[4]).resolve() == wrapper.parents[1].resolve()
+    assert lines[5:] == ["infra-agreement-check", "--home-dir", "checkout"]
 
 
 def test_a_global_ntp_option_written_after_the_subnets_still_reaches_them(tmp_path: Path) -> None:
@@ -593,3 +593,73 @@ def test_service_addresses_outside_every_dynamic_range_pass(tmp_path: Path) -> N
         'option domain-name "lan.example.test";\nrange 192.0.2.100 192.0.2.200;',
     )
     assert _by_check(tmp_path, dhcp4=dhcp)[CHECK_RESERVED][0] == "ok"
+
+
+def test_the_wrapper_exits_2_when_uv_cannot_prepare_the_environment(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text("#!/bin/bash\nexit 1\n")  # uv's own exit status for a dependency or sync failure
+    fake_uv.chmod(0o755)
+    wrapper = Path(__file__).resolve().parents[2] / "scripts" / "infra-agreement-check"
+    result = subprocess.run(
+        [str(wrapper)],
+        capture_output=True,
+        cwd=tmp_path,
+        env={"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "could not prepare" in result.stderr
+
+
+_GROUP_DHCP = """\
+group {
+  option ntp-servers 192.0.2.99;
+  subnet 192.0.2.0 netmask 255.255.255.0 {
+    option domain-name "lan.example.test";
+    option domain-name-servers 192.0.2.10, 192.0.2.20;
+    option ntp-servers 192.0.2.10, 192.0.2.20;
+  }
+  host stray { hardware ethernet 00:00:5e:00:53:09; fixed-address 192.0.2.10; }
+}
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+
+
+def test_a_group_whose_ntp_value_reaches_a_host_while_its_subnet_differs_is_reported(tmp_path: Path) -> None:
+    status, detail = _by_check(tmp_path, dhcp4=_GROUP_DHCP)[CHECK_NTP_MATCHES]
+    assert status == "fail" and "'group' block sets ntp-servers" in detail
+
+
+def test_a_group_whose_value_every_subnet_shares_is_not_reported(tmp_path: Path) -> None:
+    dhcp = _GROUP_DHCP.replace("    option ntp-servers 192.0.2.10, 192.0.2.20;\n", "").replace(
+        "option ntp-servers 192.0.2.99;", "option ntp-servers 192.0.2.10, 192.0.2.20;"
+    )
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "ok", detail
+
+
+def test_a_host_that_sets_its_own_resolvers_fails_the_resolver_check(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4.replace(
+        "host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }",
+        "host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10;"
+        " option domain-name-servers 192.0.2.99; }",
+    )
+    assert dhcp != AGREEING_DHCP4
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_RESOLVERS]
+    assert status == "fail" and "'host' block sets domain-name-servers" in detail
+
+
+def test_a_range_without_its_semicolon_is_a_catalog_failure(tmp_path: Path) -> None:
+    dhcp = (
+        'subnet 192.0.2.0 netmask 255.255.255.0 {\n  option domain-name "lan.example.test";\n'
+        "  option domain-name-servers 192.0.2.10, 192.0.2.20;\n  option ntp-servers 192.0.2.10, 192.0.2.20;\n"
+        "  range 192.0.2.150 192.0.2.200 }\n"
+        "host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }\n"
+        "host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }\n"
+    )
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_READABLE]
+    assert status == "fail" and "range statement has no ';'" in detail

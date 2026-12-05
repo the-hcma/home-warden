@@ -106,7 +106,7 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
     ]
     have_dhcp = dhcp4 is not None
     results.append(_ntp_matches(zones, view.ntp_servers, view.ntp_pairs, view.overrides, ntp_unreadable, have_dhcp))
-    results.append(_resolvers_are_nameservers(zones, view.resolvers, have_dhcp))
+    results.append(_resolvers_are_nameservers(zones, view.resolvers, view.resolver_overrides, have_dhcp))
     results.append(_addresses_are_reserved(zones, view, reserved, unresolved, have_dhcp))
     results.append(_names_are_plain(zones, view.domains, have_dhcp))
     return results
@@ -123,6 +123,7 @@ class _DhcpView:
         self.overrides: tuple[str, ...] = ()
         self.problems: tuple[str, ...] = ()
         self.ranges: tuple[tuple[ipaddress.IPv4Address, ipaddress.IPv4Address], ...] = ()
+        self.resolver_overrides: tuple[str, ...] = ()
         self.resolvers: tuple[str, ...] = ()
 
 
@@ -345,9 +346,11 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     ranges: list[tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]] = []
     for statement, terminator in _dhcp_statements(dhcp4):
         tokens = statement.split(None, 2)
+        if tokens and tokens[0].lower() == "range" and terminator != ";":
+            problems.append("dhcpd.conf: a range statement has no ';'")
         if terminator == ";" and len(tokens) == 3 and tokens[0].lower() == "option":
             option, value = tokens[1].lower(), tokens[2]
-            if option in ("domain-name", "ntp-servers"):
+            if option in ("domain-name", "domain-name-servers", "ntp-servers"):
                 current.declared.add(option)
             if option == "domain-name":
                 match = re.fullmatch(r'"([^"]+)"', value.strip())
@@ -374,12 +377,8 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
         problems.append("dhcpd.conf: a block is not closed with '}'")
     subnets = [scope for scope in scopes if scope.kind == "subnet"]
     enclosing = {id(parent) for subnet in subnets for parent in _ancestors(subnet)}
-    overrides = tuple(
-        f"a {scope.kind!r} block sets {option}"
-        for scope in scopes
-        if scope.kind not in _NOT_CLIENT_SPECIFIC_BLOCKS and id(scope) not in enclosing
-        for option in sorted(scope.declared)
-    )
+    overrides = _overrides(scopes, enclosing, frozenset({"domain-name", "ntp-servers"}))
+    resolver_overrides = _overrides(scopes, enclosing, frozenset({"domain-name-servers"}))
     clients = subnets or scopes[:1]
     pairs: set[tuple[str, tuple[str, ...]]] = set()
     handed_ntp: list[str] = []
@@ -400,8 +399,45 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     view.overrides = tuple(dict.fromkeys(overrides))
     view.problems = tuple(problems)
     view.ranges = tuple(ranges)
+    view.resolver_overrides = resolver_overrides
     view.resolvers = _sorted_unique(handed_resolvers)
     return view
+
+
+def _overrides(scopes: list[_Scope], enclosing: set[int], options: frozenset[str]) -> tuple[str, ...]:
+    """The blocks that set one of `options` for clients the subnets do not cover: a `host`, `pool`, `class` or `if`,
+    and a `group` that encloses a subnet as well as a host (outside any subnet) when a subnet beneath it sets the
+    option itself, since the host then gets the group's value and the subnets another."""
+    found = [
+        f"a {scope.kind!r} block sets {option}"
+        for scope in scopes
+        if scope.kind not in _NOT_CLIENT_SPECIFIC_BLOCKS
+        for option in sorted(scope.declared & options)
+        if id(scope) not in enclosing or _reaches_a_host_the_subnets_differ_from(scope, scopes, enclosing, option)
+    ]
+    return tuple(dict.fromkeys(found))
+
+
+def _reaches_a_host_the_subnets_differ_from(
+    group: _Scope, scopes: list[_Scope], enclosing: set[int], option: str
+) -> bool:
+    hosts = [
+        scope
+        for scope in scopes
+        if group in _ancestors(scope)
+        and scope.kind not in _NOT_CLIENT_SPECIFIC_BLOCKS
+        and id(scope) not in enclosing
+        and not any(ancestor.kind == "subnet" for ancestor in _ancestors(scope))
+    ]
+    if not hosts:
+        return False
+    for subnet in (scope for scope in scopes if scope.kind == "subnet" and group in _ancestors(scope)):
+        for scope in [subnet, *_ancestors(subnet)]:
+            if scope is group:
+                break
+            if option in scope.declared:
+                return True
+    return False
 
 
 def _record_types(zones: dict, owner: str) -> set[str]:
@@ -443,9 +479,18 @@ def _reserved_addresses(dhcp4: str, zones: dict | None, problems: list[str]) -> 
     return found, tuple(dict.fromkeys(unresolved))
 
 
-def _resolvers_are_nameservers(zones: dict | None, resolvers: tuple[str, ...], have_dhcp: bool) -> AgreementResult:
+def _resolvers_are_nameservers(
+    zones: dict | None, resolvers: tuple[str, ...], overrides: tuple[str, ...], have_dhcp: bool
+) -> AgreementResult:
     if zones is None or not have_dhcp:
         return AgreementResult(CHECK_RESOLVERS, "needs both dns/zones.yml and dhcp/dhcpd.conf", "skip")
+    if overrides:
+        return AgreementResult(
+            CHECK_RESOLVERS,
+            f"{'; '.join(overrides)}; this check compares the resolvers in effect in each subnet and does not model "
+            "what a host, pool or class hands out instead, so set them in the subnet or extend the check",
+            "fail",
+        )
     if not resolvers:
         return AgreementResult(CHECK_RESOLVERS, "DHCP hands out no option domain-name-servers", "skip")
     nameserver_addresses = {a for name in _ns_names(zones) for a in _a_records(zones, name)}
