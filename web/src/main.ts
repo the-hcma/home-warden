@@ -2119,7 +2119,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     controls.append(heading);
 
     refreshButton.disabled = state.loading || state.refreshing || state.agreementPending;
-    refreshButton.textContent = state.refreshing || state.agreementPending ? "Checking…" : "Check now";
+    refreshButton.textContent = state.loading || state.refreshing || state.agreementPending ? "Checking…" : "Check now";
     refreshButton.type = "button";
     refreshButton.addEventListener("click", () => {
       void refresh("manual");
