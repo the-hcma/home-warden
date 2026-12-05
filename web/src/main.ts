@@ -2084,7 +2084,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     // `home-warden-infra-health.timer` already does that every five minutes and mails on a change.
     note.classList.add("message");
     note.textContent =
-      "The DNS, NTP and mail-relay addresses declared in the home repository, each probed once when this page loads or when you press Check now. DHCP services are listed but not probed (SKIP). Read-only.";
+      "The DNS, NTP and mail-relay addresses declared in the home repository, each probed once when this page loads or when you press Check now. A row shows SKIP when it is listed but not probed: DHCP services, and a DNS address when the zones declare no nameserver name to ask it for. Read-only.";
     controls.append(note);
 
     if (state.error) {
