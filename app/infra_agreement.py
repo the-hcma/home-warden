@@ -15,9 +15,10 @@ IPv4 addresses) and the checks that need it are skipped, so one broken file does
 - `catalog-readable`: `dns/zones.yml` and `dhcp/dhcpd.conf` parse, and the values the checks read are well formed.
 - `ntp-name-matches-dhcp`: DHCP options are scoped (a subnet, a group, a host inherits what encloses it), so each
   `domain-name` is paired with the `ntp-servers` in effect in the same scope, and those servers are exactly the `a`
-  records of `ntp.<that domain-name>`; a domain DHCP hands NTP servers to without such a name, and an `ntp.<domain>`
-  that no scope hands NTP servers for (including one whose `domain-name` sits in a block that inherits no
-  `ntp-servers`), both fail.
+  records of `ntp.<that domain-name>`. The clients live in the `subnet` blocks (the file itself stands in when it has
+  none), so a subnet that gets a `domain-name` and no `ntp-servers` fails, even when another subnet of the domain has
+  them, and so do a domain DHCP hands NTP servers to without such a name, an `ntp.<domain>` that no subnet hands NTP
+  servers for, and NTP servers with no `domain-name` to derive the name from.
 - `resolvers-are-nameservers`: every resolver DHCP hands out (`option domain-name-servers`) is the address of a
   nameserver the zones declare (an `ns` name that has an `a` record).
 - `service-addresses-are-reserved`: every address of a nameserver, a DHCP resolver, an NTP server and an SMTP relay
@@ -101,8 +102,9 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
 class _Scope:
     """One scope of `dhcpd.conf`: the options it declares itself and the scope that encloses it."""
 
-    def __init__(self, parent: _Scope | None) -> None:
+    def __init__(self, parent: _Scope | None, kind: str = "") -> None:
         self.domain: str | None = None
+        self.kind = kind
         self.ntp: tuple[str, ...] | None = None
         self.parent = parent
 
@@ -212,10 +214,11 @@ def _ntp_matches(
     named = {name: addresses for name, addresses in named.items() if addresses}
     if not dhcp_servers and not named:
         return AgreementResult(CHECK_NTP_MATCHES, "no NTP server is declared in DHCP or the zones", "skip")
-    if dhcp_servers and not named and not scopes:
+    if dhcp_servers and not domains:
         return AgreementResult(
             CHECK_NTP_MATCHES,
-            f"DHCP hands out NTP servers {', '.join(dhcp_servers)} but the zones declare no ntp.<domain-name>",
+            f"DHCP hands out NTP servers {', '.join(dhcp_servers)} but declares no domain-name, so no "
+            "ntp.<domain-name> can be derived to compare them with",
             "fail",
         )
     if named and not dhcp_servers:
@@ -231,7 +234,9 @@ def _ntp_matches(
     for domain, server_sets in sorted(handed_out.items()):
         name = f"ntp.{domain}"
         for servers in sorted(server_sets):
-            if name not in named:
+            if not servers:
+                problems.append(f"a subnet gets the domain-name {domain} but no option ntp-servers")
+            elif name not in named:
                 problems.append(
                     f"DHCP hands out NTP servers {', '.join(servers)} in {domain} but the zones declare no {name}"
                 )
@@ -254,11 +259,12 @@ def _ntp_matches(
 
 
 def _ntp_scopes(dhcp4: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """The (domain-name, ntp-servers) pairs in effect, one per scope of `dhcpd.conf` that has both. A scope is the file
-    itself or a `{ ... }` block (subnet, shared-network, group, host, pool), and it inherits the options of the scopes
-    around it, the nearest declaration winning. An option applies to its whole scope, wherever in it the statement is
-    written, so the scopes are read into a tree first and the options in effect are worked out afterwards."""
-    scopes: list[_Scope] = [_Scope(parent=None)]
+    """The (domain-name, ntp-servers) pairs in effect for the clients of `dhcpd.conf`, one per distinct pair; the
+    servers are () for a scope that gets a domain-name and no ntp-servers. The clients live in the `subnet` blocks (the
+    file itself stands in when it has none), and a scope inherits the options of the scopes around it, the nearest
+    declaration winning. An option applies to its whole scope, wherever in it the statement is written, so the scopes
+    are read into a tree first and the options in effect are worked out afterwards."""
+    scopes: list[_Scope] = [_Scope(parent=None, kind="root")]
     current = scopes[0]
     for statement, terminator in _dhcp_statements(dhcp4):
         tokens = statement.split(None, 2)
@@ -271,15 +277,16 @@ def _ntp_scopes(dhcp4: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
             elif option == "ntp-servers":
                 current.ntp = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
         elif terminator == "{":
-            current = _Scope(parent=current)
+            current = _Scope(parent=current, kind=tokens[0].lower() if tokens else "")
             scopes.append(current)
         elif terminator == "}" and current.parent is not None:
             current = current.parent
+    clients = [scope for scope in scopes if scope.kind == "subnet"] or scopes[:1]
     pairs: set[tuple[str, tuple[str, ...]]] = set()
-    for scope in scopes:
+    for scope in clients:
         domain, servers = scope.effective("domain"), scope.effective("ntp")
-        if isinstance(domain, str) and isinstance(servers, tuple) and servers:
-            pairs.add((domain, servers))
+        if isinstance(domain, str):
+            pairs.add((domain, servers if isinstance(servers, tuple) else ()))
     return tuple(sorted(pairs))
 
 

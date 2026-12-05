@@ -252,16 +252,16 @@ host third { hardware ethernet 00:00:5e:00:53:03; fixed-address 192.0.2.30; }
     assert status == "ok", detail
 
 
-def test_a_domain_name_written_after_a_nested_host_still_applies_to_it(tmp_path: Path) -> None:
+def test_subnet_options_written_after_a_nested_host_block_still_apply(tmp_path: Path) -> None:
     dhcp = """\
 subnet 192.0.2.0 netmask 255.255.255.0 {
   host first {
-    option ntp-servers 192.0.2.10, 192.0.2.20;
     hardware ethernet 00:00:5e:00:53:01;
     fixed-address 192.0.2.10;
   }
   option domain-name "lan.example.test";
   option domain-name-servers 192.0.2.10, 192.0.2.20;
+  option ntp-servers 192.0.2.10, 192.0.2.20;
 }
 host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
 """
@@ -319,7 +319,7 @@ host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
 """
     status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
     assert status == "fail"
-    assert "ntp.lan.example.test but DHCP hands out no option ntp-servers in lan.example.test" in detail
+    assert "a subnet gets the domain-name lan.example.test but no option ntp-servers" in detail
 
 
 @pytest.mark.parametrize("extra", ["txt", "mx"])
@@ -340,3 +340,43 @@ def test_a_fixed_address_name_with_unreadable_zones_blames_the_zones_file_not_th
     assert status == "fail"
     assert "dns/zones.yml could not be read" in detail and "dns2.lan.example.test" in detail
     assert "are not in the zones" not in detail
+
+
+def test_one_subnet_of_a_domain_without_ntp_servers_fails_even_when_another_subnet_has_them(tmp_path: Path) -> None:
+    dhcp = """\
+option domain-name "lan.example.test";
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+}
+subnet 198.51.100.0 netmask 255.255.255.0 {
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "fail" and "a subnet gets the domain-name lan.example.test but no option ntp-servers" in detail
+
+
+def test_a_global_domain_name_with_ntp_servers_in_every_subnet_agrees(tmp_path: Path) -> None:
+    dhcp = """\
+option domain-name "lan.example.test";
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+}
+subnet 198.51.100.0 netmask 255.255.255.0 {
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "ok", detail
+
+
+def test_ntp_servers_with_no_domain_name_anywhere_blame_dhcp_not_the_zones(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4.replace('option domain-name "lan.example.test";\n', "")
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "fail"
+    assert "declares no domain-name" in detail and "the zones declare no" not in detail
