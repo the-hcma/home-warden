@@ -248,7 +248,18 @@ type InfraResponse = {
   healthy: boolean;
   problems: string[];
 };
+type AgreementCheck = {
+  check: string;
+  detail: string;
+  status: "fail" | "ok" | "skip";
+};
+type AgreementResponse = {
+  checks: AgreementCheck[];
+  healthy: boolean;
+};
 type InfraViewState = {
+  agreement: AgreementResponse | null;
+  agreementError: string | null;
   data: InfraResponse | null;
   error: string | null;
   loading: boolean;
@@ -2018,6 +2029,8 @@ function mountHealthDashboard(root: HTMLElement): () => void {
 
 function mountInfrastructureView(root: HTMLElement): () => void {
   const state: InfraViewState = {
+    agreement: null,
+    agreementError: null,
     data: null,
     error: null,
     loading: true,
@@ -2043,6 +2056,24 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     state.loading = !hasData;
     state.refreshing = hasData;
     safeRender();
+
+    // The agreement checks only read files, so they come back at once and never wait on the probes; a failure of one
+    // request does not hide the other.
+    void readInfrastructureAgreement().then(
+      (agreement) => {
+        if (!disposed && currentRequest === requestVersion) {
+          state.agreement = agreement;
+          state.agreementError = null;
+          safeRender();
+        }
+      },
+      (error: unknown) => {
+        if (!disposed && currentRequest === requestVersion) {
+          state.agreementError = error instanceof Error ? error.message : "Failed to load the agreement checks";
+          safeRender();
+        }
+      },
+    );
 
     try {
       const data = await readInfrastructureHealth();
@@ -2120,8 +2151,67 @@ function mountInfrastructureView(root: HTMLElement): () => void {
       return;
     }
 
-    container.append(controls, renderInfraSummary(state.data), renderInfraTable(state.data.checks));
+    container.append(
+      controls,
+      renderAgreementSection(),
+      renderInfraSummary(state.data),
+      renderInfraTable(state.data.checks),
+    );
     root.replaceChildren(container);
+  }
+
+  function renderAgreementSection(): HTMLElement {
+    const section = document.createElement("div");
+    const heading = document.createElement("h3");
+    const headline = document.createElement("p");
+
+    heading.textContent = "Agreement of the home repository";
+    section.append(heading);
+    if (state.agreementError) {
+      headline.classList.add("error-banner");
+      headline.textContent = state.agreementError;
+      section.append(headline);
+      return section;
+    }
+    if (!state.agreement) {
+      headline.textContent = "Reading the agreement checks…";
+      section.append(headline);
+      return section;
+    }
+    headline.classList.add(state.agreement.healthy ? "message" : "error-banner");
+    headline.textContent = state.agreement.healthy
+      ? "The DNS and DHCP files in the home repository agree with each other."
+      : "The DNS and DHCP files in the home repository do not agree with each other.";
+    section.append(headline);
+
+    const table = document.createElement("table");
+    const headerRow = document.createElement("tr");
+
+    styleTable(table);
+    for (const title of ["Check", "Status", "Detail"]) {
+      const cell = document.createElement("th");
+      cell.textContent = title;
+      styleTableCell(cell, true);
+      headerRow.append(cell);
+    }
+    table.append(headerRow);
+    for (const check of state.agreement.checks) {
+      const row = document.createElement("tr");
+      const nameCell = document.createElement("td");
+      const statusCell = document.createElement("td");
+      const detailCell = document.createElement("td");
+
+      nameCell.textContent = check.check;
+      statusCell.append(buildStatusBadge(check.status));
+      detailCell.textContent = check.detail;
+      for (const cell of [nameCell, statusCell, detailCell]) {
+        styleTableCell(cell);
+      }
+      row.append(nameCell, statusCell, detailCell);
+      table.append(row);
+    }
+    section.append(table);
+    return section;
   }
 
   function renderInfraSummary(data: InfraResponse): HTMLElement {
@@ -3182,6 +3272,13 @@ async function readCatalogHealth(): Promise<HealthResponse> {
 
 async function readInfrastructureHealth(): Promise<InfraResponse> {
   return fetchJson<InfraResponse>("/health/infrastructure", {
+    method: "GET",
+    signal: AbortSignal.timeout(INFRASTRUCTURE_TIMEOUT_MS),
+  });
+}
+
+async function readInfrastructureAgreement(): Promise<AgreementResponse> {
+  return fetchJson<AgreementResponse>("/health/infrastructure/agreement", {
     method: "GET",
     signal: AbortSignal.timeout(INFRASTRUCTURE_TIMEOUT_MS),
   });
