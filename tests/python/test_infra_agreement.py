@@ -662,4 +662,38 @@ def test_a_range_without_its_semicolon_is_a_catalog_failure(tmp_path: Path) -> N
         "host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }\n"
     )
     status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_READABLE]
-    assert status == "fail" and "range statement has no ';'" in detail
+    assert status == "fail" and "'range' statement has no ';'" in detail
+
+
+def _agreeing_with(tmp_path: Path, extra: str) -> dict[str, tuple[str, str]]:
+    return _by_check(tmp_path, dhcp4=AGREEING_DHCP4 + extra)
+
+
+def test_an_include_statement_is_a_catalog_failure(tmp_path: Path) -> None:
+    status, detail = _agreeing_with(tmp_path, 'include "/etc/dhcp/more.conf";\n')[CHECK_READABLE]
+    assert status == "fail" and "include statement is not supported" in detail
+
+
+def test_a_trailing_statement_without_its_semicolon_is_a_catalog_failure(tmp_path: Path) -> None:
+    status, detail = _agreeing_with(tmp_path, "default-lease-time 600")[CHECK_READABLE]
+    assert status == "fail" and "'default-lease-time' statement has no ';'" in detail
+
+
+def test_a_malformed_range_endpoint_is_a_catalog_failure(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4 + "subnet 192.0.2.0 netmask 255.255.255.0 { range 192.0.2.100 192.0.2.999; }\n"
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_READABLE]
+    assert status == "fail" and "192.0.2.999" in detail
+
+
+def test_a_dynamic_bootp_range_and_a_single_address_range_are_valid(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4 + (
+        "subnet 192.0.2.0 netmask 255.255.255.0 { range dynamic-bootp 192.0.2.100 192.0.2.120; range 192.0.2.130; }\n"
+    )
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_READABLE]
+    assert status == "ok", detail
+
+
+def test_a_group_option_equal_to_the_subnets_value_is_not_reported(tmp_path: Path) -> None:
+    dhcp = _GROUP_DHCP.replace("option ntp-servers 192.0.2.99;", "option ntp-servers 192.0.2.10, 192.0.2.20;")
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "ok", detail

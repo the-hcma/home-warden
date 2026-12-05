@@ -66,6 +66,7 @@ CHECK_RESOLVERS = "resolvers-are-nameservers"
 
 # Record types that send a client to another address than the name's `a` records give it.
 _ADDRESS_CHANGING_TYPES = frozenset({"aaaa", "cname"})
+_OPTION_KEYS = {"domain-name": "domain", "domain-name-servers": "resolvers", "ntp-servers": "ntp"}
 _NOT_CLIENT_SPECIFIC_BLOCKS = frozenset({"root", "shared-network", "subnet"})
 
 
@@ -346,8 +347,11 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     ranges: list[tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]] = []
     for statement, terminator in _dhcp_statements(dhcp4):
         tokens = statement.split(None, 2)
-        if tokens and tokens[0].lower() == "range" and terminator != ";":
-            problems.append("dhcpd.conf: a range statement has no ';'")
+        keyword = tokens[0].lower() if tokens else ""
+        if keyword == "include":
+            problems.append("dhcpd.conf: an include statement is not supported, so the included file is not checked")
+        if keyword and keyword != "fixed-address" and terminator in ("", "}") and statement.strip():
+            problems.append(f"dhcpd.conf: a '{keyword}' statement has no ';'")
         if terminator == ";" and len(tokens) == 3 and tokens[0].lower() == "option":
             option, value = tokens[1].lower(), tokens[2]
             if option in ("domain-name", "domain-name-servers", "ntp-servers"):
@@ -361,10 +365,14 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
             elif option == "domain-name-servers":
                 current.resolvers = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
         elif terminator == ";" and tokens and tokens[0].lower() == "range":
-            found = [t for t in statement.split()[1:] if _is_ipv4(t)]
-            if found:
-                low, high = ipaddress.IPv4Address(found[0]), ipaddress.IPv4Address(found[-1])
+            endpoints = statement.split()[1:]
+            if endpoints and endpoints[0].lower() == "dynamic-bootp":
+                endpoints = endpoints[1:]
+            if 1 <= len(endpoints) <= 2 and all(_is_ipv4(t) for t in endpoints):
+                low, high = ipaddress.IPv4Address(endpoints[0]), ipaddress.IPv4Address(endpoints[-1])
                 ranges.append((min(low, high), max(low, high)))
+            else:
+                problems.append(f"dhcpd.conf: range '{statement.strip()}' is not one or two IPv4 addresses")
         elif terminator == "{":
             current = _Scope(parent=current, kind=tokens[0].lower() if tokens else "")
             scopes.append(current)
@@ -431,13 +439,12 @@ def _reaches_a_host_the_subnets_differ_from(
     ]
     if not hosts:
         return False
-    for subnet in (scope for scope in scopes if scope.kind == "subnet" and group in _ancestors(scope)):
-        for scope in [subnet, *_ancestors(subnet)]:
-            if scope is group:
-                break
-            if option in scope.declared:
-                return True
-    return False
+    key = _OPTION_KEYS[option]
+    return any(
+        subnet.effective(key) != group.effective(key)
+        for subnet in scopes
+        if subnet.kind == "subnet" and group in _ancestors(subnet)
+    )
 
 
 def _record_types(zones: dict, owner: str) -> set[str]:
