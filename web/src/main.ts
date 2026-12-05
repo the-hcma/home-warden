@@ -2084,7 +2084,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     // `home-warden-infra-health.timer` already does that every five minutes and mails on a change.
     note.classList.add("message");
     note.textContent =
-      "The DNS, NTP and mail-relay services declared in the home repository, each probed once when this page loads or when you press Check now -- read-only.";
+      "The DNS, NTP and mail-relay addresses declared in the home repository, each probed once when this page loads or when you press Check now. DHCP services are listed but not probed (SKIP). Read-only.";
     controls.append(note);
 
     if (state.error) {
@@ -2118,8 +2118,12 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     const section = document.createElement("div");
     const headline = document.createElement("p");
 
+    const answered = data.checks.filter((check) => check.status === "ok").length;
+    const notProbed = data.checks.filter((check) => check.status === "skip").length;
+    const suffix = notProbed > 0 ? `; ${notProbed} listed but not probed` : "";
+
     headline.textContent = data.healthy
-      ? "All declared infrastructure services answered."
+      ? `Every probed infrastructure address answered (${answered}${suffix}).`
       : "Something is wrong with the infrastructure services, or with how they are declared.";
     headline.classList.add(data.healthy ? "message" : "error-banner");
     section.append(headline);
