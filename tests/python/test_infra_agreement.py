@@ -380,3 +380,23 @@ def test_ntp_servers_with_no_domain_name_anywhere_blame_dhcp_not_the_zones(tmp_p
     status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
     assert status == "fail"
     assert "declares no domain-name" in detail and "the zones declare no" not in detail
+
+
+def test_a_subnet_with_ntp_servers_and_no_domain_name_fails_even_when_another_subnet_has_a_domain(
+    tmp_path: Path,
+) -> None:
+    dhcp = """\
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option domain-name "lan.example.test";
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+}
+subnet 198.51.100.0 netmask 255.255.255.0 {
+  option ntp-servers 203.0.113.5;
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "fail"
+    assert "a subnet gets NTP servers 203.0.113.5 but no domain-name" in detail

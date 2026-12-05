@@ -234,7 +234,12 @@ def _ntp_matches(
     for domain, server_sets in sorted(handed_out.items()):
         name = f"ntp.{domain}"
         for servers in sorted(server_sets):
-            if not servers:
+            if not domain:
+                problems.append(
+                    f"a subnet gets NTP servers {', '.join(servers)} but no domain-name, so no ntp.<domain-name> "
+                    "can be derived to compare them with"
+                )
+            elif not servers:
                 problems.append(f"a subnet gets the domain-name {domain} but no option ntp-servers")
             elif name not in named:
                 problems.append(
@@ -260,7 +265,8 @@ def _ntp_matches(
 
 def _ntp_scopes(dhcp4: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """The (domain-name, ntp-servers) pairs in effect for the clients of `dhcpd.conf`, one per distinct pair; the
-    servers are () for a scope that gets a domain-name and no ntp-servers. The clients live in the `subnet` blocks (the
+    servers are () for a scope that gets a domain-name and no ntp-servers, and the domain is "" for one that gets
+    ntp-servers and no domain-name. The clients live in the `subnet` blocks (the
     file itself stands in when it has none), and a scope inherits the options of the scopes around it, the nearest
     declaration winning. An option applies to its whole scope, wherever in it the statement is written, so the scopes
     are read into a tree first and the options in effect are worked out afterwards."""
@@ -287,6 +293,8 @@ def _ntp_scopes(dhcp4: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
         domain, servers = scope.effective("domain"), scope.effective("ntp")
         if isinstance(domain, str):
             pairs.add((domain, servers if isinstance(servers, tuple) else ()))
+        elif isinstance(servers, tuple) and servers:
+            pairs.add(("", servers))  # NTP servers in a scope with no domain-name to name them by
     return tuple(sorted(pairs))
 
 
