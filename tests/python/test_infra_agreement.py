@@ -400,3 +400,76 @@ host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
     status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
     assert status == "fail"
     assert "a subnet gets NTP servers 203.0.113.5 but no domain-name" in detail
+
+
+@pytest.mark.parametrize(
+    ("block", "option"),
+    [
+        ("host", "ntp-servers"),
+        ("host", "domain-name"),
+        ("pool", "ntp-servers"),
+        ("class", "domain-name"),
+    ],
+)
+def test_a_client_specific_block_that_sets_an_ntp_option_is_reported_not_guessed_at(
+    tmp_path: Path, block: str, option: str
+) -> None:
+    value = '"x.example.test"' if option == "domain-name" else "192.0.2.11"
+    dhcp = AGREEING_DHCP4 + f"{block} special {{ option {option} {value}; }}\n"
+    status, detail = _by_check(tmp_path, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "fail"
+    assert f"a {block} block sets {option}" in detail and "does not model" in detail
+
+
+def test_a_root_domain_that_every_subnet_overrides_is_not_compared(tmp_path: Path) -> None:
+    dhcp = """\
+option domain-name "unused.example.test";
+subnet 192.0.2.0 netmask 255.255.255.0 {
+  option domain-name "lan.example.test";
+  option domain-name-servers 192.0.2.10, 192.0.2.20;
+  option ntp-servers 192.0.2.10, 192.0.2.20;
+}
+host first { hardware ethernet 00:00:5e:00:53:01; fixed-address 192.0.2.10; }
+host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }
+"""
+    zones = (
+        ZONES
+        + """\
+- domain: unused.example.test
+  ttl: 3600
+  records:
+    ntp.unused.example.test:
+    - a:
+        content: 192.0.2.99
+        ttl: 3600
+"""
+    )
+    status, detail = _by_check(tmp_path, zones=zones, dhcp4=dhcp)[CHECK_NTP_MATCHES]
+    assert status == "ok", detail
+
+
+def test_ntp_servers_given_as_names_skip_the_ntp_check_and_fail_the_catalog_read(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4.replace("option ntp-servers 192.0.2.10, 192.0.2.20;", "option ntp-servers time.example.org;")
+    checks = _by_check(tmp_path, dhcp4=dhcp)
+    status, detail = checks[CHECK_NTP_MATCHES]
+    assert status == "skip" and "not a list of IPv4 addresses" in detail
+    assert checks[CHECK_READABLE][0] == "fail" and "time.example.org" in checks[CHECK_READABLE][1]
+
+
+def test_resolvers_with_no_nameserver_declared_in_the_zones_fail(tmp_path: Path) -> None:
+    zones = ZONES.replace("- ns:", "- txt:")
+    assert zones != ZONES
+    status, detail = _by_check(tmp_path, zones=zones, dhcp4=AGREEING_DHCP4)[CHECK_RESOLVERS]
+    assert status == "fail" and "the zones declare no nameserver with an a record" in detail
+
+
+def test_an_unterminated_fixed_address_is_a_catalog_failure_and_is_not_a_reservation(tmp_path: Path) -> None:
+    dhcp = AGREEING_DHCP4.replace(
+        "host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20; }",
+        "host second { hardware ethernet 00:00:5e:00:53:02; fixed-address 192.0.2.20 }",
+    )
+    assert dhcp != AGREEING_DHCP4
+    checks = _by_check(tmp_path, dhcp4=dhcp)
+    assert checks[CHECK_READABLE][0] == "fail" and "fixed-address statement has no ';'" in checks[CHECK_READABLE][1]
+    status, detail = checks[CHECK_RESERVED]
+    assert status == "fail" and "192.0.2.20" in detail
