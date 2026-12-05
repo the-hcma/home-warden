@@ -28,6 +28,7 @@ from app.catalog_health_settings import (
     timeout_seconds,
 )
 from app.cert_inventory import list_managed_certificates, read_certbot_domains
+from app.infra_agreement import check_agreement
 from app.infra_catalog import read_infra_catalog
 from app.infra_probes import probe_catalog
 
@@ -140,3 +141,16 @@ def get_infrastructure_health() -> dict:
         "healthy": not catalog.problems and not any(r.status == "fail" for r in results),
         "problems": list(catalog.problems),
     }
+
+
+@router.get("/infrastructure/agreement")
+def get_infrastructure_agreement() -> dict:
+    """Whether the served-config repository's facts agree with each other (#276, phase 2): read-only, from the files,
+    no network."""
+    if not enforce_host_guard("infrastructure-agreement-api"):
+        raise HTTPException(
+            status_code=503,
+            detail="this host is not the designated home-warden host (see scripts/lib/host-guard)",
+        )
+    results = check_agreement(home_repo_dir())
+    return {"checks": [asdict(r) for r in results], "healthy": not any(r.status == "fail" for r in results)}
