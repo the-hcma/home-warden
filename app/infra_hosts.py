@@ -30,6 +30,7 @@ from pathlib import Path
 
 import yaml
 
+from app.dns_declared import _load_yaml
 from app.infra_agreement import AgreementResult, _dhcp_view, _DhcpView
 from app.infra_catalog import _dhcp_statements
 
@@ -43,6 +44,7 @@ CHECK_VPN = "vpn-pushes-dhcp-settings"
 _CHRONY_FORBIDDEN = frozenset(
     {"confdir", "include", "local", "orphan", "peer", "pool", "refclock", "server", "sourcedir"}
 )
+_HOST_IDENTITY = frozenset({"mydomain", "myhostname", "myorigin"})
 _RELAY_KEYS = (
     "inet_interfaces",
     "inet_protocols",
@@ -217,11 +219,17 @@ def _relative(path: Path, home_dir: Path) -> str:
 
 
 def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
-    """`value` with `$name` and `${name}` replaced by that setting of the same file, a few levels deep."""
+    """`value` with `$name` and `${name}` replaced by that setting of the same file, a few levels deep. The settings
+    that name the host itself (`$myhostname` and the ones derived from it) stay as written: they differ per host by
+    design."""
     if value is None:
         return None
     for _ in range(5):
-        replaced = re.sub(r"\$\{?(\w+)\}?", lambda m: settings.get(m.group(1), m.group(0)), value)
+        replaced = re.sub(
+            r"\$\{?(\w+)\}?",
+            lambda m: m.group(0) if m.group(1) in _HOST_IDENTITY else settings.get(m.group(1), m.group(0)),
+            value,
+        )
         if replaced == value:
             break
         value = replaced
@@ -250,8 +258,7 @@ def _relays_agree(home_dir: Path) -> AgreementResult:
         for key in _RELAY_KEYS:
             for other in others:
                 mine, theirs = settings[first].get(key), settings[other].get(key)
-                if key == "relayhost":  # a destination named through a parameter (`$upstream`) is compared resolved
-                    mine, theirs = _resolved(mine, settings[first]), _resolved(theirs, settings[other])
+                mine, theirs = _resolved(mine, settings[first]), _resolved(theirs, settings[other])
                 if mine != theirs:
                     problems.append(f"{key} is {mine!r} on {first} but {theirs!r} on {other}")
     for host, found in settings.items():
@@ -268,8 +275,7 @@ def _search_domains_match(home_dir: Path, view: _DhcpView | None) -> AgreementRe
     problems: list[str] = []
     for path in files:
         try:
-            data = yaml.safe_load(path.read_text())
-            found_lists = _search_lists(data)
+            found_lists = _search_lists(_load_yaml(path), set())
         except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError, RecursionError):
             problems.append(f"{_relative(path, home_dir)} cannot be read")
             continue
@@ -295,17 +301,22 @@ def _search_domains_match(home_dir: Path, view: _DhcpView | None) -> AgreementRe
     )
 
 
-def _search_lists(data: object) -> list[list[str]]:
+def _search_lists(data: object, seen: set[int]) -> list[list[str]]:
+    """Every `search:` list in a parsed YAML document. A node reached through an alias is visited once, so a file of
+    chained aliases cannot make the walk grow with the number of paths through it."""
     found: list[list[str]] = []
+    if not isinstance(data, (dict, list)) or id(data) in seen:
+        return found
+    seen.add(id(data))
     if isinstance(data, dict):
         for key, value in data.items():
             if key == "search" and isinstance(value, list):
                 found.append([str(item) for item in value])
             else:
-                found.extend(_search_lists(value))
-    elif isinstance(data, list):
+                found.extend(_search_lists(value, seen))
+    else:
         for item in data:
-            found.extend(_search_lists(item))
+            found.extend(_search_lists(item, seen))
     return found
 
 
@@ -314,6 +325,8 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
     unreadable: list[str] = []
     for path in sorted((home_dir / "openvpn-clients-servers").glob("*/*.conf")):
         text = _read(path)
+        if text is not None:
+            text = re.sub(r"(?m)^([ \t]*)--", r"\1", text)  # OpenVPN accepts a leading -- on a directive in a file
         if text is None:
             unreadable.append(f"{_relative(path, home_dir)} cannot be read")
         elif re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text):
@@ -334,6 +347,10 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
     for path, text in servers:
         name = _relative(path, home_dir)
+        if re.search(r"""(?m)^[ \t]*push\s+["']dns\s""", text):
+            problems.append(
+                f"{name} pushes a dns option, which this check does not read (and which overrides dhcp-option)"
+            )
         if re.search(r"(?m)^[ \t]*config\s", text):
             problems.append(f"{name} has a config directive (an include), so its pushes are not all read")
         bridge = re.search(r"(?m)^[ \t]*server-bridge(?:[ \t]+(\S+)(?:[ \t]+(\S+))?)?", text)
@@ -341,8 +358,8 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
             problems.append(
                 f"{name} is a server-bridge with no explicit network, so allow_from coverage is not checked"
             )
-        pushed_dns = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DNS\s+(\S+)["']""", text)
-        pushed_search = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)["']""", text)
+        pushed_dns = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DNS\s+(\S+)\s*["']""", text)
+        pushed_search = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)\s*["']""", text)
         if resolvers is not None and tuple(pushed_dns) != resolvers:
             problems.append(
                 f"{name} pushes resolvers {', '.join(pushed_dns) or 'none'}, DHCP {', '.join(resolvers) or 'none'}"
@@ -355,6 +372,8 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
             for m in re.finditer(r"(?m)^[ \t]*server(?:-bridge)?[ \t]+(\S+)[ \t]+(\S+)", text)
         ]
         specs += re.findall(r"(?m)^[ \t]*server-ipv6[ \t]+(\S+)", text)
+        if not specs and re.search(r"(?m)^[ \t]*server(?:-ipv6)?[ \t]*$", text):
+            problems.append(f"{name} has a server directive with no network, so allow_from coverage is not checked")
         if allowed is None:
             continue
         for spec in specs:
@@ -384,12 +403,9 @@ def _covered(
 def _recursor_allow_from(path: Path) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network] | None:
     """The networks of the recursor's `incoming.allow_from` (the DNS ACL; the webservice has its own). None when the
     list is absent, unreadable or uses a negated entry (`!net`), which this check does not model."""
-    text = _read(path)
-    if text is None:
-        return None
     try:
-        data = yaml.safe_load(text)
-    except (ValueError, yaml.YAMLError, RecursionError):
+        data = _load_yaml(path)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError, RecursionError):
         return None
     incoming = data.get("incoming") if isinstance(data, dict) else None
     entries = incoming.get("allow_from") if isinstance(incoming, dict) else None

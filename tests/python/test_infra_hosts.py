@@ -466,3 +466,72 @@ def test_server_bridge_without_an_explicit_network_is_reported(tmp_path: Path) -
     _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN + "server-bridge nogw\n")
     status, detail = _results(home)[CHECK_VPN]
     assert status == "fail" and "no explicit network" in detail
+
+
+def test_a_parameter_used_by_another_compared_setting_is_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host, level in (("alpha", "encrypt"), ("beta", "may")):
+        text = MAIN_CF.replace("HOST", host) + f"smtp_tls_security_level = $outbound_tls\noutbound_tls = {level}\n"
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "smtp_tls_security_level" in detail and "encrypt" in detail
+
+
+def test_the_hosts_own_name_in_a_setting_is_not_a_difference(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host) + "mydestination = $myhostname, localhost\n"
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_a_duplicate_search_key_is_refused(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "hosts/beta/network/70-dup.yaml",
+        "network:\n  search: [other.test]\n  search: [lan.example.test, example.test]\n",
+    )
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "70-dup.yaml cannot be read" in detail
+
+
+def test_chained_yaml_aliases_do_not_make_the_walk_exponential(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, 40)]
+    _write(home, "hosts/beta/network/70-alias.yaml", "\n".join(lines) + "\n")
+    status, _ = _results(home)[CHECK_SEARCH]  # returns at all, within the test timeout
+    assert status in ("ok", "fail")
+
+
+def test_a_double_dash_prefix_on_a_directive_is_accepted(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    prefixed = "\n".join("--" + line for line in VPN.splitlines()) + "\n"
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", prefixed)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_trailing_whitespace_inside_the_push_quotes_is_ignored(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN.replace('.10"', '.10 "'))
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_pushed_dns_option_is_reported_because_it_overrides_dhcp_option(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN + 'push "dns server 0 address 192.0.2.99"\n'
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "dns option" in detail
+
+
+def test_a_server_directive_with_no_network_is_reported(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text("subnet 192.0.2.0 netmask 255.255.255.0 { }\n")
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", "server\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "no network" in detail
