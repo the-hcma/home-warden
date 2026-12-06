@@ -68,6 +68,8 @@ fact of the host:
   HOME_WARDENETTE_PULL_STALE_AFTER 3600   seconds of continuous failure before the one mail
   HOME_WARDENETTE_PULL_STALE_LOCK_AFTER 600  seconds old a git *.lock file in the git directory must be before --pull removes it (only when no git runs)
   HOME_WARDENETTE_CHROOT_EXEC  (empty)   a wrapper to run pdns_control through (a chroot helper); empty runs it directly
+  HOME_WARDENETTE_PDNS_CONTROL /usr/bin/pdns_control   the pdns_control binary
+  HOME_WARDENETTE_PDNS_SOCKET_DIR (empty)   pdns_control's --socket-dir; empty leaves it to pdns_control's own default
   HOME_WARDENETTE_POSTFIX_DIR  postfix/<short host name>   this host's Postfix directory in the repository
   HOME_WARDENETTE_PDNS_UNIT    pdns            the unit named in the apply mail when pdns.conf changed (a restart is left by hand)
   HOME_WARDENETTE_RECURSOR_UNIT pdns-recursor  the same for recursor.yml
@@ -157,6 +159,8 @@ def settings():
         "tries": number("HOME_WARDENETTE_APPLY_TRIES", "3"),
         "settle": number("HOME_WARDENETTE_SETTLE", "3"),
         "chroot_exec": env("HOME_WARDENETTE_CHROOT_EXEC", ""),
+        "pdns_control": env("HOME_WARDENETTE_PDNS_CONTROL", "/usr/bin/pdns_control"),
+        "pdns_socket_dir": env("HOME_WARDENETTE_PDNS_SOCKET_DIR", ""),
         "systemctl": env("HOME_WARDENETTE_SYSTEMCTL", "/usr/bin/systemctl"),
         "postfix": env("HOME_WARDENETTE_POSTFIX", "/usr/sbin/postfix"),
     }
@@ -596,8 +600,8 @@ def apply_dns(cfg):
         status, out = run(
             [
                 *([cfg["chroot_exec"]] if cfg["chroot_exec"] else []),
-                "/usr/bin/pdns_control",
-                "--socket-dir=/var/lib/powerdns",
+                cfg["pdns_control"],
+                *(["--socket-dir=" + cfg["pdns_socket_dir"]] if cfg["pdns_socket_dir"] else []),
                 command,
             ],
             cfg["step_timeout"],

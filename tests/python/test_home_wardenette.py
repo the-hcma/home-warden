@@ -413,12 +413,15 @@ class Check(GateCase):
         from unittest import mock
 
         with mock.patch.object(module, "run", run), mock.patch.object(module, "live_dns", lambda cfg: (0, "")):
-            module.apply_dns({"chroot_exec": "", "step_timeout": 5, "settle": 0})
-            module.apply_dns({"chroot_exec": "/opt/wrap", "step_timeout": 5, "settle": 0})
+            base = {"pdns_control": "/opt/pdns_control", "pdns_socket_dir": "", "step_timeout": 5, "settle": 0}
+            module.apply_dns({**base, "chroot_exec": ""})
+            module.apply_dns({**base, "chroot_exec": "/opt/wrap", "pdns_socket_dir": "/run/x"})
         direct, wrapped = calls[:3], calls[3:6]
-        self.assertTrue(all(c[0] == "/usr/bin/pdns_control" for c in direct), direct)
+        self.assertTrue(all(c[0] == "/opt/pdns_control" for c in direct), direct)
+        self.assertFalse(any(a.startswith("--socket-dir") for c in direct for a in c), direct)  # none unless configured
         self.assertEqual([c[-1] for c in direct], ["reload", "rediscover", "purge"])
-        self.assertTrue(all(c[:2] == ["/opt/wrap", "/usr/bin/pdns_control"] for c in wrapped), wrapped)
+        self.assertTrue(all(c[:2] == ["/opt/wrap", "/opt/pdns_control"] for c in wrapped), wrapped)
+        self.assertTrue(all("--socket-dir=/run/x" in c for c in wrapped), wrapped)
 
     def test_a_postfix_directory_that_would_match_nothing_is_a_configuration_error(self):
         for value in ("/", "///", "/postfix/host", "postfix/../x", "postfix//host", "."):
@@ -715,6 +718,7 @@ class Apply(GateCase):
             "HOME_WARDENETTE_POSTFIX": self.tools["postfix-cmd"],
             "HOME_WARDENETTE_SETTLE": "0",
             "HOME_WARDENETTE_PDNS_UNIT": "pdns-custom",
+            "HOME_WARDENETTE_PDNS_SOCKET_DIR": "/run/example-pdns",
             "HOME_WARDENETTE_RECURSOR_UNIT": "pdns-recursor-custom",
         }
         code, out = self.gate("--apply", **self.apply_env)  # the baseline run
@@ -757,7 +761,7 @@ class Apply(GateCase):
         self.assertEqual(
             [c.split()[-1] for c in self.calls()], ["reload", "rediscover", "purge"]
         )  # zones.yml is a DHCP input: no restart
-        self.assertIn("--socket-dir=/var/lib/powerdns", self.calls()[0])
+        self.assertIn("--socket-dir=/run/example-pdns", self.calls()[0])
         self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
         self.assertEqual(self.mail_count(), 1)
         with open(self.mails) as handle:
