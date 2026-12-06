@@ -1566,7 +1566,7 @@ main() {
       echo "WARNING: fqdn ${web_ui_fqdn_value@Q} in ${home_warden_config_path} is not a valid host name; the web UI vhost will not work" >&2
     fi
     if ! hw_web_ui_admin_users_set "${home_warden_config_path}"; then
-      echo "WARNING: ${home_warden_config_path} names no admin_users, so nobody can log in to the web UI: add admin_users = [\"<account>\"] (the account still has to clear PAM)" >&2
+      echo "WARNING: ${home_warden_config_path} names no admin_users, so nobody can log in to the web UI: set admin_users = [\"<account>\"] (edit the admin_users line if there is one, never add a second: a repeated key makes the whole file unreadable; the account still has to clear PAM)" >&2
     fi
   fi
 
