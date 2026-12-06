@@ -47,6 +47,7 @@ CHECK_VPN = "vpn-pushes-dhcp-settings"
 _CHRONY_FORBIDDEN = frozenset(
     {"confdir", "include", "local", "orphan", "peer", "pool", "refclock", "server", "sourcedir"}
 )
+_RESOLVED_LIMIT = 8192
 _HOST_IDENTITY = frozenset({"mydomain", "myhostname", "myorigin"})
 _RELAY_KEYS = (
     "inet_interfaces",
@@ -69,18 +70,18 @@ def check_hosts(home_dir: Path) -> list[AgreementResult]:
     """Every per-host check, in a fixed order, over the files under `home_dir`."""
     dhcp4 = _read(home_dir / "dhcp" / "dhcpd.conf")
     dhcp6 = _read(home_dir / "dhcp" / "dhcpd6.conf")
-    dhcp6_unreadable = dhcp6 is None and _exists(home_dir / "dhcp" / "dhcpd6.conf")
+    dhcp6_problem = _dhcp6_problem(dhcp6, _exists(home_dir / "dhcp" / "dhcpd6.conf"))
     view = _dhcp_view(dhcp4) if dhcp4 is not None else None
     return [
-        _chrony_serves_the_lan(home_dir, dhcp4, dhcp6, dhcp6_unreadable),
-        _relays_agree(home_dir, _lan_networks(dhcp4, dhcp6), dhcp6_unreadable),
+        _chrony_serves_the_lan(home_dir, dhcp4, dhcp6, dhcp6_problem),
+        _relays_agree(home_dir, _lan_networks(dhcp4, dhcp6), dhcp6_problem),
         _vpn_pushes_dhcp(home_dir, view),
         _search_domains_match(home_dir, view),
     ]
 
 
 def _chrony_serves_the_lan(
-    home_dir: Path, dhcp4: str | None, dhcp6: str | None, dhcp6_unreadable: bool
+    home_dir: Path, dhcp4: str | None, dhcp6: str | None, dhcp6_problem: str | None
 ) -> AgreementResult:
     files = sorted((home_dir / "hosts").glob("*/chrony/*.conf"))
     if not files:
@@ -89,17 +90,15 @@ def _chrony_serves_the_lan(
         return AgreementResult(CHECK_CHRONY, "dhcp/dhcpd.conf is not readable, so the house LAN is not known", "skip")
     lan = _lan_networks(dhcp4, dhcp6)
     if not lan:
-        unreadable = (
-            "; dhcp/dhcpd6.conf exists but cannot be read, so its subnet6 blocks are not known" * dhcp6_unreadable
-        )
         return AgreementResult(
             CHECK_CHRONY,
-            f"DHCP declares no subnet, so no allow directive can be compared with the house LAN{unreadable}",
+            "DHCP declares no subnet, so no allow directive can be compared with the house LAN"
+            + (f"; {dhcp6_problem}" if dhcp6_problem else ""),
             "fail",
         )
     problems: list[str] = []
-    if dhcp6_unreadable:
-        problems.append("dhcp/dhcpd6.conf exists but cannot be read, so the IPv6 networks DHCP serves are not known")
+    if dhcp6_problem:
+        problems.append(dhcp6_problem)
     for path in files:
         name = _relative(path, home_dir)
         text = _read(path)
@@ -274,6 +273,21 @@ def _mynetworks_problems(value: str | None, served: set[str]) -> list[str]:
     return problems
 
 
+def _dhcp6_problem(dhcp6: str | None, exists: bool) -> str | None:
+    """Why the `subnet6` blocks read from `dhcp/dhcpd6.conf` cannot be taken as all the IPv6 networks DHCP serves: the
+    file exists and cannot be read, or it has an `include`, whose file is not read here."""
+    if dhcp6 is None:
+        return (
+            "dhcp/dhcpd6.conf exists but cannot be read, so the IPv6 networks DHCP serves are not known"
+            if exists
+            else None
+        )
+    for statement, _ in _dhcp_statements(dhcp6):
+        if statement.split(None, 1)[:1] == ["include"]:
+            return "dhcp/dhcpd6.conf has an include statement, so the IPv6 networks DHCP serves are not all known"
+    return None
+
+
 def _exists(path: Path) -> bool:
     """Whether `path` exists. A path that cannot be examined (a permission error on a parent) counts as existing, so
     it is reported as unreadable and not as absent. `Path.exists()` is not used: from Python 3.14 it answers False for
@@ -312,11 +326,13 @@ def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
         )
         if replaced == value:
             break
+        if len(replaced) > _RESOLVED_LIMIT:  # a value naming a setting twice doubles each pass: give up, unresolved
+            return "$"
         value = replaced
     return value
 
 
-def _relays_agree(home_dir: Path, served: set[str], dhcp6_unreadable: bool) -> AgreementResult:
+def _relays_agree(home_dir: Path, served: set[str], dhcp6_problem: str | None) -> AgreementResult:
     hosts = sorted(
         path.parent.parent.parent.name
         for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
@@ -346,8 +362,8 @@ def _relays_agree(home_dir: Path, served: set[str], dhcp6_unreadable: bool) -> A
                 mine, theirs = _resolved(mine, settings[first]), _resolved(theirs, settings[other])
                 if mine != theirs:
                     problems.append(f"{key} is {mine!r} on {first} but {theirs!r} on {other}")
-    if dhcp6_unreadable and any(_may_use_ipv6(found) for found in settings.values()):
-        problems.append("dhcp/dhcpd6.conf exists but cannot be read, so the IPv6 networks DHCP serves are not known")
+    if dhcp6_problem and any(_may_use_ipv6(found) for found in settings.values()):
+        problems.append(dhcp6_problem)
     for host, found in settings.items():
         if "$" in (_resolved(found.get("relayhost"), found) or ""):
             problems.append(f"postfix/{host}: relayhost refers to a parameter that is not set in main.cf")

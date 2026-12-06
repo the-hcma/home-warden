@@ -734,3 +734,31 @@ def test_a_globally_routed_dhcpv6_network_may_be_trusted_exactly_but_not_widened
         )
     status, detail = _results(home)[CHECK_RELAYS]
     assert status == "fail" and "public address space" in detail
+
+
+def test_an_include_in_dhcpd6_conf_means_the_ipv6_networks_are_not_all_known(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_text('include "/etc/dhcp/more6.conf";\n')
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            text.replace("198.51.100.0/24", "198.51.100.0/24, [fd00:9::]/64"),
+        )
+    results = _results(home)
+    assert results[CHECK_RELAYS][0] == "fail" and "include statement" in results[CHECK_RELAYS][1]
+    assert results[CHECK_CHRONY][0] == "fail" and "include statement" in results[CHECK_CHRONY][1]
+
+
+def test_a_value_that_doubles_on_every_pass_is_cut_off_and_treated_as_unresolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    chain = "inet_protocols = $a\na = $a$a\n"
+    for host in ("alpha", "beta"):
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4\n", "") + chain,
+        )
+    status, detail = _results(home)[CHECK_RELAYS]  # returns, and does not hang or exhaust memory
+    assert status == "fail"
