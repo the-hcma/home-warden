@@ -1,5 +1,5 @@
 """Offline tests for home-wardenette: a throwaway origin, clone and mirror, stub validators, a mail stub. Run:
-python3 -m unittest discover -s tests -p test_home_wardenette.py -v"""
+uv run pytest tests/python/test_home_wardenette.py"""
 
 import os
 import shutil

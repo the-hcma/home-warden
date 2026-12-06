@@ -1,7 +1,7 @@
-"""Tests for the --pull mode of scripts/home-wardenette. No network: a local bare repository stands in for GitHub, and the mail
+"""Tests for the --pull mode of app/home_wardenette.py. No network: a local bare repository stands in for GitHub, and the mail
 command is a stub that records what would be sent. Needs git.
 
-Run: python3 -m unittest discover -s tests -p test_home_wardenette_pull.py -v
+Run: uv run pytest tests/python/test_home_wardenette_pull.py
 """
 
 import os
