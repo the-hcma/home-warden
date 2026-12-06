@@ -1,0 +1,1420 @@
+"""home-wardenette: keep a host's checkout of its configuration repository current, check that what the services will read is
+exactly the merged repository, and apply what changed.
+
+  home-wardenette --pull     fetch and fast-forward the checkout (what the puller's timer does; the only mode that needs the
+                             repository credential, so it runs as the puller's user and the other modes never get it)
+  home-wardenette --check    one report-only run: changes nothing on the services
+  home-wardenette --apply    one run that also applies what changed: DNS reload, DHCP restart, Postfix reload (what the root
+                             timer runs)
+  home-wardenette --status   show the gate's state; changes nothing (with --pull: the puller's state)
+
+The change gate: --pull is phase 1, --check phase 2, --apply phase 3.
+
+--pull: fetch first, then `merge --ff-only`, so a diverged or dirty checkout fails loudly and the fetch still records what
+upstream is. One NOTE or ERROR line per run. When runs have failed continuously for HOME_WARDENETTE_PULL_STALE_AFTER seconds
+(GitHub unreachable, deploy key revoked, checkout diverged, checkout or git directory missing), one mail goes to root, once per
+outage; a success clears it. A run that finds the lock held is not a failure. The one thing it cannot see is an unwritable state
+directory (the outage start is kept there): that shows as ERROR HOME_WARDENETTE_PULL_STATE_UNWRITABLE and a failed unit. Git is
+pointed at the pinned git directory and never follows the `.git` file inside the checkout, because the checkout is on an NFS
+export other hosts can write to: a rewritten `.git` file could otherwise make git run hooks or a core.sshCommand of someone
+else's choosing as the puller's user. Hooks and fsmonitor are off.
+Before the fetch, a *.lock file in the git directory (or under refs/) older than HOME_WARDENETTE_PULL_STALE_LOCK_AFTER is removed when no
+git process runs on the host: a git killed mid-write leaves one, and every later pull then fails until it is deleted. One NOTE per file, or one STALE_LOCK_KEPT
+NOTE when a git process (or an unreadable process list) keeps them.
+
+Per run, under one lock, every external command with a timeout:
+  1. HEAD of the checkout must equal its upstream (the puller only fast-forwards; a local commit is refused).
+  2. Work out which areas changed since the last confirmed commit: dns/, dhcp/ and this host's Postfix directory (postfix/<host>/).
+  3. Snapshot: every file of those areas is read from the mirror, hashed against the blob id in the git tree of HEAD, and the
+     bytes that were hashed are written to a root-private temporary directory. A file that is missing, differs or is
+     reached through a symlink is retried next cycle and becomes a problem only after a grace period. Steps 4 and 5 run
+     from the snapshot only (python -I -B with a fresh bytecode cache), so what the rsync leaves behind or swaps in
+     later cannot reach a validator.
+  4. Validate the snapshot: validate-zones (DNS), validate-dhcp (DHCP, which also reads dns/zones.yml), `postconf -n`
+     (read-only: `postfix check` can create directories) on a copy of /etc/postfix with the verified Postfix files laid over it.
+  5. DNS only: check-live-dns against the running authoritative server. A mismatch means the reload has not happened
+     yet; it is a problem only after a grace period.
+  6. --apply only: apply the changed areas, one at a time, in the order DNS, DHCP, Postfix, and verify each:
+       dns      pdns_control reload, rediscover, purge (through the wrapper in HOME_WARDENETTE_CHROOT_EXEC when one is set), then check-live-dns must report 0 mismatches
+       dhcp     systemctl restart isc-dhcp-server, then the unit must stay active
+       postfix  postfix check, systemctl reload postfix (a reload, not a restart: inet_interfaces and inet_protocols
+                        changes need a restart by hand), then `postfix status` must report the master running
+     DNS is also applied when its files did not change but the running server is behind them. An area that was applied stays
+     applied for this commit, so a retry only repeats what failed; after HOME_WARDENETTE_APPLY_TRIES attempts it stops and mails.
+     The first --apply run on a host with no confirmed commit only records HEAD (HOME_WARDENETTE_BASELINE): it never restarts
+     services to catch up with history. Only the dns/, dhcp/ and Postfix areas are applied: nothing under hosts/ or elsewhere is.
+  7. Everything passed (and, with --apply, was applied and verified): HEAD is recorded as confirmed.
+A problem mails root once per commit and problem code; an apply mails root once with what was applied.
+`touch STATE/HOLD` pauses the gate.
+
+Settings come from the environment. The ones marked (required) have no default, because where the repository lives is a
+fact of the host:
+  HOME_WARDENETTE_GIT_DIR      (required)  the puller's git directory; the gate only reads it
+  HOME_WARDENETTE_MIRROR       (required)  the mirror of the work tree that the services read
+  HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, first-seen, alerted, last-run, HOLD)
+  HOME_WARDENETTE_MAIL_TO      root
+  HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
+  HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
+  HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
+  HOME_WARDENETTE_POSTFIX_ETC  /etc/postfix
+  HOME_WARDENETTE_STEP_TIMEOUT 120      seconds for each validator
+  HOME_WARDENETTE_MIRROR_GRACE 1800     seconds a mirror that differs from HEAD is tolerated
+  HOME_WARDENETTE_LIVE_GRACE   3600     seconds live DNS may differ from HEAD before it is a problem (--check), or the live check may fail to run (also --apply)
+  HOME_WARDENETTE_APPLY_TRIES  3        attempts to apply one commit before the gate gives up on it
+  HOME_WARDENETTE_SETTLE       3        seconds a restarted or reloaded service gets before it is judged
+  HOME_WARDENETTE_PULL_CHECKOUT    (required)  --pull: the work tree
+  HOME_WARDENETTE_PULL_STATE       ~/.local/state/home-wardenette-pull   (--pull: lock, last-sync, first-failure, alerted, last-error)
+  HOME_WARDENETTE_PULL_GIT_TIMEOUT 60     seconds for each git network step
+  HOME_WARDENETTE_PULL_STALE_AFTER 3600   seconds of continuous failure before the one mail
+  HOME_WARDENETTE_PULL_STALE_LOCK_AFTER 600  seconds old a git *.lock file in the git directory must be before --pull removes it (only when no git runs)
+  HOME_WARDENETTE_CHROOT_EXEC  (empty)   a wrapper to run pdns_control through (a chroot helper); empty runs it directly
+  HOME_WARDENETTE_PDNS_CONTROL /usr/bin/pdns_control   the pdns_control binary
+  HOME_WARDENETTE_PDNS_SOCKET_DIR (empty)   pdns_control's --socket-dir; empty leaves it to pdns_control's own default
+  HOME_WARDENETTE_POSTFIX_DIR  postfix/<short host name>   this host's Postfix directory in the repository
+  HOME_WARDENETTE_PDNS_UNIT    pdns            the unit named in the apply mail when pdns.conf changed (a restart is left by hand)
+  HOME_WARDENETTE_RECURSOR_UNIT pdns-recursor  the same for recursor.yml
+  HOME_WARDENETTE_SYSTEMCTL    /usr/bin/systemctl
+  HOME_WARDENETTE_POSTFIX      /usr/sbin/postfix
+
+Exit status: 0 = confirmed, unchanged, pending or held, 1 = a problem was found, 2 = usage or the environment is broken.
+Output: one `NOTE: CODE key=value ...` or `ERROR: CODE message` line per outcome.
+"""
+
+import argparse
+import email.message
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+AREA_NAMES = ("dhcp", "dns", "postfix")
+
+
+def area_prefixes(cfg):
+    """The path prefixes of each area in the repository: dhcp/ and dns/, and the Postfix directory of this host."""
+    return {"dhcp": ("dhcp/",), "dns": ("dns/",), "postfix": (cfg["postfix_dir"].strip("/") + "/",)}
+
+
+# Files outside an area that its validator reads: they are hashed with the area, and a change to them re-runs the area.
+INPUTS = {"dhcp": ("dns/zones.yml",)}
+
+
+class Gate(Exception):
+    def __init__(self, code, message, status=2):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def number(name: str, default: str) -> int:
+    value = os.environ.get(name, default)
+    if not value.isdigit():
+        raise Gate("HOME_WARDENETTE_BAD_SETTING", "%s must be a number of seconds, not %r" % (name, value))
+    return int(value)
+
+
+def required(name):
+    """A setting with no default: where the repository lives is a fact of the host, not of this program."""
+    value = os.environ.get(name, "")
+    if not value:
+        raise Gate("HOME_WARDENETTE_BAD_SETTING", "%s is not set" % name)
+    return os.path.abspath(value)  # git runs from another directory: a relative path would mean something else there
+
+
+def postfix_dir():
+    """This host's Postfix directory in the repository: HOME_WARDENETTE_POSTFIX_DIR, else postfix/<short host name>. It must be
+    a relative path inside the repository, or the area would match nothing and Postfix changes would never be noticed."""
+    value = os.environ.get("HOME_WARDENETTE_POSTFIX_DIR") or "postfix/" + os.uname().nodename.split(".")[0]
+    parts = value.strip("/").split("/")
+    if value != value.strip() or any(c in value for c in "\r\n\t\0"):
+        raise Gate(
+            "HOME_WARDENETTE_BAD_SETTING", "HOME_WARDENETTE_POSTFIX_DIR must not have white space around it: %r" % value
+        )
+    if value.startswith("/") or not value.strip("/") or any(part in ("", ".", "..") for part in parts):
+        raise Gate("HOME_WARDENETTE_BAD_SETTING", "HOME_WARDENETTE_POSTFIX_DIR must be a relative path, not %r" % value)
+    return "/".join(parts)
+
+
+def settings():
+    env = os.environ.get
+    return {
+        "git_dir": required("HOME_WARDENETTE_GIT_DIR"),
+        "mirror": required("HOME_WARDENETTE_MIRROR"),
+        "pdns_unit": env("HOME_WARDENETTE_PDNS_UNIT", "pdns"),
+        "recursor_unit": env("HOME_WARDENETTE_RECURSOR_UNIT", "pdns-recursor"),
+        "postfix_dir": postfix_dir(),
+        "state": env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette"),
+        "mail_to": env("HOME_WARDENETTE_MAIL_TO", "root"),
+        "repo_url": env("HOME_WARDENETTE_REPO_URL", "").rstrip("/"),
+        "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
+        "postconf": env("HOME_WARDENETTE_POSTCONF", "/usr/sbin/postconf"),
+        "postfix_etc": env("HOME_WARDENETTE_POSTFIX_ETC", "/etc/postfix"),
+        "step_timeout": number("HOME_WARDENETTE_STEP_TIMEOUT", "120"),
+        "mirror_grace": number("HOME_WARDENETTE_MIRROR_GRACE", "1800"),
+        "live_grace": number("HOME_WARDENETTE_LIVE_GRACE", "3600"),
+        "tries": number("HOME_WARDENETTE_APPLY_TRIES", "3"),
+        "settle": number("HOME_WARDENETTE_SETTLE", "3"),
+        "chroot_exec": env("HOME_WARDENETTE_CHROOT_EXEC", ""),
+        "pdns_control": env("HOME_WARDENETTE_PDNS_CONTROL", "/usr/bin/pdns_control"),
+        "pdns_socket_dir": env("HOME_WARDENETTE_PDNS_SOCKET_DIR", ""),
+        "systemctl": env("HOME_WARDENETTE_SYSTEMCTL", "/usr/bin/systemctl"),
+        "postfix": env("HOME_WARDENETTE_POSTFIX", "/usr/sbin/postfix"),
+    }
+
+
+def note(event, /, **fields):
+    print("NOTE: %s%s" % (event, "".join(" %s=%s" % kv for kv in fields.items())), flush=True)
+
+
+def run(cmd, timeout, env_extra=None, cwd="/", tail=6):
+    """(exit status, output tail, or all of it with tail=None). A timeout is 124. The environment is minimal and never carries the caller's."""
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG": "C",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    env.update(env_extra or {})
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
+    except subprocess.TimeoutExpired:
+        return 124, "timed out after %ds" % timeout
+    except OSError as exc:
+        return 127, "cannot run %s: %s" % (cmd[0], exc)
+    out = (proc.stdout + proc.stderr).strip().splitlines()
+    return proc.returncode, " | ".join(out if tail is None else out[-tail:])[:600]
+
+
+def git(cfg, *args):
+    """Read-only git against the puller's git directory: explicit --git-dir, no user or system config, no hooks, no network."""
+    cmd = [
+        "git",
+        "--literal-pathspecs",  # a configured directory such as ":x" is a path, not a pathspec magic
+        "--git-dir=" + cfg["git_dir"],
+        "-c",
+        "safe.directory=" + cfg["git_dir"],
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ] + list(args)
+    status, out = run(
+        cmd,
+        60,
+        {
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        },
+    )
+    if status != 0:
+        raise Gate("HOME_WARDENETTE_GIT_FAILED", "git %s: %s" % (" ".join(args[:2]), out))
+    return out
+
+
+def git_raw(cfg, *args):
+    cmd = [
+        "git",
+        "--literal-pathspecs",  # a configured directory such as ":x" is a path, not a pathspec magic
+        "--git-dir=" + cfg["git_dir"],
+        "-c",
+        "safe.directory=" + cfg["git_dir"],
+        "-c",
+        "core.hooksPath=/dev/null",
+    ] + list(args)
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=60, env=env, cwd="/")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise Gate("HOME_WARDENETTE_GIT_FAILED", "git %s: %s" % (args[0], exc))
+    if proc.returncode != 0:
+        raise Gate(
+            "HOME_WARDENETTE_GIT_FAILED", "git %s: %s" % (args[0], proc.stderr.decode(errors="replace").strip()[:300])
+        )
+    return proc.stdout
+
+
+def blob_id(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def read_state(cfg, name):
+    try:
+        with open(os.path.join(cfg["state"], name)) as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def write_state(cfg, name, text):
+    path = os.path.join(cfg["state"], name)
+    with open(path + ".tmp", "w") as handle:
+        handle.write(text + "\n")
+    os.replace(path + ".tmp", path)
+
+
+def drop_state(cfg, *names):
+    for name in names:
+        try:
+            os.unlink(os.path.join(cfg["state"], name))
+        except FileNotFoundError:
+            pass
+
+
+def changed_areas(cfg, base, head, inputs=True):
+    """Areas with a changed file; with inputs=True also those whose validator reads a changed file outside the area. Only a
+    change inside an area itself is applied: dns/zones.yml is an input of the DHCP validation, and DHCP needs no restart for it."""
+    if not base:
+        return sorted(AREA_NAMES)
+    try:
+        names = git_raw(cfg, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head).decode().split("\0")
+    except Gate:
+        return sorted(AREA_NAMES)  # the last confirmed commit is gone from the clone: check everything
+    return sorted(
+        area
+        for area, prefixes in area_prefixes(cfg).items()
+        if any(n.startswith(p) for n in names for p in prefixes + (INPUTS.get(area, ()) if inputs else ()))
+    )
+
+
+def restart_hints(cfg, base, head):
+    """Files whose service only reads them at start: the gate reloads, and the apply mail says which restart is left to do."""
+    if not base:
+        return []
+    try:
+        names = git_raw(cfg, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head).decode().split("\0")
+    except Gate:
+        return []
+    by_hand = {"dns/pdns.conf": cfg["pdns_unit"], "dns/recursor.yml": cfg["recursor_unit"]}
+    return sorted({(by_hand[n], n) for n in names if n in by_hand})
+
+
+def tree_entries(cfg, head, areas):
+    """(mode, blob id, path) of every file HEAD's tree has under the given areas and their inputs."""
+    prefixes = [p for area in areas for p in area_prefixes(cfg)[area] + INPUTS.get(area, ())]
+    listing = git_raw(cfg, "ls-tree", "-r", "-z", head, "--", *prefixes).decode()
+    entries = []
+    for entry in filter(None, listing.split("\0")):
+        meta, path = entry.split("\t", 1)
+        mode, kind, sha = meta.split()
+        if kind == "blob":
+            entries.append((mode, sha, path))
+    return entries
+
+
+def snapshot(cfg, head, areas, into):
+    """Copy the files of HEAD's tree for these areas from the mirror into `into`, verifying the very bytes that are copied.
+    Returns (paths whose mirror file is missing, is reached through a symlink, or is not the blob HEAD has; tracked
+    symlinks that lead out of the snapshot). What is
+    executed later comes from `into` only: a file the mirror gains afterwards, an untracked leftover or a file swapped
+    by the next rsync cannot reach a validator."""
+    root = os.path.realpath(cfg["mirror"])
+    bad, links = [], []
+    for mode, sha, path in tree_entries(cfg, head, areas):
+        target = os.path.join(cfg["mirror"], path)
+        dest = os.path.join(into, path)
+        try:  # reading the mirror: any failure here means the mirror is not what HEAD has
+            if os.path.realpath(os.path.dirname(target)) != os.path.dirname(os.path.join(root, path)):
+                raise OSError("a parent directory is a symlink")
+            if mode == "120000":
+                data = os.readlink(os.fsencode(target))  # bytes: a link target need not be UTF-8
+            else:
+                # O_NOFOLLOW: a symlink as the last component fails. O_NONBLOCK: a FIFO there must not block the open.
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        raise OSError("not a regular file")
+                    data = handle.read()
+            if blob_id(data) != sha:
+                raise OSError("content differs")
+        except OSError:
+            bad.append(path)
+            continue
+        try:  # writing the snapshot: a failure here is ours (full or unwritable temp directory), not the mirror's
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if mode == "120000":
+                os.symlink(data, os.fsencode(dest))
+                links.append(path)
+            else:
+                with open(dest, "wb") as out:
+                    out.write(data)
+                os.chmod(dest, 0o755 if mode == "100755" else 0o644)
+        except OSError as exc:
+            raise Gate("HOME_WARDENETTE_SNAPSHOT_FAILED", "cannot write %s into the snapshot: %s" % (path, exc))
+    # A tracked link must lead to another verified file of the snapshot, never out of it: python would run its target as root.
+    inside = os.path.realpath(into) + os.sep
+    unsafe = [
+        path
+        for path in links
+        if not os.path.realpath(os.path.join(into, path)).startswith(inside)
+        or not os.path.exists(os.path.join(into, path))
+    ]
+    return bad, unsafe
+
+
+def script(cfg, *parts):
+    return os.path.join(cfg["tree"], *parts)
+
+
+def validate_dns(cfg):
+    zones = script(cfg, "dns", "zones.yml")
+    return run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-X",
+            "pycache_prefix=" + os.path.join(cfg["tree"], ".pyc"),
+            script(cfg, "dns", "scripts", "validate-zones"),
+            "--zones",
+            zones,
+        ],
+        cfg["step_timeout"],
+    )
+
+
+def validate_dhcp(cfg):
+    return run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-X",
+            "pycache_prefix=" + os.path.join(cfg["tree"], ".pyc"),
+            script(cfg, "dhcp", "scripts", "validate-dhcp"),
+            "--conf",
+            script(cfg, "dhcp", "dhcpd.conf"),
+            "--dns-zones",
+            script(cfg, "dns", "zones.yml"),
+        ],
+        cfg["step_timeout"],
+    )
+
+
+def overlay(source, target):
+    """Lay the tree `source` (no symlinks, checked by the caller) over `target`: a name that is a file or a directory on one side and the other kind on the other is replaced."""
+    for name in sorted(os.listdir(source)):
+        src, dst = os.path.join(source, name), os.path.join(target, name)
+        if os.path.isdir(src) and not os.path.islink(src):
+            if os.path.lexists(dst) and (os.path.islink(dst) or not os.path.isdir(dst)):
+                os.unlink(dst)
+            os.makedirs(dst, exist_ok=True)
+            overlay(src, dst)
+            continue
+        if os.path.lexists(dst):
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                shutil.rmtree(dst)
+            else:
+                os.unlink(dst)
+        shutil.copy2(src, dst)
+
+
+def validate_postfix(cfg):
+    where = cfg["postfix_dir"].strip("/")
+    source = script(cfg, *where.split("/"), "etc", "postfix")
+    if not os.path.isdir(source):
+        return 1, "HEAD has no files under %s/etc/postfix/, so there is nothing to check" % where
+    if not os.path.isfile(
+        os.path.join(source, "main.cf")
+    ):  # the staged copy would keep the live main.cf and pass on the old settings
+        return 1, "HEAD has no %s/etc/postfix/main.cf, so the check would run against the old live one" % where
+    for folder, dirs, files in os.walk(source):
+        links = [n for n in dirs + files if os.path.islink(os.path.join(folder, n))]
+        if links:  # a link would be resolved against the staging directory, not the verified files
+            return (
+                1,
+                "%s/etc/postfix holds a tracked symlink (%s); the gate cannot check it"
+                % (where, os.path.join(folder, links[0])[len(source) + 1 :]),
+            )
+    stage = tempfile.mkdtemp(prefix="home-wardenette-postfix-")
+    try:
+        target = os.path.join(stage, "postfix")
+        shutil.copytree(cfg["postfix_etc"], target, symlinks=False, ignore_dangling_symlinks=True)
+        overlay(source, target)  # the snapshot holds tracked, verified files only
+        # postconf only reads: unlike `postfix check` it cannot create queue or data directories as root on the host.
+        proc = subprocess.run(
+            [cfg["postconf"], "-c", target, "-n"],
+            capture_output=True,
+            text=True,
+            timeout=cfg["step_timeout"],
+            cwd="/",
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"},
+        )
+        complaints = [
+            l
+            for l in proc.stderr.splitlines() + proc.stdout.splitlines()
+            if "warning:" in l or "fatal:" in l or "error:" in l
+        ]
+        if proc.returncode != 0 or complaints:
+            return 1, " | ".join(complaints[:6] or (proc.stderr.splitlines() + proc.stdout.splitlines())[-3:])[
+                :600
+            ] or "postconf exit %d" % proc.returncode
+        return 0, ""
+    except subprocess.TimeoutExpired:
+        return 124, "postconf timed out"
+    except OSError as exc:
+        return 1, "cannot stage a copy of %s: %s" % (cfg["postfix_etc"], exc)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def live_dns(cfg):
+    return run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-X",
+            "pycache_prefix=" + os.path.join(cfg["tree"], ".pyc"),
+            script(cfg, "dns", "scripts", "check-live-dns"),
+            "--zones",
+            script(cfg, "dns", "zones.yml"),
+        ],
+        cfg["step_timeout"] + 60,
+    )
+
+
+def send_mail(cfg, subject, body, rich=None):
+    """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first."""
+    msg = email.message.EmailMessage()
+    msg["To"], msg["Subject"] = cfg["mail_to"], subject
+    if rich:
+        # Bytes with an explicit charset and quoted-printable: a str would be normalised (a lone \r in a changed line would become a newline).
+        msg.set_content(
+            (body + "\n").encode(),
+            maintype="text",
+            subtype="plain",
+            cte="quoted-printable",
+            params={"charset": "utf-8"},
+        )
+        msg.add_alternative(
+            rich.encode(), maintype="text", subtype="html", cte="quoted-printable", params={"charset": "utf-8"}
+        )
+    else:
+        msg.set_content(body + "\n")
+    try:
+        proc = subprocess.run(cfg["mail_cmd"].split(), input=msg.as_bytes(), capture_output=True, timeout=60, cwd="/")
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return proc.returncode == 0
+
+
+def queue_mail(cfg, subject, body, rich=None):
+    """Keep a mail until it has been handed to sendmail, so a failed delivery is retried by the next run (even an unchanged HEAD)."""
+    pending = read_state(cfg, "pending-mail")
+    item = {"subject": subject, "body": body}
+    if rich:
+        item["html"] = rich
+    write_state(cfg, "pending-mail", (pending + "\n" if pending else "") + json.dumps(item))
+
+
+def flush_mail(cfg):
+    lines = [l for l in read_state(cfg, "pending-mail").splitlines() if l]
+    kept = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+            ok = send_mail(cfg, item["subject"], item["body"], item.get("html"))
+        except (ValueError, KeyError, TypeError):
+            continue  # a damaged entry cannot be sent: drop it
+        if ok:
+            note("HOME_WARDENETTE_MAIL_SENT", to=cfg["mail_to"], subject=json.dumps(item["subject"]))
+        else:
+            kept.append(line)
+    if kept:
+        write_state(cfg, "pending-mail", "\n".join(kept))
+        print(
+            "ERROR: HOME_WARDENETTE_ALERT_FAILED to=%s (%d mail(s) kept for the next run)"
+            % (cfg["mail_to"], len(kept)),
+            flush=True,
+        )
+    else:
+        drop_state(cfg, "pending-mail")
+
+
+def problem(cfg, head, code, detail):
+    """Report a problem: one ERROR line every run, one mail per commit and code."""
+    print("ERROR: %s head=%s %s" % (code, head[:7], detail), flush=True)
+    write_state(cfg, "last-error", "%s head=%s %s" % (code, head[:7], detail))
+    key = "%s %s" % (head, code)
+    mailed = [line for line in read_state(cfg, "alerted").splitlines() if line.startswith(head)]
+    if key not in mailed:
+        host = os.uname().nodename
+        done = read_state(cfg, "applied-areas").split()
+        applied = (
+            "Applied for this commit so far: %s." % done[1]
+            if len(done) == 2 and done[0] == head
+            else "Nothing was applied for this commit."
+        )
+        body = (
+            "%s\n\nCode: %s\nCommit: %s\n%s\nLook: journalctl -u home-wardenette -n 30, then home-wardenette --status with the environment of the unit (the settings that say where the repository lives are in it, not in a login shell)."
+            % (
+                detail,
+                code,
+                head,
+                applied
+                if cfg.get("apply")
+                else "This run only recorded a baseline: nothing was applied."
+                if cfg.get("baseline")
+                else "The gate is in report-only mode: nothing was applied.",
+            )
+        )
+        queue_mail(
+            cfg, "home-wardenette on %s: %s (%s)" % (host, code, head[:7]), body
+        )  # kept until sendmail takes it, even if a later run succeeds
+        write_state(cfg, "alerted", "\n".join(mailed + [key]))
+        flush_mail(cfg)
+        if not read_state(cfg, "pending-mail"):
+            note("HOME_WARDENETTE_ALERT_SENT", to=cfg["mail_to"], code=code)
+    return 1
+
+
+ORDER = ("dns", "dhcp", "postfix")
+MOVED = "moved"  # not a number, so no exit status (a signal gives -1) can be mistaken for it: an applier's status: the mirror moved on while it prepared, so nothing was applied and nothing failed
+
+
+def systemctl(cfg, *args):
+    return run([cfg["systemctl"]] + list(args), cfg["step_timeout"])
+
+
+def stays_active(cfg, unit):
+    """The unit must be active now and again after a pause: a service that dies right after its start is not applied."""
+    for turn in range(2):
+        time.sleep(cfg["settle"])
+        status, out = systemctl(cfg, "is-active", unit)
+        if status != 0 or out.strip() != "active":
+            return 1, "%s is not active (%s)" % (unit, out or "exit %d" % status)
+    return 0, ""
+
+
+def apply_dns(cfg):
+    for command in ("reload", "rediscover", "purge"):
+        status, out = run(
+            [
+                *([cfg["chroot_exec"]] if cfg["chroot_exec"] else []),
+                cfg["pdns_control"],
+                *(["--socket-dir=" + cfg["pdns_socket_dir"]] if cfg["pdns_socket_dir"] else []),
+                command,
+            ],
+            cfg["step_timeout"],
+        )
+        if status != 0:
+            return status, "pdns_control %s: %s" % (command, out)
+    time.sleep(cfg["settle"])
+    status, out = live_dns(cfg)
+    if status != 0:
+        return status, "after the reload check-live-dns exit %d: %s" % (status, out)
+    return 0, ""
+
+
+def apply_dhcp(cfg):
+    status, out = systemctl(cfg, "restart", "isc-dhcp-server")
+    if status != 0:
+        return status, "restart isc-dhcp-server: %s" % out
+    return stays_active(cfg, "isc-dhcp-server")
+
+
+def apply_postfix(cfg):
+    status, out = run([cfg["postfix"], "check"], cfg["step_timeout"])
+    if status != 0 or "fatal:" in out or "error:" in out:
+        return status or 1, "postfix check: %s" % out
+    if not mirror_matches(
+        cfg, cfg["head"], "postfix"
+    ):  # the check can take a while: look again right before the reload
+        return MOVED, "the mirror changed during postfix check"
+    status, out = systemctl(cfg, "reload", "postfix")
+    if status != 0:
+        return status, "reload postfix: %s" % out
+    # postfix.service is a oneshot that stays "active" whatever the master process does, so ask postfix itself.
+    for turn in range(2):
+        time.sleep(cfg["settle"])
+        status, out = run([cfg["postfix"], "status"], cfg["step_timeout"])
+        if status != 0:
+            return status, "postfix status after the reload: %s" % out
+    return 0, ""
+
+
+def applied_areas(cfg, head):
+    done = read_state(cfg, "applied-areas").split()
+    return done[1].split(",") if len(done) == 2 and done[0] == head else []
+
+
+def mirror_matches(cfg, head, area):
+    """Read the area's files from the mirror again and compare them with HEAD, just before the service reads them."""
+    scratch = tempfile.mkdtemp(prefix="home-wardenette-recheck-")
+    try:
+        differing, _ = snapshot(cfg, head, [area], scratch)
+        return not differing
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def apply_all(cfg, head, areas):
+    """Apply the areas in order, skipping what already took effect for this commit. ("ok" | "failed" | "pending", applied this run)
+    The services read the live mirror, not the snapshot: the area is hashed against HEAD once more right before its reload, and a
+    mirror that has moved on (a newer sync) leaves the commit pending for the next run instead of loading unvalidated files."""
+    applier = {"dns": apply_dns, "dhcp": apply_dhcp, "postfix": apply_postfix}
+    done = applied_areas(cfg, head)
+    fresh = []
+    for area in ORDER:
+        if area not in areas or area in done:
+            continue
+        if not mirror_matches(cfg, head, area):
+            note(
+                "HOME_WARDENETTE_APPLY_PENDING", head=head[:7], area=area, reason="the mirror changed after validation"
+            )
+            return "pending", fresh
+        status, out = applier[area](dict(cfg, head=head))
+        if status == MOVED:
+            note("HOME_WARDENETTE_APPLY_PENDING", head=head[:7], area=area, reason=out)
+            return "pending", fresh
+        if status != 0:
+            write_state(cfg, "apply-error", ("%s: exit %d: %s" % (area, status, out))[:300])
+            return "failed", fresh
+        done.append(area)
+        fresh.append(area)
+        write_state(cfg, "applied-areas", "%s %s" % (head, ",".join(done)))
+        note("HOME_WARDENETTE_APPLIED", head=head[:7], area=area)
+    return "ok", fresh
+
+
+DIFF_LINES = 60
+C_ESCAPES = {"t": 9, "n": 10, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, '"': 34, "\\": 92}
+
+
+def unquote_c(text):
+    """Undo git's quoting of a path in a diff header: backslash escapes and three-digit octal for non-ASCII bytes."""
+    out, i = bytearray(), 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt in C_ESCAPES:
+                out.append(C_ESCAPES[nxt])
+                i += 2
+                continue
+            if text[i + 1 : i + 4].isdigit() and len(text[i + 1 : i + 4]) == 3:
+                out.append(int(text[i + 1 : i + 4], 8) & 255)
+                i += 4
+                continue
+        out += ch.encode()
+        i += 1
+    return out.decode(errors="replace")
+
+
+def diff_heading(line):
+    """The path of a "diff --git" header. With --no-renames both sides are the same path: "a/X b/X", or both quoted when X has a quote,
+    a backslash, a control character or a non-ASCII byte."""
+    rest = line[len("diff --git ") :]
+    quoted = re.match(r'"((?:[^"\\]|\\.)*)"', rest)
+    if quoted:
+        path = unquote_c(quoted.group(1))
+        return path[2:] if path.startswith("a/") else path
+    rest = rest[2:]  # "a/"
+    half = (len(rest) - 3) // 2  # X + " b/" + X
+    return rest[:half] if half > 0 and rest[half : half + 3] == " b/" else rest
+
+
+DIFF_CHARS = 5000
+
+
+def applied_diff(cfg, head, fresh):
+    """A short readable diff of the applied areas between the last confirmed commit and HEAD, for the mail. Cut at DIFF_LINES lines
+    and DIFF_CHARS characters, with the command that shows the rest."""
+    base = cfg.get("base")
+    if not base:
+        return "No earlier confirmed commit to compare with."
+    paths = [p for area in fresh for p in area_prefixes(cfg)[area]]
+    try:
+        flags = (
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        )  # the repository config may set others
+        text = git_raw(cfg, "diff", *flags, "-U1", base, head, "--", *paths).decode(errors="replace")
+    except Gate:
+        return "The diff is not available (git could not compare %s with %s)." % (base[:7], head[:7])
+    lines = []
+    header = False  # between "diff --git" and the first "@@": git's own file header lines, not content (a removed "-- x" line is "--- x")
+    text = text.rstrip("\n")  # context lines start with a space, so only git's final newline goes
+    for line in (
+        text.split("\n") if text else []
+    ):  # not splitlines(): form feed, U+2028 and a lone \r would cut one changed line in two
+        if line.startswith("diff --git "):
+            lines.append("### " + diff_heading(line))
+            header = True
+        elif header and line.startswith("@@"):
+            header = False
+            lines.append(line)
+        elif header:
+            if line.startswith(("old mode", "new mode", "new file mode", "deleted file mode", "Binary files")):
+                lines.append(line)  # a change with no hunk (mode, binary, empty file) would otherwise show a bare path
+        else:
+            lines.append(line)
+    if not lines:
+        why = (
+            "a forced run"
+            if cfg.get("forced")
+            else "the running DNS server had fallen behind its files"
+            if cfg.get("behind") and "dns" in fresh
+            else "an area owed by an earlier run that did not finish (a forced run, or a commit since reverted)"
+        )
+        return "No file in these areas differs from the last confirmed commit (%s): %s." % (base[:7], why)
+    shown = "\n".join(lines[:DIFF_LINES])
+    if len(shown) > DIFF_CHARS:
+        shown = shown[:DIFF_CHARS].rsplit("\n", 1)[0]
+    cut = len(lines) - len(shown.split("\n"))
+    if cut > 0:
+        shown += "\n... %d more line(s): git diff %s %s -- %s" % (cut, base[:7], head[:7], " ".join(paths))
+    return shown
+
+
+DIFF_STYLE = {
+    "+": "background:#e6ffec;color:#116329",
+    "-": "background:#ffebe9;color:#82071e",
+    "@": "background:#ddf4ff;color:#0550ae",
+    "#": "background:#f6f8fa;color:#1f2328;font-weight:bold",
+}
+
+
+def commit_links(cfg, head, subject):
+    """(label, text, url) for the commit, the pull request and the issues a commit subject names. A squash-merge subject ends with
+    " (#<pull request>)"; any other #N in it is an issue. Empty without a repository URL."""
+    base = cfg.get("repo_url")
+    if not base:
+        return []
+    links = [("Commit", head[:12], "%s/commit/%s" % (base, head))]
+    pull = re.search(r"\(#(\d+)\)\s*$", subject)
+    numbers = re.findall(r"#(\d+)", subject)
+    if pull:
+        numbers.pop()  # the trailing "(#N)" is the pull request itself; the rest are issues (whole numbers: #500 is not #50)
+        links.append(("Pull request", "#" + pull.group(1), "%s/pull/%s" % (base, pull.group(1))))
+    seen = set()
+    for n in numbers:
+        if n not in seen:
+            seen.add(n)
+            links.append(("Issue", "#" + n, "%s/issues/%s" % (base, n)))
+    return links
+
+
+def render_html(host, fresh, head, subject, notes, diff, links=()):
+    """The same content as the plain mail, laid out: a small facts table, the notes, then the diff with added and removed lines coloured.
+    Inline styles only (mail clients drop <style>); text and background colours are always set together, so dark mode stays readable."""
+
+    def esc(text):
+        return html.escape(text, quote=True)
+
+    def anchor(text, url):
+        return '<a href="%s" style="color:#0969da">%s</a>' % (esc(url), esc(text))
+
+    linked = {}
+    for label, text, url in links:
+        linked.setdefault(label, []).append(anchor(text, url))
+    commit = (
+        linked["Commit"][0].replace(">", "><code>", 1).replace("</a>", "</code></a>")
+        if "Commit" in linked
+        else "<code>%s</code>" % esc(head[:12])
+    )
+    facts = [
+        ("Host", esc(host)),
+        ("Applied", "<b>%s</b>" % esc(", ".join(fresh))),
+        ("Commit", commit),
+        ("Subject", esc(subject)),
+    ]
+    if "Pull request" in linked:
+        facts.append(("Pull request", linked["Pull request"][0]))
+    if "Issue" in linked:
+        facts.append(("Issue" if len(linked["Issue"]) == 1 else "Issues", ", ".join(linked["Issue"])))
+    facts.append(("Checks", "DNS: check-live-dns &middot; DHCP: unit active &middot; Postfix: postfix status"))
+    rows = "".join(
+        '<tr><td style="padding:2px 12px 2px 0;color:#57606a">%s</td><td style="padding:2px 0">%s</td></tr>'
+        % (esc(k), v)
+        for k, v in facts
+    )
+    todo = "".join(
+        '<p style="margin:8px 0;padding:6px 10px;background:#fff8c5;color:#1f2328;border-left:3px solid #d4a72c">%s</p>'
+        % esc(n)
+        for n in notes
+    )
+    shown = []
+    for line in diff.split("\n"):
+        style = DIFF_STYLE.get(line[:1], "color:#1f2328") if not line.startswith("... ") else "color:#57606a"
+        shown.append('<div style="%s;white-space:pre-wrap">%s</div>' % (style, esc(line) or "&nbsp;"))
+    return (
+        '<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:14px;color:#1f2328;background:#ffffff;padding:8px">'
+        '<table style="border-collapse:collapse">%s</table>%s'
+        '<p style="margin:14px 0 4px;font-weight:bold">Change since the last confirmed commit</p>'
+        '<div style="font-family:SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;border:1px solid #d0d7de;background:#ffffff">%s</div></div>'
+        % (rows, todo, "".join(shown))
+    )
+
+
+def mail_applied(cfg, head, fresh):
+    try:
+        subject = git(cfg, "log", "-1", "--format=%s", head)
+    except Gate:
+        subject = "?"
+    host = os.uname().nodename
+    notes = []
+    if "postfix" in fresh:
+        notes.append(
+            "Postfix was reloaded, not restarted: a change to inet_interfaces or inet_protocols needs `systemctl restart postfix` by hand."
+        )
+    for unit, changed in cfg.get("hints", []) if "dns" in fresh else []:
+        notes.append(
+            "DNS was reloaded, not restarted (%s changed): `systemctl restart %s` is still to do by hand."
+            % (changed, unit)
+        )
+    diff = applied_diff(cfg, head, fresh)
+    links = commit_links(cfg, head, subject)
+    commit_url = next((url for label, _, url in links if label == "Commit"), "")
+    body = "Applied on %s: %s\nCommit: %s\nSubject: %s\n" % (
+        host,
+        ", ".join(fresh),
+        (head + " " + commit_url).strip(),
+        subject,
+    )
+    body += "".join("%s: %s %s\n" % (label, text, url) for label, text, url in links if label != "Commit")
+    body += (
+        "Each area was checked after it was applied (DNS: check-live-dns; DHCP: unit active; Postfix: postfix status)."
+    )
+    body += "".join("\n" + n for n in notes)
+    body += "\n\nChange since the last confirmed commit:\n\n" + diff
+    queue_mail(
+        cfg,
+        "home-wardenette on %s: applied %s (%s)" % (host, ", ".join(fresh), head[:7]),
+        body,
+        render_html(host, fresh, head, subject, notes, diff, links),
+    )
+    flush_mail(cfg)
+
+
+def check(cfg, force=False):
+    flush_mail(cfg)
+    head = git(cfg, "rev-parse", "HEAD")
+    if os.path.exists(os.path.join(cfg["state"], "HOLD")):
+        note("HOME_WARDENETTE_HELD", head=head[:7])
+        return 0
+    upstream = git(cfg, "rev-parse", "@{upstream}")
+    if upstream != head:
+        return problem(
+            cfg,
+            head,
+            "HOME_WARDENETTE_HEAD_NOT_UPSTREAM",
+            "HEAD %s is not the upstream %s; the gate only trusts what the puller fast-forwarded"
+            % (head[:7], upstream[:7]),
+        )
+    recorded_dir = read_state(cfg, "postfix-dir")
+    if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
+        # What was confirmed and applied was for another Postfix directory: it says nothing about this one, so evaluate
+        # everything again (and, on --apply, only record where the services stand, as on a first run).
+        drop_state(cfg, "confirmed", "applied-areas", "owed-areas", "first-seen", "attempts")
+        note("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", was=recorded_dir or "unrecorded", now=cfg["postfix_dir"])
+    write_state(cfg, "postfix-dir", cfg["postfix_dir"])
+    confirmed = read_state(cfg, "confirmed")
+    baseline = cfg.get("apply") and not confirmed
+    if (
+        baseline
+    ):  # nothing was ever confirmed here: record where the services stand, never restart them to catch up with history
+        cfg = dict(cfg, apply=False, baseline=True)
+    if force and cfg.get("apply"):
+        drop_state(cfg, "attempts", "applied-areas")
+    tried = read_state(cfg, "attempts").split()
+    if (
+        cfg.get("apply")
+        and len(tried) == 2
+        and tried[0] == head
+        and tried[1].isdigit()
+        and int(tried[1]) >= cfg["tries"]
+    ):
+        return problem(
+            cfg,
+            head,
+            "HOME_WARDENETTE_APPLY_GAVE_UP",
+            "%s attempts to apply this commit failed (last: %s); the gate stops until a new commit or a revert, or until `home-wardenette --apply --force` is run by hand with the environment and privileges of the apply unit"
+            % (tried[1], read_state(cfg, "apply-error") or "unknown"),
+        )
+    seen = read_state(cfg, "first-seen").split()
+    unresolved = (
+        len(seen) == 2 and seen[0] == head
+    )  # an earlier evaluation of this HEAD did not finish (a forced run, a wait)
+    if confirmed == head and not force and not unresolved:
+        note("HOME_WARDENETTE_UNCHANGED", head=head[:7])
+        return 0
+    # A HEAD that is already confirmed is evaluated in full when it is evaluated again (forced, or unfinished before).
+    everything = force or confirmed == head
+    areas = sorted(AREA_NAMES) if everything else changed_areas(cfg, confirmed, head)
+    # What is applied: everything only on an explicit --apply --force. An evaluation that merely repeats (an unfinished or a
+    # --check --force one) applies the areas that changed since the confirmed commit, which is none for a confirmed HEAD.
+    owed = [
+        a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES
+    ]  # started by an earlier run (this or an older commit), not confirmed
+    cfg = dict(
+        cfg,
+        own=sorted(AREA_NAMES) if force else changed_areas(cfg, confirmed, head, inputs=False),
+        owed=owed,
+        forced=force,
+        base=confirmed,
+        hints=restart_hints(cfg, confirmed, head),
+    )
+    areas = sorted(set(areas) | set(owed))
+
+    if len(seen) != 2 or seen[0] != head or not seen[1].isdigit():
+        seen = [head, str(int(time.time()))]
+        write_state(cfg, "first-seen", " ".join(seen))
+    waited = int(time.time()) - int(seen[1])
+
+    try:
+        snap = tempfile.mkdtemp(prefix="home-wardenette-tree-")  # 0700, root-private
+    except OSError as exc:
+        raise Gate("HOME_WARDENETTE_SNAPSHOT_FAILED", "cannot create a temporary directory: %s" % exc)
+    try:
+        code = evaluate(cfg, head, areas, waited, snap)
+    finally:
+        shutil.rmtree(snap, ignore_errors=True)
+    if baseline and code == 0 and read_state(cfg, "confirmed") == head:
+        note("HOME_WARDENETTE_BASELINE", head=head[:7], applied="none")
+    return code
+
+
+def evaluate(cfg, head, areas, waited, snap):
+    """The mirror is verified for every area even when only some changed: a reverted change leaves nothing to validate, but
+    the mirror must still be what HEAD says before HEAD is confirmed."""
+    cfg = dict(cfg, tree=snap)
+    if cfg.get("apply") and cfg.get(
+        "forced"
+    ):  # a forced apply owes every area from the start: a wait below must not drop that
+        write_state(cfg, "owed-areas", ",".join(sorted(set(cfg["own"]) | set(cfg["owed"]))))
+    differing, unsafe = snapshot(cfg, head, sorted(AREA_NAMES), snap)
+    if differing:
+        detail = "%d file(s) in %s differ from HEAD, first %s, for %ds" % (
+            len(differing),
+            cfg["mirror"],
+            differing[0],
+            waited,
+        )
+        if waited < cfg["mirror_grace"]:
+            note(
+                "HOME_WARDENETTE_MIRROR_PENDING",
+                head=head[:7],
+                files=len(differing),
+                first=differing[0],
+                waited="%ds" % waited,
+            )
+            return 0
+        return problem(cfg, head, "HOME_WARDENETTE_MIRROR_STALE", detail)
+    if unsafe:
+        return problem(
+            cfg,
+            head,
+            "HOME_WARDENETTE_VALIDATION_FAILED",
+            "tracked symlink(s) lead out of the verified files: %s" % ", ".join(unsafe[:3]),
+        )
+
+    validators = {"dns": validate_dns, "dhcp": validate_dhcp, "postfix": validate_postfix}
+    failed = []
+    for area in areas:
+        status, out = validators[area](cfg)
+        if status != 0:
+            failed.append("%s: exit %d: %s" % (area, status, out))
+    if failed:
+        return problem(cfg, head, "HOME_WARDENETTE_VALIDATION_FAILED", "; ".join(failed))
+
+    # Always, not only when dns/ changed: after an unfinished evaluation the running server may serve a revision that is not HEAD.
+    to_apply = sorted(set(cfg["own"]) | set(cfg["owed"]))
+    if (
+        cfg.get("apply") and to_apply
+    ):  # recorded before anything can make this run wait, so a wait never drops the obligation
+        write_state(cfg, "owed-areas", ",".join(to_apply))
+    status, out = live_dns(cfg)
+    if status == 1 and cfg.get("apply"):
+        cfg = dict(cfg, behind=True)
+        to_apply = sorted(
+            set(to_apply) | {"dns"}
+        )  # the server is behind its files: the reload this run makes it catch up
+        done = [
+            a for a in applied_areas(cfg, head) if a != "dns"
+        ]  # even if DNS was applied earlier for this commit: it has slipped back
+        if done:
+            write_state(cfg, "applied-areas", "%s %s" % (head, ",".join(done)))
+        else:
+            drop_state(cfg, "applied-areas")
+    elif status != 0 and cfg.get("baseline"):
+        # The first run only records where things stand: a server that is behind is reported, never a reason to stay unconfirmed.
+        note("HOME_WARDENETTE_BASELINE_LIVE_DNS_NOT_CLEAN", head=head[:7], exit=status)
+    elif status != 0:
+        # 1 = answers differ (the reload has not happened yet); anything else = the check itself could not run.
+        code = "HOME_WARDENETTE_LIVE_DNS_BEHIND" if status == 1 else "HOME_WARDENETTE_LIVE_CHECK_FAILED"
+        if waited < cfg["live_grace"]:
+            note("HOME_WARDENETTE_LIVE_DNS_PENDING", head=head[:7], exit=status, waited="%ds" % waited)
+            return 0
+        return problem(cfg, head, code, "check-live-dns exit %d after %ds: %s" % (status, waited, out))
+
+    if cfg.get("apply"):
+        if (
+            to_apply
+        ):  # the obligation outlives this run (and this commit) until everything in it is applied and confirmed
+            write_state(cfg, "owed-areas", ",".join(to_apply))
+        outcome, fresh = apply_all(cfg, head, to_apply)
+        if fresh:
+            mail_applied(cfg, head, fresh)
+        if outcome == "failed":  # only a failure counts toward the give-up: a sync race (pending) is not one
+            tried = read_state(cfg, "attempts").split()
+            count = int(tried[1]) if len(tried) == 2 and tried[0] == head and tried[1].isdigit() else 0
+            write_state(cfg, "attempts", "%s %d" % (head, count + 1))
+            return problem(cfg, head, "HOME_WARDENETTE_APPLY_FAILED", read_state(cfg, "apply-error"))
+        if outcome == "pending":
+            return 0
+
+    owed = [
+        n for n in ("attempts", "applied-areas", "owed-areas") if read_state(cfg, n)
+    ]  # of any commit: HEAD may have moved on since the failed apply
+    if owed and not cfg.get(
+        "apply"
+    ):  # an --apply run started on this commit and has not finished: only --apply may confirm it
+        note("HOME_WARDENETTE_APPLY_OWED", head=head[:7], state=",".join(owed))
+        return 0
+    write_state(cfg, "confirmed", head)
+    drop_state(cfg, "first-seen", "alerted", "last-error", "attempts", "applied-areas", "apply-error", "owed-areas")
+    if areas:
+        note("HOME_WARDENETTE_CONFIRMED", head=head[:7], areas=",".join(areas), after="%ds" % waited)
+    else:
+        note("HOME_WARDENETTE_NOTHING_RELEVANT", head=head[:7])
+    return 0
+
+
+def status(cfg):
+    head = "?"
+    try:
+        head = git(cfg, "rev-parse", "--short", "HEAD")
+    except Gate as exc:
+        head = "? (%s)" % exc
+    print("head:        %s" % head)
+    print("confirmed:   %s" % (read_state(cfg, "confirmed")[:7] or "never"))
+    print(
+        "held:        %s"
+        % ("yes (%s/HOLD)" % cfg["state"] if os.path.exists(os.path.join(cfg["state"], "HOLD")) else "no")
+    )
+    for name, label in (("first-seen", "waiting since"), ("last-error", "last problem")):
+        value = read_state(cfg, name)
+        if value:
+            print("%-12s %s" % (label + ":", value))
+    return 0
+
+
+# ---- --pull: keep the checkout current (runs as the puller's user, the only user with the repository credential) ----
+
+
+def pull_settings():
+    env = os.environ.get
+    state_home = env("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return {
+        "checkout": required("HOME_WARDENETTE_PULL_CHECKOUT"),
+        "git_dir": required("HOME_WARDENETTE_GIT_DIR"),
+        "state": env("HOME_WARDENETTE_PULL_STATE", os.path.join(state_home, "home-wardenette-pull")),
+        "git_timeout": number("HOME_WARDENETTE_PULL_GIT_TIMEOUT", "60"),
+        "stale_after": number("HOME_WARDENETTE_PULL_STALE_AFTER", "3600"),
+        "stale_lock_after": number("HOME_WARDENETTE_PULL_STALE_LOCK_AFTER", "600"),
+        "mail_to": env("HOME_WARDENETTE_MAIL_TO", "root"),
+        "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
+    }
+
+
+def pull_git(
+    cfg, *args, timeout=None
+):  # timeout=None: the same bound as the network steps, so a hung checkout cannot stall any call
+    """(exit status, output). The only way --pull runs git: explicit git directory and work tree, no hooks, no fsmonitor, never a
+    prompt. The caller's environment is kept (the deploy key and the SSH alias come from the puller's home). A timeout ends the whole
+    process group, so an ssh child cannot outlive it."""
+    cmd = [
+        "git",
+        "--git-dir=" + cfg["git_dir"],
+        "--work-tree=" + cfg["checkout"],
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ] + list(args)
+    timeout = cfg["git_timeout"] if timeout is None else timeout
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+            cwd="/",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return 127, "cannot run git: %s" % exc
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return 124, "timed out after %ds" % timeout
+    return proc.returncode, out.strip()
+
+
+def pull_head(cfg, *args):
+    status, out = pull_git(cfg, *args)
+    return out.splitlines()[0] if status == 0 and out else "?"
+
+
+def pull_age(cfg, name):
+    value = read_state(cfg, name)
+    if not value and not os.path.exists(os.path.join(cfg["state"], name)):
+        return "never"
+    return "%ds ago" % (int(time.time()) - int(value)) if value.isdigit() else "unreadable"
+
+
+def pull_status(cfg):
+    ahead = behind = "?"
+    status, out = pull_git(cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+    if status == 0 and len(out.split()) == 2:
+        ahead, behind = out.split()
+    print("checkout:      %s (git dir %s)" % (cfg["checkout"], cfg["git_dir"]))
+    print("head:          %s" % pull_head(cfg, "rev-parse", "--short", "HEAD"))
+    print("upstream:      %s (as of the last fetch)" % pull_head(cfg, "rev-parse", "--short", "@{upstream}"))
+    print("ahead/behind:  %s ahead, %s behind" % (ahead, behind))
+    print("last success:  %s" % pull_age(cfg, "last-sync"))
+    if os.path.exists(os.path.join(cfg["state"], "first-failure")):
+        print(
+            "failing since: %s%s"
+            % (
+                pull_age(cfg, "first-failure"),
+                " (mail sent)" if os.path.exists(os.path.join(cfg["state"], "alerted")) else "",
+            )
+        )
+        if read_state(cfg, "last-error"):
+            print("last error:    %s" % read_state(cfg, "last-error"))
+    return 0
+
+
+def pull_fail(cfg, code, message):
+    """Record the failure, mail once per outage when it has lasted long enough, return 1."""
+    now = int(time.time())
+    try:
+        write_state(cfg, "last-error", message)
+        first = read_state(cfg, "first-failure")
+        if not first.isdigit():  # missing, empty or truncated (full disk, crash mid-write): the outage starts now
+            first = str(now)
+            write_state(cfg, "first-failure", first)
+    except OSError:
+        first = str(now)  # nothing can be recorded: no clock, so no mail either
+    print("ERROR: %s %s" % (code, message), flush=True)
+    if now - int(first) >= cfg["stale_after"] and not os.path.exists(os.path.join(cfg["state"], "alerted")):
+        host = os.uname().nodename
+        body = (
+            "%s\n\nCode: %s\nNothing merged to the configuration repository reaches the services on %s until this is repaired.\n"
+            "Look: journalctl -u home-wardenette-pull -n 20, then home-wardenette --pull --status with the environment of the unit (the settings that say where the checkout lives are in it, not in a login shell)."
+            % (message, code, host)
+        )
+        if send_mail(
+            cfg,
+            "home-wardenette pull on %s: the configuration repository has not updated for %d minutes"
+            % (host, (cfg["stale_after"] + 59) // 60),
+            body,
+        ):
+            try:
+                open(os.path.join(cfg["state"], "alerted"), "w").close()
+            except OSError:
+                pass
+            note("HOME_WARDENETTE_PULL_ALERT_SENT", to=cfg["mail_to"], failing_for="%ds" % (now - int(first)))
+        else:
+            print(
+                "ERROR: HOME_WARDENETTE_PULL_ALERT_FAILED to=%s (will try again on the next run)" % cfg["mail_to"],
+                flush=True,
+            )
+    return 1
+
+
+def git_blocker():
+    """Why stale locks must be left alone: "git-running" when a git process runs on this host (a git credential helper does not count),
+    "ps-failed" when the process list cannot be read, else None."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "comm="], capture_output=True, text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "ps-failed"
+    for line in out.splitlines():
+        name = os.path.basename(line.strip())
+        if (name == "git" or name.startswith("git-")) and not name.startswith("git-credential"):
+            return "git-running"
+    return None
+
+
+def pull_stale_locks(cfg):
+    """Remove the *.lock files a killed git left in the git directory (a ref or packed-refs lock fails the fetch and an index lock fails
+    the merge, both with "File exists", until someone deletes it: the checkout then stops updating for good). Runs under the pull lock, so no other
+    --pull is running; a lock is removed only when it is older than HOME_WARDENETTE_PULL_STALE_LOCK_AFTER and no git process exists at
+    all, because a younger lock may belong to a live git. One NOTE per file removed, one HOME_WARDENETTE_PULL_STALE_LOCK_KEPT when
+    old locks exist but a git process (or an unreadable process list) keeps them; a file that cannot be removed is left for the pull
+    to report. A candidate is identified (device, inode, modification time) before the process list is read and checked again just before
+    it is removed: one that was refreshed or replaced meanwhile, or is no longer a regular file, is left alone (one
+    HOME_WARDENETTE_PULL_STALE_LOCK_CHANGED), because it may belong to a git that started after the first look."""
+    git_dir = cfg["git_dir"]
+    found = []
+    try:
+        found += [os.path.join(git_dir, name) for name in os.listdir(git_dir) if name.endswith(".lock")]
+        for root, _dirs, names in os.walk(os.path.join(git_dir, "refs")):
+            found += [os.path.join(root, name) for name in names if name.endswith(".lock")]
+    except OSError:
+        return
+    now = time.time()
+    old = {}
+    for path in sorted(found):
+        try:
+            first = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(first.st_mode) and now - first.st_mtime >= cfg["stale_lock_after"]:
+            old[path] = first
+    if not old:
+        return
+    blocker = git_blocker()
+    if blocker:
+        note("HOME_WARDENETTE_PULL_STALE_LOCK_KEPT", reason=blocker, locks=len(old))
+        return
+    for path, first in old.items():
+        try:
+            again = os.lstat(path)
+            if not stat.S_ISREG(again.st_mode) or (again.st_dev, again.st_ino, again.st_mtime_ns) != (
+                first.st_dev,
+                first.st_ino,
+                first.st_mtime_ns,
+            ):
+                note("HOME_WARDENETTE_PULL_STALE_LOCK_CHANGED", path=os.path.relpath(path, git_dir))
+                continue
+            os.unlink(path)
+        except OSError:
+            continue
+        note(
+            "HOME_WARDENETTE_PULL_STALE_LOCK_REMOVED",
+            path=os.path.relpath(path, git_dir),
+            age="%ds" % int(now - first.st_mtime),
+        )
+
+
+def pull(cfg):
+    try:
+        os.makedirs(cfg["state"], exist_ok=True)
+    except OSError as exc:
+        print(
+            "ERROR: HOME_WARDENETTE_PULL_STATE cannot create %s: %s" % (cfg["state"], exc), file=sys.stderr, flush=True
+        )
+        return 2
+    try:  # an unopenable lock file (owned by root after a sudo run, read-only disk) must not look like a held lock
+        lock = open(os.path.join(cfg["state"], "lock"), "w")
+    except OSError:
+        return pull_fail(cfg, "HOME_WARDENETTE_PULL_STATE_UNWRITABLE", "cannot open %s/lock" % cfg["state"])
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            note("HOME_WARDENETTE_PULL_BUSY", lock=os.path.join(cfg["state"], "lock"))
+            return 0
+        # From here on every failure goes through pull_fail, so it counts toward the staleness alarm.
+        if not os.path.isdir(cfg["checkout"]):
+            return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_CHECKOUT", "%s is not a directory" % cfg["checkout"])
+        if not os.path.isdir(cfg["git_dir"]):
+            return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_GIT_DIR", "%s is not a directory" % cfg["git_dir"])
+        pull_stale_locks(cfg)
+        before = pull_head(cfg, "rev-parse", "--short", "HEAD")
+        status, out = pull_git(cfg, "fetch", "--prune", "origin", timeout=cfg["git_timeout"])
+        if status != 0:
+            return pull_fail(
+                cfg, "HOME_WARDENETTE_PULL_FETCH_FAILED", "head=%s %s" % (before, (out.splitlines() or [""])[-1][:160])
+            )
+        status, out = pull_git(cfg, "merge", "--ff-only", "@{upstream}", timeout=cfg["git_timeout"])
+        if status != 0:
+            counted, text = pull_git(cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+            counts = text.replace("\t", "/") if counted == 0 and text else "?"
+            return pull_fail(
+                cfg,
+                "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
+                "head=%s ahead/behind=%s %s" % (before, counts, (out.splitlines() or [""])[0][:160]),
+            )
+        after = pull_head(cfg, "rev-parse", "--short", "HEAD")
+        write_state(cfg, "last-sync", str(int(time.time())))
+        drop_state(cfg, "first-failure", "alerted", "last-error")
+        if before != after:
+            listed, text = pull_git(cfg, "diff", "--name-only", before, after)
+            note(
+                "HOME_WARDENETTE_PULL_UPDATED",
+                **{"from": before, "to": after, "files": len(text.splitlines()) if listed == 0 else "?"},
+            )
+        else:
+            note("HOME_WARDENETTE_PULL_UNCHANGED", head=after)
+        return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--pull", action="store_true", help="fetch and fast-forward the checkout (runs as the puller's user)"
+    )
+    mode.add_argument("--check", action="store_true", help="one report-only run")
+    mode.add_argument("--apply", action="store_true", help="one run that also applies what changed")
+    parser.add_argument("--status", action="store_true", help="show the gate's state (with --pull: the puller's)")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="with --check or --apply: evaluate HEAD again even when it is confirmed (--apply then applies every area again)",
+    )
+    args = parser.parse_args(argv)
+    if not (args.pull or args.check or args.apply or args.status):
+        parser.error("one of --pull, --check, --apply or --status is required")
+    try:
+        if args.pull:
+            return pull_status(pull_settings()) if args.status else pull(pull_settings())
+        cfg = settings()
+        cfg["apply"] = args.apply
+        if args.status:
+            return status(cfg)
+        os.makedirs(cfg["state"], exist_ok=True)
+        with open(os.path.join(cfg["state"], "lock"), "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                note("HOME_WARDENETTE_BUSY", lock=os.path.join(cfg["state"], "lock"))
+                return 0
+            code = check(cfg, args.force)
+            write_state(cfg, "last-run", "%d %d" % (time.time(), code))
+            return code
+    except Gate as exc:
+        print("ERROR: %s %s" % (exc.code, exc), file=sys.stderr, flush=True)
+        return exc.status
+    except OSError as exc:
+        print("ERROR: HOME_WARDENETTE_STATE_UNWRITABLE %s" % exc, file=sys.stderr, flush=True)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

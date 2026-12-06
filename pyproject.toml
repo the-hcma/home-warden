@@ -51,6 +51,7 @@ cutover-preflight = "app.cutover_preflight_cli:main"
 dns-parity = "app.dns_parity_cli:main"
 dns-tinydns-convert = "app.dns_tinydns_convert_cli:main"
 dns-zones-yaml-check = "app.dns_zones_yaml_check_cli:main"
+home-wardenette = "app.home_wardenette:main"
 infra-agreement-check = "app.infra_agreement_cli:main"
 infra-health-check = "app.infra_health_cli:main"
 render-catalog = "app.catalog_render_cli:main"
@@ -86,6 +87,13 @@ quote-style = "double"
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# Moved from the home repository as it was (home-warden#276, phase 3): its docstrings, shell strings and test fixtures run
+# past 120 columns and it uses `l` for a line. Wrap and rename as the code is touched, not in the move.
+"app/home_wardenette.py" = ["E501", "E741"]
+"tests/python/test_home_wardenette.py" = ["E501", "E741"]
+"tests/python/test_home_wardenette_pull.py" = ["E501"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["app", "config"]
