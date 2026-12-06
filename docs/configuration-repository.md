@@ -2,7 +2,7 @@
 
 home-warden holds code. What it serves and checks lives in a separate repository that you own: the *configuration repository*. Keep it **private**: it describes your network (names, addresses, who may relay mail) and must never be copied into this repository, its issues or its pull requests. The rule is `.agents/rules/no-private-infra.md`.
 
-This page suggests a layout, using documentation names only. Three locations are settings (`HOME_NGINX_CONF`, `PDNS_ZONES_YAML` and `HOME_REPO_DIR`, below). The checks of `infra-agreement-check` expect the other files at the paths shown, under the checkout, so follow the layout if you want them.
+This page suggests a layout, using documentation names only. Three locations are settings (`HOME_NGINX_CONF`, `PDNS_ZONES_YAML` and `HOME_REPO_DIR`, below). `infra-agreement-check` takes the checkout as an argument and always reads the files at the paths shown below it, including `dns/zones.yml` (it does not follow `PDNS_ZONES_YAML`), so follow the layout if you want its checks.
 
 ## Suggested repository
 
@@ -18,14 +18,14 @@ home-config/
   postfix/<host>/etc/postfix/  one Postfix configuration per relay host
   hosts/<host>/chrony/         the chrony configuration of each NTP server
   hosts/<host>/network/        static network settings, for example a netplan file with the search list
-  openvpn-clients-servers/     OpenVPN server and client configurations (no private keys)
+  openvpn-clients-servers/<site>/*.conf   OpenVPN server and client configurations, one directory per site (no private keys)
 ```
 
 `<host>` is the short name of the machine. A host that has a directory under `hosts/` is a host the checks compare; a directory under `postfix/` for a host with no `hosts/` entry is treated as retired and left alone.
 
 ## What never goes in it, or in this repository
 
-Private keys, tokens, passwords, API credentials and certificates' key files. Put them on the host (a root-only directory, or a secret store) and give the tools the path. A key committed to any repository must be treated as exposed.
+Private keys, tokens, passwords, API credentials and certificates' key files. Keep them on the host and give the tools the path: a root-only directory for credentials, and the certificate tree that certbot and `setup-service` manage (the `certs` directory under the home-warden conf directory, `~/conf/home-warden` by default) for TLS keys, because the nginx service account must be able to read those and `setup-service` makes that tree readable to it. A key committed to any repository must be treated as exposed.
 
 ## Check that it agrees with itself
 
@@ -36,7 +36,7 @@ Private keys, tokens, passwords, API credentials and certificates' key files. Pu
 ./scripts/infra-agreement-check --home-dir ~/home-config
 
 # or installed into a virtual environment, pinned to the commit you reviewed
-python3 -m venv /tmp/hw-venv
+python3.12 -m venv /tmp/hw-venv   # home-warden needs Python 3.12 or later
 /tmp/hw-venv/bin/pip install "git+https://github.com/the-hcma/home-warden@<commit>"
 /tmp/hw-venv/bin/infra-agreement-check --home-dir ~/home-config
 ```
