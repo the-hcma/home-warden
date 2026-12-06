@@ -127,8 +127,10 @@ class _DhcpView:
         self.overrides: tuple[str, ...] = ()
         self.problems: tuple[str, ...] = ()
         self.ranges: tuple[tuple[ipaddress.IPv4Address, ipaddress.IPv4Address], ...] = ()
+        self.resolver_lists: tuple[tuple[str, ...], ...] = ()
         self.resolver_overrides: tuple[str, ...] = ()
         self.resolvers: tuple[str, ...] = ()
+        self.search_lists: tuple[tuple[str, ...], ...] = ()
 
 
 class _Scope:
@@ -140,7 +142,9 @@ class _Scope:
         self.kind = kind
         self.ntp: tuple[str, ...] | None = None
         self.parent = parent
+        self.resolver_list: tuple[str, ...] | None = None
         self.resolvers: tuple[str, ...] | None = None
+        self.search: tuple[str, ...] | None = None
 
     def effective(self, key: str) -> object:
         scope: _Scope | None = self
@@ -367,6 +371,9 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
                 current.ntp = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
             elif option == "domain-name-servers":
                 current.resolvers = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
+                current.resolver_list = tuple(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
+            elif option == "domain-search":
+                current.search = tuple(re.findall(r'"([^"]+)"', value))
         elif terminator == ";" and tokens and tokens[0].lower() == "range":
             endpoints = statement.split()[1:]
             if endpoints and endpoints[0].lower() == "dynamic-bootp":
@@ -394,7 +401,14 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     pairs: set[tuple[str, tuple[str, ...]]] = set()
     handed_ntp: list[str] = []
     handed_resolvers: list[str] = []
+    resolver_lists: set[tuple[str, ...]] = set()
+    search_lists: set[tuple[str, ...]] = set()
     for scope in clients:
+        in_order, search = scope.effective("resolver_list"), scope.effective("search")
+        if isinstance(in_order, tuple) and in_order:
+            resolver_lists.add(in_order)
+        if isinstance(search, tuple) and search:
+            search_lists.add(search)
         domain, servers, resolvers = scope.effective("domain"), scope.effective("ntp"), scope.effective("resolvers")
         if isinstance(domain, str):
             pairs.add((domain, servers if isinstance(servers, tuple) else ()))
@@ -410,8 +424,10 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     view.overrides = tuple(dict.fromkeys(overrides))
     view.problems = tuple(problems)
     view.ranges = tuple(ranges)
+    view.resolver_lists = tuple(sorted(resolver_lists))
     view.resolver_overrides = resolver_overrides
     view.resolvers = _sorted_unique(handed_resolvers)
+    view.search_lists = tuple(sorted(search_lists))
     return view
 
 

@@ -17,17 +17,17 @@ CHRONY = "# serve the LAN\nallow 192.0.2.0/24\nallow 2001:db8:1::/64\n"
 MAIN_CF = """\
 myhostname = HOST.lan.example.test
 inet_protocols = ipv4
-mynetworks = 127.0.0.0/8, 192.0.2.0/24, 10.104.100.0/24
+mynetworks = 127.0.0.0/8, 192.0.2.0/24, 198.51.100.0/24
 relayhost = [mail.example.test]:587
 """
 VPN = """\
-server 10.104.100.0 255.255.255.0
+server 198.51.100.0 255.255.255.0
 push "dhcp-option DNS 192.0.2.10"
 push "dhcp-option DNS 192.0.2.20"
 push "dhcp-option DOMAIN-SEARCH lan.example.test"
 push "dhcp-option DOMAIN-SEARCH example.test"
 """
-RECURSOR = "recursor:\n  allow_from:\n    - 192.0.2.0/24\n    - 10.104.100.0/24\n"
+RECURSOR = "recursor:\n  allow_from:\n    - 192.0.2.0/24\n    - 198.51.100.0/24\n"
 NETPLAN = "network:\n  ethernets:\n    eth0:\n      nameservers:\n        search: [lan.example.test, example.test]\n"
 
 
@@ -113,7 +113,9 @@ def test_postfix_relays_that_differ_fail(tmp_path: Path) -> None:
 def test_postfix_trusting_public_address_space_fails(tmp_path: Path) -> None:
     home = _home(tmp_path)
     for host in ("alpha", "beta"):
-        _write(home, f"postfix/{host}/etc/postfix/main.cf", MAIN_CF.replace("HOST", host).replace("10.104", "172.0"))
+        _write(
+            home, f"postfix/{host}/etc/postfix/main.cf", MAIN_CF.replace("HOST", host).replace("198.51.100", "8.8.8")
+        )
     status, detail = _results(home)[CHECK_RELAYS]
     assert status == "fail" and "public address space" in detail
 
@@ -144,7 +146,7 @@ def test_a_vpn_network_the_recursor_does_not_allow_fails(tmp_path: Path) -> None
     home = _home(tmp_path)
     _write(home, "dns/recursor.yml", "recursor:\n  allow_from:\n    - 192.0.2.0/24\n")
     status, detail = _results(home)[CHECK_VPN]
-    assert status == "fail" and "10.104.100.0/24" in detail and "allow_from" in detail
+    assert status == "fail" and "198.51.100.0/24" in detail and "allow_from" in detail
 
 
 def test_a_client_configuration_without_a_server_directive_is_not_a_vpn_server(tmp_path: Path) -> None:
@@ -159,3 +161,73 @@ def test_a_static_search_list_that_differs_from_dhcp_fails(tmp_path: Path) -> No
     _write(home, "hosts/beta/network/60-search.yaml", NETPLAN.replace("example.test]", "other.test]"))
     status, detail = _results(home)[CHECK_SEARCH]
     assert status == "fail" and "beta" in detail
+
+
+def test_a_postfix_setting_continued_on_an_indented_line_is_read_whole(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("198.51.100.0/24", "198.51.100.0/24,\n    8.8.8.0/24")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "public address space" in detail
+
+
+def test_chrony_skips_when_dhcp_cannot_be_read_even_if_the_v6_file_can(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").unlink()
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "skip" and "not readable" in detail
+
+
+def test_dhcp_resolvers_every_subnet_overrides_are_not_a_conflict(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    dhcp = (
+        "option domain-name-servers 203.0.113.1;\n"
+        'option domain-search "lan.example.test", "example.test";\n'
+        "subnet 192.0.2.0 netmask 255.255.255.0 { option domain-name-servers 192.0.2.10, 192.0.2.20; }\n"
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_subnets_that_get_different_search_lists_fail_instead_of_skipping(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    dhcp = (
+        'subnet 192.0.2.0 netmask 255.255.255.0 { option domain-search "a.example.test"; }\n'
+        'subnet 198.51.100.0 netmask 255.255.255.0 { option domain-search "b.example.test"; }\n'
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp)
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "different search list" in detail
+
+
+def test_static_search_lists_with_no_dhcp_search_list_fail(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text("subnet 192.0.2.0 netmask 255.255.255.0 { }\n")
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "no search list" in detail
+
+
+def test_a_bridge_or_ipv6_only_vpn_server_is_still_checked(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/v6-server.conf", "server-ipv6 2001:db8:9::/64\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "2001:db8:9::/64" in detail and "pushes resolvers none" in detail
+    _write(home, "openvpn-clients-servers/server-at-site/v6-server.conf", "server-bridge\n" + VPN.split("\n", 1)[1])
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_an_unreadable_recursor_file_fails_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dns" / "recursor.yml").unlink()
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "allow_from" in detail
+
+
+def test_a_netplan_file_that_cannot_be_parsed_is_a_failure(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/70-bad.yaml", "network: [unclosed\n")
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "70-bad.yaml cannot be read" in detail

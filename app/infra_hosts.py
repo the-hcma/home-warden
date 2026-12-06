@@ -26,7 +26,7 @@ from pathlib import Path
 
 import yaml
 
-from app.infra_agreement import AgreementResult
+from app.infra_agreement import AgreementResult, _dhcp_view, _DhcpView
 from app.infra_catalog import _dhcp_statements
 
 CHECK_CHRONY = "chrony-serves-the-house-lan-only"
@@ -56,11 +56,12 @@ def check_hosts(home_dir: Path) -> list[AgreementResult]:
     """Every per-host check, in a fixed order, over the files under `home_dir`."""
     dhcp4 = _read(home_dir / "dhcp" / "dhcpd.conf")
     dhcp6 = _read(home_dir / "dhcp" / "dhcpd6.conf")
+    view = _dhcp_view(dhcp4) if dhcp4 is not None else None
     return [
         _chrony_serves_the_lan(home_dir, dhcp4, dhcp6),
         _relays_agree(home_dir),
-        _vpn_pushes_dhcp(home_dir, dhcp4),
-        _search_domains_match(home_dir, dhcp4),
+        _vpn_pushes_dhcp(home_dir, view),
+        _search_domains_match(home_dir, view),
     ]
 
 
@@ -68,6 +69,8 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
     files = sorted((home_dir / "hosts").glob("*/chrony/*.conf"))
     if not files:
         return AgreementResult(CHECK_CHRONY, "no hosts/*/chrony/*.conf file exists", "skip")
+    if dhcp4 is None:
+        return AgreementResult(CHECK_CHRONY, "dhcp/dhcpd.conf is not readable, so the house LAN is not known", "skip")
     lan = _lan_networks(dhcp4, dhcp6)
     if not lan:
         return AgreementResult(CHECK_CHRONY, "DHCP declares no subnet, so the house LAN is not known", "skip")
@@ -117,21 +120,17 @@ def _chrony_directives(text: str) -> list[list[str]]:
     ]
 
 
-def _dhcp_list(dhcp4: str, option: str) -> tuple[tuple[str, ...] | None, str | None]:
-    """The values of `option <option> a, b;` in order, and a problem when the option is absent or declared with
-    different lists in different places (this check compares one list)."""
-    found: list[tuple[str, ...]] = []
-    for statement, terminator in _dhcp_statements(dhcp4):
-        tokens = statement.split(None, 2)
-        if terminator == ";" and len(tokens) == 3 and tokens[0].lower() == "option" and tokens[1].lower() == option:
-            items = tuple(item.strip().strip('"') for item in tokens[2].split(",") if item.strip())
-            if items not in found:
-                found.append(items)
-    if not found:
-        return None, f"DHCP hands out no option {option}"
-    if len(found) > 1:
-        return None, f"dhcpd.conf declares option {option} with different lists in different scopes"
-    return found[0], None
+def _lan_lists_problem(lists: tuple[tuple[str, ...], ...], what: str) -> tuple[tuple[str, ...] | None, str | None]:
+    """The one list DHCP hands out as `what`, or a problem: none at all, or different lists in different subnets (so
+    there is no single list for a file to agree with)."""
+    if not lists:
+        return None, f"DHCP hands out no {what}"
+    if len(lists) > 1:
+        return (
+            None,
+            f"DHCP hands out different {what} lists to different subnets ({'; '.join(', '.join(x) for x in lists)})",
+        )
+    return lists[0], None
 
 
 def _lan_networks(dhcp4: str | None, dhcp6: str | None) -> set[str]:
@@ -160,8 +159,16 @@ def _main_cf_settings(path: Path) -> dict[str, str] | None:
     if text is None:
         return None
     settings: dict[str, str] = {}
-    for line in text.splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
+    logical: list[str] = []
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if raw[0] in " \t" and logical:  # Postfix: an indented line continues the previous setting
+            logical[-1] += " " + raw.strip()
+        else:
+            logical.append(raw)
+    for line in logical:
+        if "=" in line:
             key, value = line.split("=", 1)
             settings[key.strip()] = value.strip()
     return settings
@@ -225,7 +232,7 @@ def _relays_agree(home_dir: Path) -> AgreementResult:
     return AgreementResult(CHECK_RELAYS, f"{', '.join(hosts)} relay with the same settings", "ok")
 
 
-def _search_domains_match(home_dir: Path, dhcp4: str | None) -> AgreementResult:
+def _search_domains_match(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
     files = sorted([*(home_dir / "hosts").glob("*/network/*.yaml"), *(home_dir / "hosts").glob("*/network/*.yml")])
     lists: list[tuple[Path, list[str]]] = []
     problems: list[str] = []
@@ -238,11 +245,13 @@ def _search_domains_match(home_dir: Path, dhcp4: str | None) -> AgreementResult:
         lists.extend((path, found) for found in _search_lists(data))
     if not lists and not problems:
         return AgreementResult(CHECK_SEARCH, "no hosts/*/network/*.yaml file sets a search list", "skip")
-    if dhcp4 is None:
+    if view is None:
         return AgreementResult(CHECK_SEARCH, "dhcp/dhcpd.conf is not readable", "skip")
-    wanted, problem = _dhcp_list(dhcp4, "domain-search")
+    wanted, problem = _lan_lists_problem(view.search_lists, "search list")
     if wanted is None:
-        return AgreementResult(CHECK_SEARCH, problem or "DHCP hands out no search list", "skip")
+        if problem:
+            problems.append(problem)
+        return AgreementResult(CHECK_SEARCH, "; ".join(problems), "fail")
     for path, found in lists:
         if tuple(found) != wanted:
             problems.append(
@@ -267,19 +276,19 @@ def _search_lists(data: object) -> list[list[str]]:
     return found
 
 
-def _vpn_pushes_dhcp(home_dir: Path, dhcp4: str | None) -> AgreementResult:
+def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
     servers = sorted(
         path
         for path in (home_dir / "openvpn-clients-servers").glob("*/*.conf")
-        if re.search(r"(?m)^server\s+\d", _read(path) or "")
+        if re.search(r"(?m)^(?:server|server-bridge|server-ipv6)\s", _read(path) or "")
     )
     if not servers:
         return AgreementResult(CHECK_VPN, "no OpenVPN server configuration exists", "skip")
-    if dhcp4 is None:
+    if view is None:
         return AgreementResult(CHECK_VPN, "dhcp/dhcpd.conf is not readable", "skip")
     problems: list[str] = []
-    resolvers, problem = _dhcp_list(dhcp4, "domain-name-servers")
-    searches, search_problem = _dhcp_list(dhcp4, "domain-search")
+    resolvers, problem = _lan_lists_problem(view.resolver_lists, "resolver list")
+    searches, search_problem = _lan_lists_problem(view.search_lists, "search list")
     allowed = _recursor_allow_from(home_dir / "dns" / "recursor.yml")
     if resolvers is None:
         problems.append(problem or "")
@@ -297,18 +306,26 @@ def _vpn_pushes_dhcp(home_dir: Path, dhcp4: str | None) -> AgreementResult:
             problems.append(
                 f"{name} pushes the search list {', '.join(pushed_search) or 'none'}, DHCP {', '.join(searches)}"
             )
-        network = re.search(r"(?m)^server\s+(\S+)\s+(\S+)", text)
-        if network and allowed is not None:
+        specs = [f"{m.group(1)}/{m.group(2)}" for m in re.finditer(r"(?m)^server\s+(\S+)\s+(\S+)", text)]
+        specs += re.findall(r"(?m)^server-ipv6\s+(\S+)", text)
+        for spec in specs if allowed is not None else []:
             try:
-                vpn = ipaddress.ip_network(f"{network.group(1)}/{network.group(2)}", strict=False)
+                vpn = ipaddress.ip_network(spec, strict=False)
             except ValueError:
-                problems.append(f"{name} has a server directive that is not a network")
+                problems.append(f"{name} has a server directive ({spec}) that is not a network")
                 continue
-            if not any(vpn.subnet_of(a) for a in allowed if a.version == vpn.version):
+            if not _covered(vpn, allowed):
                 problems.append(f"{name}: its VPN network {vpn} is not in the recursor's allow_from")
     if problems:
         return AgreementResult(CHECK_VPN, "; ".join(dict.fromkeys(problems)), "fail")
     return AgreementResult(CHECK_VPN, f"{len(servers)} VPN server(s) push DHCP's resolvers and search list", "ok")
+
+
+def _covered(network: ipaddress.IPv4Network | ipaddress.IPv6Network, allowed: list) -> bool:
+    return any(
+        a.version == network.version and network.network_address in a and network.broadcast_address in a
+        for a in allowed
+    )
 
 
 def _recursor_allow_from(path: Path) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network] | None:
