@@ -68,7 +68,7 @@ CHECK_RESOLVERS = "resolvers-are-nameservers"
 _ADDRESS_CHANGING_TYPES = frozenset({"aaaa", "cname"})
 _OPTION_KEYS = {
     "domain-name": "domain",
-    "domain-name-servers": "resolver_list",
+    "domain-name-servers": "resolvers",
     "domain-search": "search",
     "ntp-servers": "ntp",
 }
@@ -133,6 +133,7 @@ class _DhcpView:
         self.problems: tuple[str, ...] = ()
         self.ranges: tuple[tuple[ipaddress.IPv4Address, ipaddress.IPv4Address], ...] = ()
         self.resolver_lists: tuple[tuple[str, ...], ...] = ()
+        self.resolver_order_overrides: tuple[str, ...] = ()
         self.resolver_overrides: tuple[str, ...] = ()
         self.resolvers: tuple[str, ...] = ()
         self.search_lists: tuple[tuple[str, ...], ...] = ()
@@ -379,7 +380,10 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
                 current.resolvers = _sorted_unique(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
                 current.resolver_list = tuple(a.strip() for a in value.split(",") if _is_ipv4(a.strip()))
             elif option == "domain-search":
-                current.search = tuple(re.findall(r'"([^"]+)"', value))
+                if re.fullmatch(r'\s*"[^"]+"(?:\s*,\s*"[^"]+")*\s*', value):
+                    current.search = tuple(re.findall(r'"([^"]+)"', value))
+                else:
+                    problems.append("dhcpd.conf: option domain-search is not a comma-separated list of quoted domains")
         elif terminator == ";" and tokens and tokens[0].lower() == "range":
             endpoints = statement.split()[1:]
             if endpoints and endpoints[0].lower() == "dynamic-bootp":
@@ -403,6 +407,7 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     enclosing = {id(parent) for subnet in subnets for parent in _ancestors(subnet)}
     overrides = _overrides(scopes, enclosing, frozenset({"domain-name", "ntp-servers"}))
     resolver_overrides = _overrides(scopes, enclosing, frozenset({"domain-name-servers"}))
+    resolver_order_overrides = _overrides(scopes, enclosing, frozenset({"domain-name-servers"}), ordered=True)
     search_overrides = _overrides(scopes, enclosing, frozenset({"domain-search"}))
     clients = subnets or scopes[:1]
     pairs: set[tuple[str, tuple[str, ...]]] = set()
@@ -430,6 +435,7 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     view.problems = tuple(problems)
     view.ranges = tuple(ranges)
     view.resolver_lists = tuple(sorted(resolver_lists))
+    view.resolver_order_overrides = resolver_order_overrides
     view.resolver_overrides = resolver_overrides
     view.search_overrides = search_overrides
     view.resolvers = _sorted_unique(handed_resolvers)
@@ -437,22 +443,27 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     return view
 
 
-def _overrides(scopes: list[_Scope], enclosing: set[int], options: frozenset[str]) -> tuple[str, ...]:
+def _overrides(
+    scopes: list[_Scope], enclosing: set[int], options: frozenset[str], *, ordered: bool = False
+) -> tuple[str, ...]:
     """The blocks that set one of `options` for clients the subnets do not cover: a `host`, `pool`, `class` or `if`,
     and a `group` that encloses a subnet as well as a host (outside any subnet) when a subnet beneath it sets the
-    option itself, since the host then gets the group's value and the subnets another."""
+    option itself, since the host then gets the group's value and the subnets another. `ordered` compares a resolver
+    list in the order it is written, which a client that tries them in sequence sees; the default compares them as a
+    set."""
     found = [
         f"a {scope.kind!r} block sets {option}"
         for scope in scopes
         if scope.kind not in _NOT_CLIENT_SPECIFIC_BLOCKS
         for option in sorted(scope.declared & options)
-        if id(scope) not in enclosing or _reaches_a_host_the_subnets_differ_from(scope, scopes, enclosing, option)
+        if id(scope) not in enclosing
+        or _reaches_a_host_the_subnets_differ_from(scope, scopes, enclosing, option, ordered=ordered)
     ]
     return tuple(dict.fromkeys(found))
 
 
 def _reaches_a_host_the_subnets_differ_from(
-    group: _Scope, scopes: list[_Scope], enclosing: set[int], option: str
+    group: _Scope, scopes: list[_Scope], enclosing: set[int], option: str, *, ordered: bool = False
 ) -> bool:
     hosts = [
         scope
@@ -464,7 +475,7 @@ def _reaches_a_host_the_subnets_differ_from(
     ]
     if not hosts:
         return False
-    key = _OPTION_KEYS[option]
+    key = "resolver_list" if ordered and option == "domain-name-servers" else _OPTION_KEYS[option]
     return any(
         subnet.effective(key) != group.effective(key)
         for subnet in scopes

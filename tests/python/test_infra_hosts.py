@@ -379,3 +379,37 @@ def test_chrony_cmdallow_is_held_to_the_same_networks_as_allow(tmp_path: Path) -
     _write(home, "hosts/alpha/chrony/home.conf", CHRONY + "cmdallow 0.0.0.0/0\n")
     status, detail = _results(home)[CHECK_CHRONY]
     assert status == "fail" and "cmdallow" in detail
+
+
+def test_indented_openvpn_directives_are_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    indented = "\n".join("  " + line for line in VPN.splitlines()) + "\n"
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", indented)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_group_and_subnet_that_list_the_same_resolvers_in_another_order_fail_only_the_vpn_check(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    dhcp = (
+        "group {\n  option domain-name-servers 192.0.2.20, 192.0.2.10;\n"
+        "  subnet 192.0.2.0 netmask 255.255.255.0 { option domain-name-servers 192.0.2.10, 192.0.2.20; }\n"
+        "  host stray { hardware ethernet 00:00:5e:00:53:09; fixed-address 192.0.2.10; }\n}\n"
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp + 'option domain-search "lan.example.test", "example.test";\n')
+    from app.infra_agreement import check_agreement
+
+    results = {r.check: r for r in check_agreement(home)}
+    assert "domain-name-servers" not in results["resolvers-are-nameservers"].detail
+    assert results[CHECK_VPN].status == "fail" and "domain-name-servers" in results[CHECK_VPN].detail
+
+
+def test_a_domain_search_value_with_an_unquoted_domain_is_a_catalog_failure(tmp_path: Path) -> None:
+    from app.infra_agreement import CHECK_READABLE, check_agreement
+
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text('option domain-search "lan.example.test", unquoted.example.test;\n')
+    results = {r.check: r for r in check_agreement(home)}
+    assert results[CHECK_READABLE].status == "fail" and "domain-search" in results[CHECK_READABLE].detail

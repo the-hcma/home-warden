@@ -300,13 +300,13 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         text = _read(path)
         if text is None:
             unreadable.append(f"{_relative(path, home_dir)} cannot be read")
-        elif re.search(r"(?m)^(?:server|server-bridge|server-ipv6)\s", text):
+        elif re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)\s", text):
             servers.append(path)
     if not servers and not unreadable:
         return AgreementResult(CHECK_VPN, "no OpenVPN server configuration exists", "skip")
     if view is None:
         return AgreementResult(CHECK_VPN, "dhcp/dhcpd.conf is not readable", "skip")
-    problems: list[str] = [*unreadable, *view.resolver_overrides, *view.search_overrides]
+    problems: list[str] = [*unreadable, *view.resolver_order_overrides, *view.search_overrides]
     resolvers, problem = _lan_lists_problem(view.resolver_lists, "resolver list")
     searches, search_problem = _lan_lists_problem(view.search_lists, "search list")
     allowed = _recursor_allow_from(home_dir / "dns" / "recursor.yml")
@@ -318,8 +318,8 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
     for path in servers:
         name, text = _relative(path, home_dir), _read(path) or ""
-        pushed_dns = re.findall(r"""(?m)^push\s+["']dhcp-option\s+DNS\s+(\S+)["']""", text)
-        pushed_search = re.findall(r"""(?m)^push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)["']""", text)
+        pushed_dns = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DNS\s+(\S+)["']""", text)
+        pushed_search = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)["']""", text)
         if resolvers is not None and tuple(pushed_dns) != resolvers:
             problems.append(
                 f"{name} pushes resolvers {', '.join(pushed_dns) or 'none'}, DHCP {', '.join(resolvers) or 'none'}"
@@ -328,9 +328,10 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
             pushed = ", ".join(pushed_search) or "none"
             problems.append(f"{name} pushes the search list {pushed}, DHCP {', '.join(searches) or 'none'}")
         specs = [
-            f"{m.group(1)}/{m.group(2)}" for m in re.finditer(r"(?m)^server(?:-bridge)?[ \t]+(\S+)[ \t]+(\S+)", text)
+            f"{m.group(1)}/{m.group(2)}"
+            for m in re.finditer(r"(?m)^[ \t]*server(?:-bridge)?[ \t]+(\S+)[ \t]+(\S+)", text)
         ]
-        specs += re.findall(r"(?m)^server-ipv6[ \t]+(\S+)", text)
+        specs += re.findall(r"(?m)^[ \t]*server-ipv6[ \t]+(\S+)", text)
         if allowed is None:
             continue
         for spec in specs:
