@@ -35,7 +35,7 @@ Per run, under one lock, every external command with a timeout:
   5. DNS only: check-live-dns against the running authoritative server. A mismatch means the reload has not happened
      yet; it is a problem only after a grace period.
   6. --apply only: apply the changed areas, one at a time, in the order DNS, DHCP, Postfix, and verify each:
-       dns      pdns_control reload, rediscover, purge (through the chroot helper), then check-live-dns must report 0 mismatches
+       dns      pdns_control reload, rediscover, purge (through the wrapper in HOME_WARDENETTE_CHROOT_EXEC when one is set), then check-live-dns must report 0 mismatches
        dhcp     systemctl restart isc-dhcp-server, then the unit must stay active
        postfix  postfix check, systemctl reload postfix (a reload, not a restart: inet_interfaces and inet_protocols
                         changes need a restart by hand), then `postfix status` must report the master running
