@@ -69,6 +69,15 @@ class Pull(unittest.TestCase):
         self.commit(self.seed, name, text)
         git(self.seed, "push", "-q", "origin", "HEAD:main")
 
+    def test_where_the_checkout_lives_has_no_default(self):
+        for name in ("HOME_WARDENETTE_PULL_CHECKOUT", "HOME_WARDENETTE_GIT_DIR"):
+            for mode in ("--pull", "--pull --status"):
+                result = self.run_pull(*mode.split()[1:], **{name: ""})
+                out = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 2, out)
+                self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+                self.assertIn("%s is not set" % name, out)
+
     def run_pull(self, *args, **overrides):
         env = dict(GIT_ENV)
         env.update(
