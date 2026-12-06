@@ -107,7 +107,7 @@ def test_postfix_relays_that_differ_fail(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _write(home, "postfix/beta/etc/postfix/main.cf", MAIN_CF.replace("HOST", "beta").replace("ipv4", "all"))
     status, detail = _results(home)[CHECK_RELAYS]
-    assert status == "fail" and "inet_protocols" in detail
+    assert status == "fail" and "inet_protocols is 'ipv4' on alpha but 'all' on beta" in detail
 
 
 def test_postfix_trusting_public_address_space_fails(tmp_path: Path) -> None:
@@ -535,3 +535,230 @@ def test_a_server_directive_with_no_network_is_reported(tmp_path: Path) -> None:
     _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", "server\n")
     status, detail = _results(home)[CHECK_VPN]
     assert status == "fail" and "no network" in detail
+
+
+def test_chrony_that_leaves_out_a_network_dhcp_serves_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", "allow 192.0.2.0/24\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "alpha" in detail and "does not allow 2001:db8:1::/64" in detail
+
+
+def test_a_relay_that_may_use_ipv6_needs_an_ipv6_lan_prefix(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4\n", "")  # the default is all
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "does not cover 2001:db8:1::/64" in detail
+
+
+def test_a_dual_stack_relay_with_an_ipv6_lan_prefix_agrees(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        text = text.replace("198.51.100.0/24", "198.51.100.0/24, [2001:db8:1::]/64")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_an_ipv6_prefix_that_does_not_cover_the_served_network_is_not_enough(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        text = text.replace("198.51.100.0/24", "198.51.100.0/24, [2001:db8:99::]/64")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "2001:db8:1::/64" in detail
+
+
+def test_inet_protocols_given_as_a_parameter_is_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = $proto\nproto = all")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "2001:db8:1::/64" in detail
+
+
+def test_without_a_dhcp_ipv6_network_any_non_loopback_ipv6_prefix_will_do(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_text("# no subnet6\n")
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            text.replace("198.51.100.0/24", "198.51.100.0/24, [2001:db8:9::]/64"),
+        )
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_without_a_dhcp_ipv6_network_and_no_ipv6_prefix_a_dual_stack_relay_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_text("# no subnet6\n")
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4\n", "")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "no IPv6 LAN prefix" in detail
+
+
+def test_inet_protocols_ipv6_turns_the_ipv6_requirement_on(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = ipv6")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "does not cover 2001:db8:1::/64" in detail
+
+
+def test_adjacent_ipv6_entries_together_cover_the_served_network(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        text = text.replace("198.51.100.0/24", "198.51.100.0/24, [2001:db8:1::]/65, [2001:db8:1:0:8000::]/65")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_mynetworks_given_as_a_parameter_is_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        text = text.replace("mynetworks = ", "mynetworks = $trusted\ntrusted = ") + ""
+        text = text.replace("198.51.100.0/24", "198.51.100.0/24, [2001:db8:1::]/64")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_a_chrony_file_whose_only_allow_names_a_foreign_network_is_not_also_called_empty(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", "allow 203.0.113.0/24\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "203.0.113.0/24" in detail and "no allow directive" not in detail
+
+
+def test_an_unreadable_dhcpd6_conf_is_a_failure_not_an_empty_configuration(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    results = _results(home)
+    assert results[CHECK_RELAYS][0] == "fail" and "dhcpd6.conf exists but cannot be read" in results[CHECK_RELAYS][1]
+    assert results[CHECK_CHRONY][0] == "fail" and "dhcpd6.conf exists but cannot be read" in results[CHECK_CHRONY][1]
+
+
+def test_an_unreadable_dhcpd6_conf_does_not_fail_ipv4_only_relays(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_chrony_with_no_subnet_anywhere_mentions_an_unreadable_dhcpd6_conf(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text("option domain-name-servers 192.0.2.10;\n")
+    (home / "dhcp" / "dhcpd6.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "no subnet" in detail and "cannot be read" in detail
+
+
+def test_a_path_under_an_unsearchable_directory_exists_as_far_as_the_check_is_concerned(tmp_path: Path) -> None:
+    import os
+
+    import pytest
+
+    from app.infra_hosts import _exists
+
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "dhcpd6.conf").write_text("x")
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.X_OK):
+            pytest.skip("this account can search a mode 000 directory (running as root?)")
+        assert _exists(locked / "dhcpd6.conf") is True
+    finally:
+        locked.chmod(0o700)
+    assert _exists(tmp_path / "missing.conf") is False
+    assert _exists(tmp_path / "locked" / "dhcpd6.conf") is True
+    assert _exists(tmp_path / "locked" / "dhcpd6.conf" / "below") is False  # under a file: not there
+
+
+def test_a_deep_inet_protocols_chain_is_still_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    chain = "inet_protocols = $p1\n" + "".join(f"p{i} = $p{i + 1}\n" for i in range(1, 9)) + "p9 = all\n"
+    for host in ("alpha", "beta"):
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4\n", "") + chain,
+        )
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "does not cover 2001:db8:1::/64" in detail
+
+
+def test_a_cyclic_inet_protocols_is_assumed_to_allow_ipv6(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = $a\na = $b\nb = $a")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "does not cover 2001:db8:1::/64" in detail
+
+
+def test_a_globally_routed_dhcpv6_network_may_be_trusted_exactly_but_not_widened(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_text("subnet6 2606:4700:77::/64 { }\n")
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            text.replace("198.51.100.0/24", "198.51.100.0/24, [2606:4700:77::]/64"),
+        )
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            text.replace("198.51.100.0/24", "198.51.100.0/24, [2606:4700::]/32"),
+        )
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "public address space" in detail
+
+
+def test_an_include_in_dhcpd6_conf_means_the_ipv6_networks_are_not_all_known(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_text('include "/etc/dhcp/more6.conf";\n')
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            text.replace("198.51.100.0/24", "198.51.100.0/24, [fd00:9::]/64"),
+        )
+    results = _results(home)
+    assert results[CHECK_RELAYS][0] == "fail" and "include statement" in results[CHECK_RELAYS][1]
+    assert results[CHECK_CHRONY][0] == "fail" and "include statement" in results[CHECK_CHRONY][1]
+
+
+def test_a_value_that_doubles_on_every_pass_is_cut_off_and_treated_as_unresolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    chain = "inet_protocols = $a\na = $a$a\n"
+    for host in ("alpha", "beta"):
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4\n", "") + chain,
+        )
+    status, detail = _results(home)[CHECK_RELAYS]  # returns, and does not hang or exhaust memory
+    assert status == "fail"

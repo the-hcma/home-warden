@@ -5,13 +5,16 @@ serve it and compare those files with each other, found by directory convention,
 a host is adding a directory.
 
 - `chrony-serves-the-house-lan-only`: every `hosts/*/chrony/*.conf` allows NTP clients only from the networks DHCP
-  serves (the `subnet` blocks of `dhcp/dhcpd.conf` and the `subnet6` blocks of `dhcp/dhcpd6.conf`), allows at least one,
-  and neither defines time sources (`server`, `pool`, `peer`, `refclock`, `sourcedir`), serves an unsynchronised clock
-  (`local`, `orphan`), nor pulls in files the check does not read (`include`, `confdir`), nor sets `deny` or `cmddeny`
-  (rule order is not modelled); `cmdallow` is held to the same networks as `allow`.
+  serves (the `subnet` blocks of `dhcp/dhcpd.conf` and the `subnet6` blocks of `dhcp/dhcpd6.conf`) and allows every
+  one of them. It defines no time source (`server`, `pool`, `peer`, `refclock`, `sourcedir`), does not serve an
+  unsynchronised clock (`local`, `orphan`), pulls in no file the check does not read (`include`, `confdir`) and sets
+  no `deny` or `cmddeny` (rule order is not modelled); `cmdallow` is held to the same networks as `allow`.
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
-  only private, loopback or link-local networks.
+  only private, loopback or link-local networks, or a network (or part of one) that DHCP serves, which a relay for a
+  globally routed DHCP network has to trust. A relay that may use IPv6 (`inet_protocols` `all`, the default, or
+  `ipv6`) has `mynetworks` entries that together cover every `subnet6` DHCP serves (any non-loopback, non-link-local
+  IPv6 network, when DHCP declares none).
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
@@ -44,6 +47,7 @@ CHECK_VPN = "vpn-pushes-dhcp-settings"
 _CHRONY_FORBIDDEN = frozenset(
     {"confdir", "include", "local", "orphan", "peer", "pool", "refclock", "server", "sourcedir"}
 )
+_RESOLVED_LIMIT = 8192
 _HOST_IDENTITY = frozenset({"mydomain", "myhostname", "myorigin"})
 _RELAY_KEYS = (
     "inet_interfaces",
@@ -66,16 +70,19 @@ def check_hosts(home_dir: Path) -> list[AgreementResult]:
     """Every per-host check, in a fixed order, over the files under `home_dir`."""
     dhcp4 = _read(home_dir / "dhcp" / "dhcpd.conf")
     dhcp6 = _read(home_dir / "dhcp" / "dhcpd6.conf")
+    dhcp6_problem = _dhcp6_problem(dhcp6, _exists(home_dir / "dhcp" / "dhcpd6.conf"))
     view = _dhcp_view(dhcp4) if dhcp4 is not None else None
     return [
-        _chrony_serves_the_lan(home_dir, dhcp4, dhcp6),
-        _relays_agree(home_dir),
+        _chrony_serves_the_lan(home_dir, dhcp4, dhcp6, dhcp6_problem),
+        _relays_agree(home_dir, _lan_networks(dhcp4, dhcp6), dhcp6_problem),
         _vpn_pushes_dhcp(home_dir, view),
         _search_domains_match(home_dir, view),
     ]
 
 
-def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None) -> AgreementResult:
+def _chrony_serves_the_lan(
+    home_dir: Path, dhcp4: str | None, dhcp6: str | None, dhcp6_problem: str | None
+) -> AgreementResult:
     files = sorted((home_dir / "hosts").glob("*/chrony/*.conf"))
     if not files:
         return AgreementResult(CHECK_CHRONY, "no hosts/*/chrony/*.conf file exists", "skip")
@@ -84,16 +91,22 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
     lan = _lan_networks(dhcp4, dhcp6)
     if not lan:
         return AgreementResult(
-            CHECK_CHRONY, "DHCP declares no subnet, so no allow directive can be compared with the house LAN", "fail"
+            CHECK_CHRONY,
+            "DHCP declares no subnet, so no allow directive can be compared with the house LAN"
+            + (f"; {dhcp6_problem}" if dhcp6_problem else ""),
+            "fail",
         )
     problems: list[str] = []
+    if dhcp6_problem:
+        problems.append(dhcp6_problem)
     for path in files:
         name = _relative(path, home_dir)
         text = _read(path)
         if text is None:
             problems.append(f"{name} cannot be read")
             continue
-        allowed = 0
+        allowed: set[str] = set()
+        saw_allow = False
         for directive in _chrony_directives(text):
             keyword = directive[0].lower()
             if keyword in _CHRONY_FORBIDDEN:
@@ -103,12 +116,19 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
                     f"{name} has a '{keyword}' directive; the check does not model rule order, so remove it"
                 )
             elif keyword in ("allow", "cmdallow"):
-                allowed += keyword == "allow"
+                saw_allow = saw_allow or keyword == "allow"
                 problem = _chrony_allow_problem(directive[1:], lan)
                 if problem:
                     problems.append(f"{name}: {keyword} {problem.removeprefix('allow ')}")
-        if not allowed:
+                elif keyword == "allow":
+                    allowed.add(str(ipaddress.ip_network(directive[1], strict=False)))
+        if not saw_allow:
             problems.append(f"{name} has no allow directive, so it serves no NTP clients")
+        problems.extend(
+            f"{name} does not allow {network}, which DHCP serves, so those clients get no time from it"
+            for network in sorted(lan - allowed)
+            if allowed
+        )
     if problems:
         return AgreementResult(CHECK_CHRONY, "; ".join(problems), "fail")
     return AgreementResult(
@@ -190,7 +210,53 @@ def _main_cf_settings(path: Path) -> dict[str, str] | None:
     return settings
 
 
-def _mynetworks_problems(value: str | None) -> list[str]:
+def _within(network: ipaddress.IPv4Network | ipaddress.IPv6Network, served: set[str]) -> bool:
+    """Whether `network` is a network DHCP serves, or part of one: a relay for a globally routed DHCP network has to
+    trust it, and trusting exactly what DHCP serves is not trusting public address space at large."""
+    for item in served:
+        candidate = ipaddress.ip_network(item, strict=False)
+        if isinstance(network, ipaddress.IPv4Network) and isinstance(candidate, ipaddress.IPv4Network):
+            if network.subnet_of(candidate):
+                return True
+        elif isinstance(network, ipaddress.IPv6Network) and isinstance(candidate, ipaddress.IPv6Network):
+            if network.subnet_of(candidate):
+                return True
+    return False
+
+
+def _may_use_ipv6(settings: dict[str, str]) -> bool:
+    protocols = (_resolved(settings.get("inet_protocols", "all"), settings) or "all").lower()
+    return "all" in protocols or "ipv6" in protocols or "$" in protocols  # unresolved: assume it may
+
+
+def _ipv6_problems(settings: dict[str, str], lan6: set[str]) -> list[str]:
+    """A relay that may speak IPv6 (`inet_protocols` is `all`, the default, or names ipv6) needs an IPv6 LAN prefix in
+    `mynetworks` that covers the IPv6 network(s) DHCP serves (any non-loopback, non-link-local IPv6 network when DHCP
+    declares none): without one a client that tried IPv6 is refused relaying ("Relay access denied") instead of falling
+    back to IPv4."""
+    if not _may_use_ipv6(settings):
+        return []
+    trusted: list[ipaddress.IPv6Network] = []
+    for item in re.split(r"[,\s]+", (_resolved(settings.get("mynetworks", ""), settings) or "").strip()):
+        try:
+            network = ipaddress.ip_network(item.strip("[]").replace("]/", "/"), strict=False)
+        except ValueError:
+            continue
+        if isinstance(network, ipaddress.IPv6Network) and not (network.is_loopback or network.is_link_local):
+            trusted.append(network)
+    wanted = [ipaddress.IPv6Network(n) for n in sorted(lan6)]
+    if wanted:
+        together = list(ipaddress.collapse_addresses(trusted))  # adjacent entries cover a network together
+        missing = [str(n) for n in wanted if not any(n.subnet_of(t) for t in together)]
+        if missing:
+            return [f"inet_protocols allows IPv6 but mynetworks does not cover {', '.join(missing)}, which DHCP serves"]
+        return []
+    if trusted:
+        return []
+    return ["inet_protocols allows IPv6 but mynetworks has no IPv6 LAN prefix, so an IPv6 client is refused relaying"]
+
+
+def _mynetworks_problems(value: str | None, served: set[str]) -> list[str]:
     if value is None:
         return ["mynetworks is not set"]
     problems: list[str] = []
@@ -202,9 +268,37 @@ def _mynetworks_problems(value: str | None) -> list[str]:
         except ValueError:
             problems.append(f"mynetworks has {item!r}, which is not a network")
             continue
-        if not (network.is_private or network.is_loopback or network.is_link_local):
+        if not (network.is_private or network.is_loopback or network.is_link_local or _within(network, served)):
             problems.append(f"mynetworks trusts {item}, which is public address space")
     return problems
+
+
+def _dhcp6_problem(dhcp6: str | None, exists: bool) -> str | None:
+    """Why the `subnet6` blocks read from `dhcp/dhcpd6.conf` cannot be taken as all the IPv6 networks DHCP serves: the
+    file exists and cannot be read, or it has an `include`, whose file is not read here."""
+    if dhcp6 is None:
+        return (
+            "dhcp/dhcpd6.conf exists but cannot be read, so the IPv6 networks DHCP serves are not known"
+            if exists
+            else None
+        )
+    for statement, _ in _dhcp_statements(dhcp6):
+        if statement.split(None, 1)[:1] == ["include"]:
+            return "dhcp/dhcpd6.conf has an include statement, so the IPv6 networks DHCP serves are not all known"
+    return None
+
+
+def _exists(path: Path) -> bool:
+    """Whether `path` exists. A path that cannot be examined (a permission error on a parent) counts as existing, so
+    it is reported as unreadable and not as absent. `Path.exists()` is not used: from Python 3.14 it answers False for
+    every OS error, which would make the two look alike."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _read(path: Path) -> str | None:
@@ -219,12 +313,12 @@ def _relative(path: Path, home_dir: Path) -> str:
 
 
 def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
-    """`value` with `$name` and `${name}` replaced by that setting of the same file, a few levels deep. The settings
-    that name the host itself (`$myhostname` and the ones derived from it) stay as written: they differ per host by
-    design."""
+    """`value` with `$name` and `${name}` replaced by that setting of the same file, until nothing changes (at most 50
+    passes, which also stops a cycle). The settings that name the host itself (`$myhostname` and the ones derived from
+    it) stay as written: they differ per host by design."""
     if value is None:
         return None
-    for _ in range(5):
+    for _ in range(50):
         replaced = re.sub(
             r"\$\{?(\w+)\}?",
             lambda m: m.group(0) if m.group(1) in _HOST_IDENTITY else settings.get(m.group(1), m.group(0)),
@@ -232,11 +326,13 @@ def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
         )
         if replaced == value:
             break
+        if len(replaced) > _RESOLVED_LIMIT:  # a value naming a setting twice doubles each pass: give up, unresolved
+            return "$"
         value = replaced
     return value
 
 
-def _relays_agree(home_dir: Path) -> AgreementResult:
+def _relays_agree(home_dir: Path, served: set[str], dhcp6_problem: str | None) -> AgreementResult:
     hosts = sorted(
         path.parent.parent.parent.name
         for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
@@ -246,13 +342,18 @@ def _relays_agree(home_dir: Path) -> AgreementResult:
         return AgreementResult(CHECK_RELAYS, "no host under hosts/ has a postfix/<host>/etc/postfix/main.cf", "skip")
     settings: dict[str, dict[str, str]] = {}
     problems: list[str] = []
+    lan6 = {n for n in served if ":" in n}
     for host in hosts:
         found = _main_cf_settings(home_dir / "postfix" / host / "etc" / "postfix" / "main.cf")
         if found is None:
             problems.append(f"postfix/{host}/etc/postfix/main.cf cannot be read")
             continue
         settings[host] = found
-        problems.extend(f"postfix/{host}: {problem}" for problem in _mynetworks_problems(found.get("mynetworks")))
+        problems.extend(
+            f"postfix/{host}: {problem}"
+            for problem in _mynetworks_problems(_resolved(found.get("mynetworks"), found), served)
+        )
+        problems.extend(f"postfix/{host}: {problem}" for problem in _ipv6_problems(found, lan6))
     if len(settings) > 1:
         first, *others = sorted(settings)
         for key in _RELAY_KEYS:
@@ -261,6 +362,8 @@ def _relays_agree(home_dir: Path) -> AgreementResult:
                 mine, theirs = _resolved(mine, settings[first]), _resolved(theirs, settings[other])
                 if mine != theirs:
                     problems.append(f"{key} is {mine!r} on {first} but {theirs!r} on {other}")
+    if dhcp6_problem and any(_may_use_ipv6(found) for found in settings.values()):
+        problems.append(dhcp6_problem)
     for host, found in settings.items():
         if "$" in (_resolved(found.get("relayhost"), found) or ""):
             problems.append(f"postfix/{host}: relayhost refers to a parameter that is not set in main.cf")
