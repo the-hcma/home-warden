@@ -715,13 +715,13 @@ def test_a_cyclic_inet_protocols_is_assumed_to_allow_ipv6(tmp_path: Path) -> Non
 
 def test_a_globally_routed_dhcpv6_network_may_be_trusted_exactly_but_not_widened(tmp_path: Path) -> None:
     home = _home(tmp_path)
-    (home / "dhcp" / "dhcpd6.conf").write_text("subnet6 2001:db8:77::/64 { }\n")
+    (home / "dhcp" / "dhcpd6.conf").write_text("subnet6 2606:4700:77::/64 { }\n")
     for host in ("alpha", "beta"):
         text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
         _write(
             home,
             f"postfix/{host}/etc/postfix/main.cf",
-            text.replace("198.51.100.0/24", "198.51.100.0/24, [2001:db8:77::]/64"),
+            text.replace("198.51.100.0/24", "198.51.100.0/24, [2606:4700:77::]/64"),
         )
     status, detail = _results(home)[CHECK_RELAYS]
     assert status == "ok", detail
