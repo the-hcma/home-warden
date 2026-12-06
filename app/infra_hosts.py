@@ -95,6 +95,7 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
             problems.append(f"{name} cannot be read")
             continue
         allowed: set[str] = set()
+        saw_allow = False
         for directive in _chrony_directives(text):
             keyword = directive[0].lower()
             if keyword in _CHRONY_FORBIDDEN:
@@ -104,12 +105,13 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
                     f"{name} has a '{keyword}' directive; the check does not model rule order, so remove it"
                 )
             elif keyword in ("allow", "cmdallow"):
+                saw_allow = saw_allow or keyword == "allow"
                 problem = _chrony_allow_problem(directive[1:], lan)
                 if problem:
                     problems.append(f"{name}: {keyword} {problem.removeprefix('allow ')}")
                 elif keyword == "allow":
                     allowed.add(str(ipaddress.ip_network(directive[1], strict=False)))
-        if not allowed:
+        if not saw_allow:
             problems.append(f"{name} has no allow directive, so it serves no NTP clients")
         problems.extend(
             f"{name} does not allow {network}, which DHCP serves, so those clients get no time from it"
@@ -206,7 +208,7 @@ def _ipv6_problems(settings: dict[str, str], lan6: set[str]) -> list[str]:
     if "all" not in protocols and "ipv6" not in protocols:
         return []
     trusted: list[ipaddress.IPv6Network] = []
-    for item in re.split(r"[,\s]+", settings.get("mynetworks", "").strip()):
+    for item in re.split(r"[,\s]+", (_resolved(settings.get("mynetworks", ""), settings) or "").strip()):
         try:
             network = ipaddress.ip_network(item.strip("[]").replace("]/", "/"), strict=False)
         except ValueError:
@@ -215,7 +217,8 @@ def _ipv6_problems(settings: dict[str, str], lan6: set[str]) -> list[str]:
             trusted.append(network)
     wanted = [ipaddress.IPv6Network(n) for n in sorted(lan6)]
     if wanted:
-        missing = [str(n) for n in wanted if not any(n.subnet_of(t) for t in trusted)]
+        together = list(ipaddress.collapse_addresses(trusted))  # adjacent entries cover a network together
+        missing = [str(n) for n in wanted if not any(n.subnet_of(t) for t in together)]
         if missing:
             return [f"inet_protocols allows IPv6 but mynetworks does not cover {', '.join(missing)}, which DHCP serves"]
         return []
@@ -287,7 +290,9 @@ def _relays_agree(home_dir: Path, dhcp6: str | None) -> AgreementResult:
             problems.append(f"postfix/{host}/etc/postfix/main.cf cannot be read")
             continue
         settings[host] = found
-        problems.extend(f"postfix/{host}: {problem}" for problem in _mynetworks_problems(found.get("mynetworks")))
+        problems.extend(
+            f"postfix/{host}: {problem}" for problem in _mynetworks_problems(_resolved(found.get("mynetworks"), found))
+        )
         problems.extend(f"postfix/{host}: {problem}" for problem in _ipv6_problems(found, lan6))
     if len(settings) > 1:
         first, *others = sorted(settings)
