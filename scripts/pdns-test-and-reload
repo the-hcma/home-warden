@@ -10,7 +10,7 @@
 # with the entry to add, rather than being written here.
 #
 # Env:
-#   PDNS_ZONES_YAML  path to thehcma/home's dns/zones.yml (required unless
+#   PDNS_ZONES_YAML  path to the configuration repository's dns/zones.yml (required unless
 #                    default resolves)
 #   OWNER            account the syntax gate runs as when this script runs as
 #                    root (home-warden-pdns-reload.service): the gate execs

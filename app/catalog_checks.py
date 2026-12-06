@@ -698,7 +698,7 @@ def check_local_dns(name: str, service: dict, *, local_dns_port: int, timeout: f
 
     Read-only like the other dimensions: a missing record (in a zone this
     server *is* authoritative for) is reported as a failure to fix by
-    hand (add it to thehcma/home's dns/zones.yml and reload), never
+    hand (add it to the configuration repository's dns/zones.yml and reload), never
     something this module creates -- whatever stands up the backend owns
     registering its own local name, not catalog registration (see #110).
     """
@@ -739,7 +739,7 @@ def check_local_dns(name: str, service: dict, *, local_dns_port: int, timeout: f
             name,
             "local_dns",
             "fail",
-            f"no local A/AAAA record for {host} -- add one to thehcma/home's dns/zones.yml and reload first",
+            f"no local A/AAAA record for {host} -- add one to the configuration repository's dns/zones.yml and reload first",
         )
     # The authoritative server having the record is not enough: nginx resolves
     # upstream.host through this host's own resolver, which may never ask the

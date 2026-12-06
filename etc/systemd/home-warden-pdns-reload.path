@@ -1,4 +1,4 @@
-# Watch thehcma/home pdns zones.yml; trigger test-and-reload oneshot.
+# Watch the configuration repository's pdns zones.yml; trigger test-and-reload oneshot.
 # Template: etc/systemd/home-warden-pdns-reload.path — placeholders below
 # use the same @@PLACEHOLDER@@ convention as this repo's other unit
 # templates. Installed/enabled by scripts/setup-service, opt-in via

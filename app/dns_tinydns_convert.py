@@ -1,4 +1,4 @@
-"""Convert tinydns-format zone data (thehcma/home's `dns/data`) into
+"""Convert tinydns-format zone data (the configuration repository's `dns/data`) into
 PowerDNS GeoIP-backend zone YAML, per the record mapping the-hcma/home#16
 already worked out against the real file. See the-hcma/home-warden#108.
 

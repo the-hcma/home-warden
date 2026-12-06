@@ -2441,7 +2441,7 @@ function mountDnsView(root: HTMLElement): () => void {
     const note = document.createElement("p");
     note.classList.add("message");
     note.textContent =
-      "Local (thehcma/home's zones.yml, #108) and external (Cloudflare, #109) records actually registered for each service -- read-only.";
+      "Local (the configuration repository's zones.yml, #108) and external (Cloudflare, #109) records actually registered for each service -- read-only.";
     controls.append(note);
 
     if (state.error) {
