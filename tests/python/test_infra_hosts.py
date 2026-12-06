@@ -266,3 +266,12 @@ def test_a_host_that_sets_its_own_search_list_fails_both_checks(tmp_path: Path) 
     results = _results(home)
     assert results[CHECK_SEARCH][0] == "fail" and "'host' block sets domain-search" in results[CHECK_SEARCH][1]
     assert results[CHECK_VPN][0] == "fail" and "'host' block sets domain-search" in results[CHECK_VPN][1]
+
+
+def test_chrony_refclocks_and_directives_that_pull_in_other_files_fail(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home, "hosts/alpha/chrony/home.conf", CHRONY + "refclock SHM 0\nsourcedir /etc/chrony/sources.d\ninclude x\n"
+    )
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "'refclock'" in detail and "'sourcedir'" in detail and "'include'" in detail

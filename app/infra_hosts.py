@@ -34,7 +34,11 @@ CHECK_RELAYS = "relays-agree"
 CHECK_SEARCH = "search-domains-match-dhcp"
 CHECK_VPN = "vpn-pushes-dhcp-settings"
 
-_CHRONY_FORBIDDEN = frozenset({"local", "orphan", "peer", "pool", "server"})
+# Time sources (`server`, `pool`, `peer`, `refclock`, `sourcedir`), serving an unsynchronised clock (`local`, `orphan`),
+# and directives that pull in files this check does not read (`include`, `confdir`, `sourcedir`).
+_CHRONY_FORBIDDEN = frozenset(
+    {"confdir", "include", "local", "orphan", "peer", "pool", "refclock", "server", "sourcedir"}
+)
 _RELAY_KEYS = (
     "inet_interfaces",
     "inet_protocols",
