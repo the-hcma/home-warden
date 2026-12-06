@@ -372,3 +372,10 @@ def test_a_recursive_yaml_alias_does_not_abort_the_pass(tmp_path: Path) -> None:
     _write(home, "hosts/beta/network/70-loop.yaml", "network: &n\n  again: *n\n")
     status, detail = _results(home)[CHECK_SEARCH]
     assert status == "fail" and "70-loop.yaml cannot be read" in detail
+
+
+def test_chrony_cmdallow_is_held_to_the_same_networks_as_allow(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", CHRONY + "cmdallow 0.0.0.0/0\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "cmdallow" in detail

@@ -7,7 +7,10 @@ a host is adding a directory.
 - `chrony-serves-the-house-lan-only`: every `hosts/*/chrony/*.conf` allows NTP clients only from the networks DHCP
   serves (the `subnet` blocks of `dhcp/dhcpd.conf` and the `subnet6` blocks of `dhcp/dhcpd6.conf`), allows at least one,
   and neither defines time sources (`server`, `pool`, `peer`, `refclock`, `sourcedir`), serves an unsynchronised clock
-  (`local`, `orphan`) nor pulls in files the check does not read (`include`, `confdir`).
+  (`local`, `orphan`), nor pulls in files the check does not read (`include`, `confdir`), nor sets `deny` or `cmddeny`
+  (rule order is not modelled); `cmdallow` is held to the same networks as `allow`.
+  The search lists are compared with DHCP's `option domain-search` only: a client that gets no such option falls back to
+  `domain-name`, which these checks do not read.
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
   only private, loopback or link-local networks.
@@ -97,11 +100,11 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
                 problems.append(
                     f"{name} has a '{keyword}' directive; the check does not model rule order, so remove it"
                 )
-            elif keyword == "allow":
-                allowed += 1
+            elif keyword in ("allow", "cmdallow"):
+                allowed += keyword == "allow"
                 problem = _chrony_allow_problem(directive[1:], lan)
                 if problem:
-                    problems.append(f"{name}: {problem}")
+                    problems.append(f"{name}: {keyword} {problem.removeprefix('allow ')}")
         if not allowed:
             problems.append(f"{name} has no allow directive, so it serves no NTP clients")
     if problems:
