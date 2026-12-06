@@ -216,6 +216,18 @@ def _relative(path: Path, home_dir: Path) -> str:
     return str(path.relative_to(home_dir))
 
 
+def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
+    """`value` with `$name` and `${name}` replaced by that setting of the same file, a few levels deep."""
+    if value is None:
+        return None
+    for _ in range(5):
+        replaced = re.sub(r"\$\{?(\w+)\}?", lambda m: settings.get(m.group(1), m.group(0)), value)
+        if replaced == value:
+            break
+        value = replaced
+    return value
+
+
 def _relays_agree(home_dir: Path) -> AgreementResult:
     hosts = sorted(
         path.parent.parent.parent.name
@@ -237,10 +249,14 @@ def _relays_agree(home_dir: Path) -> AgreementResult:
         first, *others = sorted(settings)
         for key in _RELAY_KEYS:
             for other in others:
-                if settings[first].get(key) != settings[other].get(key):
-                    problems.append(
-                        f"{key} is {settings[first].get(key)!r} on {first} but {settings[other].get(key)!r} on {other}"
-                    )
+                mine, theirs = settings[first].get(key), settings[other].get(key)
+                if key == "relayhost":  # a destination named through a parameter (`$upstream`) is compared resolved
+                    mine, theirs = _resolved(mine, settings[first]), _resolved(theirs, settings[other])
+                if mine != theirs:
+                    problems.append(f"{key} is {mine!r} on {first} but {theirs!r} on {other}")
+    for host, found in settings.items():
+        if "$" in (_resolved(found.get("relayhost"), found) or ""):
+            problems.append(f"postfix/{host}: relayhost refers to a parameter that is not set in main.cf")
     if problems:
         return AgreementResult(CHECK_RELAYS, "; ".join(dict.fromkeys(problems)), "fail")
     return AgreementResult(CHECK_RELAYS, f"{', '.join(hosts)} relay with the same settings", "ok")
@@ -254,7 +270,7 @@ def _search_domains_match(home_dir: Path, view: _DhcpView | None) -> AgreementRe
         try:
             data = yaml.safe_load(path.read_text())
             found_lists = _search_lists(data)
-        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
+        except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError, RecursionError):
             problems.append(f"{_relative(path, home_dir)} cannot be read")
             continue
         lists.extend((path, found) for found in found_lists)
@@ -294,14 +310,14 @@ def _search_lists(data: object) -> list[list[str]]:
 
 
 def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
-    servers: list[Path] = []
+    servers: list[tuple[Path, str]] = []
     unreadable: list[str] = []
     for path in sorted((home_dir / "openvpn-clients-servers").glob("*/*.conf")):
         text = _read(path)
         if text is None:
             unreadable.append(f"{_relative(path, home_dir)} cannot be read")
-        elif re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)\s", text):
-            servers.append(path)
+        elif re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text):
+            servers.append((path, text))
     if not servers and not unreadable:
         return AgreementResult(CHECK_VPN, "no OpenVPN server configuration exists", "skip")
     if view is None:
@@ -316,8 +332,15 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         problems.append(search_problem or "")
     if allowed is None:
         problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
-    for path in servers:
-        name, text = _relative(path, home_dir), _read(path) or ""
+    for path, text in servers:
+        name = _relative(path, home_dir)
+        if re.search(r"(?m)^[ \t]*config\s", text):
+            problems.append(f"{name} has a config directive (an include), so its pushes are not all read")
+        bridge = re.search(r"(?m)^[ \t]*server-bridge(?:[ \t]+(\S+)(?:[ \t]+(\S+))?)?", text)
+        if bridge and (bridge.group(1) in (None, "nogw") or bridge.group(2) is None):
+            problems.append(
+                f"{name} is a server-bridge with no explicit network, so allow_from coverage is not checked"
+            )
         pushed_dns = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DNS\s+(\S+)["']""", text)
         pushed_search = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)["']""", text)
         if resolvers is not None and tuple(pushed_dns) != resolvers:
@@ -366,7 +389,7 @@ def _recursor_allow_from(path: Path) -> list[ipaddress.IPv4Network | ipaddress.I
         return None
     try:
         data = yaml.safe_load(text)
-    except (yaml.YAMLError, RecursionError):
+    except (ValueError, yaml.YAMLError, RecursionError):
         return None
     incoming = data.get("incoming") if isinstance(data, dict) else None
     entries = incoming.get("allow_from") if isinstance(incoming, dict) else None

@@ -214,7 +214,11 @@ def test_a_bridge_or_ipv6_only_vpn_server_is_still_checked(tmp_path: Path) -> No
     _write(home, "openvpn-clients-servers/server-at-site/v6-server.conf", "server-ipv6 2001:db8:9::/64\n")
     status, detail = _results(home)[CHECK_VPN]
     assert status == "fail" and "2001:db8:9::/64" in detail and "pushes resolvers none" in detail
-    _write(home, "openvpn-clients-servers/server-at-site/v6-server.conf", "server-bridge\n" + VPN.split("\n", 1)[1])
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/v6-server.conf",
+        "server-bridge 198.51.100.1 255.255.255.0 198.51.100.100 198.51.100.200\n" + VPN.split("\n", 1)[1],
+    )
     status, detail = _results(home)[CHECK_VPN]
     assert status == "ok", detail
 
@@ -413,3 +417,52 @@ def test_a_domain_search_value_with_an_unquoted_domain_is_a_catalog_failure(tmp_
     (home / "dhcp" / "dhcpd.conf").write_text('option domain-search "lan.example.test", unquoted.example.test;\n')
     results = {r.check: r for r in check_agreement(home)}
     assert results[CHECK_READABLE].status == "fail" and "domain-search" in results[CHECK_READABLE].detail
+
+
+def test_a_relayhost_given_as_a_parameter_is_compared_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host, upstream in (("alpha", "[mail.example.test]:587"), ("beta", "[other.example.test]:587")):
+        text = MAIN_CF.replace("HOST", host).replace("relayhost = [mail.example.test]:587", "relayhost = $upstream")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text + f"upstream = {upstream}\n")
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "mail.example.test" in detail and "other.example.test" in detail
+
+
+def test_a_relayhost_parameter_that_is_not_set_is_reported(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("relayhost = [mail.example.test]:587", "relayhost = $upstream")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "not set" in detail
+
+
+def test_an_invalid_yaml_date_does_not_abort_the_pass(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/70-date.yaml", "network:\n  search: [2026-13-40]\n")
+    _write(home, "dns/recursor.yml", "incoming:\n  allow_from: [2026-13-40]\n")
+    results = _results(home)
+    assert results[CHECK_SEARCH][0] in ("fail", "ok") and results[CHECK_VPN][0] == "fail"
+
+
+def test_server_bridge_at_the_end_of_a_file_is_still_a_server(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for path in (home / "openvpn-clients-servers" / "server-at-site").glob("*.conf"):
+        path.unlink()
+    _write(home, "openvpn-clients-servers/server-at-site/b-server.conf", "server-bridge")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "server-bridge" in detail
+
+
+def test_an_openvpn_config_include_is_reported(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN + "config extra.inc\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "config directive" in detail
+
+
+def test_server_bridge_without_an_explicit_network_is_reported(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN + "server-bridge nogw\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "no explicit network" in detail
