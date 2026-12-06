@@ -9,7 +9,7 @@ a host is adding a directory.
   and neither defines time sources (`server`, `pool`, `peer`) nor serves an unsynchronised clock (`local`, `orphan`).
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
-  only private or loopback networks.
+  only private, loopback or link-local networks.
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
@@ -73,7 +73,9 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
         return AgreementResult(CHECK_CHRONY, "dhcp/dhcpd.conf is not readable, so the house LAN is not known", "skip")
     lan = _lan_networks(dhcp4, dhcp6)
     if not lan:
-        return AgreementResult(CHECK_CHRONY, "DHCP declares no subnet, so the house LAN is not known", "skip")
+        return AgreementResult(
+            CHECK_CHRONY, "DHCP declares no subnet, so no allow directive can be compared with the house LAN", "fail"
+        )
     problems: list[str] = []
     for path in files:
         name = _relative(path, home_dir)
@@ -121,16 +123,15 @@ def _chrony_directives(text: str) -> list[list[str]]:
 
 
 def _lan_lists_problem(lists: tuple[tuple[str, ...], ...], what: str) -> tuple[tuple[str, ...] | None, str | None]:
-    """The one list DHCP hands out as `what`, or a problem: none at all, or different lists in different subnets (so
-    there is no single list for a file to agree with)."""
-    if not lists:
+    """The one list DHCP hands out as `what`, or a problem: none at all, or different lists in different subnets (one
+    of which may be empty: a subnet that gets none), so there is no single list for a file to agree with."""
+    non_empty = [found for found in lists if found]
+    if not non_empty:
         return None, f"DHCP hands out no {what}"
     if len(lists) > 1:
-        return (
-            None,
-            f"DHCP hands out different {what} lists to different subnets ({'; '.join(', '.join(x) for x in lists)})",
-        )
-    return lists[0], None
+        shown = "; ".join(", ".join(found) or "none" for found in lists)
+        return None, f"DHCP hands out different {what}s to different subnets ({shown})"
+    return non_empty[0], None
 
 
 def _lan_networks(dhcp4: str | None, dhcp6: str | None) -> set[str]:
@@ -247,6 +248,7 @@ def _search_domains_match(home_dir: Path, view: _DhcpView | None) -> AgreementRe
         return AgreementResult(CHECK_SEARCH, "no hosts/*/network/*.yaml file sets a search list", "skip")
     if view is None:
         return AgreementResult(CHECK_SEARCH, "dhcp/dhcpd.conf is not readable", "skip")
+    problems.extend(f"{override}; set the search list in a subnet" for override in view.search_overrides)
     wanted, problem = _lan_lists_problem(view.search_lists, "search list")
     if wanted is None:
         if problem:
@@ -277,16 +279,19 @@ def _search_lists(data: object) -> list[list[str]]:
 
 
 def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
-    servers = sorted(
-        path
-        for path in (home_dir / "openvpn-clients-servers").glob("*/*.conf")
-        if re.search(r"(?m)^(?:server|server-bridge|server-ipv6)\s", _read(path) or "")
-    )
-    if not servers:
+    servers: list[Path] = []
+    unreadable: list[str] = []
+    for path in sorted((home_dir / "openvpn-clients-servers").glob("*/*.conf")):
+        text = _read(path)
+        if text is None:
+            unreadable.append(f"{_relative(path, home_dir)} cannot be read")
+        elif re.search(r"(?m)^(?:server|server-bridge|server-ipv6)\s", text):
+            servers.append(path)
+    if not servers and not unreadable:
         return AgreementResult(CHECK_VPN, "no OpenVPN server configuration exists", "skip")
     if view is None:
         return AgreementResult(CHECK_VPN, "dhcp/dhcpd.conf is not readable", "skip")
-    problems: list[str] = []
+    problems: list[str] = [*unreadable, *view.resolver_overrides, *view.search_overrides]
     resolvers, problem = _lan_lists_problem(view.resolver_lists, "resolver list")
     searches, search_problem = _lan_lists_problem(view.search_lists, "search list")
     allowed = _recursor_allow_from(home_dir / "dns" / "recursor.yml")
@@ -308,7 +313,9 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
             )
         specs = [f"{m.group(1)}/{m.group(2)}" for m in re.finditer(r"(?m)^server\s+(\S+)\s+(\S+)", text)]
         specs += re.findall(r"(?m)^server-ipv6\s+(\S+)", text)
-        for spec in specs if allowed is not None else []:
+        if allowed is None:
+            continue
+        for spec in specs:
             try:
                 vpn = ipaddress.ip_network(spec, strict=False)
             except ValueError:
@@ -321,7 +328,9 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
     return AgreementResult(CHECK_VPN, f"{len(servers)} VPN server(s) push DHCP's resolvers and search list", "ok")
 
 
-def _covered(network: ipaddress.IPv4Network | ipaddress.IPv6Network, allowed: list) -> bool:
+def _covered(
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network, allowed: list[ipaddress.IPv4Network | ipaddress.IPv6Network]
+) -> bool:
     return any(
         a.version == network.version and network.network_address in a and network.broadcast_address in a
         for a in allowed

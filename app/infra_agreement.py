@@ -66,7 +66,12 @@ CHECK_RESOLVERS = "resolvers-are-nameservers"
 
 # Record types that send a client to another address than the name's `a` records give it.
 _ADDRESS_CHANGING_TYPES = frozenset({"aaaa", "cname"})
-_OPTION_KEYS = {"domain-name": "domain", "domain-name-servers": "resolvers", "ntp-servers": "ntp"}
+_OPTION_KEYS = {
+    "domain-name": "domain",
+    "domain-name-servers": "resolvers",
+    "domain-search": "search",
+    "ntp-servers": "ntp",
+}
 _NOT_CLIENT_SPECIFIC_BLOCKS = frozenset({"root", "shared-network", "subnet"})
 
 
@@ -131,6 +136,7 @@ class _DhcpView:
         self.resolver_overrides: tuple[str, ...] = ()
         self.resolvers: tuple[str, ...] = ()
         self.search_lists: tuple[tuple[str, ...], ...] = ()
+        self.search_overrides: tuple[str, ...] = ()
 
 
 class _Scope:
@@ -361,7 +367,7 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
             problems.append(f"dhcpd.conf: a '{keyword}' statement has no ';'")
         if terminator == ";" and len(tokens) == 3 and tokens[0].lower() == "option":
             option, value = tokens[1].lower(), tokens[2]
-            if option in ("domain-name", "domain-name-servers", "ntp-servers"):
+            if option in ("domain-name", "domain-name-servers", "domain-search", "ntp-servers"):
                 current.declared.add(option)
             if option == "domain-name":
                 match = re.fullmatch(r'"([^"]+)"', value.strip())
@@ -397,6 +403,7 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     enclosing = {id(parent) for subnet in subnets for parent in _ancestors(subnet)}
     overrides = _overrides(scopes, enclosing, frozenset({"domain-name", "ntp-servers"}))
     resolver_overrides = _overrides(scopes, enclosing, frozenset({"domain-name-servers"}))
+    search_overrides = _overrides(scopes, enclosing, frozenset({"domain-search"}))
     clients = subnets or scopes[:1]
     pairs: set[tuple[str, tuple[str, ...]]] = set()
     handed_ntp: list[str] = []
@@ -405,10 +412,8 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     search_lists: set[tuple[str, ...]] = set()
     for scope in clients:
         in_order, search = scope.effective("resolver_list"), scope.effective("search")
-        if isinstance(in_order, tuple) and in_order:
-            resolver_lists.add(in_order)
-        if isinstance(search, tuple) and search:
-            search_lists.add(search)
+        resolver_lists.add(in_order if isinstance(in_order, tuple) else ())  # () is a subnet that gets none
+        search_lists.add(search if isinstance(search, tuple) else ())
         domain, servers, resolvers = scope.effective("domain"), scope.effective("ntp"), scope.effective("resolvers")
         if isinstance(domain, str):
             pairs.add((domain, servers if isinstance(servers, tuple) else ()))
@@ -426,6 +431,7 @@ def _dhcp_view(dhcp4: str) -> _DhcpView:
     view.ranges = tuple(ranges)
     view.resolver_lists = tuple(sorted(resolver_lists))
     view.resolver_overrides = resolver_overrides
+    view.search_overrides = search_overrides
     view.resolvers = _sorted_unique(handed_resolvers)
     view.search_lists = tuple(sorted(search_lists))
     return view

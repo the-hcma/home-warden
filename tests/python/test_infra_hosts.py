@@ -231,3 +231,38 @@ def test_a_netplan_file_that_cannot_be_parsed_is_a_failure(tmp_path: Path) -> No
     _write(home, "hosts/beta/network/70-bad.yaml", "network: [unclosed\n")
     status, detail = _results(home)[CHECK_SEARCH]
     assert status == "fail" and "70-bad.yaml cannot be read" in detail
+
+
+def test_chrony_files_with_no_dhcp_subnet_to_compare_with_fail(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text("option domain-name-servers 192.0.2.10;\n")
+    (home / "dhcp" / "dhcpd6.conf").write_text("# no subnet6\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "no subnet" in detail
+
+
+def test_an_unreadable_vpn_server_file_is_a_failure_not_an_absence(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "openvpn-clients-servers" / "server-at-site" / "a-server.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "cannot be read" in detail
+
+
+def test_a_subnet_that_gets_no_search_list_while_another_does_is_a_conflict(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    dhcp = (
+        'subnet 192.0.2.0 netmask 255.255.255.0 { option domain-search "lan.example.test", "example.test"; }\n'
+        "subnet 198.51.100.0 netmask 255.255.255.0 { }\n"
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp)
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "different search list" in detail and "none" in detail
+
+
+def test_a_host_that_sets_its_own_search_list_fails_both_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    dhcp = DHCP4 + 'host odd { hardware ethernet 00:00:5e:00:53:09; option domain-search "other.example.test"; }\n'
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp)
+    results = _results(home)
+    assert results[CHECK_SEARCH][0] == "fail" and "'host' block sets domain-search" in results[CHECK_SEARCH][1]
+    assert results[CHECK_VPN][0] == "fail" and "'host' block sets domain-search" in results[CHECK_VPN][1]
