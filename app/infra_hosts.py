@@ -9,14 +9,14 @@ a host is adding a directory.
   and neither defines time sources (`server`, `pool`, `peer`, `refclock`, `sourcedir`), serves an unsynchronised clock
   (`local`, `orphan`), nor pulls in files the check does not read (`include`, `confdir`), nor sets `deny` or `cmddeny`
   (rule order is not modelled); `cmdallow` is held to the same networks as `allow`.
-  The search lists are compared with DHCP's `option domain-search` only: a client that gets no such option falls back to
-  `domain-name`, which these checks do not read.
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
   only private, loopback or link-local networks.
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
+  The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
+  such option falls back to `domain-name`, which these checks do not read.
 
 Each check is `ok`, `fail` or `skip` (no file of that kind exists, or DHCP, which they compare with, is not readable:
 `catalog-readable` has already failed on that). Read-only and offline.
