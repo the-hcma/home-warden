@@ -126,7 +126,7 @@ def required(name):
     value = os.environ.get(name, "")
     if not value:
         raise Gate("HOME_WARDENETTE_BAD_SETTING", "%s is not set" % name)
-    return value
+    return os.path.abspath(value)  # git runs from another directory: a relative path would mean something else there
 
 
 def postfix_dir():
@@ -134,6 +134,10 @@ def postfix_dir():
     a relative path inside the repository, or the area would match nothing and Postfix changes would never be noticed."""
     value = os.environ.get("HOME_WARDENETTE_POSTFIX_DIR") or "postfix/" + os.uname().nodename.split(".")[0]
     parts = value.strip("/").split("/")
+    if value != value.strip() or any(c in value for c in "\r\n\t\0"):
+        raise Gate(
+            "HOME_WARDENETTE_BAD_SETTING", "HOME_WARDENETTE_POSTFIX_DIR must not have white space around it: %r" % value
+        )
     if value.startswith("/") or not value.strip("/") or any(part in ("", ".", "..") for part in parts):
         raise Gate("HOME_WARDENETTE_BAD_SETTING", "HOME_WARDENETTE_POSTFIX_DIR must be a relative path, not %r" % value)
     return "/".join(parts)
@@ -918,11 +922,11 @@ def check(cfg, force=False):
             % (head[:7], upstream[:7]),
         )
     recorded_dir = read_state(cfg, "postfix-dir")
-    if recorded_dir and recorded_dir != cfg["postfix_dir"]:
+    if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
         # What was confirmed and applied was for another Postfix directory: it says nothing about this one, so evaluate
         # everything again (and, on --apply, only record where the services stand, as on a first run).
         drop_state(cfg, "confirmed", "applied-areas", "owed-areas", "first-seen", "attempts")
-        note("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", was=recorded_dir, now=cfg["postfix_dir"])
+        note("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", was=recorded_dir or "unrecorded", now=cfg["postfix_dir"])
     write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     confirmed = read_state(cfg, "confirmed")
     baseline = cfg.get("apply") and not confirmed
@@ -944,7 +948,7 @@ def check(cfg, force=False):
             cfg,
             head,
             "HOME_WARDENETTE_APPLY_GAVE_UP",
-            "%s attempts to apply this commit failed (last: %s); the gate stops until a new commit or a revert, or until `home-wardenette --apply --force` is run by hand"
+            "%s attempts to apply this commit failed (last: %s); the gate stops until a new commit or a revert, or until `home-wardenette --apply --force` is run by hand with the environment and privileges of the apply unit"
             % (tried[1], read_state(cfg, "apply-error") or "unknown"),
         )
     seen = read_state(cfg, "first-seen").split()

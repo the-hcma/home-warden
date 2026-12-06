@@ -437,11 +437,50 @@ class Check(GateCase):
         self.assertIn("HEAD has no files under postfix/%s/etc/postfix/" % host, out)
 
     def test_a_directory_that_looks_like_a_pathspec_is_taken_literally(self):
-        self.commit({"config/site/etc/postfix/main.cf": "ok 1\n", "config/site/etc/postfix/master.cf": "ok\n"})
+        # A decoy that git would select if it read ":config/site" as pathspec magic (it fails validation), and the
+        # real, literally named directory (it passes).
+        self.commit(
+            {
+                "config/site/etc/postfix/main.cf": "BAD\n",
+                "config/site/etc/postfix/master.cf": "ok\n",
+                ":config/site/etc/postfix/main.cf": "ok 1\n",
+                ":config/site/etc/postfix/master.cf": "ok\n",
+            }
+        )
         self.sync()
         code, out = self.gate(HOME_WARDENETTE_POSTFIX_DIR=":config/site")
-        self.assertEqual(code, 1, out)
-        self.assertIn("HEAD has no files under :config/site/etc/postfix/", out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_white_space_around_the_postfix_directory_is_refused(self):
+        for value in ("postfix/site ", " postfix/site", "postfix/site\n"):
+            code, out = self.gate(HOME_WARDENETTE_POSTFIX_DIR=value)
+            self.assertEqual(code, 2, (value, out))
+            self.assertIn("must not have white space around it", out)
+
+    def test_a_confirmation_with_no_recorded_directory_is_not_trusted(self):
+        code, out = self.gate()
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        os.unlink(os.path.join(self.state, "postfix-dir"))  # a state directory from before the directory was recorded
+        code, out = self.gate()
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED was=unrecorded now=postfix/gatehost", out)
+        self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
+
+    def test_relative_locations_are_made_absolute_before_git_runs_from_elsewhere(self):
+        module = self.load_module()
+        from unittest import mock
+
+        env = {
+            "HOME_WARDENETTE_GIT_DIR": ".git",
+            "HOME_WARDENETTE_MIRROR": "mirror",
+            "HOME_WARDENETTE_PULL_CHECKOUT": ".",
+        }
+        with mock.patch.dict(os.environ, env):
+            cfg = module.settings()
+            pull = module.pull_settings()
+        self.assertEqual(cfg["git_dir"], os.path.abspath(".git"))
+        self.assertEqual(cfg["mirror"], os.path.abspath("mirror"))
+        self.assertEqual((pull["checkout"], pull["git_dir"]), (os.path.abspath("."), os.path.abspath(".git")))
 
     def test_a_changed_postfix_directory_voids_what_was_confirmed_for_the_old_one(self):
         code, out = self.gate()
