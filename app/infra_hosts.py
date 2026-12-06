@@ -68,11 +68,11 @@ def check_hosts(home_dir: Path) -> list[AgreementResult]:
     """Every per-host check, in a fixed order, over the files under `home_dir`."""
     dhcp4 = _read(home_dir / "dhcp" / "dhcpd.conf")
     dhcp6 = _read(home_dir / "dhcp" / "dhcpd6.conf")
-    dhcp6_unreadable = dhcp6 is None and (home_dir / "dhcp" / "dhcpd6.conf").exists()
+    dhcp6_unreadable = dhcp6 is None and _exists(home_dir / "dhcp" / "dhcpd6.conf")
     view = _dhcp_view(dhcp4) if dhcp4 is not None else None
     return [
         _chrony_serves_the_lan(home_dir, dhcp4, dhcp6, dhcp6_unreadable),
-        _relays_agree(home_dir, dhcp6, dhcp6_unreadable),
+        _relays_agree(home_dir, _lan_networks(dhcp4, dhcp6), dhcp6_unreadable),
         _vpn_pushes_dhcp(home_dir, view),
         _search_domains_match(home_dir, view),
     ]
@@ -210,9 +210,23 @@ def _main_cf_settings(path: Path) -> dict[str, str] | None:
     return settings
 
 
+def _within(network: ipaddress.IPv4Network | ipaddress.IPv6Network, served: set[str]) -> bool:
+    """Whether `network` is a network DHCP serves, or part of one: a relay for a globally routed DHCP network has to
+    trust it, and trusting exactly what DHCP serves is not trusting public address space at large."""
+    for item in served:
+        candidate = ipaddress.ip_network(item, strict=False)
+        if isinstance(network, ipaddress.IPv4Network) and isinstance(candidate, ipaddress.IPv4Network):
+            if network.subnet_of(candidate):
+                return True
+        elif isinstance(network, ipaddress.IPv6Network) and isinstance(candidate, ipaddress.IPv6Network):
+            if network.subnet_of(candidate):
+                return True
+    return False
+
+
 def _may_use_ipv6(settings: dict[str, str]) -> bool:
     protocols = (_resolved(settings.get("inet_protocols", "all"), settings) or "all").lower()
-    return "all" in protocols or "ipv6" in protocols
+    return "all" in protocols or "ipv6" in protocols or "$" in protocols  # unresolved: assume it may
 
 
 def _ipv6_problems(settings: dict[str, str], lan6: set[str]) -> list[str]:
@@ -242,7 +256,7 @@ def _ipv6_problems(settings: dict[str, str], lan6: set[str]) -> list[str]:
     return ["inet_protocols allows IPv6 but mynetworks has no IPv6 LAN prefix, so an IPv6 client is refused relaying"]
 
 
-def _mynetworks_problems(value: str | None) -> list[str]:
+def _mynetworks_problems(value: str | None, served: set[str]) -> list[str]:
     if value is None:
         return ["mynetworks is not set"]
     problems: list[str] = []
@@ -254,9 +268,18 @@ def _mynetworks_problems(value: str | None) -> list[str]:
         except ValueError:
             problems.append(f"mynetworks has {item!r}, which is not a network")
             continue
-        if not (network.is_private or network.is_loopback or network.is_link_local):
+        if not (network.is_private or network.is_loopback or network.is_link_local or _within(network, served)):
             problems.append(f"mynetworks trusts {item}, which is public address space")
     return problems
+
+
+def _exists(path: Path) -> bool:
+    """Whether `path` exists; a path that cannot be examined (a permission error on a parent) counts as existing, so
+    that it is reported as unreadable and not as absent."""
+    try:
+        return path.exists()
+    except OSError:
+        return True
 
 
 def _read(path: Path) -> str | None:
@@ -271,12 +294,12 @@ def _relative(path: Path, home_dir: Path) -> str:
 
 
 def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
-    """`value` with `$name` and `${name}` replaced by that setting of the same file, a few levels deep. The settings
-    that name the host itself (`$myhostname` and the ones derived from it) stay as written: they differ per host by
-    design."""
+    """`value` with `$name` and `${name}` replaced by that setting of the same file, until nothing changes (at most 50
+    passes, which also stops a cycle). The settings that name the host itself (`$myhostname` and the ones derived from
+    it) stay as written: they differ per host by design."""
     if value is None:
         return None
-    for _ in range(5):
+    for _ in range(50):
         replaced = re.sub(
             r"\$\{?(\w+)\}?",
             lambda m: m.group(0) if m.group(1) in _HOST_IDENTITY else settings.get(m.group(1), m.group(0)),
@@ -288,7 +311,7 @@ def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
     return value
 
 
-def _relays_agree(home_dir: Path, dhcp6: str | None, dhcp6_unreadable: bool) -> AgreementResult:
+def _relays_agree(home_dir: Path, served: set[str], dhcp6_unreadable: bool) -> AgreementResult:
     hosts = sorted(
         path.parent.parent.parent.name
         for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
@@ -298,7 +321,7 @@ def _relays_agree(home_dir: Path, dhcp6: str | None, dhcp6_unreadable: bool) -> 
         return AgreementResult(CHECK_RELAYS, "no host under hosts/ has a postfix/<host>/etc/postfix/main.cf", "skip")
     settings: dict[str, dict[str, str]] = {}
     problems: list[str] = []
-    lan6 = {n for n in _lan_networks(None, dhcp6) if ":" in n}
+    lan6 = {n for n in served if ":" in n}
     for host in hosts:
         found = _main_cf_settings(home_dir / "postfix" / host / "etc" / "postfix" / "main.cf")
         if found is None:
@@ -306,7 +329,8 @@ def _relays_agree(home_dir: Path, dhcp6: str | None, dhcp6_unreadable: bool) -> 
             continue
         settings[host] = found
         problems.extend(
-            f"postfix/{host}: {problem}" for problem in _mynetworks_problems(_resolved(found.get("mynetworks"), found))
+            f"postfix/{host}: {problem}"
+            for problem in _mynetworks_problems(_resolved(found.get("mynetworks"), found), served)
         )
         problems.extend(f"postfix/{host}: {problem}" for problem in _ipv6_problems(found, lan6))
     if len(settings) > 1:
