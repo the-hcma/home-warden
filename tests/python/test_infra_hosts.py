@@ -275,3 +275,42 @@ def test_chrony_refclocks_and_directives_that_pull_in_other_files_fail(tmp_path:
     )
     status, detail = _results(home)[CHECK_CHRONY]
     assert status == "fail" and "'refclock'" in detail and "'sourcedir'" in detail and "'include'" in detail
+
+
+def test_a_vpn_that_pushes_no_search_list_agrees_with_dhcp_that_hands_out_none(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option domain-name-servers 192.0.2.10, 192.0.2.20;\nsubnet 192.0.2.0 netmask 255.255.255.0 { }\n"
+    )
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        "\\n".join(v for v in VPN.splitlines() if "SEARCH" not in v),
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_relay_whose_main_cf_cannot_be_read_is_a_failure(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "postfix" / "beta" / "etc" / "postfix" / "main.cf").write_bytes(b"\\xff\\xfe\\x00")
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "cannot be read" in detail
+
+
+def test_a_static_search_list_in_a_yml_file_is_read_too(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/70-extra.yml", NETPLAN.replace("example.test]", "other.test]"))
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "70-extra.yml" in detail
+
+
+def test_a_server_directive_that_is_not_a_network_is_a_failure(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        VPN.replace("198.51.100.0 255.255.255.0", "not-an-address 255.255.255.0"),
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "not a network" in detail

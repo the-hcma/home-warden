@@ -6,7 +6,8 @@ a host is adding a directory.
 
 - `chrony-serves-the-house-lan-only`: every `hosts/*/chrony/*.conf` allows NTP clients only from the networks DHCP
   serves (the `subnet` blocks of `dhcp/dhcpd.conf` and the `subnet6` blocks of `dhcp/dhcpd6.conf`), allows at least one,
-  and neither defines time sources (`server`, `pool`, `peer`) nor serves an unsynchronised clock (`local`, `orphan`).
+  and neither defines time sources (`server`, `pool`, `peer`, `refclock`, `sourcedir`), serves an unsynchronised clock
+  (`local`, `orphan`) nor pulls in files the check does not read (`include`, `confdir`).
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
   only private, loopback or link-local networks.
@@ -127,11 +128,12 @@ def _chrony_directives(text: str) -> list[list[str]]:
 
 
 def _lan_lists_problem(lists: tuple[tuple[str, ...], ...], what: str) -> tuple[tuple[str, ...] | None, str | None]:
-    """The one list DHCP hands out as `what`, or a problem: none at all, or different lists in different subnets (one
-    of which may be empty: a subnet that gets none), so there is no single list for a file to agree with."""
+    """The one list DHCP hands out as `what` (empty when it hands out none, which a file may agree with by setting none
+    either), or a problem: different lists in different subnets (one of which may be empty: a subnet that gets none),
+    so there is no single list for a file to agree with."""
     non_empty = [found for found in lists if found]
     if not non_empty:
-        return None, f"DHCP hands out no {what}"
+        return (), None
     if len(lists) > 1:
         shown = "; ".join(", ".join(found) or "none" for found in lists)
         return None, f"DHCP hands out different {what}s to different subnets ({shown})"
@@ -261,11 +263,13 @@ def _search_domains_match(home_dir: Path, view: _DhcpView | None) -> AgreementRe
     for path, found in lists:
         if tuple(found) != wanted:
             problems.append(
-                f"{_relative(path, home_dir)} searches {', '.join(found)} but DHCP hands out {', '.join(wanted)}"
+                f"{_relative(path, home_dir)} searches {', '.join(found)} but DHCP hands out {', '.join(wanted) or 'none'}"
             )
     if problems:
         return AgreementResult(CHECK_SEARCH, "; ".join(problems), "fail")
-    return AgreementResult(CHECK_SEARCH, f"{len(lists)} static search list(s) equal DHCP's: {', '.join(wanted)}", "ok")
+    return AgreementResult(
+        CHECK_SEARCH, f"{len(lists)} static search list(s) equal DHCP's: {', '.join(wanted) or 'none'}", "ok"
+    )
 
 
 def _search_lists(data: object) -> list[list[str]]:
@@ -310,10 +314,12 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         pushed_dns = re.findall(r'(?m)^push\s+"dhcp-option\s+DNS\s+(\S+)"', text)
         pushed_search = re.findall(r'(?m)^push\s+"dhcp-option\s+DOMAIN-SEARCH\s+(\S+)"', text)
         if resolvers is not None and tuple(pushed_dns) != resolvers:
-            problems.append(f"{name} pushes resolvers {', '.join(pushed_dns) or 'none'}, DHCP {', '.join(resolvers)}")
+            problems.append(
+                f"{name} pushes resolvers {', '.join(pushed_dns) or 'none'}, DHCP {', '.join(resolvers) or 'none'}"
+            )
         if searches is not None and tuple(pushed_search) != searches:
             problems.append(
-                f"{name} pushes the search list {', '.join(pushed_search) or 'none'}, DHCP {', '.join(searches)}"
+                f"{name} pushes the search list {', '.join(pushed_search) or 'none'}, DHCP {', '.join(searches) or 'none'}"
             )
         specs = [f"{m.group(1)}/{m.group(2)}" for m in re.finditer(r"(?m)^server\s+(\S+)\s+(\S+)", text)]
         specs += re.findall(r"(?m)^server-ipv6\s+(\S+)", text)
