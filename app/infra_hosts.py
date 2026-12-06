@@ -11,7 +11,8 @@ a host is adding a directory.
   no `deny` or `cmddeny` (rule order is not modelled); `cmdallow` is held to the same networks as `allow`.
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
-  only private, loopback or link-local networks. A relay that may use IPv6 (`inet_protocols` `all`, the default, or
+  only private, loopback or link-local networks, or a network (or part of one) that DHCP serves, which a relay for a
+  globally routed DHCP network has to trust. A relay that may use IPv6 (`inet_protocols` `all`, the default, or
   `ipv6`) has `mynetworks` entries that together cover every `subnet6` DHCP serves (any non-loopback, non-link-local
   IPv6 network, when DHCP declares none).
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
@@ -274,12 +275,16 @@ def _mynetworks_problems(value: str | None, served: set[str]) -> list[str]:
 
 
 def _exists(path: Path) -> bool:
-    """Whether `path` exists; a path that cannot be examined (a permission error on a parent) counts as existing, so
-    that it is reported as unreadable and not as absent."""
+    """Whether `path` exists. A path that cannot be examined (a permission error on a parent) counts as existing, so
+    it is reported as unreadable and not as absent. `Path.exists()` is not used: from Python 3.14 it answers False for
+    every OS error, which would make the two look alike."""
     try:
-        return path.exists()
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     except OSError:
         return True
+    return True
 
 
 def _read(path: Path) -> str | None:

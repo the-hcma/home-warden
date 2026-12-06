@@ -669,19 +669,26 @@ def test_chrony_with_no_subnet_anywhere_mentions_an_unreadable_dhcpd6_conf(tmp_p
     assert status == "fail" and "no subnet" in detail and "cannot be read" in detail
 
 
-def test_an_inaccessible_dhcpd6_path_is_reported_not_raised(tmp_path: Path, monkeypatch) -> None:
-    home = _home(tmp_path)
-    real_exists = Path.exists
+def test_a_path_under_an_unsearchable_directory_exists_as_far_as_the_check_is_concerned(tmp_path: Path) -> None:
+    import os
 
-    def exists(self: Path, *args, **kwargs) -> bool:
-        if self.name == "dhcpd6.conf":
-            raise PermissionError(13, "denied")
-        return real_exists(self, *args, **kwargs)
+    import pytest
 
-    (home / "dhcp" / "dhcpd6.conf").unlink()
-    monkeypatch.setattr(Path, "exists", exists)
-    results = _results(home)  # must not raise
-    assert results[CHECK_CHRONY][0] == "fail" and "cannot be read" in results[CHECK_CHRONY][1]
+    from app.infra_hosts import _exists
+
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "dhcpd6.conf").write_text("x")
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.X_OK):
+            pytest.skip("this account can search a mode 000 directory (running as root?)")
+        assert _exists(locked / "dhcpd6.conf") is True
+    finally:
+        locked.chmod(0o700)
+    assert _exists(tmp_path / "missing.conf") is False
+    assert _exists(tmp_path / "locked" / "dhcpd6.conf") is True
+    assert _exists(tmp_path / "locked" / "dhcpd6.conf" / "below") is False  # under a file: not there
 
 
 def test_a_deep_inet_protocols_chain_is_still_resolved(tmp_path: Path) -> None:
