@@ -154,8 +154,8 @@ preview_helper_dest="/usr/local/sbin/home-warden-nginx-test-candidate"
 readonly preview_helper_dest
 preview_helper_source="${repo_dir}/scripts/nginx-test-candidate"
 readonly preview_helper_source
-# nginx/conf is the current directory name in the configuration repository; nginx/server is the former one, still read so a
-# checkout that has not been renamed keeps working.
+# nginx/conf is the current directory name in the configuration repository; nginx/server is the former one, still
+# read so a checkout that has not been renamed keeps working.
 readonly default_home_nginx_conf="${HOME}/home/nginx/conf/nginx.conf"
 readonly legacy_home_nginx_conf="${HOME}/home/nginx/server/nginx.conf"
 readonly default_pdns_zones_yaml="${HOME}/home/dns/zones.yml"

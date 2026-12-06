@@ -32,10 +32,16 @@ Private keys, tokens, passwords, API credentials and certificates' key files. Pu
 `infra-agreement-check` reads a checkout of the configuration repository and checks that its DNS, DHCP, chrony, Postfix, OpenVPN and search-list files agree with each other, without naming any host:
 
 ```bash
-infra-agreement-check --home-dir ~/home-config
+# from a checkout of home-warden
+./scripts/infra-agreement-check --home-dir ~/home-config
+
+# or installed into a virtual environment, pinned to the commit you reviewed
+python3 -m venv /tmp/hw-venv
+/tmp/hw-venv/bin/pip install "git+https://github.com/the-hcma/home-warden@<commit>"
+/tmp/hw-venv/bin/infra-agreement-check --home-dir ~/home-config
 ```
 
-Run it in the configuration repository's own CI as well, so a mistake in one file is found against the other before it is merged. The command exits 0 when no check failed, 1 when one did, and 2 on any other error.
+Run it in the configuration repository's own CI as well, so a mistake in one file is found against the other before it is merged. A workflow step needs only the second form: check out the configuration repository, install the pinned commit, and run the command against the checkout (`--home-dir .`). Pinning the commit keeps a later change here from failing an unrelated pull request there; bump the pin in a pull request to take new checks. The command exits 0 when no check failed, 1 when one did, and 2 on any other error.
 
 ## Pointing the tools at it
 
