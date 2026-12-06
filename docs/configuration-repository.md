@@ -25,7 +25,7 @@ home-config/
 
 ## What never goes in it, or in this repository
 
-Private keys, tokens, passwords, API credentials and certificates' key files. Keep them on the host, outside every repository, and give the tools the path. Each file must be readable by the account that uses it and by nobody else: the Cloudflare token that renews certificates is read by the certbot unit, which runs as the operator account (it is `conf/cloudflare.ini` in the home-warden checkout, which is gitignored, mode 600); TLS keys live in the certificate tree that certbot and `setup-service` manage (the `certs` directory under the home-warden conf directory, `~/conf/home-warden` by default), which `setup-service` makes readable to the nginx service account. A key committed to any repository must be treated as exposed.
+Private keys, tokens, passwords, API credentials and certificates' key files are never committed to a repository, and a key committed to any repository must be treated as exposed. Keep each one on the host, readable only by the accounts that need it. The Cloudflare token that renews certificates is `conf/cloudflare.ini` in the home-warden checkout: gitignored (never force-added), mode 600, owned by the operator account that runs the certbot unit. TLS keys live in the certificate tree that certbot and `setup-service` manage (the `certs` directory under the home-warden conf directory, `~/conf/home-warden` by default): the operator account writes them, and `setup-service` makes them group-readable to the nginx service account and nobody else.
 
 ## Check that it agrees with itself
 
