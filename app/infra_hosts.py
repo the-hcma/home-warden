@@ -70,7 +70,7 @@ def check_hosts(home_dir: Path) -> list[AgreementResult]:
     view = _dhcp_view(dhcp4) if dhcp4 is not None else None
     return [
         _chrony_serves_the_lan(home_dir, dhcp4, dhcp6),
-        _relays_agree(home_dir),
+        _relays_agree(home_dir, dhcp6),
         _vpn_pushes_dhcp(home_dir, view),
         _search_domains_match(home_dir, view),
     ]
@@ -197,20 +197,30 @@ def _main_cf_settings(path: Path) -> dict[str, str] | None:
     return settings
 
 
-def _ipv6_problems(settings: dict[str, str]) -> list[str]:
+def _ipv6_problems(settings: dict[str, str], lan6: set[str]) -> list[str]:
     """A relay that may speak IPv6 (`inet_protocols` is `all`, the default, or names ipv6) needs an IPv6 LAN prefix in
-    `mynetworks`: without one a client that tried IPv6 is refused relaying ("Relay access denied") instead of falling
+    `mynetworks` that covers the IPv6 network(s) DHCP serves (any non-loopback, non-link-local IPv6 network when DHCP
+    declares none): without one a client that tried IPv6 is refused relaying ("Relay access denied") instead of falling
     back to IPv4."""
-    protocols = settings.get("inet_protocols", "all").lower()
+    protocols = (_resolved(settings.get("inet_protocols", "all"), settings) or "all").lower()
     if "all" not in protocols and "ipv6" not in protocols:
         return []
+    trusted: list[ipaddress.IPv6Network] = []
     for item in re.split(r"[,\s]+", settings.get("mynetworks", "").strip()):
         try:
             network = ipaddress.ip_network(item.strip("[]").replace("]/", "/"), strict=False)
         except ValueError:
             continue
-        if network.version == 6 and not (network.is_loopback or network.is_link_local):
-            return []
+        if isinstance(network, ipaddress.IPv6Network) and not (network.is_loopback or network.is_link_local):
+            trusted.append(network)
+    wanted = [ipaddress.IPv6Network(n) for n in sorted(lan6)]
+    if wanted:
+        missing = [str(n) for n in wanted if not any(n.subnet_of(t) for t in trusted)]
+        if missing:
+            return [f"inet_protocols allows IPv6 but mynetworks does not cover {', '.join(missing)}, which DHCP serves"]
+        return []
+    if trusted:
+        return []
     return ["inet_protocols allows IPv6 but mynetworks has no IPv6 LAN prefix, so an IPv6 client is refused relaying"]
 
 
@@ -260,7 +270,7 @@ def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
     return value
 
 
-def _relays_agree(home_dir: Path) -> AgreementResult:
+def _relays_agree(home_dir: Path, dhcp6: str | None) -> AgreementResult:
     hosts = sorted(
         path.parent.parent.parent.name
         for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
@@ -270,6 +280,7 @@ def _relays_agree(home_dir: Path) -> AgreementResult:
         return AgreementResult(CHECK_RELAYS, "no host under hosts/ has a postfix/<host>/etc/postfix/main.cf", "skip")
     settings: dict[str, dict[str, str]] = {}
     problems: list[str] = []
+    lan6 = {n for n in _lan_networks(None, dhcp6) if ":" in n}
     for host in hosts:
         found = _main_cf_settings(home_dir / "postfix" / host / "etc" / "postfix" / "main.cf")
         if found is None:
@@ -277,7 +288,7 @@ def _relays_agree(home_dir: Path) -> AgreementResult:
             continue
         settings[host] = found
         problems.extend(f"postfix/{host}: {problem}" for problem in _mynetworks_problems(found.get("mynetworks")))
-        problems.extend(f"postfix/{host}: {problem}" for problem in _ipv6_problems(found))
+        problems.extend(f"postfix/{host}: {problem}" for problem in _ipv6_problems(found, lan6))
     if len(settings) > 1:
         first, *others = sorted(settings)
         for key in _RELAY_KEYS:

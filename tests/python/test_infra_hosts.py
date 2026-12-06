@@ -107,7 +107,7 @@ def test_postfix_relays_that_differ_fail(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _write(home, "postfix/beta/etc/postfix/main.cf", MAIN_CF.replace("HOST", "beta").replace("ipv4", "all"))
     status, detail = _results(home)[CHECK_RELAYS]
-    assert status == "fail" and "inet_protocols" in detail
+    assert status == "fail" and "inet_protocols is 'ipv4' on alpha but 'all' on beta" in detail
 
 
 def test_postfix_trusting_public_address_space_fails(tmp_path: Path) -> None:
@@ -550,7 +550,7 @@ def test_a_relay_that_may_use_ipv6_needs_an_ipv6_lan_prefix(tmp_path: Path) -> N
         text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4\n", "")  # the default is all
         _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
     status, detail = _results(home)[CHECK_RELAYS]
-    assert status == "fail" and "no IPv6 LAN prefix" in detail
+    assert status == "fail" and "does not cover 2001:db8:1::/64" in detail
 
 
 def test_a_dual_stack_relay_with_an_ipv6_lan_prefix_agrees(tmp_path: Path) -> None:
@@ -561,3 +561,32 @@ def test_a_dual_stack_relay_with_an_ipv6_lan_prefix_agrees(tmp_path: Path) -> No
         _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
     status, detail = _results(home)[CHECK_RELAYS]
     assert status == "ok", detail
+
+
+def test_an_ipv6_prefix_that_does_not_cover_the_served_network_is_not_enough(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        text = text.replace("198.51.100.0/24", "198.51.100.0/24, [2001:db8:99::]/64")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "2001:db8:1::/64" in detail
+
+
+def test_inet_protocols_given_as_a_parameter_is_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = $proto\nproto = all")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "2001:db8:1::/64" in detail
+
+
+def test_without_a_dhcp_ipv6_network_any_non_loopback_ipv6_prefix_will_do(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_text("# no subnet6\n")
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4\n", "")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "no IPv6 LAN prefix" in detail
