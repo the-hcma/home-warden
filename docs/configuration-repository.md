@@ -2,11 +2,11 @@
 
 home-warden holds code. What it serves and checks lives in a separate repository that you own: the *configuration repository*. Keep it **private**: it describes your network (names, addresses, who may relay mail) and must never be copied into this repository, its issues or its pull requests. The rule is `.agents/rules/no-private-infra.md`.
 
-This page suggests a layout, using documentation names only. Three locations are settings (`HOME_NGINX_CONF`, `PDNS_ZONES_YAML` and `HOME_REPO_DIR`, below). `infra-agreement-check` takes the checkout as an argument and always reads the files at the paths shown below it, including `dns/zones.yml` (it does not follow `PDNS_ZONES_YAML`), so follow the layout if you want its checks.
+This page suggests a layout, using documentation names only. Three locations are settings (`HOME_NGINX_CONF`, `PDNS_ZONES_YAML` and `HOME_REPO_DIR`, below). `infra-agreement-check` takes the checkout as an argument and always reads the files at the paths shown below it, including `dns/zones.yml` (it does not follow `PDNS_ZONES_YAML`), so follow the layout if you want its checks. It covers `dns/zones.yml`, `dns/recursor.yml`, `dhcp/dhcpd.conf`, `dhcp/dhcpd6.conf`, `postfix/<host>/etc/postfix/main.cf`, `hosts/<host>/chrony/*.conf`, `hosts/<host>/network/*.y*ml` and `openvpn-clients-servers/<site>/*.conf`. It does not read `nginx/conf/nginx.conf`, so a passing check says nothing about nginx.
 
 ## Suggested repository
 
-Create a private repository under your own account or organisation, for example `example-org/home-config`, and check it out on each host that runs home-warden (the default checkout directory the tools look for is `~/home`; set `HOME_REPO_DIR` to use another).
+Create a private repository under your own account or organisation, for example `example-org/home-config`, and check it out on each host that runs home-warden (the default checkout directory the tools look for is `~/home`; set `HOME_REPO_DIR` to use another). `HOME_REPO_DIR` does not move the nginx and PowerDNS defaults, which still look under `~/home`: if your checkout is elsewhere, set `HOME_NGINX_CONF` and `PDNS_ZONES_YAML` to its files as well.
 
 ```text
 home-config/
@@ -25,7 +25,7 @@ home-config/
 
 ## What never goes in it, or in this repository
 
-Private keys, tokens, passwords, API credentials and certificates' key files. Keep them on the host and give the tools the path: a root-only directory for credentials, and the certificate tree that certbot and `setup-service` manage (the `certs` directory under the home-warden conf directory, `~/conf/home-warden` by default) for TLS keys, because the nginx service account must be able to read those and `setup-service` makes that tree readable to it. A key committed to any repository must be treated as exposed.
+Private keys, tokens, passwords, API credentials and certificates' key files. Keep them on the host, outside every repository, and give the tools the path. Each file must be readable by the account that uses it and by nobody else: the Cloudflare token that renews certificates is read by the certbot unit, which runs as the operator account (it is `conf/cloudflare.ini` in the home-warden checkout, which is gitignored, mode 600); TLS keys live in the certificate tree that certbot and `setup-service` manage (the `certs` directory under the home-warden conf directory, `~/conf/home-warden` by default), which `setup-service` makes readable to the nginx service account. A key committed to any repository must be treated as exposed.
 
 ## Check that it agrees with itself
 
