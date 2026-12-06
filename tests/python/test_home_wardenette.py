@@ -1,0 +1,1439 @@
+"""Offline tests for home-wardenette: a throwaway origin, clone and mirror, stub validators, a mail stub. Run:
+python3 -m unittest discover -s tests -p test_home_wardenette.py -v"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from typing import Any
+
+
+def payload_text(part: Any) -> str:
+    """The decoded text of one mail part (the email package's types do not say that a part is a message)."""
+    return part.get_payload(decode=True).decode()
+
+
+def parts_of(message: Any) -> list[Any]:
+    return message.get_payload()
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GATE = os.path.normpath(os.path.join(HERE, "..", "..", "app", "home_wardenette.py"))
+GIT_ENV = {
+    "PATH": os.environ.get("PATH", ""),
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.org",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.org",
+}
+
+# Stub validators: the exit status follows the content of the file they are given.
+STUB_ZONES = (
+    "import sys\ntry:\n    import shadow  # a planted module next to the script: isolated mode must not import it\n    sys.exit(7)\n"
+    "except ImportError:\n    pass\nsys.exit(1 if 'BAD' in open(sys.argv[sys.argv.index('--zones') + 1]).read() else 0)\n"
+)
+STUB_DHCP = "import sys\nsys.exit(1 if 'BAD' in open(sys.argv[sys.argv.index('--conf') + 1]).read() else 0)\n"
+# The live stub takes the directory of its marker files from a MARK= line in zones.yml, because it runs from a snapshot.
+STUB_LIVE = (
+    "import os, re, sys\nzones = open(sys.argv[sys.argv.index('--zones') + 1]).read()\nm = re.search(r'^MARK=(.*)$', zones, re.M)\n"
+    "d = m.group(1) if m else '/nonexistent'\n"
+    "sys.exit(2 if os.path.exists(os.path.join(d, 'LIVE_BROKEN')) else 1 if os.path.exists(os.path.join(d, 'LIVE_BEHIND')) else 0)\n"
+)
+STUB_POSTFIX = (
+    "#!/bin/sh\n# postconf -c DIR -n: fails when the staged main.cf says BAD; the staged copy must hold the file from the etc dir too\n"
+    '[ -e "$2/junk.cf" ] && { echo \'untracked file staged\'; exit 1; }\n[ -e "$2/was-a-file" ] && [ ! -f "$2/was-a-file" ] && { echo \'was-a-file is not a file\'; exit 1; }\n'
+    '[ -e "$2/sasl" ] && [ ! -f "$2/sasl" ] && { echo \'sasl is not a file\'; exit 1; }\n'
+    '[ -e "$2/tracked-link" ] && [ ! -L "$2/tracked-link" ] && { echo \'tracked-link is not a link\'; exit 1; }\n'
+    "grep -q BAD \"$2/main.cf\" && { echo 'main.cf: bad'; exit 1; }\n[ -f \"$2/master.cf\" ] || { echo 'no master.cf'; exit 1; }\nexit 0\n"
+)
+
+
+def sh(*cmd, cwd=None):
+    return subprocess.run(cmd, cwd=cwd, env=GIT_ENV, capture_output=True, text=True, check=True).stdout.strip()
+
+
+class GateCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.origin = os.path.join(self.tmp, "origin.git")
+        self.clone = os.path.join(self.tmp, "clone")
+        self.mirror = os.path.join(self.tmp, "mirror")
+        self.state = os.path.join(self.tmp, "state")
+        self.etc = os.path.join(self.tmp, "etc-postfix")
+        self.mails = os.path.join(self.tmp, "mails")
+        self.live = os.path.join(self.tmp, "live")
+        os.makedirs(self.live)
+        os.makedirs(self.etc)
+        with open(os.path.join(self.etc, "master.cf"), "w") as handle:
+            handle.write("smtp inet n - n - - smtpd\n")
+        with open(os.path.join(self.etc, "main.cf"), "w") as handle:
+            handle.write("# placeholder\n")
+        sh("git", "init", "--bare", "-b", "main", self.origin)
+        sh("git", "clone", self.origin, self.clone)
+        sh("git", "checkout", "-b", "main", cwd=self.clone)
+        self.fake_postfix = os.path.join(self.tmp, "postfix")
+        self.write(self.fake_postfix, STUB_POSTFIX, mode=0o755)
+        self.mail_cmd = os.path.join(self.tmp, "mail-stub")
+        self.write(self.mail_cmd, "#!/bin/sh\ncat >> '%s'\necho ---- >> '%s'\n" % (self.mails, self.mails), mode=0o755)
+        self.commit(
+            {
+                "dns/zones.yml": "ok 1\n",
+                "dns/scripts/validate-zones": STUB_ZONES,
+                "dns/scripts/check-live-dns": STUB_LIVE,
+                "dhcp/dhcpd.conf": "ok 1\n",
+                "dhcp/scripts/validate-dhcp": STUB_DHCP,
+                "postfix/applepie/etc/postfix/main.cf": "ok 1\n",
+                "README.md": "readme 1\n",
+            }
+        )
+        self.sync()
+
+    def write(self, path, text, mode=0o644):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+        os.chmod(path, mode)
+
+    def commit(self, files):
+        for path, text in files.items():
+            self.write(os.path.join(self.clone, path), text)
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "change", cwd=self.clone)
+        sh("git", "push", "-q", "-u", "origin", "main", cwd=self.clone)
+
+    def sync(self, skip=()):
+        """Copy the tracked files into the mirror, as the rsync does."""
+        for path in sh("git", "ls-files", cwd=self.clone).splitlines():
+            if path not in skip:
+                dest = os.path.join(self.mirror, path)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                source = os.path.join(self.clone, path)
+                if os.path.lexists(dest):
+                    os.unlink(dest)
+                if os.path.islink(source):
+                    os.symlink(os.readlink(source), dest)
+                else:
+                    shutil.copy2(source, dest)
+
+    def gate(self, *args, **overrides):
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.clone, ".git"),
+            "HOME_WARDENETTE_MIRROR": self.mirror,
+            "HOME_WARDENETTE_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+            "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+        }
+        env.update(overrides)
+        proc = subprocess.run(
+            [sys.executable, GATE] + list(args or ["--check"]), env=env, capture_output=True, text=True, timeout=120
+        )
+        self.assertNotIn("Traceback", proc.stderr)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def mail_count(self):
+        try:
+            with open(self.mails) as handle:
+                return handle.read().count("----")
+        except OSError:
+            return 0
+
+    def head(self):
+        return sh("git", "rev-parse", "--short", "HEAD", cwd=self.clone)
+
+    def head_full(self):
+        return sh("git", "rev-parse", "HEAD", cwd=self.clone)
+
+    def load_module(self):
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("home_wardenette_under_test", GATE)
+        spec = importlib.util.spec_from_loader("home_wardenette_under_test", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def run_in_process(self, module, patcher, args=("--check",), extra_env=None):
+        import contextlib
+        import io
+        from unittest import mock
+
+        env = {
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.clone, ".git"),
+            "HOME_WARDENETTE_MIRROR": self.mirror,
+            "HOME_WARDENETTE_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+        }
+        env.update(extra_env or {})
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env),
+            patcher,
+            contextlib.redirect_stderr(err),
+            contextlib.redirect_stdout(err),
+        ):
+            code = module.main(list(args))
+        return code, err.getvalue()  # stdout and stderr together
+
+
+class Check(GateCase):
+    def test_first_run_checks_every_area_and_confirms_head(self):
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED head=%s areas=dhcp,dns,postfix" % self.head(), out)
+
+    def test_an_unchanged_head_is_not_checked_again(self):
+        self.gate()
+        code, out = self.gate()
+        self.assertEqual(code, 0)
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)
+
+    def test_a_change_outside_the_areas_is_recorded_without_running_validators(self):
+        self.gate()
+        self.commit({"README.md": "readme 2\n"})
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_NOTHING_RELEVANT", out)
+
+    def test_only_the_changed_area_is_validated(self):
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("areas=dhcp ", out + " ")
+
+    def test_a_torn_mirror_waits_then_becomes_a_problem_with_one_mail(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\n"})
+        self.sync(skip=("dns/zones.yml",))
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        self.assertEqual(self.mail_count(), 0)
+        for _ in range(2):
+            code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+            self.assertEqual(code, 1, out)
+            self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
+            self.assertIn("dns/zones.yml", out)
+        self.assertEqual(self.mail_count(), 1)
+
+    def test_a_mirror_file_edited_after_the_sync_is_refused_even_when_it_validates(self):
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "ok 2 but edited on the export\n")
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
+
+    def test_a_failing_validator_is_a_problem_mailed_once_and_cleared_by_a_fix(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "BAD\n"})
+        self.sync()
+        for _ in range(2):
+            code, out = self.gate()
+            self.assertEqual(code, 1, out)
+            self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertEqual(self.mail_count(), 1)
+        self.commit({"dns/zones.yml": "ok 3\n"})
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_postfix_is_checked_against_a_staged_copy_with_the_mirrored_file_laid_over_it(self):
+        self.gate()
+        self.commit({"postfix/applepie/etc/postfix/main.cf": "BAD\n"})
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("postfix: exit 1", out)
+        with open(os.path.join(self.etc, "main.cf")) as handle:
+            self.assertEqual(handle.read(), "# placeholder\n")  # the live directory is never touched
+
+    def test_live_dns_that_has_not_caught_up_waits_then_becomes_a_problem(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        self.sync()
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_PENDING", out)
+        code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
+        os.unlink(os.path.join(self.live, "LIVE_BEHIND"))
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_a_head_that_is_not_the_upstream_is_refused(self):
+        self.gate()
+        self.write(os.path.join(self.clone, "dns", "zones.yml"), "local commit\n")
+        sh("git", "commit", "-q", "-am", "local", cwd=self.clone)
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_HEAD_NOT_UPSTREAM", out)
+
+    def test_the_hold_file_pauses_the_gate(self):
+        self.write(os.path.join(self.state, "HOLD"), "")
+        code, out = self.gate()
+        self.assertEqual(code, 0)
+        self.assertIn("HOME_WARDENETTE_HELD", out)
+
+    def test_a_failed_mail_is_tried_again_on_the_next_run(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "BAD\n"})
+        self.sync()
+        os.chmod(self.mail_cmd, 0o644)
+        _, out = self.gate()
+        self.assertIn("HOME_WARDENETTE_ALERT_FAILED", out)
+        os.chmod(self.mail_cmd, 0o755)
+        self.gate()
+        self.assertEqual(self.mail_count(), 1)
+
+    def test_a_missing_git_directory_is_an_environment_error(self):
+        code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+
+    def test_status_reports_without_changing_anything(self):
+        self.gate()
+        code, out = self.gate("--status")
+        self.assertEqual(code, 0)
+        self.assertIn("confirmed:   %s" % self.head(), out)
+
+    def test_force_evaluates_a_confirmed_head_again(self):
+        self.gate()
+        code, out = self.gate("--check", "--force")
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_a_dns_change_also_runs_the_dhcp_validator_which_reads_zones_yml(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\n", "dhcp/dhcpd.conf": "BAD but unchanged in the next commit\n"})
+        self.sync()
+        self.gate()  # records the BAD dhcp state as a problem
+        self.commit({"dns/zones.yml": "ok 3\n"})
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("dhcp: exit 1", out)
+
+    def test_a_dhcp_only_change_hashes_zones_yml_which_its_validator_reads(self):
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        self.write(os.path.join(self.mirror, "dns", "zones.yml"), "edited on the export\n")
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("dns/zones.yml", out)
+
+    def test_a_planted_module_next_to_a_validator_is_not_imported(self):
+        self.write(os.path.join(self.mirror, "dns", "scripts", "shadow.py"), "")
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_a_symlink_in_the_mirror_must_point_where_the_tree_says(self):
+        self.gate()
+        self.commit({"dns/link": "x\n"})
+        os.unlink(os.path.join(self.clone, "dns", "link"))
+        os.symlink("zones.yml", os.path.join(self.clone, "dns", "link"))
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "link", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        os.unlink(os.path.join(self.mirror, "dns", "link"))
+        os.symlink("elsewhere", os.path.join(self.mirror, "dns", "link"))
+        code, out = self.gate("--check", "--force", HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("dns/link", out)
+
+    def test_a_live_check_that_cannot_run_is_not_reported_as_dns_being_behind(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        self.sync()
+        self.write(os.path.join(self.live, "LIVE_BROKEN"), "")
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_PENDING head=%s exit=2" % self.head(), out)
+        code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
+
+    def test_a_non_numeric_setting_is_an_environment_error_not_a_crash(self):
+        code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE="soon")
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+
+    def test_status_does_not_create_the_state_directory(self):
+        code, _ = self.gate("--status")
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_a_validator_deleted_from_head_but_left_in_the_mirror_is_not_executed(self):
+        self.gate()
+        sh("git", "rm", "-q", "dhcp/scripts/validate-dhcp", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "drop", cwd=self.clone)
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        self.assertTrue(os.path.exists(os.path.join(self.mirror, "dhcp", "scripts", "validate-dhcp")))
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("dhcp: exit", out)
+
+    def test_an_untracked_file_in_the_mirror_is_never_staged_for_postfix(self):
+        self.gate()
+        self.commit({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.sync()
+        self.write(os.path.join(self.mirror, "postfix", "applepie", "etc", "postfix", "junk.cf"), "x\n")
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+
+    def test_a_mirror_directory_that_is_a_symlink_is_refused(self):
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        shutil.copytree(os.path.join(self.mirror, "dhcp"), elsewhere)
+        shutil.rmtree(os.path.join(self.mirror, "dhcp"))
+        os.symlink(elsewhere, os.path.join(self.mirror, "dhcp"))
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
+
+    def test_a_commit_that_alternates_between_two_problems_mails_each_once(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "BAD\n"})
+        self.sync(skip=("dns/zones.yml",))
+        self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")  # stale
+        self.sync()
+        self.gate()  # validation failed
+        os.unlink(os.path.join(self.mirror, "dns", "zones.yml"))
+        self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")  # stale again
+        self.assertEqual(self.mail_count(), 2)
+
+    def test_reverting_a_failed_change_clears_the_waiting_and_problem_state(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "BAD\n"})
+        self.sync()
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 1\n"})  # back to the confirmed tree
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_NOTHING_RELEVANT", out)
+        _, status = self.gate("--status")
+        self.assertNotIn("last problem", status)
+        self.assertNotIn("waiting since", status)
+
+    def test_a_tracked_postfix_subdirectory_is_staged_not_fatal(self):
+        self.gate()
+        self.commit({"postfix/applepie/etc/postfix/tables/passwd": "x\n"})
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+
+    def test_postfix_files_replace_what_is_in_the_live_directory_whatever_its_kind(self):
+        os.makedirs(os.path.join(self.etc, "sasl"))
+        self.write(os.path.join(self.etc, "was-a-file", "inside"), "a directory in the live directory\n")
+        self.gate()
+        self.commit(
+            {
+                "postfix/applepie/etc/postfix/sasl": "now a file\n",
+                "postfix/applepie/etc/postfix/was-a-file": "now a file\n",
+            }
+        )
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+
+    def test_a_head_that_deletes_main_cf_is_not_checked_against_the_old_live_one(self):
+        self.write(os.path.join(self.etc, "main.cf"), "ok live\n")  # the live directory still holds a main.cf
+        self.gate()
+        self.commit({"postfix/applepie/etc/postfix/master.cf": "ok\n"})
+        sh("git", "rm", "-q", "postfix/applepie/etc/postfix/main.cf", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "drop main.cf", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("main.cf", out)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_a_head_without_postfix_files_says_so_instead_of_blaming_the_live_directory(self):
+        self.gate()
+        sh("git", "rm", "-q", "-r", "postfix", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "drop postfix", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HEAD has no files under postfix/applepie/etc/postfix/", out)
+
+    def test_a_revert_is_not_confirmed_while_the_mirror_still_holds_the_reverted_change(self):
+        self.gate()
+        self.commit({"dns/zones.yml": "BAD\n"})
+        self.sync()
+        code, _ = self.gate()
+        self.assertEqual(code, 1)
+        self.commit({"dns/zones.yml": "ok 1\n"})  # the tree is the confirmed one again; the mirror still has BAD
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        self.assertNotIn("CONFIRMED", out)
+        self.sync()
+        code, out = self.gate()
+        self.assertIn("HOME_WARDENETTE_NOTHING_RELEVANT", out)
+
+    def test_a_tracked_symlink_that_leads_out_of_the_verified_files_is_refused(self):
+        self.gate()
+        self.commit({"dns/placeholder": "x\n"})
+        os.unlink(os.path.join(self.clone, "dns", "placeholder"))
+        os.symlink(os.path.join(self.tmp, "outside"), os.path.join(self.clone, "dns", "scripts", "validate-zones.link"))
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "link", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("lead out of the verified files", out)
+
+    def test_a_forced_run_that_could_not_finish_is_picked_up_again_by_the_next_run(self):
+        self.gate()
+        self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "edited on the export\n")
+        code, out = self.gate("--check", "--force")
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
+
+    def test_a_tracked_symlink_in_the_postfix_files_is_refused_not_staged(self):
+        self.gate()
+        self.commit({"postfix/applepie/etc/postfix/x": "x\n"})
+        os.unlink(os.path.join(self.clone, "postfix/applepie/etc/postfix/x"))
+        os.symlink("../../../../dns/zones.yml", os.path.join(self.clone, "postfix/applepie/etc/postfix/x"))
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "link", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("tracked symlink (x)", out)
+
+    def test_a_forced_run_that_ends_in_a_problem_is_not_cleared_by_the_next_run(self):
+        self.commit({"dns/zones.yml": "ok 1\nMARK=%s\n" % self.live})
+        self.sync()
+        self.gate()
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        _, out = self.gate("--check", "--force")
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_PENDING", out)
+        code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
+
+    def test_a_fifo_at_a_tracked_path_is_a_mismatch_not_a_hang(self):
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        os.unlink(os.path.join(self.mirror, "dhcp", "dhcpd.conf"))
+        os.mkfifo(os.path.join(self.mirror, "dhcp", "dhcpd.conf"))
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
+
+    def test_a_revert_is_not_confirmed_while_live_dns_still_serves_the_reverted_change(self):
+        self.commit({"dns/zones.yml": "ok 1\nMARK=%s\n" % self.live})
+        self.sync()
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        self.sync()
+        self.write(
+            os.path.join(self.live, "LIVE_BEHIND"), ""
+        )  # the server never took 2, then someone loaded it by hand: still wrong for HEAD
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 1\nMARK=%s\n" % self.live})  # back to the confirmed tree
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_PENDING", out)
+        self.assertNotIn("CONFIRMED", out)
+
+    def test_an_unwritable_temp_directory_is_our_failure_not_the_mirrors(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        code, err = self.run_in_process(
+            module, mock.patch.object(module.tempfile, "mkdtemp", side_effect=OSError("disk full"))
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("HOME_WARDENETTE_SNAPSHOT_FAILED", err)
+
+    def test_a_failure_writing_the_snapshot_is_not_reported_as_the_mirror_differing(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        code, err = self.run_in_process(
+            module, mock.patch.object(module.os, "chmod", side_effect=OSError("read-only file system"))
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("HOME_WARDENETTE_SNAPSHOT_FAILED", err)
+        self.assertNotIn("MIRROR", err)
+        self.assertEqual(self.mail_count(), 0)
+
+    def test_a_symlink_entry_under_a_symlinked_mirror_directory_is_refused(self):
+        self.gate()
+        self.commit({"dns/sub/x": "x\n"})
+        os.unlink(os.path.join(self.clone, "dns", "sub", "x"))
+        os.symlink("../zones.yml", os.path.join(self.clone, "dns", "sub", "x"))
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "link", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        self.sync()
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        shutil.copytree(os.path.join(self.mirror, "dns", "sub"), elsewhere, symlinks=True)
+        shutil.rmtree(os.path.join(self.mirror, "dns", "sub"))
+        os.symlink(elsewhere, os.path.join(self.mirror, "dns", "sub"))
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("dns/sub/x", out)
+
+    def test_a_second_run_while_the_lock_is_held_does_nothing(self):
+        import fcntl
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "lock"), "w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            code, out = self.gate()
+        self.assertEqual(code, 0)
+        self.assertIn("HOME_WARDENETTE_BUSY", out)
+
+
+# One stub for the chroot helper, systemctl and postfix (the gate runs them with a minimal environment, so the stub reads its paths
+# from stub.conf next to it): it logs its command line, fails when STATE.fail.<name> exists, and a pdns
+# `purge` makes the live DNS catch up unless STATE.stuck exists. `systemctl is-active` prints "active".
+STUB_TOOL = (
+    '#!/bin/sh\nname=$(basename "$0")\n. "$(dirname "$0")/stub.conf"\necho "$name $*" >> "$STUB_LOG"\n'
+    '[ -e "$STUB_LOG.fail.$name.$1" ] && { echo "$name $1 failed"; exit 1; }\n'
+    '[ -e "$STUB_LOG.fail.$name" ] && { echo "$name failed"; exit 1; }\n'
+    'case "$*" in *purge*) [ -e "$STUB_LOG.stuck" ] || rm -f "$STUB_LIVE/LIVE_BEHIND";; esac\n'
+    'case "$1" in is-active) echo active;; esac\nexit 0\n'
+)
+
+
+class Apply(GateCase):
+    def setUp(self):
+        super().setUp()
+        self.log = os.path.join(self.tmp, "tools.log")
+        self.tools = {}
+        self.write(os.path.join(self.tmp, "stub.conf"), "STUB_LOG='%s'\nSTUB_LIVE='%s'\n" % (self.log, self.live))
+        for name in ("arm64-chroot-exec", "systemctl", "postfix-cmd"):
+            path = os.path.join(self.tmp, name)
+            self.write(path, STUB_TOOL, mode=0o755)
+            self.tools[name] = path
+        self.apply_env = {
+            "HOME_WARDENETTE_CHROOT_EXEC": self.tools["arm64-chroot-exec"],
+            "HOME_WARDENETTE_SYSTEMCTL": self.tools["systemctl"],
+            "HOME_WARDENETTE_POSTFIX": self.tools["postfix-cmd"],
+            "HOME_WARDENETTE_SETTLE": "0",
+        }
+        code, out = self.gate("--apply", **self.apply_env)  # the baseline run
+        self.assertIn("HOME_WARDENETTE_BASELINE", out)
+
+    def apply(self, **extra):
+        env = dict(self.apply_env)
+        env.update(extra)
+        return self.gate("--apply", **env)
+
+    def calls(self):
+        try:
+            with open(self.log) as handle:
+                return handle.read().splitlines()
+        except OSError:
+            return []
+
+    def change(self, files):
+        self.commit(files)
+        self.sync()
+
+    def fail_tool(self, name):
+        self.write(self.log + ".fail." + name, "")
+
+    def test_the_first_apply_run_only_records_the_baseline(self):
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.mail_count(), 0)
+
+    def test_check_never_touches_a_service(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_dns_change_reloads_rediscovers_purges_and_mails_once(self):
+        self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            [c.split()[-1] for c in self.calls()], ["reload", "rediscover", "purge"]
+        )  # zones.yml is a DHCP input: no restart
+        self.assertIn("--socket-dir=/var/lib/powerdns", self.calls()[0])
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.assertEqual(self.mail_count(), 1)
+        with open(self.mails) as handle:
+            self.assertIn("applied dns", handle.read())
+        self.apply()
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.mail_count(), 1)
+
+    def test_a_dhcp_change_restarts_the_server_and_checks_it_stays_up(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.calls(),
+            [
+                "systemctl restart isc-dhcp-server",
+                "systemctl is-active isc-dhcp-server",
+                "systemctl is-active isc-dhcp-server",
+            ],
+        )
+        self.assertEqual(self.mail_count(), 1)
+
+    def test_a_postfix_change_checks_then_reloads(self):
+        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.calls(), ["postfix-cmd check", "systemctl reload postfix", "postfix-cmd status", "postfix-cmd status"]
+        )
+        self.assertIn("HOME_WARDENETTE_APPLIED", out)
+
+    def test_several_areas_apply_in_the_order_dns_dhcp_postfix(self):
+        self.change(
+            {
+                "postfix/applepie/etc/postfix/main.cf": "ok 2\n",
+                "dhcp/dhcpd.conf": "ok 2\n",
+                "dns/zones.yml": "ok 2\nMARK=%s\n" % self.live,
+            }
+        )
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        applied = [l.split("area=")[1] for l in out.splitlines() if "HOME_WARDENETTE_APPLIED" in l]
+        self.assertEqual(applied, ["dns", "dhcp", "postfix"])
+        self.assertEqual(self.mail_count(), 1)
+
+    def test_a_change_outside_the_areas_applies_and_mails_nothing(self):
+        self.change({"README.md": "readme 2\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.mail_count(), 0)
+
+    def test_a_failed_validation_applies_nothing(self):
+        self.change({"dhcp/dhcpd.conf": "BAD\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_hold_applies_nothing(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        os.makedirs(self.state, exist_ok=True)
+        self.write(os.path.join(self.state, "HOLD"), "")
+        code, out = self.apply()
+        self.assertEqual(code, 0)
+        self.assertIn("HOME_WARDENETTE_HELD", out)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_failed_restart_is_a_problem_mailed_once_and_not_confirmed(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.apply()
+        self.assertEqual(self.mail_count(), 1)
+
+    def test_a_retry_repeats_only_the_area_that_failed(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n", "dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        self.fail_tool("systemctl.restart")
+        self.apply()
+        dns_calls = len([c for c in self.calls() if "pdns_control" in c])
+        os.unlink(self.log + ".fail.systemctl.restart")
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "pdns_control" in c]), dns_calls)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_a_service_that_dies_after_the_restart_is_a_failure(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.is-active")
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertIn("isc-dhcp-server is not active", out)
+
+    def test_dns_that_still_disagrees_after_the_reload_is_a_failure(self):
+        self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        self.write(self.log + ".stuck", "")
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_FAILED", out)
+        self.assertIn("check-live-dns exit 1", out)
+
+    def test_a_failed_postfix_check_stops_before_the_reload(self):
+        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.fail_tool("postfix-cmd")
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertEqual([c for c in self.calls() if "reload" in c], [])
+
+    def test_dns_that_is_behind_its_files_is_reloaded_even_when_dns_did_not_change(self):
+        self.change({"dns/zones.yml": "ok 1\nMARK=%s\n" % self.live})  # the MARK line lets the stub see the marker
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        self.change({"dhcp/dhcpd.conf": "ok 3\n"})  # only DHCP changes; DNS is behind its unchanged files
+        before = len([c for c in self.calls() if "pdns_control" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertGreater(len([c for c in self.calls() if "pdns_control" in c]), before)
+
+    def test_the_gate_gives_up_after_the_allowed_attempts_and_says_so_once(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        for _ in range(3):
+            self.apply(HOME_WARDENETTE_APPLY_TRIES="3")
+        before = len(self.calls())
+        code, out = self.apply(HOME_WARDENETTE_APPLY_TRIES="3")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_GAVE_UP", out)
+        self.assertEqual(len(self.calls()), before)
+        self.apply(HOME_WARDENETTE_APPLY_TRIES="3")
+        self.assertEqual(self.mail_count(), 2)  # the failure, then the give-up, each once
+
+    def test_a_new_commit_gets_fresh_attempts(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        for _ in range(4):
+            self.apply(HOME_WARDENETTE_APPLY_TRIES="2")
+        os.unlink(self.log + ".fail.systemctl.restart")
+        self.change({"dhcp/dhcpd.conf": "ok 3\n"})
+        code, out = self.apply(HOME_WARDENETTE_APPLY_TRIES="2")
+        self.assertEqual(code, 0, out)
+
+    def test_a_mirror_that_moves_on_after_validation_is_not_loaded(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+
+        def validate_then_sync(cfg):  # a newer sync lands between the validation and the restart
+            self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "ok 3\n")
+            return 0, ""
+
+        code, err = self.run_in_process(
+            module, mock.patch.object(module, "validate_dhcp", validate_then_sync), ("--apply",), self.apply_env
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
+        self.assertNotIn("CONFIRMED", err)
+        self.assertEqual(self.calls(), [])
+
+    def test_dns_that_slipped_back_after_it_was_applied_is_applied_again_before_confirming(self):
+        self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live, "dhcp/dhcpd.conf": "ok 2\n"})
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        self.fail_tool("systemctl.restart")
+        self.apply()  # DNS applied and verified, DHCP failed
+        os.unlink(self.log + ".fail.systemctl.restart")
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")  # the server fell behind again
+        before = len([c for c in self.calls() if "purge" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "purge" in c]), before + 1)
+        self.assertFalse(os.path.exists(os.path.join(self.live, "LIVE_BEHIND")))
+
+    def test_check_does_not_confirm_a_commit_whose_apply_is_owed(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        self.apply()
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertNotIn("CONFIRMED", out)
+        os.unlink(self.log + ".fail.systemctl.restart")
+        code, out = self.apply()
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.assertIn("restart isc-dhcp-server", " ".join(self.calls()[-3:]))
+
+    def test_check_does_not_confirm_a_later_head_while_an_earlier_apply_is_owed(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        self.apply()
+        self.change({"README.md": "readme 2\n"})  # HEAD moves on
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertNotIn("CONFIRMED", out)
+
+    def test_the_postfix_mail_says_a_reload_is_not_a_restart(self):
+        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.apply()
+        self.assertIn("inet_interfaces", self.decoded_mails()[-1])
+
+    def test_force_after_a_partial_apply_applies_every_area_again(self):
+        self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live, "dhcp/dhcpd.conf": "ok 2\n"})
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        self.fail_tool("systemctl.restart")
+        self.apply()
+        os.unlink(self.log + ".fail.systemctl.restart")
+        before = len([c for c in self.calls() if "purge" in c])
+        code, out = self.gate("--apply", "--force", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "purge" in c]), before + 1)
+
+    def test_live_dns_that_is_behind_does_not_keep_the_baseline_from_being_recorded(self):
+        shutil.rmtree(self.state)  # a host that never confirmed anything
+        self.commit({"dns/zones.yml": "ok 1\nMARK=%s\n" % self.live})
+        self.sync()
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_BASELINE_LIVE_DNS_NOT_CLEAN", out)
+        self.assertIn("HOME_WARDENETTE_BASELINE head", out)
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("restart isc-dhcp-server", " ".join(self.calls()))
+
+    def test_a_forced_apply_that_waits_on_the_mirror_still_owes_every_area(self):
+        self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "edited on the export\n")
+        code, out = self.gate("--apply", "--force", **self.apply_env)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        self.sync()
+        before = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before + 1)
+
+    def test_a_failure_mail_that_could_not_be_sent_is_kept_and_sent_by_a_later_run(self):
+        self.change({"dns/zones.yml": "BAD\n"})
+        os.chmod(self.mail_cmd, 0o644)  # sendmail cannot run
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.mail_count(), 0)
+        os.chmod(self.mail_cmd, 0o755)
+        self.apply()
+        self.assertEqual(self.mail_count(), 1)
+
+    def test_a_forced_apply_that_failed_is_retried_by_the_next_ordinary_run(self):
+        self.fail_tool("systemctl.restart")
+        code, out = self.gate("--apply", "--force", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        os.unlink(self.log + ".fail.systemctl.restart")
+        before = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before + 1)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_an_area_applied_for_a_commit_that_never_confirmed_is_applied_again_after_a_revert(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n", "postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.fail_tool("postfix-cmd")
+        self.apply()  # DHCP restarted with B, Postfix failed
+        os.unlink(self.log + ".fail.postfix-cmd")
+        self.change({"dhcp/dhcpd.conf": "ok 1\n"})  # C: DHCP back to the confirmed A, Postfix still B
+        before = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before + 1)
+
+    def test_a_sync_race_before_any_area_still_leaves_the_apply_owed(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+
+        def validate_then_sync(cfg):
+            self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "ok 3\n")
+            return 0, ""
+
+        self.run_in_process(
+            module, mock.patch.object(module, "validate_dhcp", validate_then_sync), ("--apply",), self.apply_env
+        )
+        self.sync()  # the mirror settles on HEAD
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertNotIn("CONFIRMED", out)
+        code, out = self.apply()
+        self.assertIn("restart isc-dhcp-server", " ".join(self.calls()))
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_a_mail_that_could_not_be_sent_is_kept_and_sent_by_a_later_run(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.apply(HOME_WARDENETTE_MAIL_CMD="/bin/false")
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_ALERT_FAILED", out)
+        self.assertEqual(self.mail_count(), 0)
+        code, out = self.apply()
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", out)
+        self.assertEqual(self.mail_count(), 1)
+        self.apply()
+        self.assertEqual(self.mail_count(), 1)
+
+    def decoded_mails(self):
+        """Every mail in the stub's file as plain text: each MIME part decoded (the raw file is quoted-printable, which breaks lines and writes = as =3D)."""
+        import email
+
+        with open(self.mails) as handle:
+            raw = handle.read()
+        texts = []
+        for chunk in [c for c in raw.split("\n----\n") if c.strip()]:
+            message = email.message_from_string(chunk)
+            parts = parts_of(message) if message.is_multipart() else [message]
+            texts.append("\n".join(payload_text(part) for part in parts))
+        return texts
+
+    def test_the_apply_mail_has_a_short_diff_of_the_applied_areas_only(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n", "README.md": "readme 2\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        text = self.decoded_mails()[-1]
+        self.assertIn("Change since the last confirmed commit:", text)
+        self.assertIn("-ok 1", text)
+        self.assertIn("+ok 2", text)
+        self.assertNotIn("readme 2", text)
+
+    def test_a_long_diff_in_the_mail_is_cut_and_says_how_to_see_the_rest(self):
+        self.change({"dhcp/dhcpd.conf": "ok 1\n" + "".join("line %d\n" % n for n in range(200))})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        text = self.decoded_mails()[-1]
+        self.assertIn("line 0", text)
+        self.assertNotIn("line 199", text)
+        self.assertRegex(text, r"\.\.\. \d+ more line\(s\): git diff ")
+
+    def test_the_apply_mail_is_multipart_with_a_coloured_html_diff(self):
+        import email
+
+        self.change({"dhcp/dhcpd.conf": "ok <2> & more\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        with open(self.mails) as handle:
+            raw = handle.read().split("\n----\n")[0]
+        message = email.message_from_string(raw)
+        self.assertEqual(message.get_content_type(), "multipart/alternative")
+        parts = {part.get_content_type(): payload_text(part) for part in parts_of(message)}
+        self.assertIn("+ok <2> & more", parts["text/plain"])
+        self.assertNotIn("index ", parts["text/plain"])
+        self.assertIn("### dhcp/dhcpd.conf", parts["text/plain"])
+        page = parts["text/html"]
+        self.assertIn("ok &lt;2&gt; &amp; more", page)  # the diff is escaped
+        self.assertNotIn("<2>", page)
+        self.assertIn("background:#e6ffec", page)  # an added line
+        self.assertIn("background:#ffebe9", page)  # a removed line
+
+    def test_a_removed_line_that_starts_with_two_dashes_is_kept_in_the_diff(self):
+        self.change({"dhcp/dhcpd.conf": "ok 1\n-- two dashes\n"})
+        self.apply()
+        self.change({"dhcp/dhcpd.conf": "ok 1\n++ two plus\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        text = self.decoded_mails()[-1]
+        last = text[text.rindex("Applied on") :]
+        self.assertIn("--- two dashes", last)  # a removed line "-- two dashes"
+        self.assertIn("+++ two plus", last)  # an added line "++ two plus"
+
+    def test_a_mode_only_change_and_a_new_empty_file_show_what_happened(self):
+        module = self.load_module()
+        os.chmod(os.path.join(self.clone, "dhcp", "dhcpd.conf"), 0o755)
+        self.write(os.path.join(self.clone, "dhcp", "empty.conf"), "")
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "mode", cwd=self.clone)
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        text = module.applied_diff(cfg, "HEAD", ["dhcp"])
+        self.assertIn("old mode 100644", text)
+        self.assertIn("new mode 100755", text)
+        self.assertIn("### dhcp/empty.conf\nnew file mode 100644", text)
+
+    def test_a_path_with_a_quote_keeps_its_name_in_the_heading(self):
+        module = self.load_module()
+        self.commit({'dhcp/x"y': "x\n"})
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        self.assertIn('### dhcp/x"y\n', module.applied_diff(cfg, "HEAD", ["dhcp"]) + "\n")
+
+    def test_a_file_that_becomes_a_symlink_and_a_non_ascii_path_get_their_own_headings(self):
+        module = self.load_module()
+        self.commit({"dhcp/a": "one\n", "dhcp/b": "two\n", "dhcp/\u00e9t\u00e9": "x\n"})
+        os.unlink(os.path.join(self.clone, "dhcp", "a"))
+        os.symlink("b", os.path.join(self.clone, "dhcp", "a"))
+        self.write(os.path.join(self.clone, "dhcp", "b"), "three\n")
+        self.write(os.path.join(self.clone, "dhcp", "\u00e9t\u00e9"), "y\n")
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "type change", cwd=self.clone)
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        text = module.applied_diff(cfg, "HEAD", ["dhcp"])
+        self.assertEqual(text.count("### dhcp/a\n"), 2, text)  # deleted as a file, created as a symlink
+        self.assertIn("### dhcp/b\n", text)
+        self.assertIn("### dhcp/\u00e9t\u00e9\n", text)
+
+    def test_a_line_with_a_form_feed_or_line_separator_stays_one_line_in_the_diff(self):
+        module = self.load_module()
+        self.commit({"dhcp/odd": "one\x0ctwo\u2028three\n"})
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        text = module.applied_diff(cfg, "HEAD", ["dhcp"])
+        self.assertIn("+one\x0ctwo\u2028three", text)
+
+    def test_commit_links_name_the_commit_the_pull_request_and_the_issues(self):
+        module = self.load_module()
+        cfg = {"repo_url": "https://example.test/o/r"}
+        head = "a" * 40
+        got = module.commit_links(cfg, head, "feat: x (#29) (#50)")
+        self.assertEqual(
+            got,
+            [
+                ("Commit", "a" * 12, "https://example.test/o/r/commit/" + head),
+                ("Pull request", "#50", "https://example.test/o/r/pull/50"),
+                ("Issue", "#29", "https://example.test/o/r/issues/29"),
+            ],
+        )
+        self.assertEqual([l[0] for l in module.commit_links(cfg, head, "chore: y (#49)")], ["Commit", "Pull request"])
+        self.assertEqual([l[0] for l in module.commit_links(cfg, head, "plain subject")], ["Commit"])
+        self.assertEqual(
+            [l[1] for l in module.commit_links(cfg, head, "fix: #3, #3 and #4 (#7)") if l[0] == "Issue"], ["#3", "#4"]
+        )
+        self.assertEqual(
+            [l[1] for l in module.commit_links(cfg, head, "fix: see #500 (#50)") if l[0] == "Issue"], ["#500"]
+        )  # whole numbers
+        self.assertEqual(
+            [l[0] for l in module.commit_links(cfg, head, "fix: see #50 (#50)")], ["Commit", "Pull request", "Issue"]
+        )
+        self.assertEqual(module.commit_links({}, head, "x (#1)"), [])
+
+    def test_the_apply_mail_links_the_commit_the_pull_request_and_the_issue(self):
+        self.write(os.path.join(self.clone, "dhcp", "dhcpd.conf"), "ok 2\n")
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "feat: a <b> change (#29) (#50)", cwd=self.clone)
+        sh("git", "push", "-q", "-u", "origin", "main", cwd=self.clone)
+        self.sync()
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        import email
+
+        with open(self.mails) as handle:
+            raw = handle.read().split("\n----\n")[0]
+        parts = {part.get_content_type(): payload_text(part) for part in parts_of(email.message_from_string(raw))}
+        base = "https://github.com/thehcma/home"
+        self.assertIn("Pull request: #50 %s/pull/50" % base, parts["text/plain"])
+        self.assertIn("Issue: #29 %s/issues/29" % base, parts["text/plain"])
+        self.assertIn("Commit: %s %s/commit/%s" % (self.head_full(), base, self.head_full()), parts["text/plain"])
+        self.assertEqual(parts["text/plain"].count("Commit:"), 1)  # one line, not two
+        self.assertIn('<a href="%s/pull/50"' % base, parts["text/html"])
+        self.assertIn('<a href="%s/issues/29"' % base, parts["text/html"])
+        self.assertIn('<a href="%s/commit/%s"' % (base, self.head_full()), parts["text/html"])
+        self.assertIn("a &lt;b&gt; change", parts["text/html"])  # the subject is still escaped
+
+    def test_the_repository_url_can_be_turned_off(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.apply(HOME_WARDENETTE_REPO_URL="")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("https://", self.decoded_mails()[-1])
+
+    def test_a_lone_carriage_return_survives_the_mail_encoding(self):
+        self.change({"dhcp/dhcpd.conf": "ok 1\none\rtwo \u00e9\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        text = self.decoded_mails()[-1]
+        self.assertIn("+one\rtwo \u00e9", text)
+
+    def test_the_diff_does_not_depend_on_the_repository_diff_prefix_settings(self):
+        module = self.load_module()
+        sh("git", "config", "diff.noprefix", "true", cwd=self.clone)
+        self.commit({"dhcp/x": "x\n"})
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        self.assertIn("### dhcp/x\n", module.applied_diff(cfg, "HEAD", ["dhcp"]) + "\n")
+
+    def test_a_lagging_server_reaches_the_apply_mail(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"dns/zones.yml": "ok 1\nMARK=%s\n" % self.live})
+        self.apply()
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        self.change({"dhcp/dhcpd.conf": "ok 3\n"})
+        seen = []
+        real = module.mail_applied
+
+        def spy(cfg, head, fresh):
+            seen.append((bool(cfg.get("behind")), tuple(fresh)))
+            return real(cfg, head, fresh)
+
+        code, err = self.run_in_process(
+            module, mock.patch.object(module, "mail_applied", spy), ("--apply",), dict(self.apply_env)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen[0][0], True, seen)
+        self.assertIn("dns", seen[0][1])
+
+    def test_a_queued_mail_with_an_html_part_is_resent_as_multipart(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        os.chmod(self.mail_cmd, 0o644)  # sendmail cannot run: the apply mail stays queued
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(self.mails))
+        os.chmod(self.mail_cmd, 0o755)
+        self.apply()
+        with open(self.mails) as handle:
+            raw = handle.read()
+        self.assertIn("Content-Type: multipart/alternative", raw)
+        self.assertIn("text/html", raw)
+
+    def test_an_empty_dns_diff_names_a_server_that_fell_behind(self):
+        module = self.load_module()
+        cfg = {"base": self.head(), "git_dir": os.path.join(self.clone, ".git"), "behind": True}
+        self.assertIn("fallen behind its files", module.applied_diff(cfg, self.head(), ["dns"]))
+
+    def test_a_path_with_a_space_and_b_slash_keeps_its_name_in_the_heading(self):
+        module = self.load_module()
+        self.commit({"dhcp/a b/c": "x\n"})
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        self.assertIn("### dhcp/a b/c\n", module.applied_diff(cfg, "HEAD", ["dhcp"]) + "\n")
+
+    def test_a_binary_or_mode_change_is_not_a_bare_heading(self):
+        module = self.load_module()
+        self.commit({"dhcp/blob.bin": "ab\0cd\n"})
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        text = module.applied_diff(cfg, "HEAD", ["dhcp"])
+        self.assertIn("### dhcp/blob.bin", text)
+        self.assertIn("Binary files", text)
+
+    def test_an_empty_diff_without_force_names_the_owed_area_of_an_earlier_commit(self):
+        module = self.load_module()
+        cfg = {"base": self.head(), "git_dir": os.path.join(self.clone, ".git")}
+        self.assertIn("owed by an earlier run that did not finish", module.applied_diff(cfg, self.head(), ["dhcp"]))
+
+    def test_a_diff_git_cannot_produce_says_so_in_the_mail(self):
+        module = self.load_module()
+        cfg = {"base": "1" * 40, "git_dir": os.path.join(self.clone, ".git")}
+        self.assertIn("The diff is not available", module.applied_diff(cfg, self.head(), ["dhcp"]))
+
+    def test_a_forced_apply_of_a_confirmed_head_says_the_diff_is_empty_because_it_was_forced(self):
+        code, out = self.gate("--apply", "--force", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        text = self.decoded_mails()[-1]
+        self.assertIn("a forced run", text)
+
+    def test_a_diff_of_few_very_long_lines_is_cut_by_characters(self):
+        self.change({"dhcp/dhcpd.conf": "ok 1\n" + "".join("%d %s\n" % (n, "x" * 900) for n in range(10))})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        text = self.decoded_mails()[-1]
+        self.assertNotIn("9 " + "x" * 900, text)
+        self.assertIn("0 " + "x" * 900, text)  # the first lines are there, whole
+        self.assertRegex(text, r"\.\.\. \d+ more line\(s\): git diff ")
+
+    def test_without_an_earlier_confirmed_commit_the_mail_says_there_is_nothing_to_compare(self):
+        module = self.load_module()
+        self.assertIn("No earlier confirmed commit", module.applied_diff({"base": ""}, "h" * 40, ["dhcp"]))
+
+    def test_a_change_to_a_file_read_only_at_start_is_applied_by_reload_and_the_mail_names_the_restart(self):
+        self.change({"dns/pdns.conf": "loglevel=5\n"})
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        text = self.decoded_mails()[-1]
+        self.assertIn("systemctl restart pdns-arm64", text)
+
+    def test_a_retry_that_applies_only_dhcp_does_not_repeat_the_dns_restart_hint(self):
+        self.change({"dns/pdns.conf": "loglevel=5\n", "dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        self.apply()
+        os.unlink(self.log + ".fail.systemctl.restart")
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        text = self.decoded_mails()[-1]
+        last = text[text.rindex("Applied on") :]
+        self.assertIn("dhcp", last.splitlines()[0])
+        self.assertNotIn("systemctl restart pdns-arm64", last)
+
+    def test_a_mirror_that_moves_during_postfix_check_is_not_reloaded(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        real = module.run
+
+        def run_and_sync(cmd, *args, **kwargs):
+            result = real(cmd, *args, **kwargs)
+            if cmd[0] == self.tools["postfix-cmd"] and cmd[1] == "check":
+                self.write(os.path.join(self.mirror, "postfix", "applepie", "etc", "postfix", "main.cf"), "ok 3\n")
+            return result
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "run", run_and_sync),
+            ("--apply",),
+            dict(self.apply_env, HOME_WARDENETTE_POSTCONF=self.fake_postfix, HOME_WARDENETTE_POSTFIX_ETC=self.etc),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
+        self.assertEqual([c for c in self.calls() if "reload" in c], [])
+
+    def test_a_live_check_that_cannot_run_does_not_drop_what_is_owed(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.commit({"dns/zones.yml": "ok 1\nMARK=%s\n" % self.live})
+        self.sync()
+        self.write(os.path.join(self.live, "LIVE_BROKEN"), "")
+        code, out = self.apply()
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_PENDING", out)
+        os.unlink(os.path.join(self.live, "LIVE_BROKEN"))
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        code, out = self.apply()
+        self.assertIn("restart isc-dhcp-server", " ".join(self.calls()))
+
+    def test_the_restart_hint_is_a_command_that_can_be_pasted(self):
+        self.change({"dns/pdns.conf": "loglevel=5\n"})
+        self.apply()
+        text = self.decoded_mails()[-1]
+        self.assertIn("`systemctl restart pdns-arm64` is still to do", text)
+
+    def test_a_forced_apply_still_names_the_restart_a_changed_startup_file_needs(self):
+        self.change({"dns/pdns.conf": "loglevel=5\n"})
+        self.gate("--apply", "--force", **self.apply_env)
+        self.assertIn("systemctl restart pdns-arm64", self.decoded_mails()[-1])
+
+    def test_a_command_ended_by_a_signal_is_a_failure_not_a_sync_race(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        real = module.run
+
+        def killed(cmd, *args, **kwargs):
+            return (
+                (-1, "terminated by SIGHUP")
+                if cmd[0] == self.tools["systemctl"] and cmd[1] == "restart"
+                else real(cmd, *args, **kwargs)
+            )
+
+        code, err = self.run_in_process(module, mock.patch.object(module, "run", killed), ("--apply",), self.apply_env)
+        self.assertEqual(code, 1, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_FAILED", err)
+        self.assertNotIn("APPLY_PENDING", err)
+
+    def test_a_dead_postfix_master_after_the_reload_is_a_failure(self):
+        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.fail_tool("postfix-cmd.status")
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertIn("postfix status after the reload", out)
+
+    def test_a_repeated_evaluation_of_a_confirmed_head_applies_nothing(self):
+        self.gate(
+            "--check", "--force", **self.apply_env
+        )  # leaves nothing unfinished here, so make it unfinished by hand
+        self.write(os.path.join(self.state, "first-seen"), "%s 1" % sh("git", "rev-parse", "HEAD", cwd=self.clone))
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls(), [])
+
+    def test_sync_races_do_not_count_toward_the_give_up(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        for turn in range(4):
+
+            def validate_then_sync(cfg, turn=turn):
+                self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "race %d\n" % turn)
+                return 0, ""
+
+            self.run_in_process(
+                module,
+                mock.patch.object(module, "validate_dhcp", validate_then_sync),
+                ("--apply",),
+                dict(self.apply_env, HOME_WARDENETTE_APPLY_TRIES="2"),
+            )
+            self.sync()
+        code, out = self.apply(HOME_WARDENETTE_APPLY_TRIES="2")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("GAVE_UP", out)
+
+    def test_check_force_does_not_clear_a_give_up(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        for _ in range(3):
+            self.apply(HOME_WARDENETTE_APPLY_TRIES="3")
+        self.gate("--check", "--force", **self.apply_env)
+        code, out = self.apply(HOME_WARDENETTE_APPLY_TRIES="3")
+        self.assertIn("HOME_WARDENETTE_APPLY_GAVE_UP", out)
+
+    def test_the_give_up_message_does_not_grow_from_run_to_run(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        for _ in range(3):
+            self.apply(HOME_WARDENETTE_APPLY_TRIES="3")
+        sizes = []
+        for _ in range(3):
+            self.apply(HOME_WARDENETTE_APPLY_TRIES="3")
+            with open(os.path.join(self.state, "last-error")) as handle:
+                sizes.append(len(handle.read()))
+        self.assertEqual(len(set(sizes)), 1, sizes)
+
+    def test_force_after_a_give_up_resets_the_attempts_and_applies_again(self):
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        for _ in range(4):
+            self.apply(HOME_WARDENETTE_APPLY_TRIES="3")
+        os.unlink(self.log + ".fail.systemctl.restart")
+        code, out = self.gate("--apply", "--force", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_a_hold_stops_even_a_forced_run(self):
+        self.write(os.path.join(os.makedirs(self.state, exist_ok=True) or self.state, "HOLD"), "")
+        code, out = self.gate("--apply", "--force", **self.apply_env)
+        self.assertIn("HOME_WARDENETTE_HELD", out)
+        self.assertEqual(self.calls(), [])
+
+    def test_force_applies_every_area_again(self):
+        before = len(self.calls())
+        code, out = self.apply(**{})
+        self.assertEqual(len(self.calls()), before)
+        code, out = self.gate("--apply", "--force", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), 1)
+        self.assertIn("pdns_control", " ".join(self.calls()))
+
+    def test_a_bad_numeric_setting_is_refused(self):
+        code, out = self.apply(HOME_WARDENETTE_APPLY_TRIES="x")
+        self.assertEqual(code, 2)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
