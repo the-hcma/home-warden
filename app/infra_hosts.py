@@ -93,6 +93,10 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
             keyword = directive[0].lower()
             if keyword in _CHRONY_FORBIDDEN:
                 problems.append(f"{name} has a '{keyword}' directive, which chrony.conf here must not set")
+            elif keyword in ("cmddeny", "deny"):
+                problems.append(
+                    f"{name} has a '{keyword}' directive; the check does not model rule order, so remove it"
+                )
             elif keyword == "allow":
                 allowed += 1
                 problem = _chrony_allow_problem(directive[1:], lan)
@@ -246,10 +250,11 @@ def _search_domains_match(home_dir: Path, view: _DhcpView | None) -> AgreementRe
     for path in files:
         try:
             data = yaml.safe_load(path.read_text())
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            found_lists = _search_lists(data)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
             problems.append(f"{_relative(path, home_dir)} cannot be read")
             continue
-        lists.extend((path, found) for found in _search_lists(data))
+        lists.extend((path, found) for found in found_lists)
     if not lists and not problems:
         return AgreementResult(CHECK_SEARCH, "no hosts/*/network/*.yaml file sets a search list", "skip")
     if view is None:
@@ -262,9 +267,8 @@ def _search_domains_match(home_dir: Path, view: _DhcpView | None) -> AgreementRe
         return AgreementResult(CHECK_SEARCH, "; ".join(problems), "fail")
     for path, found in lists:
         if tuple(found) != wanted:
-            problems.append(
-                f"{_relative(path, home_dir)} searches {', '.join(found)} but DHCP hands out {', '.join(wanted) or 'none'}"
-            )
+            handed_out = ", ".join(wanted) or "none"
+            problems.append(f"{_relative(path, home_dir)} searches {', '.join(found)} but DHCP hands out {handed_out}")
     if problems:
         return AgreementResult(CHECK_SEARCH, "; ".join(problems), "fail")
     return AgreementResult(
@@ -311,18 +315,19 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
     for path in servers:
         name, text = _relative(path, home_dir), _read(path) or ""
-        pushed_dns = re.findall(r'(?m)^push\s+"dhcp-option\s+DNS\s+(\S+)"', text)
-        pushed_search = re.findall(r'(?m)^push\s+"dhcp-option\s+DOMAIN-SEARCH\s+(\S+)"', text)
+        pushed_dns = re.findall(r"""(?m)^push\s+["']dhcp-option\s+DNS\s+(\S+)["']""", text)
+        pushed_search = re.findall(r"""(?m)^push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)["']""", text)
         if resolvers is not None and tuple(pushed_dns) != resolvers:
             problems.append(
                 f"{name} pushes resolvers {', '.join(pushed_dns) or 'none'}, DHCP {', '.join(resolvers) or 'none'}"
             )
         if searches is not None and tuple(pushed_search) != searches:
-            problems.append(
-                f"{name} pushes the search list {', '.join(pushed_search) or 'none'}, DHCP {', '.join(searches) or 'none'}"
-            )
-        specs = [f"{m.group(1)}/{m.group(2)}" for m in re.finditer(r"(?m)^server\s+(\S+)\s+(\S+)", text)]
-        specs += re.findall(r"(?m)^server-ipv6\s+(\S+)", text)
+            pushed = ", ".join(pushed_search) or "none"
+            problems.append(f"{name} pushes the search list {pushed}, DHCP {', '.join(searches) or 'none'}")
+        specs = [
+            f"{m.group(1)}/{m.group(2)}" for m in re.finditer(r"(?m)^server(?:-bridge)?[ \t]+(\S+)[ \t]+(\S+)", text)
+        ]
+        specs += re.findall(r"(?m)^server-ipv6[ \t]+(\S+)", text)
         if allowed is None:
             continue
         for spec in specs:
@@ -341,35 +346,32 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
 def _covered(
     network: ipaddress.IPv4Network | ipaddress.IPv6Network, allowed: list[ipaddress.IPv4Network | ipaddress.IPv6Network]
 ) -> bool:
-    return any(
-        a.version == network.version and network.network_address in a and network.broadcast_address in a
-        for a in allowed
-    )
+    """Whether every address of `network` is allowed, also when adjacent entries together cover it."""
+    if isinstance(network, ipaddress.IPv4Network):
+        v4 = ipaddress.collapse_addresses(a for a in allowed if isinstance(a, ipaddress.IPv4Network))
+        return any(network.network_address in a and network.broadcast_address in a for a in v4)
+    v6 = ipaddress.collapse_addresses(a for a in allowed if isinstance(a, ipaddress.IPv6Network))
+    return any(network.network_address in a and network.broadcast_address in a for a in v6)
 
 
 def _recursor_allow_from(path: Path) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network] | None:
+    """The networks of the recursor's `incoming.allow_from` (the DNS ACL; the webservice has its own). None when the
+    list is absent, unreadable or uses a negated entry (`!net`), which this check does not model."""
     text = _read(path)
     if text is None:
         return None
     try:
         data = yaml.safe_load(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, RecursionError):
         return None
-    found: list[object] = []
-
-    def walk(node: object) -> None:
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == "allow_from" and isinstance(value, list):
-                    found.extend(value)
-                else:
-                    walk(value)
-
-    walk(data)
+    incoming = data.get("incoming") if isinstance(data, dict) else None
+    entries = incoming.get("allow_from") if isinstance(incoming, dict) else None
+    if not isinstance(entries, list):
+        return None
     networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    for item in found:
+    for item in entries:
         try:
             networks.append(ipaddress.ip_network(str(item), strict=False))
         except ValueError:
-            continue
+            return None  # a negated or malformed entry: do not guess
     return networks or None

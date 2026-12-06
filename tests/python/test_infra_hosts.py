@@ -27,7 +27,7 @@ push "dhcp-option DNS 192.0.2.20"
 push "dhcp-option DOMAIN-SEARCH lan.example.test"
 push "dhcp-option DOMAIN-SEARCH example.test"
 """
-RECURSOR = "recursor:\n  allow_from:\n    - 192.0.2.0/24\n    - 198.51.100.0/24\n"
+RECURSOR = "incoming:\n  allow_from:\n    - 192.0.2.0/24\n    - 198.51.100.0/24\n"
 NETPLAN = "network:\n  ethernets:\n    eth0:\n      nameservers:\n        search: [lan.example.test, example.test]\n"
 
 
@@ -144,7 +144,7 @@ def test_a_vpn_search_list_that_differs_fails(tmp_path: Path) -> None:
 
 def test_a_vpn_network_the_recursor_does_not_allow_fails(tmp_path: Path) -> None:
     home = _home(tmp_path)
-    _write(home, "dns/recursor.yml", "recursor:\n  allow_from:\n    - 192.0.2.0/24\n")
+    _write(home, "dns/recursor.yml", "incoming:\n  allow_from:\n    - 192.0.2.0/24\n")
     status, detail = _results(home)[CHECK_VPN]
     assert status == "fail" and "198.51.100.0/24" in detail and "allow_from" in detail
 
@@ -206,7 +206,7 @@ def test_static_search_lists_with_no_dhcp_search_list_fail(tmp_path: Path) -> No
     home = _home(tmp_path)
     (home / "dhcp" / "dhcpd.conf").write_text("subnet 192.0.2.0 netmask 255.255.255.0 { }\n")
     status, detail = _results(home)[CHECK_SEARCH]
-    assert status == "fail" and "no search list" in detail
+    assert status == "fail" and "DHCP hands out none" in detail
 
 
 def test_a_bridge_or_ipv6_only_vpn_server_is_still_checked(tmp_path: Path) -> None:
@@ -285,7 +285,7 @@ def test_a_vpn_that_pushes_no_search_list_agrees_with_dhcp_that_hands_out_none(t
     _write(
         home,
         "openvpn-clients-servers/server-at-site/a-server.conf",
-        "\\n".join(v for v in VPN.splitlines() if "SEARCH" not in v),
+        "\n".join(v for v in VPN.splitlines() if "SEARCH" not in v),
     )
     status, detail = _results(home)[CHECK_VPN]
     assert status == "ok", detail
@@ -293,7 +293,7 @@ def test_a_vpn_that_pushes_no_search_list_agrees_with_dhcp_that_hands_out_none(t
 
 def test_a_relay_whose_main_cf_cannot_be_read_is_a_failure(tmp_path: Path) -> None:
     home = _home(tmp_path)
-    (home / "postfix" / "beta" / "etc" / "postfix" / "main.cf").write_bytes(b"\\xff\\xfe\\x00")
+    (home / "postfix" / "beta" / "etc" / "postfix" / "main.cf").write_bytes(b"\xff\xfe\x00")
     status, detail = _results(home)[CHECK_RELAYS]
     assert status == "fail" and "cannot be read" in detail
 
@@ -314,3 +314,61 @@ def test_a_server_directive_that_is_not_a_network_is_a_failure(tmp_path: Path) -
     )
     status, detail = _results(home)[CHECK_VPN]
     assert status == "fail" and "not a network" in detail
+
+
+def test_single_quoted_push_parameters_are_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN.replace('"', "'"))
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_chrony_deny_directive_is_refused_because_rule_order_is_not_modelled(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", CHRONY + "deny 192.0.2.0/24\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "'deny'" in detail
+
+
+def test_adjacent_recursor_entries_together_cover_a_vpn_network(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "dns/recursor.yml",
+        "incoming:\n  allow_from:\n    - 192.0.2.0/24\n    - 198.51.100.0/25\n    - 198.51.100.128/25\n",
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_bridge_servers_explicit_network_is_checked_against_the_recursor(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    bridge = "server-bridge 203.0.113.1 255.255.255.0 203.0.113.100 203.0.113.200\n" + VPN.split("\n", 1)[1]
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", bridge)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "203.0.113.0/24" in detail
+
+
+def test_a_negated_recursor_entry_is_not_guessed_at(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "dns/recursor.yml", "incoming:\n  allow_from:\n    - 198.51.100.0/24\n    - '!198.51.100.8/29'\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "allow_from" in detail
+
+
+def test_only_the_dns_acl_counts_not_the_webservice_one(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "dns/recursor.yml",
+        "incoming:\n  allow_from:\n    - 192.0.2.0/24\nwebservice:\n  allow_from:\n    - 198.51.100.0/24\n",
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_recursive_yaml_alias_does_not_abort_the_pass(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/70-loop.yaml", "network: &n\n  again: *n\n")
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "70-loop.yaml cannot be read" in detail

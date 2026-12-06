@@ -68,7 +68,7 @@ CHECK_RESOLVERS = "resolvers-are-nameservers"
 _ADDRESS_CHANGING_TYPES = frozenset({"aaaa", "cname"})
 _OPTION_KEYS = {
     "domain-name": "domain",
-    "domain-name-servers": "resolvers",
+    "domain-name-servers": "resolver_list",
     "domain-search": "search",
     "ntp-servers": "ntp",
 }
