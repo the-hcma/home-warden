@@ -192,6 +192,7 @@ def git(cfg, *args):
     """Read-only git against the puller's git directory: explicit --git-dir, no user or system config, no hooks, no network."""
     cmd = [
         "git",
+        "--literal-pathspecs",  # a configured directory such as ":x" is a path, not a pathspec magic
         "--git-dir=" + cfg["git_dir"],
         "-c",
         "safe.directory=" + cfg["git_dir"],
@@ -218,6 +219,7 @@ def git(cfg, *args):
 def git_raw(cfg, *args):
     cmd = [
         "git",
+        "--literal-pathspecs",  # a configured directory such as ":x" is a path, not a pathspec magic
         "--git-dir=" + cfg["git_dir"],
         "-c",
         "safe.directory=" + cfg["git_dir"],
@@ -555,7 +557,7 @@ def problem(cfg, head, code, detail):
             else "Nothing was applied for this commit."
         )
         body = (
-            "%s\n\nCode: %s\nCommit: %s\n%s\nLook: journalctl -u home-wardenette -n 30, home-wardenette --status."
+            "%s\n\nCode: %s\nCommit: %s\n%s\nLook: journalctl -u home-wardenette -n 30, then home-wardenette --status with the environment of the unit (the settings that say where the repository lives are in it, not in a login shell)."
             % (
                 detail,
                 code,
@@ -915,6 +917,13 @@ def check(cfg, force=False):
             "HEAD %s is not the upstream %s; the gate only trusts what the puller fast-forwarded"
             % (head[:7], upstream[:7]),
         )
+    recorded_dir = read_state(cfg, "postfix-dir")
+    if recorded_dir and recorded_dir != cfg["postfix_dir"]:
+        # What was confirmed and applied was for another Postfix directory: it says nothing about this one, so evaluate
+        # everything again (and, on --apply, only record where the services stand, as on a first run).
+        drop_state(cfg, "confirmed", "applied-areas", "owed-areas", "first-seen", "attempts")
+        note("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", was=recorded_dir, now=cfg["postfix_dir"])
+    write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     confirmed = read_state(cfg, "confirmed")
     baseline = cfg.get("apply") and not confirmed
     if (
@@ -1220,7 +1229,7 @@ def pull_fail(cfg, code, message):
         host = os.uname().nodename
         body = (
             "%s\n\nCode: %s\nNothing merged to the configuration repository reaches the services on %s until this is repaired.\n"
-            "Look: journalctl -u home-wardenette-pull -n 20, then home-wardenette --pull --status."
+            "Look: journalctl -u home-wardenette-pull -n 20, then home-wardenette --pull --status with the environment of the unit (the settings that say where the checkout lives are in it, not in a login shell)."
             % (message, code, host)
         )
         if send_mail(

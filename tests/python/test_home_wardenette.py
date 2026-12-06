@@ -436,6 +436,24 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
         self.assertIn("HEAD has no files under postfix/%s/etc/postfix/" % host, out)
 
+    def test_a_directory_that_looks_like_a_pathspec_is_taken_literally(self):
+        self.commit({"config/site/etc/postfix/main.cf": "ok 1\n", "config/site/etc/postfix/master.cf": "ok\n"})
+        self.sync()
+        code, out = self.gate(HOME_WARDENETTE_POSTFIX_DIR=":config/site")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HEAD has no files under :config/site/etc/postfix/", out)
+
+    def test_a_changed_postfix_directory_voids_what_was_confirmed_for_the_old_one(self):
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        code, out = self.gate()
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)
+        code, out = self.gate(HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere")
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED was=postfix/gatehost now=postfix/elsewhere", out)
+        self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
+        self.assertIn("HEAD has no files under postfix/elsewhere/etc/postfix/", out)
+
     def test_the_postfix_area_follows_the_configured_directory(self):
         module = self.load_module()
         cfg = {"postfix_dir": "postfix/other/"}
