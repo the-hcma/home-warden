@@ -12,7 +12,8 @@ a host is adding a directory.
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
   only private, loopback or link-local networks. A relay that may use IPv6 (`inet_protocols` `all`, the default, or
-  `ipv6`) has an IPv6 LAN prefix in `mynetworks`.
+  `ipv6`) has `mynetworks` entries that together cover every `subnet6` DHCP serves (any non-loopback, non-link-local
+  IPv6 network, when DHCP declares none).
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
