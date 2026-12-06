@@ -42,7 +42,7 @@ Per run, under one lock, every external command with a timeout:
      DNS is also applied when its files did not change but the running server is behind them. An area that was applied stays
      applied for this commit, so a retry only repeats what failed; after HOME_WARDENETTE_APPLY_TRIES attempts it stops and mails.
      The first --apply run on a host with no confirmed commit only records HEAD (HOME_WARDENETTE_BASELINE): it never restarts
-     services to catch up with history. Changes under hosts/ (the systemd units) are never applied.
+     services to catch up with history. Only the dns/, dhcp/ and Postfix areas are applied: nothing under hosts/ or elsewhere is.
   7. Everything passed (and, with --apply, was applied and verified): HEAD is recorded as confirmed.
 A problem mails root once per commit and problem code; an apply mails root once with what was applied.
 `touch STATE/HOLD` pauses the gate.

@@ -402,6 +402,24 @@ class Check(GateCase):
         self.assertEqual(cfg["chroot_exec"], "")  # pdns_control runs directly unless a wrapper is configured
         self.assertEqual((cfg["pdns_unit"], cfg["recursor_unit"]), ("pdns", "pdns-recursor"))
 
+    def test_pdns_control_runs_directly_when_no_wrapper_is_configured(self):
+        module = self.load_module()
+        calls = []
+
+        def run(cmd, timeout, **_):
+            calls.append(cmd)
+            return 0, ""
+
+        from unittest import mock
+
+        with mock.patch.object(module, "run", run), mock.patch.object(module, "live_dns", lambda cfg: (0, "")):
+            module.apply_dns({"chroot_exec": "", "step_timeout": 5, "settle": 0})
+            module.apply_dns({"chroot_exec": "/opt/wrap", "step_timeout": 5, "settle": 0})
+        direct, wrapped = calls[:3], calls[3:6]
+        self.assertTrue(all(c[0] == "/usr/bin/pdns_control" for c in direct), direct)
+        self.assertEqual([c[-1] for c in direct], ["reload", "rediscover", "purge"])
+        self.assertTrue(all(c[:2] == ["/opt/wrap", "/usr/bin/pdns_control"] for c in wrapped), wrapped)
+
     def test_the_postfix_area_follows_the_configured_directory(self):
         module = self.load_module()
         cfg = {"postfix_dir": "postfix/other/"}
