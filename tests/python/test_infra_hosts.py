@@ -1,0 +1,537 @@
+"""The per-host agreement checks (#276, phase 2): chrony, Postfix relays, VPN pushes and static search lists."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.infra_hosts import CHECK_CHRONY, CHECK_RELAYS, CHECK_SEARCH, CHECK_VPN, check_hosts
+from tests.python.infra_fixtures import make_home
+
+DHCP4 = """\
+option domain-name-servers 192.0.2.10, 192.0.2.20;
+option domain-search "lan.example.test", "example.test";
+subnet 192.0.2.0 netmask 255.255.255.0 { }
+"""
+DHCP6 = "subnet6 2001:db8:1::/64 { }\n"
+CHRONY = "# serve the LAN\nallow 192.0.2.0/24\nallow 2001:db8:1::/64\n"
+MAIN_CF = """\
+myhostname = HOST.lan.example.test
+inet_protocols = ipv4
+mynetworks = 127.0.0.0/8, 192.0.2.0/24, 198.51.100.0/24
+relayhost = [mail.example.test]:587
+"""
+VPN = """\
+server 198.51.100.0 255.255.255.0
+push "dhcp-option DNS 192.0.2.10"
+push "dhcp-option DNS 192.0.2.20"
+push "dhcp-option DOMAIN-SEARCH lan.example.test"
+push "dhcp-option DOMAIN-SEARCH example.test"
+"""
+RECURSOR = "incoming:\n  allow_from:\n    - 192.0.2.0/24\n    - 198.51.100.0/24\n"
+NETPLAN = "network:\n  ethernets:\n    eth0:\n      nameservers:\n        search: [lan.example.test, example.test]\n"
+
+
+def _write(root: Path, name: str, text: str) -> None:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def _home(tmp_path: Path, *, hosts: tuple[str, ...] = ("alpha", "beta")) -> Path:
+    make_home(tmp_path, dhcp4=DHCP4)
+    (tmp_path / "dhcp" / "dhcpd6.conf").write_text(DHCP6)
+    _write(tmp_path, "dns/recursor.yml", RECURSOR)
+    _write(tmp_path, "openvpn-clients-servers/server-at-site/a-server.conf", VPN)
+    for host in hosts:
+        _write(tmp_path, f"hosts/{host}/chrony/home.conf", CHRONY)
+        _write(tmp_path, f"hosts/{host}/network/60-search.yaml", NETPLAN)
+        _write(tmp_path, f"postfix/{host}/etc/postfix/main.cf", MAIN_CF.replace("HOST", host))
+    return tmp_path
+
+
+def _results(home: Path) -> dict[str, tuple[str, str]]:
+    return {r.check: (r.status, r.detail) for r in check_hosts(home)}
+
+
+def test_every_per_host_check_agrees_when_the_files_agree(tmp_path: Path) -> None:
+    results = _results(_home(tmp_path))
+    assert {name: status for name, (status, _) in results.items()} == {
+        CHECK_CHRONY: "ok",
+        CHECK_RELAYS: "ok",
+        CHECK_SEARCH: "ok",
+        CHECK_VPN: "ok",
+    }
+
+
+def test_every_check_skips_when_the_home_repository_has_no_host_files(tmp_path: Path) -> None:
+    results = _results(make_home(tmp_path))
+    assert {status for status, _ in results.values()} == {"skip"}
+
+
+def test_a_host_added_as_a_directory_is_checked_without_any_change(tmp_path: Path) -> None:
+    home = _home(tmp_path, hosts=("alpha", "beta", "gamma"))
+    _write(home, "hosts/gamma/chrony/home.conf", "allow 203.0.113.0/24\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "gamma" in detail and "203.0.113.0/24" in detail
+
+
+def test_chrony_must_not_allow_everyone(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", "allow\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "alpha" in detail and "exactly one network" in detail
+
+
+def test_chrony_must_not_define_sources_or_serve_an_unsynchronised_clock(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", CHRONY + "pool pool.example.test\nlocal stratum 10\norphan\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "'pool'" in detail and "'local'" in detail and "'orphan'" in detail
+
+
+def test_chrony_that_allows_nothing_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", "# nothing\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "no allow directive" in detail
+
+
+def test_a_host_address_in_allow_is_not_the_lan(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", "allow 192.0.2.5\n")
+    status, _ = _results(home)[CHECK_CHRONY]
+    assert status == "fail"
+
+
+def test_postfix_relays_that_differ_fail(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "postfix/beta/etc/postfix/main.cf", MAIN_CF.replace("HOST", "beta").replace("ipv4", "all"))
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "inet_protocols" in detail
+
+
+def test_postfix_trusting_public_address_space_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        _write(
+            home, f"postfix/{host}/etc/postfix/main.cf", MAIN_CF.replace("HOST", host).replace("198.51.100", "8.8.8")
+        )
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "public address space" in detail
+
+
+def test_a_retired_hosts_postfix_directory_is_left_alone(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "postfix/old/etc/postfix/main.cf", "mynetworks = 0.0.0.0/0\n")
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_a_vpn_that_pushes_other_resolvers_or_another_order_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    swapped = VPN.replace("192.0.2.10", "TMP").replace("192.0.2.20", "192.0.2.10").replace("TMP", "192.0.2.20")
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", swapped)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "pushes resolvers" in detail
+
+
+def test_a_vpn_search_list_that_differs_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN.replace('example.test"', 'other.test"'))
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "search list" in detail
+
+
+def test_a_vpn_network_the_recursor_does_not_allow_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "dns/recursor.yml", "incoming:\n  allow_from:\n    - 192.0.2.0/24\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "198.51.100.0/24" in detail and "allow_from" in detail
+
+
+def test_a_client_configuration_without_a_server_directive_is_not_a_vpn_server(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/client-at-site/client.conf", "client\nremote vpn.example.test 1194\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_static_search_list_that_differs_from_dhcp_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/60-search.yaml", NETPLAN.replace("example.test]", "other.test]"))
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "beta" in detail
+
+
+def test_a_postfix_setting_continued_on_an_indented_line_is_read_whole(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("198.51.100.0/24", "198.51.100.0/24,\n    8.8.8.0/24")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "public address space" in detail
+
+
+def test_chrony_skips_when_dhcp_cannot_be_read_even_if_the_v6_file_can(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").unlink()
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "skip" and "not readable" in detail
+
+
+def test_dhcp_resolvers_every_subnet_overrides_are_not_a_conflict(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    dhcp = (
+        "option domain-name-servers 203.0.113.1;\n"
+        'option domain-search "lan.example.test", "example.test";\n'
+        "subnet 192.0.2.0 netmask 255.255.255.0 { option domain-name-servers 192.0.2.10, 192.0.2.20; }\n"
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_subnets_that_get_different_search_lists_fail_instead_of_skipping(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    dhcp = (
+        'subnet 192.0.2.0 netmask 255.255.255.0 { option domain-search "a.example.test"; }\n'
+        'subnet 198.51.100.0 netmask 255.255.255.0 { option domain-search "b.example.test"; }\n'
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp)
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "different search list" in detail
+
+
+def test_static_search_lists_with_no_dhcp_search_list_fail(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text("subnet 192.0.2.0 netmask 255.255.255.0 { }\n")
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "DHCP hands out none" in detail
+
+
+def test_a_bridge_or_ipv6_only_vpn_server_is_still_checked(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/v6-server.conf", "server-ipv6 2001:db8:9::/64\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "2001:db8:9::/64" in detail and "pushes resolvers none" in detail
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/v6-server.conf",
+        "server-bridge 198.51.100.1 255.255.255.0 198.51.100.100 198.51.100.200\n" + VPN.split("\n", 1)[1],
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_an_unreadable_recursor_file_fails_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dns" / "recursor.yml").unlink()
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "allow_from" in detail
+
+
+def test_a_netplan_file_that_cannot_be_parsed_is_a_failure(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/70-bad.yaml", "network: [unclosed\n")
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "70-bad.yaml cannot be read" in detail
+
+
+def test_chrony_files_with_no_dhcp_subnet_to_compare_with_fail(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text("option domain-name-servers 192.0.2.10;\n")
+    (home / "dhcp" / "dhcpd6.conf").write_text("# no subnet6\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "no subnet" in detail
+
+
+def test_an_unreadable_vpn_server_file_is_a_failure_not_an_absence(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "openvpn-clients-servers" / "server-at-site" / "a-server.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "cannot be read" in detail
+
+
+def test_a_subnet_that_gets_no_search_list_while_another_does_is_a_conflict(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    dhcp = (
+        'subnet 192.0.2.0 netmask 255.255.255.0 { option domain-search "lan.example.test", "example.test"; }\n'
+        "subnet 198.51.100.0 netmask 255.255.255.0 { }\n"
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp)
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "different search list" in detail and "none" in detail
+
+
+def test_a_host_that_sets_its_own_search_list_fails_both_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    dhcp = DHCP4 + 'host odd { hardware ethernet 00:00:5e:00:53:09; option domain-search "other.example.test"; }\n'
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp)
+    results = _results(home)
+    assert results[CHECK_SEARCH][0] == "fail" and "'host' block sets domain-search" in results[CHECK_SEARCH][1]
+    assert results[CHECK_VPN][0] == "fail" and "'host' block sets domain-search" in results[CHECK_VPN][1]
+
+
+def test_chrony_refclocks_and_directives_that_pull_in_other_files_fail(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home, "hosts/alpha/chrony/home.conf", CHRONY + "refclock SHM 0\nsourcedir /etc/chrony/sources.d\ninclude x\n"
+    )
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "'refclock'" in detail and "'sourcedir'" in detail and "'include'" in detail
+
+
+def test_a_vpn_that_pushes_no_search_list_agrees_with_dhcp_that_hands_out_none(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option domain-name-servers 192.0.2.10, 192.0.2.20;\nsubnet 192.0.2.0 netmask 255.255.255.0 { }\n"
+    )
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        "\n".join(v for v in VPN.splitlines() if "SEARCH" not in v),
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_relay_whose_main_cf_cannot_be_read_is_a_failure(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "postfix" / "beta" / "etc" / "postfix" / "main.cf").write_bytes(b"\xff\xfe\x00")
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "cannot be read" in detail
+
+
+def test_a_static_search_list_in_a_yml_file_is_read_too(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/70-extra.yml", NETPLAN.replace("example.test]", "other.test]"))
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "70-extra.yml" in detail
+
+
+def test_a_server_directive_that_is_not_a_network_is_a_failure(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        VPN.replace("198.51.100.0 255.255.255.0", "not-an-address 255.255.255.0"),
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "not a network" in detail
+
+
+def test_single_quoted_push_parameters_are_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN.replace('"', "'"))
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_chrony_deny_directive_is_refused_because_rule_order_is_not_modelled(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", CHRONY + "deny 192.0.2.0/24\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "'deny'" in detail
+
+
+def test_adjacent_recursor_entries_together_cover_a_vpn_network(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "dns/recursor.yml",
+        "incoming:\n  allow_from:\n    - 192.0.2.0/24\n    - 198.51.100.0/25\n    - 198.51.100.128/25\n",
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_bridge_servers_explicit_network_is_checked_against_the_recursor(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    bridge = "server-bridge 203.0.113.1 255.255.255.0 203.0.113.100 203.0.113.200\n" + VPN.split("\n", 1)[1]
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", bridge)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "203.0.113.0/24" in detail
+
+
+def test_a_negated_recursor_entry_is_not_guessed_at(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "dns/recursor.yml", "incoming:\n  allow_from:\n    - 198.51.100.0/24\n    - '!198.51.100.8/29'\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "allow_from" in detail
+
+
+def test_only_the_dns_acl_counts_not_the_webservice_one(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "dns/recursor.yml",
+        "incoming:\n  allow_from:\n    - 192.0.2.0/24\nwebservice:\n  allow_from:\n    - 198.51.100.0/24\n",
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_recursive_yaml_alias_does_not_abort_the_pass(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/70-loop.yaml", "network: &n\n  again: *n\n")
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "70-loop.yaml cannot be read" in detail
+
+
+def test_chrony_cmdallow_is_held_to_the_same_networks_as_allow(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", CHRONY + "cmdallow 0.0.0.0/0\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "cmdallow" in detail
+
+
+def test_indented_openvpn_directives_are_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    indented = "\n".join("  " + line for line in VPN.splitlines()) + "\n"
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", indented)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_group_and_subnet_that_list_the_same_resolvers_in_another_order_fail_only_the_vpn_check(
+    tmp_path: Path,
+) -> None:
+    home = _home(tmp_path)
+    dhcp = (
+        "group {\n  option domain-name-servers 192.0.2.20, 192.0.2.10;\n"
+        "  subnet 192.0.2.0 netmask 255.255.255.0 { option domain-name-servers 192.0.2.10, 192.0.2.20; }\n"
+        "  host stray { hardware ethernet 00:00:5e:00:53:09; fixed-address 192.0.2.10; }\n}\n"
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(dhcp + 'option domain-search "lan.example.test", "example.test";\n')
+    from app.infra_agreement import check_agreement
+
+    results = {r.check: r for r in check_agreement(home)}
+    assert "domain-name-servers" not in results["resolvers-are-nameservers"].detail
+    assert results[CHECK_VPN].status == "fail" and "domain-name-servers" in results[CHECK_VPN].detail
+
+
+def test_a_domain_search_value_with_an_unquoted_domain_is_a_catalog_failure(tmp_path: Path) -> None:
+    from app.infra_agreement import CHECK_READABLE, check_agreement
+
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text('option domain-search "lan.example.test", unquoted.example.test;\n')
+    results = {r.check: r for r in check_agreement(home)}
+    assert results[CHECK_READABLE].status == "fail" and "domain-search" in results[CHECK_READABLE].detail
+
+
+def test_a_relayhost_given_as_a_parameter_is_compared_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host, upstream in (("alpha", "[mail.example.test]:587"), ("beta", "[other.example.test]:587")):
+        text = MAIN_CF.replace("HOST", host).replace("relayhost = [mail.example.test]:587", "relayhost = $upstream")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text + f"upstream = {upstream}\n")
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "mail.example.test" in detail and "other.example.test" in detail
+
+
+def test_a_relayhost_parameter_that_is_not_set_is_reported(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("relayhost = [mail.example.test]:587", "relayhost = $upstream")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "not set" in detail
+
+
+def test_an_invalid_yaml_date_does_not_abort_the_pass(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/beta/network/70-date.yaml", "network:\n  search: [2026-13-40]\n")
+    _write(home, "dns/recursor.yml", "incoming:\n  allow_from: [2026-13-40]\n")
+    results = _results(home)
+    assert results[CHECK_SEARCH][0] in ("fail", "ok") and results[CHECK_VPN][0] == "fail"
+
+
+def test_server_bridge_at_the_end_of_a_file_is_still_a_server(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for path in (home / "openvpn-clients-servers" / "server-at-site").glob("*.conf"):
+        path.unlink()
+    _write(home, "openvpn-clients-servers/server-at-site/b-server.conf", "server-bridge")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "server-bridge" in detail
+
+
+def test_an_openvpn_config_include_is_reported(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN + "config extra.inc\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "config directive" in detail
+
+
+def test_server_bridge_without_an_explicit_network_is_reported(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN + "server-bridge nogw\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "no explicit network" in detail
+
+
+def test_a_parameter_used_by_another_compared_setting_is_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host, level in (("alpha", "encrypt"), ("beta", "may")):
+        text = MAIN_CF.replace("HOST", host) + f"smtp_tls_security_level = $outbound_tls\noutbound_tls = {level}\n"
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "smtp_tls_security_level" in detail and "encrypt" in detail
+
+
+def test_the_hosts_own_name_in_a_setting_is_not_a_difference(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host) + "mydestination = $myhostname, localhost\n"
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_a_duplicate_search_key_is_refused(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "hosts/beta/network/70-dup.yaml",
+        "network:\n  search: [other.test]\n  search: [lan.example.test, example.test]\n",
+    )
+    status, detail = _results(home)[CHECK_SEARCH]
+    assert status == "fail" and "70-dup.yaml cannot be read" in detail
+
+
+def test_chained_yaml_aliases_do_not_make_the_walk_exponential(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, 40)]
+    _write(home, "hosts/beta/network/70-alias.yaml", "\n".join(lines) + "\n")
+    status, _ = _results(home)[CHECK_SEARCH]  # returns at all, within the test timeout
+    assert status in ("ok", "fail")
+
+
+def test_a_double_dash_prefix_on_a_directive_is_accepted(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    prefixed = "\n".join("--" + line for line in VPN.splitlines()) + "\n"
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", prefixed)
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_trailing_whitespace_inside_the_push_quotes_is_ignored(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN.replace('.10"', '.10 "'))
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "ok", detail
+
+
+def test_a_pushed_dns_option_is_reported_because_it_overrides_dhcp_option(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN + 'push "dns server 0 address 192.0.2.99"\n'
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "dns option" in detail
+
+
+def test_a_server_directive_with_no_network_is_reported(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text("subnet 192.0.2.0 netmask 255.255.255.0 { }\n")
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", "server\n")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "no network" in detail

@@ -43,6 +43,11 @@ def test_every_check_agrees_when_the_files_agree(tmp_path: Path) -> None:
         CHECK_READABLE: "ok",
         CHECK_RESERVED: "ok",
         CHECK_RESOLVERS: "ok",
+        # no hosts/, postfix/ or openvpn-clients-servers/ files exist in this checkout, so the per-host checks skip
+        "chrony-serves-the-house-lan-only": "skip",
+        "relays-agree": "skip",
+        "search-domains-match-dhcp": "skip",
+        "vpn-pushes-dhcp-settings": "skip",
     }
 
 
