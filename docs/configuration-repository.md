@@ -2,7 +2,7 @@
 
 home-warden holds code. What it serves and checks lives in a separate repository that you own: the *configuration repository*. Keep it **private**: it describes your network (names, addresses, who may relay mail) and must never be copied into this repository, its issues or its pull requests. The rule is `.agents/rules/no-private-infra.md`.
 
-This page suggests a layout. Nothing here is required by name: every location is a setting (an environment variable or an entry in `~/.config/home-warden/config.toml`), and the examples use documentation names only.
+This page suggests a layout, using documentation names only. Three locations are settings (`HOME_NGINX_CONF`, `PDNS_ZONES_YAML` and `HOME_REPO_DIR`, below). The checks of `infra-agreement-check` expect the other files at the paths shown, under the checkout, so follow the layout if you want them.
 
 ## Suggested repository
 
@@ -44,4 +44,3 @@ Run it in the configuration repository's own CI as well, so a mistake in one fil
 | `HOME_NGINX_CONF` | the repository's `nginx/conf/nginx.conf` |
 | `PDNS_ZONES_YAML` | the repository's `dns/zones.yml` |
 | `HOME_REPO_DIR` | the checkout, for the checks that read several files (default `~/home`) |
-| `HOME_WARDENETTE_*` | where the per-host gate reads, mirrors and applies it (see `AGENTS.md`) |

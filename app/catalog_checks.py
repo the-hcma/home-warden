@@ -739,7 +739,8 @@ def check_local_dns(name: str, service: dict, *, local_dns_port: int, timeout: f
             name,
             "local_dns",
             "fail",
-            f"no local A/AAAA record for {host} -- add one to the configuration repository's dns/zones.yml and reload first",
+            f"no local A/AAAA record for {host} -- add one to the configuration repository's dns/zones.yml "
+            "and reload first",
         )
     # The authoritative server having the record is not enough: nginx resolves
     # upstream.host through this host's own resolver, which may never ask the

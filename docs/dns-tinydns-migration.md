@@ -6,7 +6,7 @@ Converts the configuration repository's tinydns-format `dns/data` into the Power
 
 ## What it does
 
-- Parses exactly the tinydns line types an earlier design issue in the configuration repository identified as actually used: SOA (`Z`), NS with optional glue A (`&`), A+PTR (`=`), A-only (`+`), TXT (`'`), CNAME (`C`), and SRV via the generic record line (`:` type `33`, octal-escaped wire rdata). Any other line type is skipped and reported, never silently dropped.
+- Parses exactly the tinydns line types that the design issue in the configuration repository identified as actually used: SOA (`Z`), NS with optional glue A (`&`), A+PTR (`=`), A-only (`+`), TXT (`'`), CNAME (`C`), and SRV via the generic record line (`:` type `33`, octal-escaped wire rdata). Any other line type is skipped and reported, never silently dropped.
 - Buckets every record under the longest-matching zone apex, from the file's own `Z` (SOA) lines — the same apex-first, longest-match logic `app.catalog_checks.candidate_zone_names` uses for Cloudflare zone lookups, but against a closed set already known from the file.
 - Renders `zones.yml` (PowerDNS GeoIP-backend zone YAML — `launch=geoip`, no MaxMind/geo expansions, plain `records:` only) and `pdns.conf` (pointing the authoritative server at **loopback:853 only** — the recursor, unchanged, is what answers the real `:53` and forwards queries for these zones to loopback:853).
 
@@ -179,4 +179,4 @@ Rolling this out to the other servers and retiring tinydns is tracked in [#175](
 
 ## Dropping the tinydns backend after cutover
 
-Once the GeoIP backend has been running cleanly for a while, `pdns-backend-tinydns` / `tinydns-data` can be removed from the host — keep them installed until that's actually confirmed, per an earlier design issue in the configuration repository's own acceptance criteria.
+Once the GeoIP backend has been running cleanly for a while, `pdns-backend-tinydns` / `tinydns-data` can be removed from the host — keep them installed until that's actually confirmed, per the acceptance criteria of the design issue in the configuration repository.

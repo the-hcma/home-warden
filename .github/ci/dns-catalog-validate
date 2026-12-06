@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci/dns-catalog-validate — convert a CI-only tinydns fixture, then run the
 # real PowerDNS GeoIP backend against the generated zones.yml/pdns.conf and
-# dig-verify every record type the-hcma/home#16's mapping table handles.
+# dig-verify every record type the mapping table in the design issue in the configuration repository handles.
 # See the-hcma/home-warden#108 ("validate by actually running it, not just
 # by generating plausible YAML") and .github/ci/catalog-render-validate for
 # the render-then-validate-for-real pattern this mirrors.
