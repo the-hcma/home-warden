@@ -641,3 +641,11 @@ def test_a_chrony_file_whose_only_allow_names_a_foreign_network_is_not_also_call
     _write(home, "hosts/alpha/chrony/home.conf", "allow 203.0.113.0/24\n")
     status, detail = _results(home)[CHECK_CHRONY]
     assert status == "fail" and "203.0.113.0/24" in detail and "no allow directive" not in detail
+
+
+def test_an_unreadable_dhcpd6_conf_is_a_failure_not_an_empty_configuration(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    results = _results(home)
+    assert results[CHECK_RELAYS][0] == "fail" and "dhcpd6.conf exists but cannot be read" in results[CHECK_RELAYS][1]
+    assert results[CHECK_CHRONY][0] == "fail" and "dhcpd6.conf exists but cannot be read" in results[CHECK_CHRONY][1]

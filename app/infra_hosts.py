@@ -68,16 +68,19 @@ def check_hosts(home_dir: Path) -> list[AgreementResult]:
     """Every per-host check, in a fixed order, over the files under `home_dir`."""
     dhcp4 = _read(home_dir / "dhcp" / "dhcpd.conf")
     dhcp6 = _read(home_dir / "dhcp" / "dhcpd6.conf")
+    dhcp6_unreadable = dhcp6 is None and (home_dir / "dhcp" / "dhcpd6.conf").exists()
     view = _dhcp_view(dhcp4) if dhcp4 is not None else None
     return [
-        _chrony_serves_the_lan(home_dir, dhcp4, dhcp6),
-        _relays_agree(home_dir, dhcp6),
+        _chrony_serves_the_lan(home_dir, dhcp4, dhcp6, dhcp6_unreadable),
+        _relays_agree(home_dir, dhcp6, dhcp6_unreadable),
         _vpn_pushes_dhcp(home_dir, view),
         _search_domains_match(home_dir, view),
     ]
 
 
-def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None) -> AgreementResult:
+def _chrony_serves_the_lan(
+    home_dir: Path, dhcp4: str | None, dhcp6: str | None, dhcp6_unreadable: bool
+) -> AgreementResult:
     files = sorted((home_dir / "hosts").glob("*/chrony/*.conf"))
     if not files:
         return AgreementResult(CHECK_CHRONY, "no hosts/*/chrony/*.conf file exists", "skip")
@@ -89,6 +92,8 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
             CHECK_CHRONY, "DHCP declares no subnet, so no allow directive can be compared with the house LAN", "fail"
         )
     problems: list[str] = []
+    if dhcp6_unreadable:
+        problems.append("dhcp/dhcpd6.conf exists but cannot be read, so the IPv6 networks DHCP serves are not known")
     for path in files:
         name = _relative(path, home_dir)
         text = _read(path)
@@ -274,7 +279,7 @@ def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
     return value
 
 
-def _relays_agree(home_dir: Path, dhcp6: str | None) -> AgreementResult:
+def _relays_agree(home_dir: Path, dhcp6: str | None, dhcp6_unreadable: bool) -> AgreementResult:
     hosts = sorted(
         path.parent.parent.parent.name
         for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
@@ -285,6 +290,8 @@ def _relays_agree(home_dir: Path, dhcp6: str | None) -> AgreementResult:
     settings: dict[str, dict[str, str]] = {}
     problems: list[str] = []
     lan6 = {n for n in _lan_networks(None, dhcp6) if ":" in n}
+    if dhcp6_unreadable:
+        problems.append("dhcp/dhcpd6.conf exists but cannot be read, so the IPv6 networks DHCP serves are not known")
     for host in hosts:
         found = _main_cf_settings(home_dir / "postfix" / host / "etc" / "postfix" / "main.cf")
         if found is None:
