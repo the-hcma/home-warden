@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from http import HTTPStatus
@@ -11,10 +12,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel
 
-from app.home_warden_auth import get_session_username, require_session
+from app.home_warden_auth import get_session_username, is_admin_user, require_session
 from app.login_rate_limit import LoginRateLimiter
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger(__name__)
 
 
 class LoginRequest(BaseModel):
@@ -54,6 +56,11 @@ def login(request: Request, payload: LoginRequest) -> dict[str, str | bool]:
         authenticated = auth_backend(payload.username, payload.password)
     except RuntimeError as exc:
         raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    if authenticated and not is_admin_user(request, payload.username):
+        # Cleared PAM but is not named in admin_users. The caller learns nothing it would not learn from a wrong
+        # password, and the attempt counts against the rate limit like one.
+        logger.warning("login refused: %r cleared PAM but is not in admin_users", payload.username)
+        authenticated = False
     if not authenticated:
         limiter.record_failure(client_key)
         raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail="invalid username or password")

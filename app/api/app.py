@@ -32,6 +32,7 @@ from app.home_warden_auth import (
     get_session_username,
     require_session,
 )
+from app.home_warden_config import load_config
 from app.login_rate_limit import LoginRateLimiter
 from app.security_headers import add_security_headers
 
@@ -40,6 +41,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 def create_app(
     *,
+    admin_users: Callable[[], tuple[str, ...]] | None = None,
     authenticate_user: Callable[[str, str], bool] | None = None,
     login_rate_limiter: LoginRateLimiter | None = None,
     session_secret: str | None = None,
@@ -59,6 +61,8 @@ def create_app(
         same_site="strict",
         session_cookie=SESSION_COOKIE_NAME,
     )
+    # Who may use the UI once PAM has accepted them: read from the configuration on each request unless injected.
+    app.state.admin_users = admin_users or (lambda: load_config().admin_users)
     app.state.authenticate_user = authenticate_user or authenticate_with_pam
     # One limiter per app instance (mirrors authenticate_user/session_secret
     # injection above) so tests get isolated state instead of sharing a

@@ -502,6 +502,9 @@ write_home_warden_config() {
 # home-warden web UI config.
 # Set the HTTPS hostname nginx should serve the admin UI under.
 fqdn = "${fqdn}"
+# The accounts allowed to use the admin UI, once they have cleared PAM (the host's own login). While this is empty
+# nobody can log in. Example: admin_users = ["example-operator"]
+admin_users = []
 EOF
   else
     cat >"${home_warden_config_path}" <<'EOF'
@@ -1561,6 +1564,9 @@ main() {
     web_ui_enabled=1
     if ! is_valid_fqdn "${web_ui_fqdn_value}"; then
       echo "WARNING: fqdn ${web_ui_fqdn_value@Q} in ${home_warden_config_path} is not a valid host name; the web UI vhost will not work" >&2
+    fi
+    if ! hw_web_ui_admin_users_set "${home_warden_config_path}"; then
+      echo "WARNING: ${home_warden_config_path} names no admin_users, so nobody can log in to the web UI: add admin_users = [\"<account>\"] (the account still has to clear PAM)" >&2
     fi
   fi
 

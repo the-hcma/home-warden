@@ -8,8 +8,13 @@ import pytest
 @pytest.fixture(autouse=True)
 def _isolated_config_home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     # The served catalog (app.catalog_checks.load_served_catalog) merges in the web UI vhost when config.toml sets
-    # `fqdn`: point XDG_CONFIG_HOME at an empty directory so no test reads the operator's real config.
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
+    # `fqdn`: point XDG_CONFIG_HOME at a private directory so no test reads the operator's real config. The web UI lets
+    # in only the accounts named in `admin_users`, so the accounts the tests log in as are named there; a test that
+    # needs another list passes `admin_users=` to create_app or writes its own config.toml.
+    config_home = tmp_path_factory.mktemp("xdg-config")
+    (config_home / "home-warden").mkdir()
+    (config_home / "home-warden" / "config.toml").write_text('admin_users = ["alice", "tester"]\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
 
 
 @pytest.fixture(autouse=True)

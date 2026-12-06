@@ -54,6 +54,34 @@ if isinstance(fqdn, str):
 PYEOF
 }
 
+# hw_web_ui_admin_users_set <config.toml> — status 0 when the file names at least one account in `admin_users`, read
+# exactly as the backend does (app/home_warden_config.load_config: a list of non-empty names; anything else means nobody).
+# Used only to warn, so every failure to tell (no file, no python3, unreadable) is "not set" (status 1): a web UI nobody
+# may log in to is the safe state, and setup-service says so.
+hw_web_ui_admin_users_set() {
+  local -r config_path="${1:?hw_web_ui_admin_users_set needs the config.toml path}"
+  [[ -f "${config_path}" && -r "${config_path}" ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "${config_path}" <<'PYEOF'
+import sys
+
+try:
+    import tomllib
+
+    with open(sys.argv[1], "rb") as handle:
+        data = tomllib.load(handle)
+except Exception:
+    sys.exit(1)
+users = data.get("admin_users") if isinstance(data, dict) else None
+ok = (
+    isinstance(users, list)
+    and bool(users)
+    and all(isinstance(u, str) and u.strip() and u == u.strip() for u in users)
+)
+sys.exit(0 if ok else 1)
+PYEOF
+}
+
 # hw_web_ui_bundle_stale <repo_dir> — status 0 when app/api/static/dist/main.js is missing, empty or older than
 # the web/ inputs it is built from (web/src, web/build.mjs, web/package.json, web/pnpm-lock.yaml), or stamped with a
 # commit other than the checkout's HEAD (app/api/static/dist/commit-sha, written by web/build.mjs: the About panel shows

@@ -252,3 +252,84 @@ class _FakeClock:
 
     def advance(self, seconds: float) -> None:
         self._now += seconds
+
+
+def _client_with_admins(admins: list[str], *, authenticate=None) -> TestClient:
+    return TestClient(
+        create_app(
+            admin_users=lambda: tuple(admins),
+            authenticate_user=authenticate or (lambda username, password: password == "pam-ok"),
+            session_secret="test-session-secret",
+        ),
+        base_url="https://testserver",
+    )
+
+
+def test_an_account_that_clears_pam_but_is_not_an_admin_user_is_refused() -> None:
+    client = _client_with_admins(["operator"])
+    resp = client.post("/auth/login", json={"username": "stranger", "password": "pam-ok"})
+    assert resp.status_code == HTTPStatus.UNAUTHORIZED
+    assert resp.json()["detail"] == "invalid username or password"  # the same answer as for a wrong password
+    assert SESSION_COOKIE_NAME not in resp.cookies
+    assert client.get("/auth/session").status_code == HTTPStatus.UNAUTHORIZED
+
+
+def test_an_admin_user_who_fails_pam_is_refused() -> None:
+    client = _client_with_admins(["operator"])
+    resp = client.post("/auth/login", json={"username": "operator", "password": "wrong"})
+    assert resp.status_code == HTTPStatus.UNAUTHORIZED
+    assert SESSION_COOKIE_NAME not in resp.cookies
+
+
+def test_an_admin_user_who_clears_pam_is_let_in() -> None:
+    client = _client_with_admins(["operator"])
+    resp = client.post("/auth/login", json={"username": "operator", "password": "pam-ok"})
+    assert resp.status_code == HTTPStatus.OK
+    assert client.get("/auth/session").json() == {"authenticated": True, "username": "operator"}
+
+
+def test_nobody_is_let_in_when_no_admin_user_is_configured() -> None:
+    client = _client_with_admins([])
+    resp = client.post("/auth/login", json={"username": "operator", "password": "pam-ok"})
+    assert resp.status_code == HTTPStatus.UNAUTHORIZED
+
+
+def test_a_refused_account_counts_against_the_login_rate_limit() -> None:
+    limiter = LoginRateLimiter()
+    client = TestClient(
+        create_app(
+            admin_users=lambda: ("operator",),
+            authenticate_user=lambda username, password: True,
+            login_rate_limiter=limiter,
+            session_secret="test-session-secret",
+        ),
+        base_url="https://testserver",
+    )
+    statuses = [
+        client.post("/auth/login", json={"username": "stranger", "password": "pam-ok"}).status_code for _ in range(12)
+    ]
+    assert HTTPStatus.TOO_MANY_REQUESTS in statuses
+
+
+def test_a_session_ends_when_its_account_is_removed_from_admin_users() -> None:
+    admins = ["operator"]
+    client = _client_with_admins(admins)
+    assert client.post("/auth/login", json={"username": "operator", "password": "pam-ok"}).status_code == HTTPStatus.OK
+    assert client.get("/auth/session").status_code == HTTPStatus.OK
+    admins.clear()
+    assert client.get("/auth/session").status_code == HTTPStatus.UNAUTHORIZED
+    assert client.get("/", follow_redirects=False).status_code == HTTPStatus.SEE_OTHER
+
+
+def test_the_default_list_comes_from_the_configuration(tmp_path, monkeypatch) -> None:
+    (tmp_path / "home-warden").mkdir()
+    (tmp_path / "home-warden" / "config.toml").write_text('admin_users = ["operator"]\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    client = TestClient(
+        create_app(authenticate_user=lambda username, password: True, session_secret="test-session-secret"),
+        base_url="https://testserver",
+    )
+    assert (
+        client.post("/auth/login", json={"username": "alice", "password": "x"}).status_code == HTTPStatus.UNAUTHORIZED
+    )
+    assert client.post("/auth/login", json={"username": "operator", "password": "x"}).status_code == HTTPStatus.OK

@@ -205,7 +205,7 @@ def test_health_catalog_unhealthy_when_any_check_fails(tmp_path: Path) -> None:
 def test_health_catalog_includes_web_ui_service_when_fqdn_set(tmp_path: Path, monkeypatch) -> None:
     config_dir = tmp_path / "xdg" / "home-warden"
     config_dir.mkdir(parents=True)
-    (config_dir / "config.toml").write_text('fqdn = "warden.example.com"\n')
+    (config_dir / "config.toml").write_text('admin_users = ["tester"]\nfqdn = "warden.example.com"\n')
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     catalog_path = tmp_path / "services.json"
     catalog_path.write_text(json.dumps({"services": []}))
@@ -227,7 +227,7 @@ def test_health_catalog_includes_web_ui_service_when_fqdn_set(tmp_path: Path, mo
 def test_health_catalog_reserved_name_collision_is_a_500(tmp_path: Path, monkeypatch) -> None:
     config_dir = tmp_path / "xdg" / "home-warden"
     config_dir.mkdir(parents=True)
-    (config_dir / "config.toml").write_text('fqdn = "warden.example.com"\n')
+    (config_dir / "config.toml").write_text('admin_users = ["tester"]\nfqdn = "warden.example.com"\n')
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     catalog_path = tmp_path / "services.json"
     catalog_path.write_text(json.dumps({"services": [{"name": "home-warden", "kind": "static"}]}))
