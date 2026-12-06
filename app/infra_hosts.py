@@ -5,13 +5,14 @@ serve it and compare those files with each other, found by directory convention,
 a host is adding a directory.
 
 - `chrony-serves-the-house-lan-only`: every `hosts/*/chrony/*.conf` allows NTP clients only from the networks DHCP
-  serves (the `subnet` blocks of `dhcp/dhcpd.conf` and the `subnet6` blocks of `dhcp/dhcpd6.conf`), allows at least one,
-  and neither defines time sources (`server`, `pool`, `peer`, `refclock`, `sourcedir`), serves an unsynchronised clock
-  (`local`, `orphan`), nor pulls in files the check does not read (`include`, `confdir`), nor sets `deny` or `cmddeny`
-  (rule order is not modelled); `cmdallow` is held to the same networks as `allow`.
+  serves (the `subnet` blocks of `dhcp/dhcpd.conf` and the `subnet6` blocks of `dhcp/dhcpd6.conf`) and allows every
+  one of them. It defines no time source (`server`, `pool`, `peer`, `refclock`, `sourcedir`), does not serve an
+  unsynchronised clock (`local`, `orphan`), pulls in no file the check does not read (`include`, `confdir`) and sets
+  no `deny` or `cmddeny` (rule order is not modelled); `cmdallow` is held to the same networks as `allow`.
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
-  only private, loopback or link-local networks.
+  only private, loopback or link-local networks. A relay that may use IPv6 (`inet_protocols` `all`, the default, or
+  `ipv6`) has an IPv6 LAN prefix in `mynetworks`.
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
@@ -93,7 +94,7 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
         if text is None:
             problems.append(f"{name} cannot be read")
             continue
-        allowed = 0
+        allowed: set[str] = set()
         for directive in _chrony_directives(text):
             keyword = directive[0].lower()
             if keyword in _CHRONY_FORBIDDEN:
@@ -103,12 +104,18 @@ def _chrony_serves_the_lan(home_dir: Path, dhcp4: str | None, dhcp6: str | None)
                     f"{name} has a '{keyword}' directive; the check does not model rule order, so remove it"
                 )
             elif keyword in ("allow", "cmdallow"):
-                allowed += keyword == "allow"
                 problem = _chrony_allow_problem(directive[1:], lan)
                 if problem:
                     problems.append(f"{name}: {keyword} {problem.removeprefix('allow ')}")
+                elif keyword == "allow":
+                    allowed.add(str(ipaddress.ip_network(directive[1], strict=False)))
         if not allowed:
             problems.append(f"{name} has no allow directive, so it serves no NTP clients")
+        problems.extend(
+            f"{name} does not allow {network}, which DHCP serves, so those clients get no time from it"
+            for network in sorted(lan - allowed)
+            if allowed
+        )
     if problems:
         return AgreementResult(CHECK_CHRONY, "; ".join(problems), "fail")
     return AgreementResult(
@@ -190,6 +197,23 @@ def _main_cf_settings(path: Path) -> dict[str, str] | None:
     return settings
 
 
+def _ipv6_problems(settings: dict[str, str]) -> list[str]:
+    """A relay that may speak IPv6 (`inet_protocols` is `all`, the default, or names ipv6) needs an IPv6 LAN prefix in
+    `mynetworks`: without one a client that tried IPv6 is refused relaying ("Relay access denied") instead of falling
+    back to IPv4."""
+    protocols = settings.get("inet_protocols", "all").lower()
+    if "all" not in protocols and "ipv6" not in protocols:
+        return []
+    for item in re.split(r"[,\s]+", settings.get("mynetworks", "").strip()):
+        try:
+            network = ipaddress.ip_network(item.strip("[]").replace("]/", "/"), strict=False)
+        except ValueError:
+            continue
+        if network.version == 6 and not (network.is_loopback or network.is_link_local):
+            return []
+    return ["inet_protocols allows IPv6 but mynetworks has no IPv6 LAN prefix, so an IPv6 client is refused relaying"]
+
+
 def _mynetworks_problems(value: str | None) -> list[str]:
     if value is None:
         return ["mynetworks is not set"]
@@ -253,6 +277,7 @@ def _relays_agree(home_dir: Path) -> AgreementResult:
             continue
         settings[host] = found
         problems.extend(f"postfix/{host}: {problem}" for problem in _mynetworks_problems(found.get("mynetworks")))
+        problems.extend(f"postfix/{host}: {problem}" for problem in _ipv6_problems(found))
     if len(settings) > 1:
         first, *others = sorted(settings)
         for key in _RELAY_KEYS:

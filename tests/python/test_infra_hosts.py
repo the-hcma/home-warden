@@ -535,3 +535,29 @@ def test_a_server_directive_with_no_network_is_reported(tmp_path: Path) -> None:
     _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", "server\n")
     status, detail = _results(home)[CHECK_VPN]
     assert status == "fail" and "no network" in detail
+
+
+def test_chrony_that_leaves_out_a_network_dhcp_serves_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/alpha/chrony/home.conf", "allow 192.0.2.0/24\n")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "alpha" in detail and "does not allow 2001:db8:1::/64" in detail
+
+
+def test_a_relay_that_may_use_ipv6_needs_an_ipv6_lan_prefix(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4\n", "")  # the default is all
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "no IPv6 LAN prefix" in detail
+
+
+def test_a_dual_stack_relay_with_an_ipv6_lan_prefix_agrees(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        text = text.replace("198.51.100.0/24", "198.51.100.0/24, [2001:db8:1::]/64")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
