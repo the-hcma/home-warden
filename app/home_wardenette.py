@@ -1,14 +1,14 @@
-"""home-wardenette: keep applepie's checkout of thehcma/home current, check that what the services will read is exactly the merged
-thehcma/home, and apply what changed.
+"""home-wardenette: keep a host's checkout of its configuration repository current, check that what the services will read is
+exactly the merged repository, and apply what changed.
 
-  home-wardenette --pull     fetch and fast-forward the checkout (what the sysadmin timer does; the only mode that needs the
-                             GitHub credential, so it runs as sysadmin and the other modes never get it)
+  home-wardenette --pull     fetch and fast-forward the checkout (what the puller's timer does; the only mode that needs the
+                             repository credential, so it runs as the puller's user and the other modes never get it)
   home-wardenette --check    one report-only run: changes nothing on the services
   home-wardenette --apply    one run that also applies what changed: DNS reload, DHCP restart, Postfix reload (what the root
                              timer runs)
   home-wardenette --status   show the gate's state; changes nothing (with --pull: the puller's state)
 
-The change gate (https://github.com/thehcma/home/issues/29): --pull is phase 1, --check phase 2, --apply phase 3.
+The change gate: --pull is phase 1, --check phase 2, --apply phase 3.
 
 --pull: fetch first, then `merge --ff-only`, so a diverged or dirty checkout fails loudly and the fetch still records what
 upstream is. One NOTE or ERROR line per run. When runs have failed continuously for HOME_WARDENETTE_PULL_STALE_AFTER seconds
@@ -17,14 +17,14 @@ outage; a success clears it. A run that finds the lock held is not a failure. Th
 directory (the outage start is kept there): that shows as ERROR HOME_WARDENETTE_PULL_STATE_UNWRITABLE and a failed unit. Git is
 pointed at the pinned git directory and never follows the `.git` file inside the checkout, because the checkout is on an NFS
 export other hosts can write to: a rewritten `.git` file could otherwise make git run hooks or a core.sshCommand of someone
-else's choosing as sysadmin. Hooks and fsmonitor are off.
+else's choosing as the puller's user. Hooks and fsmonitor are off.
 Before the fetch, a *.lock file in the git directory (or under refs/) older than HOME_WARDENETTE_PULL_STALE_LOCK_AFTER is removed when no
 git process runs on the host: a git killed mid-write leaves one, and every later pull then fails until it is deleted. One NOTE per file, or one STALE_LOCK_KEPT
 NOTE when a git process (or an unreadable process list) keeps them.
 
 Per run, under one lock, every external command with a timeout:
   1. HEAD of the checkout must equal its upstream (the puller only fast-forwards; a local commit is refused).
-  2. Work out which areas changed since the last confirmed commit: dns/, dhcp/, postfix/applepie/.
+  2. Work out which areas changed since the last confirmed commit: dns/, dhcp/ and this host's Postfix directory (postfix/<host>/).
   3. Snapshot: every file of those areas is read from the mirror, hashed against the blob id in the git tree of HEAD, and the
      bytes that were hashed are written to a root-private temporary directory. A file that is missing, differs or is
      reached through a symlink is retried next cycle and becomes a problem only after a grace period. Steps 4 and 5 run
@@ -42,18 +42,19 @@ Per run, under one lock, every external command with a timeout:
      DNS is also applied when its files did not change but the running server is behind them. An area that was applied stays
      applied for this commit, so a retry only repeats what failed; after HOME_WARDENETTE_APPLY_TRIES attempts it stops and mails.
      The first --apply run on a host with no confirmed commit only records HEAD (HOME_WARDENETTE_BASELINE): it never restarts
-     services to catch up with history. Changes under hosts/applepie/systemd/ are never applied.
+     services to catch up with history. Changes under hosts/ (the systemd units) are never applied.
   7. Everything passed (and, with --apply, was applied and verified): HEAD is recorded as confirmed.
 A problem mails root once per commit and problem code; an apply mails root once with what was applied.
 `touch STATE/HOLD` pauses the gate.
 
-Settings come from the environment (the defaults are the applepie layout):
-  HOME_WARDENETTE_GIT_DIR      /home/sysadmin/.local/share/home.git   (the puller's git directory; the gate only reads it)
-  HOME_WARDENETTE_MIRROR       /stash/home
+Settings come from the environment. The ones marked (required) have no default, because where the repository lives is a
+fact of the host:
+  HOME_WARDENETTE_GIT_DIR      (required)  the puller's git directory; the gate only reads it
+  HOME_WARDENETTE_MIRROR       (required)  the mirror of the work tree that the services read
   HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, first-seen, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
-  HOME_WARDENETTE_REPO_URL     https://github.com/thehcma/home   (the apply mail links the commit, pull request and issues here; empty turns the links off)
+  HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
   HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
   HOME_WARDENETTE_POSTFIX_ETC  /etc/postfix
   HOME_WARDENETTE_STEP_TIMEOUT 120      seconds for each validator
@@ -61,12 +62,15 @@ Settings come from the environment (the defaults are the applepie layout):
   HOME_WARDENETTE_LIVE_GRACE   3600     seconds live DNS may differ from HEAD before it is a problem (--check), or the live check may fail to run (also --apply)
   HOME_WARDENETTE_APPLY_TRIES  3        attempts to apply one commit before the gate gives up on it
   HOME_WARDENETTE_SETTLE       3        seconds a restarted or reloaded service gets before it is judged
-  HOME_WARDENETTE_PULL_CHECKOUT    /a_star/infra/home   (--pull: the work tree, on the NFS export)
+  HOME_WARDENETTE_PULL_CHECKOUT    (required)  --pull: the work tree
   HOME_WARDENETTE_PULL_STATE       ~/.local/state/home-wardenette-pull   (--pull: lock, last-sync, first-failure, alerted, last-error)
   HOME_WARDENETTE_PULL_GIT_TIMEOUT 60     seconds for each git network step
   HOME_WARDENETTE_PULL_STALE_AFTER 3600   seconds of continuous failure before the one mail
   HOME_WARDENETTE_PULL_STALE_LOCK_AFTER 600  seconds old a git *.lock file in the git directory must be before --pull removes it (only when no git runs)
-  HOME_WARDENETTE_CHROOT_EXEC  /usr/local/sbin/arm64-chroot-exec
+  HOME_WARDENETTE_CHROOT_EXEC  (empty)   a wrapper to run pdns_control through (a chroot helper); empty runs it directly
+  HOME_WARDENETTE_POSTFIX_DIR  postfix/<short host name>   this host's Postfix directory in the repository
+  HOME_WARDENETTE_PDNS_UNIT    pdns            the unit named in the apply mail when pdns.conf changed (a restart is left by hand)
+  HOME_WARDENETTE_RECURSOR_UNIT pdns-recursor  the same for recursor.yml
   HOME_WARDENETTE_SYSTEMCTL    /usr/bin/systemctl
   HOME_WARDENETTE_POSTFIX      /usr/sbin/postfix
 
@@ -90,7 +94,14 @@ import sys
 import tempfile
 import time
 
-AREAS = {"dhcp": ("dhcp/",), "dns": ("dns/",), "postfix": ("postfix/applepie/",)}
+AREA_NAMES = ("dhcp", "dns", "postfix")
+
+
+def area_prefixes(cfg):
+    """The path prefixes of each area in the repository: dhcp/ and dns/, and the Postfix directory of this host."""
+    return {"dhcp": ("dhcp/",), "dns": ("dns/",), "postfix": (cfg["postfix_dir"].strip("/") + "/",)}
+
+
 # Files outside an area that its validator reads: they are hashed with the area, and a change to them re-runs the area.
 INPUTS = {"dhcp": ("dns/zones.yml",)}
 
@@ -108,14 +119,25 @@ def number(name: str, default: str) -> int:
     return int(value)
 
 
+def required(name):
+    """A setting with no default: where the repository lives is a fact of the host, not of this program."""
+    value = os.environ.get(name, "")
+    if not value:
+        raise Gate("HOME_WARDENETTE_BAD_SETTING", "%s is not set" % name)
+    return value
+
+
 def settings():
     env = os.environ.get
     return {
-        "git_dir": env("HOME_WARDENETTE_GIT_DIR", "/home/sysadmin/.local/share/home.git"),
-        "mirror": env("HOME_WARDENETTE_MIRROR", "/stash/home"),
+        "git_dir": required("HOME_WARDENETTE_GIT_DIR"),
+        "mirror": required("HOME_WARDENETTE_MIRROR"),
+        "pdns_unit": env("HOME_WARDENETTE_PDNS_UNIT", "pdns"),
+        "recursor_unit": env("HOME_WARDENETTE_RECURSOR_UNIT", "pdns-recursor"),
+        "postfix_dir": env("HOME_WARDENETTE_POSTFIX_DIR") or "postfix/" + os.uname().nodename.split(".")[0],
         "state": env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette"),
         "mail_to": env("HOME_WARDENETTE_MAIL_TO", "root"),
-        "repo_url": env("HOME_WARDENETTE_REPO_URL", "https://github.com/thehcma/home").rstrip("/"),
+        "repo_url": env("HOME_WARDENETTE_REPO_URL", "").rstrip("/"),
         "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
         "postconf": env("HOME_WARDENETTE_POSTCONF", "/usr/sbin/postconf"),
         "postfix_etc": env("HOME_WARDENETTE_POSTFIX_ETC", "/etc/postfix"),
@@ -124,7 +146,7 @@ def settings():
         "live_grace": number("HOME_WARDENETTE_LIVE_GRACE", "3600"),
         "tries": number("HOME_WARDENETTE_APPLY_TRIES", "3"),
         "settle": number("HOME_WARDENETTE_SETTLE", "3"),
-        "chroot_exec": env("HOME_WARDENETTE_CHROOT_EXEC", "/usr/local/sbin/arm64-chroot-exec"),
+        "chroot_exec": env("HOME_WARDENETTE_CHROOT_EXEC", ""),
         "systemctl": env("HOME_WARDENETTE_SYSTEMCTL", "/usr/bin/systemctl"),
         "postfix": env("HOME_WARDENETTE_POSTFIX", "/usr/sbin/postfix"),
     }
@@ -237,19 +259,16 @@ def changed_areas(cfg, base, head, inputs=True):
     """Areas with a changed file; with inputs=True also those whose validator reads a changed file outside the area. Only a
     change inside an area itself is applied: dns/zones.yml is an input of the DHCP validation, and DHCP needs no restart for it."""
     if not base:
-        return sorted(AREAS)
+        return sorted(AREA_NAMES)
     try:
         names = git_raw(cfg, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head).decode().split("\0")
     except Gate:
-        return sorted(AREAS)  # the last confirmed commit is gone from the clone: check everything
+        return sorted(AREA_NAMES)  # the last confirmed commit is gone from the clone: check everything
     return sorted(
         area
-        for area, prefixes in AREAS.items()
+        for area, prefixes in area_prefixes(cfg).items()
         if any(n.startswith(p) for n in names for p in prefixes + (INPUTS.get(area, ()) if inputs else ()))
     )
-
-
-RESTART_BY_HAND = {"dns/pdns.conf": "pdns-arm64", "dns/recursor.yml": "pdns-recursor-arm64"}
 
 
 def restart_hints(cfg, base, head):
@@ -260,12 +279,13 @@ def restart_hints(cfg, base, head):
         names = git_raw(cfg, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head).decode().split("\0")
     except Gate:
         return []
-    return sorted({(RESTART_BY_HAND[n], n) for n in names if n in RESTART_BY_HAND})
+    by_hand = {"dns/pdns.conf": cfg["pdns_unit"], "dns/recursor.yml": cfg["recursor_unit"]}
+    return sorted({(by_hand[n], n) for n in names if n in by_hand})
 
 
 def tree_entries(cfg, head, areas):
     """(mode, blob id, path) of every file HEAD's tree has under the given areas and their inputs."""
-    prefixes = [p for area in areas for p in AREAS[area] + INPUTS.get(area, ())]
+    prefixes = [p for area in areas for p in area_prefixes(cfg)[area] + INPUTS.get(area, ())]
     listing = git_raw(cfg, "ls-tree", "-r", "-z", head, "--", *prefixes).decode()
     entries = []
     for entry in filter(None, listing.split("\0")):
@@ -384,20 +404,21 @@ def overlay(source, target):
 
 
 def validate_postfix(cfg):
-    source = script(cfg, "postfix", "applepie", "etc", "postfix")
+    where = cfg["postfix_dir"].strip("/")
+    source = script(cfg, *where.split("/"), "etc", "postfix")
     if not os.path.isdir(source):
-        return 1, "HEAD has no files under postfix/applepie/etc/postfix/, so there is nothing to check"
+        return 1, "HEAD has no files under %s/etc/postfix/, so there is nothing to check" % where
     if not os.path.isfile(
         os.path.join(source, "main.cf")
     ):  # the staged copy would keep the live main.cf and pass on the old settings
-        return 1, "HEAD has no postfix/applepie/etc/postfix/main.cf, so the check would run against the old live one"
+        return 1, "HEAD has no %s/etc/postfix/main.cf, so the check would run against the old live one" % where
     for folder, dirs, files in os.walk(source):
         links = [n for n in dirs + files if os.path.islink(os.path.join(folder, n))]
         if links:  # a link would be resolved against the staging directory, not the verified files
             return (
                 1,
-                "postfix/applepie/etc/postfix holds a tracked symlink (%s); the gate cannot check it"
-                % os.path.join(folder, links[0])[len(source) + 1 :],
+                "%s/etc/postfix holds a tracked symlink (%s); the gate cannot check it"
+                % (where, os.path.join(folder, links[0])[len(source) + 1 :]),
             )
     stage = tempfile.mkdtemp(prefix="home-wardenette-postfix-")
     try:
@@ -563,7 +584,12 @@ def stays_active(cfg, unit):
 def apply_dns(cfg):
     for command in ("reload", "rediscover", "purge"):
         status, out = run(
-            [cfg["chroot_exec"], "/usr/bin/pdns_control", "--socket-dir=/var/lib/powerdns", command],
+            [
+                *([cfg["chroot_exec"]] if cfg["chroot_exec"] else []),
+                "/usr/bin/pdns_control",
+                "--socket-dir=/var/lib/powerdns",
+                command,
+            ],
             cfg["step_timeout"],
         )
         if status != 0:
@@ -692,7 +718,7 @@ def applied_diff(cfg, head, fresh):
     base = cfg.get("base")
     if not base:
         return "No earlier confirmed commit to compare with."
-    paths = [p for area in fresh for p in AREAS[area]]
+    paths = [p for area in fresh for p in area_prefixes(cfg)[area]]
     try:
         flags = (
             "--no-color",
@@ -907,15 +933,15 @@ def check(cfg, force=False):
         return 0
     # A HEAD that is already confirmed is evaluated in full when it is evaluated again (forced, or unfinished before).
     everything = force or confirmed == head
-    areas = sorted(AREAS) if everything else changed_areas(cfg, confirmed, head)
+    areas = sorted(AREA_NAMES) if everything else changed_areas(cfg, confirmed, head)
     # What is applied: everything only on an explicit --apply --force. An evaluation that merely repeats (an unfinished or a
     # --check --force one) applies the areas that changed since the confirmed commit, which is none for a confirmed HEAD.
     owed = [
-        a for a in read_state(cfg, "owed-areas").split(",") if a in AREAS
+        a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES
     ]  # started by an earlier run (this or an older commit), not confirmed
     cfg = dict(
         cfg,
-        own=sorted(AREAS) if force else changed_areas(cfg, confirmed, head, inputs=False),
+        own=sorted(AREA_NAMES) if force else changed_areas(cfg, confirmed, head, inputs=False),
         owed=owed,
         forced=force,
         base=confirmed,
@@ -949,7 +975,7 @@ def evaluate(cfg, head, areas, waited, snap):
         "forced"
     ):  # a forced apply owes every area from the start: a wait below must not drop that
         write_state(cfg, "owed-areas", ",".join(sorted(set(cfg["own"]) | set(cfg["owed"]))))
-    differing, unsafe = snapshot(cfg, head, sorted(AREAS), snap)
+    differing, unsafe = snapshot(cfg, head, sorted(AREA_NAMES), snap)
     if differing:
         detail = "%d file(s) in %s differ from HEAD, first %s, for %ds" % (
             len(differing),
@@ -1066,17 +1092,15 @@ def status(cfg):
     return 0
 
 
-# ---- --pull: keep the checkout current (runs as sysadmin, the only user with the GitHub credential) ----
-
-DEFAULT_GIT_DIR = "/home/sysadmin/.local/share/home.git"
+# ---- --pull: keep the checkout current (runs as the puller's user, the only user with the repository credential) ----
 
 
 def pull_settings():
     env = os.environ.get
     state_home = env("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     return {
-        "checkout": env("HOME_WARDENETTE_PULL_CHECKOUT", "/a_star/infra/home"),
-        "git_dir": env("HOME_WARDENETTE_GIT_DIR", DEFAULT_GIT_DIR),
+        "checkout": required("HOME_WARDENETTE_PULL_CHECKOUT"),
+        "git_dir": required("HOME_WARDENETTE_GIT_DIR"),
         "state": env("HOME_WARDENETTE_PULL_STATE", os.path.join(state_home, "home-wardenette-pull")),
         "git_timeout": number("HOME_WARDENETTE_PULL_GIT_TIMEOUT", "60"),
         "stale_after": number("HOME_WARDENETTE_PULL_STALE_AFTER", "3600"),
@@ -1090,7 +1114,7 @@ def pull_git(
     cfg, *args, timeout=None
 ):  # timeout=None: the same bound as the network steps, so a hung checkout cannot stall any call
     """(exit status, output). The only way --pull runs git: explicit git directory and work tree, no hooks, no fsmonitor, never a
-    prompt. The caller's environment is kept (the deploy key and the SSH alias come from sysadmin's home). A timeout ends the whole
+    prompt. The caller's environment is kept (the deploy key and the SSH alias come from the puller's home). A timeout ends the whole
     process group, so an ssh child cannot outlive it."""
     cmd = [
         "git",
@@ -1181,13 +1205,13 @@ def pull_fail(cfg, code, message):
     if now - int(first) >= cfg["stale_after"] and not os.path.exists(os.path.join(cfg["state"], "alerted")):
         host = os.uname().nodename
         body = (
-            "%s\n\nCode: %s\nNothing merged to thehcma/home reaches the services on %s until this is repaired.\n"
+            "%s\n\nCode: %s\nNothing merged to the configuration repository reaches the services on %s until this is repaired.\n"
             "Look: journalctl -u home-wardenette-pull -n 20, then home-wardenette --pull --status."
             % (message, code, host)
         )
         if send_mail(
             cfg,
-            "home-wardenette pull on %s: thehcma/home has not updated for %d minutes"
+            "home-wardenette pull on %s: the configuration repository has not updated for %d minutes"
             % (host, (cfg["stale_after"] + 59) // 60),
             body,
         ):
@@ -1326,7 +1350,9 @@ def pull(cfg):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--pull", action="store_true", help="fetch and fast-forward the checkout (runs as sysadmin)")
+    mode.add_argument(
+        "--pull", action="store_true", help="fetch and fast-forward the checkout (runs as the puller's user)"
+    )
     mode.add_argument("--check", action="store_true", help="one report-only run")
     mode.add_argument("--apply", action="store_true", help="one run that also applies what changed")
     parser.add_argument("--status", action="store_true", help="show the gate's state (with --pull: the puller's)")

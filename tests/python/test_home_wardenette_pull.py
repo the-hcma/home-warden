@@ -330,7 +330,7 @@ class Pull(unittest.TestCase):
             self.assertEqual(handle.read(), "edited locally")
 
     def test_a_rewritten_dot_git_file_and_a_hook_are_never_followed(self):
-        # The applepie layout: the work tree has a `.git` FILE pointing at a git directory elsewhere. Anyone who can write
+        # A layout where the work tree has a `.git` FILE pointing at a git directory elsewhere. Anyone who can write
         # to the work tree (an NFS export) can rewrite that file; the script must use the pinned git directory instead.
         # The hostile directory is a working clone of the same origin, so following it would succeed and move IT, not
         # the pinned one: the assertions below tell the two apart.

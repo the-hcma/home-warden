@@ -87,7 +87,7 @@ class GateCase(unittest.TestCase):
                 "dns/scripts/check-live-dns": STUB_LIVE,
                 "dhcp/dhcpd.conf": "ok 1\n",
                 "dhcp/scripts/validate-dhcp": STUB_DHCP,
-                "postfix/applepie/etc/postfix/main.cf": "ok 1\n",
+                "postfix/gatehost/etc/postfix/main.cf": "ok 1\n",
                 "README.md": "readme 1\n",
             }
         )
@@ -125,6 +125,7 @@ class GateCase(unittest.TestCase):
             "PATH": os.environ.get("PATH", ""),
             "HOME_WARDENETTE_GIT_DIR": os.path.join(self.clone, ".git"),
             "HOME_WARDENETTE_MIRROR": self.mirror,
+            "HOME_WARDENETTE_POSTFIX_DIR": "postfix/gatehost",
             "HOME_WARDENETTE_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
@@ -169,6 +170,7 @@ class GateCase(unittest.TestCase):
         env = {
             "HOME_WARDENETTE_GIT_DIR": os.path.join(self.clone, ".git"),
             "HOME_WARDENETTE_MIRROR": self.mirror,
+            "HOME_WARDENETTE_POSTFIX_DIR": "postfix/gatehost",
             "HOME_WARDENETTE_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
         }
@@ -253,7 +255,7 @@ class Check(GateCase):
 
     def test_postfix_is_checked_against_a_staged_copy_with_the_mirrored_file_laid_over_it(self):
         self.gate()
-        self.commit({"postfix/applepie/etc/postfix/main.cf": "BAD\n"})
+        self.commit({"postfix/gatehost/etc/postfix/main.cf": "BAD\n"})
         self.sync()
         code, out = self.gate()
         self.assertEqual(code, 1, out)
@@ -380,6 +382,31 @@ class Check(GateCase):
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
 
+    def test_where_the_repository_lives_has_no_default(self):
+        for name in ("HOME_WARDENETTE_GIT_DIR", "HOME_WARDENETTE_MIRROR"):
+            code, out = self.gate(**{name: ""})
+            self.assertEqual(code, 2, out)
+            self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+            self.assertIn("%s is not set" % name, out)
+
+    def test_the_postfix_directory_defaults_to_the_short_host_name(self):
+        module = self.load_module()
+        env = {k: v for k, v in os.environ.items() if k != "HOME_WARDENETTE_POSTFIX_DIR"}
+        env.update({"HOME_WARDENETTE_GIT_DIR": "/x/git", "HOME_WARDENETTE_MIRROR": "/x/mirror"})
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, env, clear=True):
+            cfg = module.settings()
+        self.assertEqual(cfg["postfix_dir"], "postfix/" + os.uname().nodename.split(".")[0])
+        self.assertEqual(cfg["repo_url"], "")  # no link target unless one is configured
+        self.assertEqual(cfg["chroot_exec"], "")  # pdns_control runs directly unless a wrapper is configured
+        self.assertEqual((cfg["pdns_unit"], cfg["recursor_unit"]), ("pdns", "pdns-recursor"))
+
+    def test_the_postfix_area_follows_the_configured_directory(self):
+        module = self.load_module()
+        cfg = {"postfix_dir": "postfix/other/"}
+        self.assertEqual(module.area_prefixes(cfg)["postfix"], ("postfix/other/",))
+
     def test_status_does_not_create_the_state_directory(self):
         code, _ = self.gate("--status")
         self.assertEqual(code, 0)
@@ -398,9 +425,9 @@ class Check(GateCase):
 
     def test_an_untracked_file_in_the_mirror_is_never_staged_for_postfix(self):
         self.gate()
-        self.commit({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         self.sync()
-        self.write(os.path.join(self.mirror, "postfix", "applepie", "etc", "postfix", "junk.cf"), "x\n")
+        self.write(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "junk.cf"), "x\n")
         code, out = self.gate()
         self.assertEqual(code, 0, out)
 
@@ -443,7 +470,7 @@ class Check(GateCase):
 
     def test_a_tracked_postfix_subdirectory_is_staged_not_fatal(self):
         self.gate()
-        self.commit({"postfix/applepie/etc/postfix/tables/passwd": "x\n"})
+        self.commit({"postfix/gatehost/etc/postfix/tables/passwd": "x\n"})
         self.sync()
         code, out = self.gate()
         self.assertEqual(code, 0, out)
@@ -454,8 +481,8 @@ class Check(GateCase):
         self.gate()
         self.commit(
             {
-                "postfix/applepie/etc/postfix/sasl": "now a file\n",
-                "postfix/applepie/etc/postfix/was-a-file": "now a file\n",
+                "postfix/gatehost/etc/postfix/sasl": "now a file\n",
+                "postfix/gatehost/etc/postfix/was-a-file": "now a file\n",
             }
         )
         self.sync()
@@ -465,8 +492,8 @@ class Check(GateCase):
     def test_a_head_that_deletes_main_cf_is_not_checked_against_the_old_live_one(self):
         self.write(os.path.join(self.etc, "main.cf"), "ok live\n")  # the live directory still holds a main.cf
         self.gate()
-        self.commit({"postfix/applepie/etc/postfix/master.cf": "ok\n"})
-        sh("git", "rm", "-q", "postfix/applepie/etc/postfix/main.cf", cwd=self.clone)
+        self.commit({"postfix/gatehost/etc/postfix/master.cf": "ok\n"})
+        sh("git", "rm", "-q", "postfix/gatehost/etc/postfix/main.cf", cwd=self.clone)
         sh("git", "commit", "-q", "-m", "drop main.cf", cwd=self.clone)
         sh("git", "push", "-q", cwd=self.clone)
         self.sync()
@@ -483,7 +510,7 @@ class Check(GateCase):
         self.sync()
         code, out = self.gate()
         self.assertEqual(code, 1, out)
-        self.assertIn("HEAD has no files under postfix/applepie/etc/postfix/", out)
+        self.assertIn("HEAD has no files under postfix/gatehost/etc/postfix/", out)
 
     def test_a_revert_is_not_confirmed_while_the_mirror_still_holds_the_reverted_change(self):
         self.gate()
@@ -524,9 +551,9 @@ class Check(GateCase):
 
     def test_a_tracked_symlink_in_the_postfix_files_is_refused_not_staged(self):
         self.gate()
-        self.commit({"postfix/applepie/etc/postfix/x": "x\n"})
-        os.unlink(os.path.join(self.clone, "postfix/applepie/etc/postfix/x"))
-        os.symlink("../../../../dns/zones.yml", os.path.join(self.clone, "postfix/applepie/etc/postfix/x"))
+        self.commit({"postfix/gatehost/etc/postfix/x": "x\n"})
+        os.unlink(os.path.join(self.clone, "postfix/gatehost/etc/postfix/x"))
+        os.symlink("../../../../dns/zones.yml", os.path.join(self.clone, "postfix/gatehost/etc/postfix/x"))
         sh("git", "add", "-A", cwd=self.clone)
         sh("git", "commit", "-q", "-m", "link", cwd=self.clone)
         sh("git", "push", "-q", cwd=self.clone)
@@ -647,15 +674,17 @@ class Apply(GateCase):
         self.log = os.path.join(self.tmp, "tools.log")
         self.tools = {}
         self.write(os.path.join(self.tmp, "stub.conf"), "STUB_LOG='%s'\nSTUB_LIVE='%s'\n" % (self.log, self.live))
-        for name in ("arm64-chroot-exec", "systemctl", "postfix-cmd"):
+        for name in ("chroot-exec", "systemctl", "postfix-cmd"):
             path = os.path.join(self.tmp, name)
             self.write(path, STUB_TOOL, mode=0o755)
             self.tools[name] = path
         self.apply_env = {
-            "HOME_WARDENETTE_CHROOT_EXEC": self.tools["arm64-chroot-exec"],
+            "HOME_WARDENETTE_CHROOT_EXEC": self.tools["chroot-exec"],
             "HOME_WARDENETTE_SYSTEMCTL": self.tools["systemctl"],
             "HOME_WARDENETTE_POSTFIX": self.tools["postfix-cmd"],
             "HOME_WARDENETTE_SETTLE": "0",
+            "HOME_WARDENETTE_PDNS_UNIT": "pdns-custom",
+            "HOME_WARDENETTE_RECURSOR_UNIT": "pdns-recursor-custom",
         }
         code, out = self.gate("--apply", **self.apply_env)  # the baseline run
         self.assertIn("HOME_WARDENETTE_BASELINE", out)
@@ -721,7 +750,7 @@ class Apply(GateCase):
         self.assertEqual(self.mail_count(), 1)
 
     def test_a_postfix_change_checks_then_reloads(self):
-        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         code, out = self.apply()
         self.assertEqual(code, 0, out)
         self.assertEqual(
@@ -732,7 +761,7 @@ class Apply(GateCase):
     def test_several_areas_apply_in_the_order_dns_dhcp_postfix(self):
         self.change(
             {
-                "postfix/applepie/etc/postfix/main.cf": "ok 2\n",
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
                 "dhcp/dhcpd.conf": "ok 2\n",
                 "dns/zones.yml": "ok 2\nMARK=%s\n" % self.live,
             }
@@ -806,7 +835,7 @@ class Apply(GateCase):
         self.assertIn("check-live-dns exit 1", out)
 
     def test_a_failed_postfix_check_stops_before_the_reload(self):
-        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         self.fail_tool("postfix-cmd")
         code, out = self.apply()
         self.assertEqual(code, 1, out)
@@ -900,7 +929,7 @@ class Apply(GateCase):
         self.assertNotIn("CONFIRMED", out)
 
     def test_the_postfix_mail_says_a_reload_is_not_a_restart(self):
-        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         self.apply()
         self.assertIn("inet_interfaces", self.decoded_mails()[-1])
 
@@ -962,7 +991,7 @@ class Apply(GateCase):
         self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
 
     def test_an_area_applied_for_a_commit_that_never_confirmed_is_applied_again_after_a_revert(self):
-        self.change({"dhcp/dhcpd.conf": "ok 2\n", "postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.change({"dhcp/dhcpd.conf": "ok 2\n", "postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         self.fail_tool("postfix-cmd")
         self.apply()  # DHCP restarted with B, Postfix failed
         os.unlink(self.log + ".fail.postfix-cmd")
@@ -1074,7 +1103,7 @@ class Apply(GateCase):
         self.write(os.path.join(self.clone, "dhcp", "empty.conf"), "")
         sh("git", "add", "-A", cwd=self.clone)
         sh("git", "commit", "-q", "-m", "mode", cwd=self.clone)
-        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         text = module.applied_diff(cfg, "HEAD", ["dhcp"])
         self.assertIn("old mode 100644", text)
         self.assertIn("new mode 100755", text)
@@ -1083,7 +1112,7 @@ class Apply(GateCase):
     def test_a_path_with_a_quote_keeps_its_name_in_the_heading(self):
         module = self.load_module()
         self.commit({'dhcp/x"y': "x\n"})
-        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         self.assertIn('### dhcp/x"y\n', module.applied_diff(cfg, "HEAD", ["dhcp"]) + "\n")
 
     def test_a_file_that_becomes_a_symlink_and_a_non_ascii_path_get_their_own_headings(self):
@@ -1095,7 +1124,7 @@ class Apply(GateCase):
         self.write(os.path.join(self.clone, "dhcp", "\u00e9t\u00e9"), "y\n")
         sh("git", "add", "-A", cwd=self.clone)
         sh("git", "commit", "-q", "-m", "type change", cwd=self.clone)
-        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         text = module.applied_diff(cfg, "HEAD", ["dhcp"])
         self.assertEqual(text.count("### dhcp/a\n"), 2, text)  # deleted as a file, created as a symlink
         self.assertIn("### dhcp/b\n", text)
@@ -1104,7 +1133,7 @@ class Apply(GateCase):
     def test_a_line_with_a_form_feed_or_line_separator_stays_one_line_in_the_diff(self):
         module = self.load_module()
         self.commit({"dhcp/odd": "one\x0ctwo\u2028three\n"})
-        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         text = module.applied_diff(cfg, "HEAD", ["dhcp"])
         self.assertIn("+one\x0ctwo\u2028three", text)
 
@@ -1140,14 +1169,14 @@ class Apply(GateCase):
         sh("git", "commit", "-q", "-m", "feat: a <b> change (#29) (#50)", cwd=self.clone)
         sh("git", "push", "-q", "-u", "origin", "main", cwd=self.clone)
         self.sync()
-        code, out = self.apply()
+        code, out = self.apply(HOME_WARDENETTE_REPO_URL="https://git.example.test/org/config")
         self.assertEqual(code, 0, out)
         import email
 
         with open(self.mails) as handle:
             raw = handle.read().split("\n----\n")[0]
         parts = {part.get_content_type(): payload_text(part) for part in parts_of(email.message_from_string(raw))}
-        base = "https://github.com/thehcma/home"
+        base = "https://git.example.test/org/config"
         self.assertIn("Pull request: #50 %s/pull/50" % base, parts["text/plain"])
         self.assertIn("Issue: #29 %s/issues/29" % base, parts["text/plain"])
         self.assertIn("Commit: %s %s/commit/%s" % (self.head_full(), base, self.head_full()), parts["text/plain"])
@@ -1174,7 +1203,7 @@ class Apply(GateCase):
         module = self.load_module()
         sh("git", "config", "diff.noprefix", "true", cwd=self.clone)
         self.commit({"dhcp/x": "x\n"})
-        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         self.assertIn("### dhcp/x\n", module.applied_diff(cfg, "HEAD", ["dhcp"]) + "\n")
 
     def test_a_lagging_server_reaches_the_apply_mail(self):
@@ -1214,31 +1243,36 @@ class Apply(GateCase):
 
     def test_an_empty_dns_diff_names_a_server_that_fell_behind(self):
         module = self.load_module()
-        cfg = {"base": self.head(), "git_dir": os.path.join(self.clone, ".git"), "behind": True}
+        cfg = {
+            "base": self.head(),
+            "git_dir": os.path.join(self.clone, ".git"),
+            "postfix_dir": "postfix/gatehost",
+            "behind": True,
+        }
         self.assertIn("fallen behind its files", module.applied_diff(cfg, self.head(), ["dns"]))
 
     def test_a_path_with_a_space_and_b_slash_keeps_its_name_in_the_heading(self):
         module = self.load_module()
         self.commit({"dhcp/a b/c": "x\n"})
-        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         self.assertIn("### dhcp/a b/c\n", module.applied_diff(cfg, "HEAD", ["dhcp"]) + "\n")
 
     def test_a_binary_or_mode_change_is_not_a_bare_heading(self):
         module = self.load_module()
         self.commit({"dhcp/blob.bin": "ab\0cd\n"})
-        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": "HEAD~1", "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         text = module.applied_diff(cfg, "HEAD", ["dhcp"])
         self.assertIn("### dhcp/blob.bin", text)
         self.assertIn("Binary files", text)
 
     def test_an_empty_diff_without_force_names_the_owed_area_of_an_earlier_commit(self):
         module = self.load_module()
-        cfg = {"base": self.head(), "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": self.head(), "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         self.assertIn("owed by an earlier run that did not finish", module.applied_diff(cfg, self.head(), ["dhcp"]))
 
     def test_a_diff_git_cannot_produce_says_so_in_the_mail(self):
         module = self.load_module()
-        cfg = {"base": "1" * 40, "git_dir": os.path.join(self.clone, ".git")}
+        cfg = {"base": "1" * 40, "git_dir": os.path.join(self.clone, ".git"), "postfix_dir": "postfix/gatehost"}
         self.assertIn("The diff is not available", module.applied_diff(cfg, self.head(), ["dhcp"]))
 
     def test_a_forced_apply_of_a_confirmed_head_says_the_diff_is_empty_because_it_was_forced(self):
@@ -1265,7 +1299,7 @@ class Apply(GateCase):
         code, out = self.apply()
         self.assertEqual(code, 0, out)
         text = self.decoded_mails()[-1]
-        self.assertIn("systemctl restart pdns-arm64", text)
+        self.assertIn("systemctl restart pdns-custom", text)
 
     def test_a_retry_that_applies_only_dhcp_does_not_repeat_the_dns_restart_hint(self):
         self.change({"dns/pdns.conf": "loglevel=5\n", "dhcp/dhcpd.conf": "ok 2\n"})
@@ -1277,19 +1311,19 @@ class Apply(GateCase):
         text = self.decoded_mails()[-1]
         last = text[text.rindex("Applied on") :]
         self.assertIn("dhcp", last.splitlines()[0])
-        self.assertNotIn("systemctl restart pdns-arm64", last)
+        self.assertNotIn("systemctl restart pdns-custom", last)
 
     def test_a_mirror_that_moves_during_postfix_check_is_not_reloaded(self):
         from unittest import mock
 
         module = self.load_module()
-        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         real = module.run
 
         def run_and_sync(cmd, *args, **kwargs):
             result = real(cmd, *args, **kwargs)
             if cmd[0] == self.tools["postfix-cmd"] and cmd[1] == "check":
-                self.write(os.path.join(self.mirror, "postfix", "applepie", "etc", "postfix", "main.cf"), "ok 3\n")
+                self.write(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "main.cf"), "ok 3\n")
             return result
 
         code, err = self.run_in_process(
@@ -1319,12 +1353,12 @@ class Apply(GateCase):
         self.change({"dns/pdns.conf": "loglevel=5\n"})
         self.apply()
         text = self.decoded_mails()[-1]
-        self.assertIn("`systemctl restart pdns-arm64` is still to do", text)
+        self.assertIn("`systemctl restart pdns-custom` is still to do", text)
 
     def test_a_forced_apply_still_names_the_restart_a_changed_startup_file_needs(self):
         self.change({"dns/pdns.conf": "loglevel=5\n"})
         self.gate("--apply", "--force", **self.apply_env)
-        self.assertIn("systemctl restart pdns-arm64", self.decoded_mails()[-1])
+        self.assertIn("systemctl restart pdns-custom", self.decoded_mails()[-1])
 
     def test_a_command_ended_by_a_signal_is_a_failure_not_a_sync_race(self):
         from unittest import mock
@@ -1346,7 +1380,7 @@ class Apply(GateCase):
         self.assertNotIn("APPLY_PENDING", err)
 
     def test_a_dead_postfix_master_after_the_reload_is_a_failure(self):
-        self.change({"postfix/applepie/etc/postfix/main.cf": "ok 2\n"})
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         self.fail_tool("postfix-cmd.status")
         code, out = self.apply()
         self.assertEqual(code, 1, out)
