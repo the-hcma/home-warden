@@ -391,7 +391,7 @@ class Check(GateCase):
 
     def test_the_postfix_directory_defaults_to_the_short_host_name(self):
         module = self.load_module()
-        env = {k: v for k, v in os.environ.items() if k != "HOME_WARDENETTE_POSTFIX_DIR"}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HOME_WARDENETTE_")}
         env.update({"HOME_WARDENETTE_GIT_DIR": "/x/git", "HOME_WARDENETTE_MIRROR": "/x/mirror"})
         from unittest import mock
 
@@ -419,6 +419,12 @@ class Check(GateCase):
         self.assertTrue(all(c[0] == "/usr/bin/pdns_control" for c in direct), direct)
         self.assertEqual([c[-1] for c in direct], ["reload", "rediscover", "purge"])
         self.assertTrue(all(c[:2] == ["/opt/wrap", "/usr/bin/pdns_control"] for c in wrapped), wrapped)
+
+    def test_a_postfix_directory_that_would_match_nothing_is_a_configuration_error(self):
+        for value in ("/", "///", "/postfix/host", "postfix/../x", "postfix//host", "."):
+            code, out = self.gate(HOME_WARDENETTE_POSTFIX_DIR=value)
+            self.assertEqual(code, 2, (value, out))
+            self.assertIn("HOME_WARDENETTE_POSTFIX_DIR must be a relative path", out)
 
     def test_the_postfix_area_follows_the_configured_directory(self):
         module = self.load_module()

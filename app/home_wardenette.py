@@ -127,6 +127,16 @@ def required(name):
     return value
 
 
+def postfix_dir():
+    """This host's Postfix directory in the repository: HOME_WARDENETTE_POSTFIX_DIR, else postfix/<short host name>. It must be
+    a relative path inside the repository, or the area would match nothing and Postfix changes would never be noticed."""
+    value = os.environ.get("HOME_WARDENETTE_POSTFIX_DIR") or "postfix/" + os.uname().nodename.split(".")[0]
+    parts = value.strip("/").split("/")
+    if value.startswith("/") or not value.strip("/") or any(part in ("", ".", "..") for part in parts):
+        raise Gate("HOME_WARDENETTE_BAD_SETTING", "HOME_WARDENETTE_POSTFIX_DIR must be a relative path, not %r" % value)
+    return "/".join(parts)
+
+
 def settings():
     env = os.environ.get
     return {
@@ -134,7 +144,7 @@ def settings():
         "mirror": required("HOME_WARDENETTE_MIRROR"),
         "pdns_unit": env("HOME_WARDENETTE_PDNS_UNIT", "pdns"),
         "recursor_unit": env("HOME_WARDENETTE_RECURSOR_UNIT", "pdns-recursor"),
-        "postfix_dir": env("HOME_WARDENETTE_POSTFIX_DIR") or "postfix/" + os.uname().nodename.split(".")[0],
+        "postfix_dir": postfix_dir(),
         "state": env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette"),
         "mail_to": env("HOME_WARDENETTE_MAIL_TO", "root"),
         "repo_url": env("HOME_WARDENETTE_REPO_URL", "").rstrip("/"),
