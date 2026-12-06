@@ -426,6 +426,13 @@ class Check(GateCase):
             self.assertEqual(code, 2, (value, out))
             self.assertIn("HOME_WARDENETTE_POSTFIX_DIR must be a relative path", out)
 
+    def test_a_host_with_no_postfix_directory_in_the_repository_is_told_so(self):
+        host = os.uname().nodename.split(".")[0]
+        code, out = self.gate(HOME_WARDENETTE_POSTFIX_DIR="")  # the default: postfix/<short host name>
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertIn("HEAD has no files under postfix/%s/etc/postfix/" % host, out)
+
     def test_the_postfix_area_follows_the_configured_directory(self):
         module = self.load_module()
         cfg = {"postfix_dir": "postfix/other/"}
