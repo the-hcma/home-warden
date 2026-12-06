@@ -88,8 +88,13 @@ def _chrony_serves_the_lan(
         return AgreementResult(CHECK_CHRONY, "dhcp/dhcpd.conf is not readable, so the house LAN is not known", "skip")
     lan = _lan_networks(dhcp4, dhcp6)
     if not lan:
+        unreadable = (
+            "; dhcp/dhcpd6.conf exists but cannot be read, so its subnet6 blocks are not known" * dhcp6_unreadable
+        )
         return AgreementResult(
-            CHECK_CHRONY, "DHCP declares no subnet, so no allow directive can be compared with the house LAN", "fail"
+            CHECK_CHRONY,
+            f"DHCP declares no subnet, so no allow directive can be compared with the house LAN{unreadable}",
+            "fail",
         )
     problems: list[str] = []
     if dhcp6_unreadable:
@@ -205,13 +210,17 @@ def _main_cf_settings(path: Path) -> dict[str, str] | None:
     return settings
 
 
+def _may_use_ipv6(settings: dict[str, str]) -> bool:
+    protocols = (_resolved(settings.get("inet_protocols", "all"), settings) or "all").lower()
+    return "all" in protocols or "ipv6" in protocols
+
+
 def _ipv6_problems(settings: dict[str, str], lan6: set[str]) -> list[str]:
     """A relay that may speak IPv6 (`inet_protocols` is `all`, the default, or names ipv6) needs an IPv6 LAN prefix in
     `mynetworks` that covers the IPv6 network(s) DHCP serves (any non-loopback, non-link-local IPv6 network when DHCP
     declares none): without one a client that tried IPv6 is refused relaying ("Relay access denied") instead of falling
     back to IPv4."""
-    protocols = (_resolved(settings.get("inet_protocols", "all"), settings) or "all").lower()
-    if "all" not in protocols and "ipv6" not in protocols:
+    if not _may_use_ipv6(settings):
         return []
     trusted: list[ipaddress.IPv6Network] = []
     for item in re.split(r"[,\s]+", (_resolved(settings.get("mynetworks", ""), settings) or "").strip()):
@@ -290,8 +299,6 @@ def _relays_agree(home_dir: Path, dhcp6: str | None, dhcp6_unreadable: bool) -> 
     settings: dict[str, dict[str, str]] = {}
     problems: list[str] = []
     lan6 = {n for n in _lan_networks(None, dhcp6) if ":" in n}
-    if dhcp6_unreadable:
-        problems.append("dhcp/dhcpd6.conf exists but cannot be read, so the IPv6 networks DHCP serves are not known")
     for host in hosts:
         found = _main_cf_settings(home_dir / "postfix" / host / "etc" / "postfix" / "main.cf")
         if found is None:
@@ -310,6 +317,8 @@ def _relays_agree(home_dir: Path, dhcp6: str | None, dhcp6_unreadable: bool) -> 
                 mine, theirs = _resolved(mine, settings[first]), _resolved(theirs, settings[other])
                 if mine != theirs:
                     problems.append(f"{key} is {mine!r} on {first} but {theirs!r} on {other}")
+    if dhcp6_unreadable and any(_may_use_ipv6(found) for found in settings.values()):
+        problems.append("dhcp/dhcpd6.conf exists but cannot be read, so the IPv6 networks DHCP serves are not known")
     for host, found in settings.items():
         if "$" in (_resolved(found.get("relayhost"), found) or ""):
             problems.append(f"postfix/{host}: relayhost refers to a parameter that is not set in main.cf")

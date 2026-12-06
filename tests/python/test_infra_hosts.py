@@ -646,6 +646,24 @@ def test_a_chrony_file_whose_only_allow_names_a_foreign_network_is_not_also_call
 def test_an_unreadable_dhcpd6_conf_is_a_failure_not_an_empty_configuration(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "dhcp" / "dhcpd6.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = all")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text)
     results = _results(home)
     assert results[CHECK_RELAYS][0] == "fail" and "dhcpd6.conf exists but cannot be read" in results[CHECK_RELAYS][1]
     assert results[CHECK_CHRONY][0] == "fail" and "dhcpd6.conf exists but cannot be read" in results[CHECK_CHRONY][1]
+
+
+def test_an_unreadable_dhcpd6_conf_does_not_fail_ipv4_only_relays(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd6.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "ok", detail
+
+
+def test_chrony_with_no_subnet_anywhere_mentions_an_unreadable_dhcpd6_conf(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text("option domain-name-servers 192.0.2.10;\n")
+    (home / "dhcp" / "dhcpd6.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
+    status, detail = _results(home)[CHECK_CHRONY]
+    assert status == "fail" and "no subnet" in detail and "cannot be read" in detail
