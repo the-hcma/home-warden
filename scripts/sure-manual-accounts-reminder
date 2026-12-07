@@ -4,16 +4,21 @@
 # Config/units live in thehcma/home (containers/sure/); this script is the behaviour (#110).
 set -uo pipefail
 
-TO="${SURE_REMINDER_TO:-house_meister}"
+if [[ -z "${SURE_REMINDER_TO:-}" ]]; then
+  echo "ERROR: SURE_REMINDER_TO_REQUIRED set SURE_REMINDER_TO to the reminder recipient" >&2
+  exit 1
+fi
+TO="${SURE_REMINDER_TO}"
 TIMEOUT_SEC="${SURE_REMINDER_TIMEOUT_SEC:-30}"
 HOSTNAME_TIMEOUT_SEC="${SURE_REMINDER_HOSTNAME_TIMEOUT_SEC:-2}"
 
 # Bound hostname lookup so a stalled resolver cannot burn TimeoutStartSec without mailing.
+# Fallback is an RFC 2606 placeholder — never a real house hostname.
 fqdn=""
 if command -v timeout >/dev/null 2>&1; then
   fqdn="$(timeout --kill-after=1 "${HOSTNAME_TIMEOUT_SEC}" hostname -f 2>/dev/null || true)"
 fi
-fqdn="${fqdn:-tron}"
+fqdn="${fqdn:-example.com}"
 FROM="${SURE_REMINDER_FROM:-sure-reminder@${fqdn}}"
 
 # Default sendmail -t; override with SURE_REMINDER_MAIL_CMD (space-separated argv).
@@ -28,13 +33,14 @@ Refresh Sure manual and CSV accounts for this month (thehcma/home#110).
    Buy/Sell trades; it does not replace holdings). For a snapshot-only update,
    enter a manual month-end balance instead.
    Do not add a manual account beside a still-linked Fidelity account — that
-   double-counts assets. Migrate (or stop the linked connection) so balances
-   are counted once before using the CSV/manual fallback.
+   double-counts assets. Migrate the linked account, or unlink it and then
+   disable or delete it. Unlinking alone keeps its last balance in asset
+   totals, so balances are counted once only after one of these steps.
 
 2. Merrill Benefits Online 401(k) — always manual:
    Activity/trade CSV or month-end balance update. Do not expect aggregator sync.
 
-3. Record the refresh date in thehcma/home hosts/tron/sure.md (manual accounts log).
+3. Record the refresh date in thehcma/home hosts/<host>/sure.md (manual accounts log).
 
 Upstream CSV guide: https://docs.sure.am/guides/app-features/csv-imports
 EOF
