@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -30,7 +31,9 @@ def test_reminder_mails_via_stub_sendmail(tmp_path: Path) -> None:
     stubs = tmp_path / "bin"
     stubs.mkdir()
     captured = tmp_path / "mail.out"
-    (stubs / "sendmail").write_text(f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{captured!s}\nexit 0\n")
+    (stubs / "sendmail").write_text(
+        f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{shlex.quote(str(captured))}\nexit 0\n"
+    )
     (stubs / "hostname").write_text("#!/usr/bin/env bash\necho reminder.host.test\n")
     for stub in stubs.iterdir():
         stub.chmod(0o755)
@@ -58,7 +61,9 @@ def test_hostname_timeout_falls_back_to_example_com(tmp_path: Path) -> None:
     stubs = tmp_path / "bin"
     stubs.mkdir()
     captured = tmp_path / "mail.out"
-    (stubs / "sendmail").write_text(f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{captured!s}\nexit 0\n")
+    (stubs / "sendmail").write_text(
+        f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{shlex.quote(str(captured))}\nexit 0\n"
+    )
     # Hang until killed by timeout(1); script must still mail with @example.com.
     (stubs / "hostname").write_text("#!/usr/bin/env bash\nwhile true; do sleep 60; done\n")
     for stub in stubs.iterdir():
