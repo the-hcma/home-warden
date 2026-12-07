@@ -17,6 +17,8 @@ def _base_env(stubs: Path, overrides: dict[str, str]) -> dict[str, str]:
         "SURE_REMINDER_MAIL_CMD": str(stubs / "sendmail"),
         "SURE_REMINDER_TO": "operator@example.test",
         "SURE_REMINDER_HOSTNAME_TIMEOUT_SEC": "1",
+        # Pin a valid send timeout so a parent-shell SURE_REMINDER_TIMEOUT_SEC=0 cannot break delivery tests.
+        "SURE_REMINDER_TIMEOUT_SEC": "30",
         # Force hostname-derived From even if the parent shell exported one.
         "SURE_REMINDER_FROM": "",
     }
