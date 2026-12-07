@@ -15,7 +15,9 @@ def _base_env(stubs: Path, overrides: dict[str, str]) -> dict[str, str]:
     env = {
         **os.environ,
         "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
-        "SURE_REMINDER_MAIL_CMD": str(stubs / "sendmail"),
+        # Command name only — absolute stub paths break when basetemp contains spaces
+        # (script splits MAIL_CMD on whitespace). Stub-first PATH selects the right binary.
+        "SURE_REMINDER_MAIL_CMD": "sendmail",
         "SURE_REMINDER_TO": "operator@example.test",
         "SURE_REMINDER_HOSTNAME_TIMEOUT_SEC": "1",
         # Pin a valid send timeout so a parent-shell SURE_REMINDER_TIMEOUT_SEC=0 cannot break delivery tests.
