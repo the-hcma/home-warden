@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Monthly reminder: refresh Sure manual / CSV accounts (Fidelity fallback, Merrill 401k).
+# Unattended: one NOTE:/ERROR: line, timeout on sendmail and hostname, no prompts.
+# Config/units live in thehcma/home (containers/sure/); this script is the behaviour (#110).
+set -uo pipefail
+
+TO="${SURE_REMINDER_TO:-house_meister}"
+TIMEOUT_SEC="${SURE_REMINDER_TIMEOUT_SEC:-30}"
+HOSTNAME_TIMEOUT_SEC="${SURE_REMINDER_HOSTNAME_TIMEOUT_SEC:-2}"
+
+# Bound hostname lookup so a stalled resolver cannot burn TimeoutStartSec without mailing.
+fqdn=""
+if command -v timeout >/dev/null 2>&1; then
+  fqdn="$(timeout --kill-after=1 "${HOSTNAME_TIMEOUT_SEC}" hostname -f 2>/dev/null || true)"
+fi
+fqdn="${fqdn:-tron}"
+FROM="${SURE_REMINDER_FROM:-sure-reminder@${fqdn}}"
+
+# Default sendmail -t; override with SURE_REMINDER_MAIL_CMD (space-separated argv).
+read -r -a mail_cmd <<< "${SURE_REMINDER_MAIL_CMD:-/usr/sbin/sendmail -t}"
+
+body=$(cat <<'EOF'
+Refresh Sure manual and CSV accounts for this month (thehcma/home#110).
+
+1. Fidelity — only if SimpleFIN/Plaid is not good enough for balances AND history:
+   Prefer activity/trade CSV → Settings → Imports into a manual Investment account.
+   Positions snapshots are not a monthly refresh path (TradeImport creates dated
+   Buy/Sell trades; it does not replace holdings). For a snapshot-only update,
+   enter a manual month-end balance instead.
+   Do not add a manual account beside a still-linked Fidelity account — that
+   double-counts assets. Migrate (or stop the linked connection) so balances
+   are counted once before using the CSV/manual fallback.
+
+2. Merrill Benefits Online 401(k) — always manual:
+   Activity/trade CSV or month-end balance update. Do not expect aggregator sync.
+
+3. Record the refresh date in thehcma/home hosts/tron/sure.md (manual accounts log).
+
+Upstream CSV guide: https://docs.sure.am/guides/app-features/csv-imports
+EOF
+)
+
+if ! command -v timeout >/dev/null 2>&1; then
+  echo "ERROR: MISSING_TIMEOUT timeout(1) required" >&2
+  exit 1
+fi
+
+if ! printf 'To: %s\nFrom: %s\nSubject: Sure: refresh manual/CSV accounts\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \
+  "$TO" "$FROM" "$body" \
+  | timeout --kill-after=5 "${TIMEOUT_SEC}" "${mail_cmd[@]}"; then
+  echo "ERROR: MAIL_FAILED to=${TO}" >&2
+  exit 1
+fi
+
+echo "NOTE: REMINDER_SENT to=${TO}"
+exit 0
