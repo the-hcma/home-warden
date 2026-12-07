@@ -95,3 +95,23 @@ def test_missing_recipient_fails(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     assert "ERROR: SURE_REMINDER_TO_REQUIRED" in result.stderr
+
+
+def test_zero_timeout_rejected(tmp_path: Path) -> None:
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "sendmail").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (stubs / "hostname").write_text("#!/usr/bin/env bash\necho x\n")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+
+    result = subprocess.run(
+        [str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=_base_env(stubs, {"SURE_REMINDER_TIMEOUT_SEC": "0"}),
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "ERROR: BAD_TIMEOUT" in result.stderr

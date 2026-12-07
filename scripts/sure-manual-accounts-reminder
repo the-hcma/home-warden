@@ -2,7 +2,7 @@
 # Monthly reminder: refresh Sure manual / CSV accounts (Fidelity fallback, Merrill 401k).
 # Unattended: one NOTE:/ERROR: line, timeout on sendmail and hostname, no prompts.
 # Config/units live in thehcma/home (containers/sure/); this script is the behaviour (#110).
-set -uo pipefail
+set -euo pipefail
 
 if [[ -z "${SURE_REMINDER_TO:-}" ]]; then
   echo "ERROR: SURE_REMINDER_TO_REQUIRED set SURE_REMINDER_TO to the reminder recipient" >&2
@@ -11,6 +11,15 @@ fi
 TO="${SURE_REMINDER_TO}"
 TIMEOUT_SEC="${SURE_REMINDER_TIMEOUT_SEC:-30}"
 HOSTNAME_TIMEOUT_SEC="${SURE_REMINDER_HOSTNAME_TIMEOUT_SEC:-2}"
+
+if [[ ! "${TIMEOUT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: BAD_TIMEOUT SURE_REMINDER_TIMEOUT_SEC must be a positive integer, got '${TIMEOUT_SEC}'" >&2
+  exit 1
+fi
+if [[ ! "${HOSTNAME_TIMEOUT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: BAD_HOSTNAME_TIMEOUT SURE_REMINDER_HOSTNAME_TIMEOUT_SEC must be a positive integer, got '${HOSTNAME_TIMEOUT_SEC}'" >&2
+  exit 1
+fi
 
 # Bound hostname lookup so a stalled resolver cannot burn TimeoutStartSec without mailing.
 # Fallback is an RFC 2606 placeholder — never a real house hostname.
