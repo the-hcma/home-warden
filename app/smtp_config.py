@@ -134,7 +134,7 @@ def smtp_send_ready(config: SmtpConfig | None) -> bool:
 
 def _dump_toml(data: dict[str, object]) -> str:
     """Minimal TOML writer for this file's bounded shape: top-level scalars
-    (today: `fqdn`) plus at most one level of table nesting (`[smtp]`).
+    (today: `fqdn`) and `admin_users` (a list of strings) plus at most one level of table nesting (`[smtp]`).
     Regenerates the file from scratch rather than patching text in place --
     simpler and safer than a partial-text editor for a file this repo fully
     owns the shape of, at the cost of not preserving hand-added comments
@@ -232,6 +232,10 @@ def _toml_scalar(value: object) -> str:
         return str(value)
     if isinstance(value, str):
         return _toml_string(value)
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        # `admin_users`: the one list this file holds. Rewriting the file must keep it, or saving the SMTP settings
+        # would lock every operator out of the web UI.
+        return "[" + ", ".join(_toml_string(item) for item in value) + "]"
     raise TypeError(f"unsupported TOML scalar type: {type(value).__name__}")
 
 

@@ -255,3 +255,32 @@ def test_smtp_send_ready_requires_password_when_username_set() -> None:
         username="alerts",
     )
     assert smtp_send_ready(complete) is True
+
+
+def test_saving_smtp_settings_keeps_admin_users(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('fqdn = "warden.example.com"\nadmin_users = ["example-operator", "second"]\n')
+
+    save_smtp_config(_update(), path)
+
+    assert load_config(path) == HomeWardenConfig(admin_users=("example-operator", "second"), fqdn="warden.example.com")
+
+
+def test_deleting_smtp_settings_keeps_admin_users(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('fqdn = "warden.example.com"\nadmin_users = ["example-operator"]\n')
+    save_smtp_config(_update(), path)
+
+    delete_smtp_config(path)
+
+    assert load_config(path) == HomeWardenConfig(admin_users=("example-operator",), fqdn="warden.example.com")
+    assert load_smtp_config(path) is None
+
+
+def test_an_admin_user_name_with_a_quote_survives_a_save(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('admin_users = ["odd\\"name"]\n')
+
+    save_smtp_config(_update(), path)
+
+    assert load_config(path).admin_users == ('odd"name',)
