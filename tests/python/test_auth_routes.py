@@ -333,3 +333,22 @@ def test_the_default_list_comes_from_the_configuration(tmp_path, monkeypatch) ->
         client.post("/auth/login", json={"username": "alice", "password": "x"}).status_code == HTTPStatus.UNAUTHORIZED
     )
     assert client.post("/auth/login", json={"username": "operator", "password": "x"}).status_code == HTTPStatus.OK
+
+
+def test_editing_admin_users_in_the_configuration_ends_a_session_without_a_restart(tmp_path, monkeypatch) -> None:
+    config = tmp_path / "home-warden" / "config.toml"
+    config.parent.mkdir()
+    config.write_text('admin_users = ["operator"]\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    client = TestClient(
+        create_app(authenticate_user=lambda username, password: True, session_secret="test-session-secret"),
+        base_url="https://testserver",
+    )
+    assert client.post("/auth/login", json={"username": "operator", "password": "x"}).status_code == HTTPStatus.OK
+    assert client.get("/auth/session").status_code == HTTPStatus.OK
+
+    config.write_text("admin_users = []\n")  # the same app instance, the file changed under it
+
+    assert client.get("/auth/session").status_code == HTTPStatus.UNAUTHORIZED
+    config.write_text('admin_users = ["operator"]\n')
+    assert client.get("/auth/session").status_code == HTTPStatus.OK
