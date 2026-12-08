@@ -170,6 +170,8 @@ def test_cli_wires_apply_flags_and_target_into_heal_catalog(monkeypatch, tmp_pat
         ],
     )
     monkeypatch.setattr("app.catalog_heal_cli.enforce_host_guard", lambda caller: True)
+    conf = tmp_path / "nginx.conf"
+    monkeypatch.setattr("app.catalog_heal_cli.served_nginx_conf", lambda: conf)
     captured: dict = {}
 
     def _capture(catalog, **kw):
@@ -182,6 +184,7 @@ def test_cli_wires_apply_flags_and_target_into_heal_catalog(monkeypatch, tmp_pat
     assert captured["kwargs"]["apply_dns"] is True
     assert captured["kwargs"]["proxied"] is True
     assert captured["kwargs"]["dns_target"] == "203.0.113.10"
+    assert captured["kwargs"]["nginx_conf"] == conf
 
 
 def test_cli_apply_cert_without_apply_dns_wires_independently(monkeypatch, tmp_path: Path) -> None:

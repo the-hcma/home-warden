@@ -1,0 +1,192 @@
+"""Coverage: names the served nginx config fronts that the catalog does not list (#335)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from app.catalog_checks import CheckResult, run_all
+from app.catalog_coverage import check_coverage
+from app.catalog_health_cli import main
+from app.catalog_health_settings import served_nginx_conf
+
+
+def _write_conf(directory: Path, body: str, name: str = "nginx.conf") -> Path:
+    path = directory / name
+    path.write_text(body)
+    return path
+
+
+def test_no_config_is_a_skip() -> None:
+    results = check_coverage({"services": []}, None)
+    assert results == [CheckResult("nginx", "coverage", "skip", "no served nginx config to compare")]
+
+
+def test_missing_file_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        check_coverage({"services": []}, tmp_path / "missing.conf")
+
+
+def test_unparseable_config_is_an_error(tmp_path: Path) -> None:
+    conf = _write_conf(tmp_path, "http { server { server_name app.example.com } }\n")
+    with pytest.raises(ValueError, match="cannot parse"):
+        check_coverage({"services": []}, conf)
+
+
+def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path: Path) -> None:
+    included = tmp_path / "included.conf"
+    included.write_text("server { listen 443 ssl; server_name included.example.com; }\n")
+    conf = _write_conf(
+        tmp_path,
+        f"""
+        events {{}}
+        http {{
+            server {{
+                listen 80;
+                server_name _;
+            }}
+            server {{
+                listen 443 ssl;
+                listen [::]:443 ssl;
+                server_name app.example.com other.example.com;
+            }}
+            # server {{ server_name commented.example.com; }}
+            include {included};
+        }}
+        stream {{
+            server {{
+                listen 8883;
+                proxy_pass 127.0.0.1:18883;
+            }}
+            server {{
+                listen [::1]:9999;
+                proxy_pass 127.0.0.1:19999;
+            }}
+            server {{
+                listen unix:/tmp/example.sock;
+                proxy_pass 127.0.0.1:1;
+            }}
+        }}
+        """,
+    )
+    catalog = {
+        "services": [
+            {"name": "app", "server_name": "app.example.com"},
+            {"name": "included", "server_name": "included.example.com"},
+        ],
+        "streams": [{"name": "mqtt", "listen_port": 8883}],
+    }
+
+    results = check_coverage(catalog, conf)
+
+    assert [(result.service, result.status) for result in results] == [
+        ("other.example.com", "fail"),
+        ("stream:9999", "fail"),
+    ]
+    assert "not in the catalog" in results[0].detail
+    assert "commented.example.com" not in {result.service for result in results}
+
+
+def test_a_complete_catalog_is_ok(tmp_path: Path) -> None:
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            server { listen 443 ssl; server_name app.example.com; }
+        }
+        stream {
+            server { listen 127.0.0.1:8883; proxy_pass 127.0.0.1:18883; }
+        }
+        """,
+    )
+    catalog = {
+        "services": [{"name": "app", "server_name": "app.example.com"}],
+        "streams": [{"name": "mqtt", "listen_port": 8883}],
+    }
+    assert check_coverage(catalog, conf) == [
+        CheckResult("nginx", "coverage", "ok", "every name nginx serves is in the catalog")
+    ]
+
+
+def test_run_all_omits_coverage_unless_asked(tmp_path: Path) -> None:
+    catalog = {"services": [{"name": "svc", "kind": "static"}]}
+    bare = run_all(
+        catalog,
+        certs_live_dir=tmp_path,
+        alert_days=10,
+        cf_headers=None,
+        local_dns_port=853,
+        timeout=1,
+        max_retries=0,
+        skip_cert=True,
+        skip_client_cert=True,
+        skip_dns=True,
+        skip_local_dns=True,
+        skip_upstream=True,
+    )
+    assert bare == []
+    covered = run_all(
+        catalog,
+        certs_live_dir=tmp_path,
+        alert_days=10,
+        cf_headers=None,
+        local_dns_port=853,
+        timeout=1,
+        max_retries=0,
+        skip_cert=True,
+        skip_client_cert=True,
+        skip_dns=True,
+        skip_local_dns=True,
+        skip_upstream=True,
+        nginx_conf=None,
+    )
+    assert covered == [CheckResult("nginx", "coverage", "skip", "no served nginx config to compare")]
+
+
+def test_served_nginx_conf_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr("app.catalog_health_settings.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("HOME_NGINX_CONF", raising=False)
+    assert served_nginx_conf() is None
+
+    monkeypatch.setenv("HOME_NGINX_CONF", "")
+    assert served_nginx_conf() is None
+
+    former = tmp_path / "home" / "nginx" / "server"
+    former.mkdir(parents=True)
+    (former / "nginx.conf").write_text("events {}\n")
+    assert served_nginx_conf() == former / "nginx.conf"
+
+    current = tmp_path / "home" / "nginx" / "conf"
+    current.mkdir(parents=True)
+    (current / "nginx.conf").write_text("events {}\n")
+    assert served_nginx_conf() == current / "nginx.conf"
+
+    pointed = tmp_path / "pointed.conf"
+    pointed.write_text("events {}\n")
+    monkeypatch.setenv("HOME_NGINX_CONF", str(pointed))
+    assert served_nginx_conf() == pointed
+
+    monkeypatch.setenv("HOME_NGINX_CONF", str(tmp_path / "missing.conf"))
+    with pytest.raises(FileNotFoundError):
+        served_nginx_conf()
+
+
+def test_cli_parse_error_exits_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text(json.dumps({"services": []}))
+    conf = _write_conf(tmp_path, "http { server { server_name app.example.com } }\n")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["catalog-health-check", "--services-json", str(catalog_path), "--skip-dns", "--skip-upstream"],
+    )
+    monkeypatch.setattr("app.catalog_health_cli.enforce_host_guard", lambda caller: True)
+    monkeypatch.setattr("app.catalog_health_cli.served_nginx_conf", lambda: conf)
+    assert main() == 2
+    assert "cannot parse" in capsys.readouterr().err

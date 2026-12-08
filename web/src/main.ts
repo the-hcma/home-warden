@@ -202,13 +202,13 @@ type DashboardState = {
 };
 type HealthCheck = {
   detail: string;
-  dimension: "cert" | "client_cert" | "dns" | "local_dns" | "upstream";
+  dimension: "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "upstream";
   not_after: null | string;
   service: string;
   status: "fail" | "ok" | "skip";
 };
 type HealthGroup = {
-  checks: Record<HealthCheck["dimension"], HealthCheck | null>;
+  checks: Record<Exclude<HealthCheck["dimension"], "coverage">, HealthCheck | null>;
   service: string;
 };
 type HealthResponse = {
@@ -637,6 +637,11 @@ function groupHealthChecks(checks: HealthCheck[]): HealthGroup[] {
   const groups = new Map<string, HealthGroup>();
 
   for (const check of checks) {
+    // Coverage is a property of the nginx config, not of a catalog service. A forgotten name has no cert/DNS/upstream
+    // row; renderCoverage lists it on its own so the other cells don't read "No check returned."
+    if (check.dimension === "coverage") {
+      continue;
+    }
     let group = groups.get(check.service);
     if (!group) {
       group = {
@@ -1790,13 +1795,44 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       return;
     }
 
+    const coverage = renderCoverage(state.data);
     container.append(
       controls,
       renderHealthSummary(state.data, state.certificates, state.certificatesError),
+      ...(coverage === null ? [] : [coverage]),
       renderServiceDashboard(state.data),
       renderCertificatePanel(state.certificates, state.certificatesError),
     );
     root.replaceChildren(container);
+  }
+
+  function renderCoverage(data: HealthResponse): HTMLElement | null {
+    const checks = data.checks.filter((check) => check.dimension === "coverage" && check.status !== "skip");
+    if (checks.length === 0) {
+      return null;
+    }
+    const section = document.createElement("section");
+    const heading = document.createElement("h3");
+    heading.textContent = "Served but not in the catalog";
+    section.append(heading);
+    styleSection(section);
+
+    const fails = checks.filter((check) => check.status === "fail");
+    if (fails.length === 0) {
+      const ok = document.createElement("p");
+      ok.textContent = checks[0]?.detail ?? "Every name nginx serves is in the catalog.";
+      section.append(ok);
+      return section;
+    }
+
+    const list = document.createElement("ul");
+    for (const check of fails) {
+      const item = document.createElement("li");
+      item.append(buildStatusBadge(check.status), document.createTextNode(` ${check.service}: ${check.detail}`));
+      list.append(item);
+    }
+    section.append(list);
+    return section;
   }
 
   function renderCertificatePanel(certificates: CertificatesResponse | null, error: null | string): HTMLElement {
@@ -1936,10 +1972,17 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     } else {
       heading.textContent = "Overall status: healthy";
     }
+    const coverageFails = data.checks.filter((check) => check.dimension === "coverage" && check.status === "fail");
+    const coverageNoun = coverageFails.length === 1 ? "name" : "names";
+    const coverageVerb = coverageFails.length === 1 ? "is" : "are";
+    const coverageNote =
+      coverageFails.length > 0
+        ? ` ${coverageFails.length} ${coverageNoun} nginx serves ${coverageVerb} not in the catalog.`
+        : "";
     summary.textContent =
       groups.length > 0
-        ? `${healthyServices}/${groups.length} services and streams have no failing checks.`
-        : "No services were returned by /health/catalog.";
+        ? `${healthyServices}/${groups.length} services and streams have no failing checks.${coverageNote}`
+        : `No services were returned by /health/catalog.${coverageNote}`;
 
     const okCount = data.checks.filter((check) => check.status === "ok").length;
     const skipCount = data.checks.filter((check) => check.status === "skip").length;

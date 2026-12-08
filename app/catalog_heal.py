@@ -7,7 +7,10 @@ trigger, then repairs what home-warden can actually fix on its own --
           scripts/cert-renewer unchanged).
   dns  -- sync_dns_record (#109's Cloudflare write path, reused as-is).
 
-local_dns, upstream and client_cert are alert-only, not healed here: #108
+coverage, local_dns, upstream and client_cert are alert-only, not healed here.
+A coverage failure (#335) means nginx serves a name the catalog does not list, so
+there is nothing to renew or restart until a person adds the entry. local_dns,
+upstream and client_cert stay alert-only for the reasons below: #108
 never grew a live "add a record to zones.yml" primitive (only converter +
 verify + reload-on-edit), upstream health is a sibling service's own
 lifecycle home-warden doesn't own (see AGENTS.md's Service Registration
@@ -42,6 +45,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_register import ensure_cert
@@ -49,7 +53,7 @@ from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
 # CheckResult.dimension values app.catalog_heal can actually repair --
-# "client_cert", "local_dns" and "upstream" are deliberately excluded, see
+# "client_cert", "coverage", "local_dns" and "upstream" are deliberately excluded, see
 # module docstring.
 _ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns"})
 
@@ -58,10 +62,21 @@ _ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns"})
 _ALERT_WORTHY_ACTIONS = frozenset({"alert-only", "failed", "cooldown"})
 
 
+class _CoverageForward(TypedDict, total=False):
+    nginx_conf: Path | None
+
+
+class _NoCoverage:
+    """Sentinel: heal_catalog was not asked to compare the served nginx config."""
+
+
+_NO_COVERAGE = _NoCoverage()
+
+
 @dataclass
 class HealStepResult:
     service: str
-    dimension: str  # "cert" | "client_cert" | "dns" | "local_dns" | "upstream"
+    dimension: str  # "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "upstream"
     # "ok" | "skip" | "would-heal" | "healed" | "alert-only" | "cooldown" | "failed"
     action: str
     detail: str
@@ -93,7 +108,11 @@ def heal_catalog(
     resend_seconds: float,
     smtp_config: SmtpConfig | None,
     alert_to: str | None,
+    nginx_conf: Path | None | _NoCoverage = _NO_COVERAGE,
 ) -> list[HealStepResult]:
+    coverage_kwargs: _CoverageForward = {}
+    if not isinstance(nginx_conf, _NoCoverage):
+        coverage_kwargs["nginx_conf"] = nginx_conf
     checks = run_all(
         catalog,
         certs_live_dir=certs_live_dir,
@@ -104,6 +123,7 @@ def heal_catalog(
         local_dns_port=local_dns_port,
         timeout=timeout,
         max_retries=max_retries,
+        **coverage_kwargs,
     )
 
     real_run = apply_cert or apply_dns

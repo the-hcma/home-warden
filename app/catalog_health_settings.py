@@ -14,6 +14,28 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALLED_HOST_GUARD = Path("/usr/local/libexec/home-warden/host-guard")
 
 
+def served_nginx_conf() -> Path | None:
+    """The nginx config the front door serves, for the coverage check (#335).
+
+    `HOME_NGINX_CONF` when set; an empty value counts as unset. A set path that is not a file is an error
+    (the caller pointed at a config and it is not there). Otherwise `~/home/nginx/conf/nginx.conf`, else the
+    former `~/home/nginx/server/nginx.conf`, else None when neither file exists — the check is then skipped.
+    """
+    override = os.environ.get("HOME_NGINX_CONF")
+    if override:
+        path = Path(override)
+        if not path.is_file():
+            raise FileNotFoundError(f"HOME_NGINX_CONF does not exist: {path}")
+        return path
+    current = Path.home() / "home" / "nginx" / "conf" / "nginx.conf"
+    former = Path.home() / "home" / "nginx" / "server" / "nginx.conf"
+    if current.is_file():
+        return current
+    if former.is_file():
+        return former
+    return None
+
+
 def services_json_path() -> Path:
     return Path(os.environ.get("SERVICES_JSON_PATH", str(Path.home() / ".config" / "home-warden" / "services.json")))
 

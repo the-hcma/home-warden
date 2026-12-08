@@ -88,10 +88,12 @@ def test_health_catalog_wires_skip_local_dns_and_port_into_run_all(tmp_path: Pat
         patch("app.api.catalog_health_routes.local_pdns_port", return_value=853),
         patch("app.api.catalog_health_routes.client_ca_alert_days", return_value=45),
         patch("app.api.catalog_health_routes.client_crl_alert_days", return_value=5),
+        patch("app.api.catalog_health_routes.served_nginx_conf", return_value=tmp_path / "nginx.conf"),
     ):
         resp = client.get("/health/catalog?skip_local_dns=true&skip_client_cert=true")
 
     assert resp.status_code == 200
+    assert mock_run_all.call_args.kwargs["nginx_conf"] == tmp_path / "nginx.conf"
     assert mock_run_all.call_args.kwargs["skip_local_dns"] is True
     assert mock_run_all.call_args.kwargs["local_dns_port"] == 853
     assert mock_run_all.call_args.kwargs["skip_client_cert"] is True

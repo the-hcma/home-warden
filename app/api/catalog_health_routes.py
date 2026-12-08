@@ -24,6 +24,7 @@ from app.catalog_health_settings import (
     home_repo_dir,
     local_pdns_port,
     max_retries,
+    served_nginx_conf,
     services_json_path,
     timeout_seconds,
 )
@@ -110,6 +111,7 @@ def get_catalog_health(
             skip_dns=skip_dns,
             skip_local_dns=skip_local_dns,
             skip_upstream=skip_upstream,
+            nginx_conf=served_nginx_conf(),
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e

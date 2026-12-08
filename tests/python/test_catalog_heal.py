@@ -89,6 +89,41 @@ def test_local_dns_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
     assert results == [HealStepResult("svc", "local_dns", "alert-only", "no local record")]
 
 
+def test_coverage_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
+    check = CheckResult("forgotten.example.com", "coverage", "fail", "not in the catalog")
+    results = _heal([check], apply_cert=True, apply_dns=True, state_path=tmp_path / "state.json")
+    assert results == [HealStepResult("forgotten.example.com", "coverage", "alert-only", "not in the catalog")]
+
+
+def test_nginx_conf_is_forwarded_to_run_all(tmp_path: Path) -> None:
+    conf = tmp_path / "nginx.conf"
+    with patch("app.catalog_heal.run_all", return_value=[]) as mock_run_all:
+        heal_catalog(
+            CATALOG,
+            certs_live_dir=Path("/tmp/certs"),
+            alert_days=10,
+            cf_headers={"X-Auth-Email": "x"},
+            dns_target="203.0.113.10",
+            local_dns_port=853,
+            timeout=5,
+            max_retries=3,
+            apply_cert=False,
+            apply_dns=False,
+            cloudflare_credentials=Path("/tmp/cloudflare.ini"),
+            certbot_domains_file=Path("/tmp/certbot-domains"),
+            cert_renewer=Path("/tmp/cert-renewer"),
+            state_path=tmp_path / "state.json",
+            cooldown_seconds=3600,
+            max_attempts_per_window=3,
+            attempt_window_seconds=86400,
+            resend_seconds=21600,
+            smtp_config=None,
+            alert_to=None,
+            nginx_conf=conf,
+        )
+    assert mock_run_all.call_args.kwargs["nginx_conf"] == conf
+
+
 def test_upstream_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
     results = _heal([UPSTREAM_FAIL], apply_cert=True, apply_dns=True, state_path=tmp_path / "state.json")
     assert results == [HealStepResult("svc", "upstream", "alert-only", "unreachable")]

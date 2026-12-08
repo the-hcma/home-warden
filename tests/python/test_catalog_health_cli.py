@@ -7,7 +7,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from app.catalog_health_cli import main
+
+
+@pytest.fixture(autouse=True)
+def _no_live_nginx_conf(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The CLI always compares the served nginx config. On a host that has one, that comparison would
+    # fail these fixtures, which only describe a catalog. None is the "no config configured" skip.
+    monkeypatch.setattr("app.catalog_health_cli.served_nginx_conf", lambda: None)
 
 
 def test_cli_help_exits_cleanly() -> None:
@@ -145,4 +154,8 @@ def test_cli_checks_the_web_ui_service_when_fqdn_set(monkeypatch, tmp_path: Path
     out = json.loads(capsys.readouterr().out)
 
     assert exit_code == 1
-    assert [(r["service"], r["dimension"]) for r in out] == [("home-warden", "cert")]
+    assert [(r["service"], r["dimension"]) for r in out] == [
+        ("home-warden", "cert"),
+        ("nginx", "coverage"),
+    ]
+    assert out[-1]["status"] == "skip"
