@@ -157,6 +157,45 @@ def test_nginx_conf_is_compared_without_aborting_run_all(tmp_path: Path) -> None
     assert results == [HealStepResult("svc", "cert", "would-heal", "expires soon")]
 
 
+def test_coverage_permission_error_does_not_drop_cert_healing(tmp_path: Path) -> None:
+    conf = tmp_path / "secret.conf"
+    with (
+        patch("app.catalog_heal.run_all", return_value=[CERT_FAIL]),
+        patch("app.catalog_coverage.check_coverage", side_effect=PermissionError("Permission denied")),
+        patch(
+            "app.catalog_heal.ensure_cert", return_value=RegisterStepResult("cert", "applied", "renewed")
+        ) as mock_cert,
+    ):
+        results = heal_catalog(
+            CATALOG,
+            certs_live_dir=Path("/tmp/certs"),
+            alert_days=10,
+            cf_headers={"X-Auth-Email": "x"},
+            dns_target="203.0.113.10",
+            local_dns_port=853,
+            timeout=5,
+            max_retries=3,
+            apply_cert=True,
+            apply_dns=False,
+            cloudflare_credentials=Path("/tmp/cloudflare.ini"),
+            certbot_domains_file=Path("/tmp/certbot-domains"),
+            cert_renewer=Path("/tmp/cert-renewer"),
+            state_path=tmp_path / "state.json",
+            cooldown_seconds=3600,
+            max_attempts_per_window=3,
+            attempt_window_seconds=86400,
+            resend_seconds=21600,
+            smtp_config=None,
+            alert_to=None,
+            nginx_conf=conf,
+        )
+    mock_cert.assert_called_once()
+    assert results == [
+        HealStepResult("svc", "cert", "healed", "renewed"),
+        HealStepResult(CONFIG_COVERAGE_SERVICE, "coverage", "alert-only", "Permission denied"),
+    ]
+
+
 def test_coverage_parse_error_does_not_drop_cert_healing(tmp_path: Path) -> None:
     conf = tmp_path / "broken.conf"
     with (
@@ -299,6 +338,49 @@ def test_a_missing_hostname_nginx_does_not_block_another_names_recovery(tmp_path
         in results
     )
     assert any(result.service == "nginx" and result.action == "alert-only" for result in results)
+
+
+def test_a_coverage_skip_does_not_clear_the_nginx_alert(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    unreadable = CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", "cannot read nginx.conf")
+    with patch("app.catalog_heal.send_email"):
+        _heal([unreadable], apply_cert=True, apply_dns=False, state_path=state_path, smtp_config=SMTP_READY)
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(
+            [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert [result.action for result in results] == ["skip"]
+    assert _load_state(state_path)[f"{CONFIG_COVERAGE_SERVICE}:coverage:alert"]["last_status"] == "bad"
+
+
+def test_a_case_change_keeps_the_same_coverage_alert(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    with patch("app.catalog_heal.send_email"):
+        _heal(
+            [CheckResult("APP.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(
+            [CheckResult("app.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert not any(result.action == "ok" for result in results)
+    state = _load_state(state_path)
+    assert [key for key in state if key.endswith(":coverage:alert")] == ["app.example.com:coverage:alert"]
+    assert state["app.example.com:coverage:alert"]["last_status"] == "bad"
 
 
 def test_coverage_skip_does_not_count_as_recovery(tmp_path: Path) -> None:

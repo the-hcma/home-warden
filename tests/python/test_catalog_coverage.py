@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -93,6 +94,73 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
     ]
     assert "not in the catalog" in results[0].detail
     assert "commented.example.com" not in {result.service for result in results}
+
+
+def test_a_listen_range_counts_each_port(tmp_path: Path) -> None:
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        stream {
+            server { listen 8883-8884; proxy_pass 127.0.0.1:1; }
+            server { listen 127.0.0.1:9000-9001; proxy_pass 127.0.0.1:1; }
+            server { listen [::]:7000-7001; proxy_pass 127.0.0.1:1; }
+            server { listen unix:/tmp/example.sock; proxy_pass 127.0.0.1:1; }
+        }
+        """,
+    )
+    catalog = {"services": [], "streams": [{"name": "mqtt", "listen_port": 8883}, {"name": "one", "listen_port": 9000}]}
+
+    results = check_coverage(catalog, conf)
+
+    assert [result.service for result in results] == [
+        "stream:7000",
+        "stream:7001",
+        "stream:8884",
+        "stream:9001",
+    ]
+
+
+def test_an_include_cycle_is_an_error(tmp_path: Path) -> None:
+    conf = tmp_path / "nginx.conf"
+    conf.write_text(f"events {{}}\nhttp {{ include {conf}; }}\n")
+    with pytest.raises(ValueError, match="include cycle"):
+        check_coverage({"services": []}, conf)
+
+
+def test_the_same_file_included_twice_is_not_a_cycle(tmp_path: Path) -> None:
+    included = tmp_path / "once.conf"
+    included.write_text("server { listen 443 ssl; server_name once.example.com; }\n")
+    conf = _write_conf(
+        tmp_path,
+        f"""
+        events {{}}
+        http {{
+            include {included};
+            include {included};
+        }}
+        """,
+    )
+    results = check_coverage({"services": []}, conf)
+    assert [result.service for result in results] == ["once.example.com"]
+
+
+def test_an_unreadable_config_is_an_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can read a directory mode 000")
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    conf = blocked / "nginx.conf"
+    conf.write_text("events {}\n")
+    blocked.chmod(0)
+    try:
+        monkeypatch.setenv("HOME_NGINX_CONF", str(conf))
+        with pytest.raises(ValueError, match="cannot read"):
+            served_nginx_conf()
+        with pytest.raises(ValueError, match="cannot read"):
+            check_coverage({"services": []}, conf)
+    finally:
+        blocked.chmod(0o755)
 
 
 def test_a_complete_catalog_is_ok(tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from app.catalog_checks import CheckResult
+from app.catalog_health_settings import nginx_conf_readable
 
 # Not a hostname `_exact_hostname` accepts (`<` is not a label character). The config-level
 # skip, all-clear and "cannot read" rows use it, so `server_name nginx` stays a missing name.
@@ -23,17 +24,18 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
 
     `nginx_conf is None` (no `HOME_NGINX_CONF` and neither default file exists) is a skip.
     A path that is not a file, or a config that cannot be read or parsed, is an error:
-    an empty pass would hide the same omission this check exists to catch. The catch-all
+    an empty pass would hide the same omission this check exists to catch. An include that
+    returns to a file already being read is that kind of error. The catch-all
     `server_name _`, an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`)
     and an IP literal are not catalog services. A single-label name is, including `nginx`, and so
     is an underscore inside a label. Comparison ignores case. The skip and all-clear rows are
     named `<nginx>`, which cannot collide with that name.
     An exact hostname brought in by `include` counts, in the context (`http` or `stream`)
-    of the directive that included it.
+    of the directive that included it. A stream `listen` range counts as every port in it.
     """
     if nginx_conf is None:
         return [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare")]
-    if not nginx_conf.is_file():
+    if not nginx_conf_readable(nginx_conf):
         raise FileNotFoundError(f"served nginx config not found: {nginx_conf}")
 
     try:
@@ -43,7 +45,7 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
 
     names: dict[str, str] = {}
     ports: set[int] = set()
-    _walk_directives(config[0].get("parsed") or [], "", config, names, ports)
+    _walk_directives(config[0].get("parsed") or [], "", config, names, ports, set(), 0)
 
     catalog_names: set[str] = set()
     for service in catalog.get("services") or []:
@@ -104,27 +106,25 @@ def _exact_hostname(name: str) -> bool:
     return True
 
 
-def _listen_port(args: list[str]) -> int | None:
-    """The port from a `listen` argument (`8883`, `127.0.0.1:8883`, `[::]:8883`). None for a unix socket."""
+def _listen_ports(args: list[str]) -> set[int]:
+    """Ports from a `listen` argument (`8883`, `127.0.0.1:8883`, `[::]:8883`, `8883-8884`).
+
+    A unix socket yields nothing. A range includes both ends.
+    """
     if not args:
-        return None
+        return set()
     token = args[0]
     if token.startswith("unix:"):
-        return None
+        return set()
     if token.startswith("["):
         if "]:" not in token:
-            return None
+            return set()
         port_text = token.rsplit("]:", 1)[1]
     elif ":" in token:
         port_text = token.rsplit(":", 1)[1]
     else:
         port_text = token
-    if not port_text.isdigit():
-        return None
-    port = int(port_text)
-    if not 1 <= port <= 65535:
-        return None
-    return port
+    return _ports_in(port_text)
 
 
 def _parsed_nginx(path: Path) -> list[dict[str, Any]]:
@@ -147,17 +147,26 @@ def _parsed_nginx(path: Path) -> list[dict[str, Any]]:
     return config
 
 
-def _walk_directives(
+def _ports_in(port_text: str) -> set[int]:
+    """One port, or every port in `start-end`. Anything else is no port."""
+    bounds = port_text.split("-")
+    if len(bounds) > 2 or not bounds or any(not bound.isdigit() for bound in bounds):
+        return set()
+    start = int(bounds[0])
+    end = int(bounds[-1])
+    if not 1 <= start <= end <= 65535:
+        return set()
+    return set(range(start, end + 1))
+
+
+def _walk_directive_list(
     directives: list[Any],
     context: str,
     files: list[dict[str, Any]],
     names: dict[str, str],
     ports: set[int],
+    active: set[int],
 ) -> None:
-    """Collect http `server_name`s and stream `listen` ports.
-
-    `include` keeps the context of the directive that included it.
-    """
     for directive in directives:
         if not isinstance(directive, dict):
             continue
@@ -168,22 +177,45 @@ def _walk_directives(
                 if not isinstance(index, int) or not 0 <= index < len(files):
                     raise ValueError(f"include points at config entry {index}, which is not in the parse")
                 included = files[index].get("parsed") or []
-                _walk_directives(included, context, files, names, ports)
+                _walk_directives(included, context, files, names, ports, active, index)
             continue
         if kind == "http" and isinstance(block, list):
-            _walk_directives(block, "http", files, names, ports)
+            _walk_directive_list(block, "http", files, names, ports, active)
         elif kind == "stream" and isinstance(block, list):
-            _walk_directives(block, "stream", files, names, ports)
+            _walk_directive_list(block, "stream", files, names, ports, active)
         elif kind == "server" and isinstance(block, list) and context == "http":
-            _walk_directives(block, "http-server", files, names, ports)
+            _walk_directive_list(block, "http-server", files, names, ports, active)
         elif kind == "server" and isinstance(block, list) and context == "stream":
-            _walk_directives(block, "stream-server", files, names, ports)
+            _walk_directive_list(block, "stream-server", files, names, ports, active)
         elif kind == "server_name" and context == "http-server":
             for arg in directive.get("args") or []:
                 if isinstance(arg, str) and arg.casefold() not in names and _exact_hostname(arg):
                     names[arg.casefold()] = arg
         elif kind == "listen" and context == "stream-server":
             args = directive.get("args") or []
-            port = _listen_port([arg for arg in args if isinstance(arg, str)])
-            if port is not None:
-                ports.add(port)
+            ports.update(_listen_ports([arg for arg in args if isinstance(arg, str)]))
+
+
+def _walk_directives(
+    directives: list[Any],
+    context: str,
+    files: list[dict[str, Any]],
+    names: dict[str, str],
+    ports: set[int],
+    active: set[int],
+    file_index: int,
+) -> None:
+    """Collect http `server_name`s and stream `listen` ports from one included file.
+
+    `include` keeps the context of the directive that included it. `active` is the include chain
+    still being read: the same file may be included again once this visit finishes, and a file
+    that includes itself (or a file already on the chain) is an error instead of a RecursionError.
+    """
+    if file_index in active:
+        included = files[file_index].get("file") or file_index
+        raise ValueError(f"include cycle through {included}")
+    active.add(file_index)
+    try:
+        _walk_directive_list(directives, context, files, names, ports, active)
+    finally:
+        active.discard(file_index)

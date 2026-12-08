@@ -18,20 +18,21 @@ def served_nginx_conf() -> Path | None:
     """The nginx config the front door serves, for the coverage check (#335).
 
     `HOME_NGINX_CONF` when set; an empty value counts as unset. A set path that is not a file is an error
-    (the caller pointed at a config and it is not there). Otherwise `~/home/nginx/conf/nginx.conf`, else the
-    former `~/home/nginx/server/nginx.conf`, else None when neither file exists — the check is then skipped.
+    (the caller pointed at a config and it is not there). A path that cannot be read is an error too.
+    Otherwise `~/home/nginx/conf/nginx.conf`, else the former `~/home/nginx/server/nginx.conf`, else None
+    when neither file exists — the check is then skipped.
     """
     override = os.environ.get("HOME_NGINX_CONF")
     if override:
         path = Path(override)
-        if not path.is_file():
+        if not nginx_conf_readable(path):
             raise FileNotFoundError(f"HOME_NGINX_CONF does not exist: {path}")
         return path
     current = Path.home() / "home" / "nginx" / "conf" / "nginx.conf"
     former = Path.home() / "home" / "nginx" / "server" / "nginx.conf"
-    if current.is_file():
+    if nginx_conf_readable(current):
         return current
-    if former.is_file():
+    if nginx_conf_readable(former):
         return former
     return None
 
@@ -106,6 +107,19 @@ def local_pdns_port() -> int:
     against a differently-configured instance.
     """
     return int(os.environ.get("LOCAL_PDNS_PORT", "853"))
+
+
+def nginx_conf_readable(path: Path) -> bool:
+    """True when `path` is a regular file. A path that is not there is False.
+
+    An OS error, such as a directory on the way that is not searchable, raises ValueError.
+    Treating that as "missing" would skip coverage, and letting it propagate aborts the heal timer
+    before it renews a certificate or sends the alert.
+    """
+    try:
+        return path.is_file()
+    except OSError as e:
+        raise ValueError(f"cannot read {path}: {e}") from e
 
 
 def pdns_zones_yaml_path() -> Path:

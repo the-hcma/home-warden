@@ -128,7 +128,7 @@ def heal_catalog(
 
         try:
             checks.extend(check_coverage(catalog, nginx_conf))
-        except (FileNotFoundError, ValueError) as e:
+        except (OSError, ValueError) as e:
             checks.append(CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", str(e)))
 
     real_run = apply_cert or apply_dns
@@ -162,6 +162,7 @@ def heal_catalog(
     ]
 
     if real_run:
+        _fold_coverage_alert_keys(state)
         results.extend(_recovered_coverage(results, state))
         for result in results:
             _maybe_alert(
@@ -170,6 +171,28 @@ def heal_catalog(
         _save_state(state_path, state)
 
     return results
+
+
+def _coverage_alert_key(service: str) -> str:
+    """The state key for a coverage alert. Case is not part of the identity."""
+    return f"{service.casefold()}:coverage:alert"
+
+
+def _fold_coverage_alert_keys(state: dict) -> None:
+    """One alert entry per coverage name, so `APP.example.com` and `app.example.com` are the same alert."""
+    chosen: dict[str, dict] = {}
+    remove: list[str] = []
+    for key, entry in state.items():
+        if not isinstance(entry, dict) or not key.endswith(":coverage:alert"):
+            continue
+        folded = _coverage_alert_key(key.removesuffix(":coverage:alert"))
+        if folded != key:
+            remove.append(key)
+        existing = chosen.get(folded)
+        chosen[folded] = dict(entry) if existing is None else _prefer_coverage_entry(existing, entry)
+    for key in remove:
+        del state[key]
+    state.update(chosen)
 
 
 def _heal_one(
@@ -246,7 +269,8 @@ def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[Heal
     so without this the recovery notice never fires and the state entry stays bad.
     A skip, or a failure to read the config (`<nginx>` itself failing), did not compare
     the names, so nothing is marked recovered. `<nginx>` is not a hostname: `server_name nginx`
-    is a missing name and must not be treated as that unread-config row.
+    is a missing name and must not be treated as that unread-config row. The comparison ignores
+    case, matching the coverage check.
     """
     coverage = [result for result in results if result.dimension == "coverage"]
     compared = any(
@@ -255,13 +279,13 @@ def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[Heal
     )
     if not compared:
         return []
-    still_missing = {result.service for result in coverage if result.action == "alert-only"}
+    still_missing = {result.service.casefold() for result in coverage if result.action == "alert-only"}
     recovered: list[HealStepResult] = []
     for key, entry in state.items():
         if not isinstance(entry, dict) or not key.endswith(":coverage:alert") or entry.get("last_status") != "bad":
             continue
         service = key.removesuffix(":coverage:alert")
-        if service in still_missing:
+        if service.casefold() in still_missing:
             continue
         if service == CONFIG_COVERAGE_SERVICE:
             # This key is the unreadable-config alert, not a hostname. When this run already has
@@ -325,7 +349,14 @@ def _maybe_alert(
     smtp_config: SmtpConfig | None,
     alert_to: str | None,
 ) -> None:
-    key = f"{result.service}:{result.dimension}:alert"
+    # A coverage skip did not compare the config. Leaving the previous alert in place means a
+    # later real comparison is what clears it, instead of a "recovered" mail for a check that did not run.
+    if result.dimension == "coverage" and result.action == "skip":
+        return
+    if result.dimension == "coverage":
+        key = _coverage_alert_key(result.service)
+    else:
+        key = f"{result.service}:{result.dimension}:alert"
     entry = state.setdefault(key, {})
     was_bad = entry.get("last_status") == "bad"
     is_bad = result.action in _ALERT_WORTHY_ACTIONS
@@ -349,6 +380,28 @@ def _maybe_alert(
             smtp_config=smtp_config,
             alert_to=alert_to,
         )
+
+
+def _prefer_coverage_entry(current: dict, incoming: dict) -> dict:
+    """The entry to keep when two spellings of one coverage name both have state.
+
+    A bad alert wins over a good one. When they agree, the later notice wins, so a resend is not sent early.
+    """
+    current_bad = current.get("last_status") == "bad"
+    incoming_bad = incoming.get("last_status") == "bad"
+    if incoming_bad and not current_bad:
+        return incoming
+    if current_bad and not incoming_bad:
+        return current
+    current_epoch = current.get("last_alert_epoch")
+    incoming_epoch = incoming.get("last_alert_epoch")
+    if not isinstance(current_epoch, int | float):
+        current_epoch = 0.0
+    if not isinstance(incoming_epoch, int | float):
+        incoming_epoch = 0.0
+    if incoming_epoch > current_epoch:
+        return incoming
+    return current
 
 
 def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None) -> None:

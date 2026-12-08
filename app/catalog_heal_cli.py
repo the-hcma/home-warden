@@ -131,7 +131,7 @@ def main() -> int:
     coverage_error: str | None = None
     try:
         nginx_conf = served_nginx_conf()
-    except FileNotFoundError as e:
+    except (OSError, ValueError) as e:
         nginx_conf = None
         coverage_error = str(e)
 
