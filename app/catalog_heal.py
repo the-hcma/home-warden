@@ -268,7 +268,7 @@ def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[Heal
             recovered.append(HealStepResult("nginx", "coverage", "ok", "the served nginx config can be read again"))
             continue
         recovered.append(
-            HealStepResult(service, "coverage", "ok", f"{service} is in the catalog, so coverage recovered")
+            HealStepResult(service, "coverage", "ok", f"{service} is no longer served outside the catalog")
         )
     return recovered
 

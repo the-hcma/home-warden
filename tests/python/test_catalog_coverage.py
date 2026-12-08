@@ -51,7 +51,8 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
             server {{
                 listen 443 ssl;
                 listen [::]:443 ssl;
-                server_name app.example.com other.example.com "" ~^regex\\.example\\.com$ *.example.com .example.com;
+                server_name App.example.com other.example.com localhost 192.0.2.10
+                    "" ~^regex\\.example\\.com$ *.example.com .example.com;
             }}
             # server {{ server_name commented.example.com; }}
             include {included};
@@ -83,6 +84,7 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
     results = check_coverage(catalog, conf)
 
     assert [(result.service, result.status) for result in results] == [
+        ("localhost", "fail"),
         ("other.example.com", "fail"),
         ("stream:9999", "fail"),
     ]
