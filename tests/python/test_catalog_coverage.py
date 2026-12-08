@@ -121,6 +121,21 @@ def test_a_listen_range_counts_each_port(tmp_path: Path) -> None:
     ]
 
 
+def test_a_trailing_root_dot_is_the_same_hostname(tmp_path: Path) -> None:
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            server { listen 443 ssl; server_name app.example.com. other.example.com. not.a..name.; }
+        }
+        """,
+    )
+    catalog = {"services": [{"name": "app", "server_name": "app.example.com"}]}
+    results = check_coverage(catalog, conf)
+    assert [result.service for result in results] == ["other.example.com"]
+
+
 def test_an_include_cycle_is_an_error(tmp_path: Path) -> None:
     conf = tmp_path / "nginx.conf"
     conf.write_text(f"events {{}}\nhttp {{ include {conf}; }}\n")

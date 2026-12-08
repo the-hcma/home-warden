@@ -28,7 +28,8 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
     returns to a file already being read is that kind of error. The catch-all
     `server_name _`, an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`)
     and an IP literal are not catalog services. A single-label name is, including `nginx`, and so
-    is an underscore inside a label. Comparison ignores case. The skip and all-clear rows are
+    is an underscore inside a label. Comparison ignores case. A single trailing root dot is not part of
+    the name, so `app.example.com.` is `app.example.com`. The skip and all-clear rows are
     named `<nginx>`, which cannot collide with that name.
     An exact hostname brought in by `include` counts, in the context (`http` or `stream`)
     of the directive that included it. A stream `listen` range counts as every port in it.
@@ -189,8 +190,11 @@ def _walk_directive_list(
             _walk_directive_list(block, "stream-server", files, names, ports, active)
         elif kind == "server_name" and context == "http-server":
             for arg in directive.get("args") or []:
-                if isinstance(arg, str) and arg.casefold() not in names and _exact_hostname(arg):
-                    names[arg.casefold()] = arg
+                if not isinstance(arg, str):
+                    continue
+                hostname = _without_root_dot(arg)
+                if hostname.casefold() not in names and _exact_hostname(hostname):
+                    names[hostname.casefold()] = hostname
         elif kind == "listen" and context == "stream-server":
             args = directive.get("args") or []
             ports.update(_listen_ports([arg for arg in args if isinstance(arg, str)]))
@@ -219,3 +223,10 @@ def _walk_directives(
         _walk_directive_list(directives, context, files, names, ports, active)
     finally:
         active.discard(file_index)
+
+
+def _without_root_dot(name: str) -> str:
+    """`app.example.com.` is the same hostname as `app.example.com`. A doubled dot is left as written."""
+    if len(name) > 1 and name.endswith(".") and not name.endswith(".."):
+        return name[:-1]
+    return name
