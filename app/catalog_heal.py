@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
+from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
 from app.catalog_register import ensure_cert
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
@@ -121,14 +122,14 @@ def heal_catalog(
         max_retries=max_retries,
     )
     if coverage_error is not None:
-        checks.append(CheckResult("nginx", "coverage", "fail", coverage_error))
+        checks.append(CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", coverage_error))
     elif not isinstance(nginx_conf, _NoCoverage):
         from app.catalog_coverage import check_coverage
 
         try:
             checks.extend(check_coverage(catalog, nginx_conf))
         except (FileNotFoundError, ValueError) as e:
-            checks.append(CheckResult("nginx", "coverage", "fail", str(e)))
+            checks.append(CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", str(e)))
 
     real_run = apply_cert or apply_dns
     services_by_name = {s.get("name", "<unnamed>"): s for s in catalog.get("services") or []}
@@ -243,12 +244,14 @@ def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[Heal
 
     A name joins the catalog by disappearing from the check, not by coming back as ok,
     so without this the recovery notice never fires and the state entry stays bad.
-    A skip, or a failure to read the config (`nginx` itself failing), did not compare
-    the names, so nothing is marked recovered.
+    A skip, or a failure to read the config (`<nginx>` itself failing), did not compare
+    the names, so nothing is marked recovered. `<nginx>` is not a hostname: `server_name nginx`
+    is a missing name and must not be treated as that unread-config row.
     """
     coverage = [result for result in results if result.dimension == "coverage"]
     compared = any(
-        result.action == "ok" or (result.action == "alert-only" and result.service != "nginx") for result in coverage
+        result.action == "ok" or (result.action == "alert-only" and result.service != CONFIG_COVERAGE_SERVICE)
+        for result in coverage
     )
     if not compared:
         return []
@@ -260,12 +263,14 @@ def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[Heal
         service = key.removesuffix(":coverage:alert")
         if service in still_missing:
             continue
-        if service == "nginx":
+        if service == CONFIG_COVERAGE_SERVICE:
             # This key is the unreadable-config alert, not a hostname. When this run already has
-            # an nginx result, that result clears it. Otherwise say the config can be read again.
-            if any(result.service == "nginx" for result in coverage):
+            # a config-level result, that result clears it. Otherwise say the config can be read again.
+            if any(result.service == CONFIG_COVERAGE_SERVICE for result in coverage):
                 continue
-            recovered.append(HealStepResult("nginx", "coverage", "ok", "the served nginx config can be read again"))
+            recovered.append(
+                HealStepResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "the served nginx config can be read again")
+            )
             continue
         recovered.append(
             HealStepResult(service, "coverage", "ok", f"{service} is no longer served outside the catalog")

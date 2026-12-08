@@ -156,6 +156,6 @@ def test_cli_checks_the_web_ui_service_when_fqdn_set(monkeypatch, tmp_path: Path
     assert exit_code == 1
     assert [(r["service"], r["dimension"]) for r in out] == [
         ("home-warden", "cert"),
-        ("nginx", "coverage"),
+        ("<nginx>", "coverage"),
     ]
     assert out[-1]["status"] == "skip"

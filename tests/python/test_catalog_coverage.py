@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from app.catalog_checks import CheckResult, run_all
-from app.catalog_coverage import check_coverage
+from app.catalog_coverage import CONFIG_COVERAGE_SERVICE, check_coverage
 from app.catalog_health_cli import main
 from app.catalog_health_settings import served_nginx_conf
 
@@ -22,7 +22,7 @@ def _write_conf(directory: Path, body: str, name: str = "nginx.conf") -> Path:
 
 def test_no_config_is_a_skip() -> None:
     results = check_coverage({"services": []}, None)
-    assert results == [CheckResult("nginx", "coverage", "skip", "no served nginx config to compare")]
+    assert results == [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare")]
 
 
 def test_missing_file_is_an_error(tmp_path: Path) -> None:
@@ -51,7 +51,8 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
             server {{
                 listen 443 ssl;
                 listen [::]:443 ssl;
-                server_name App.example.com other.example.com localhost my_host.example.com 192.0.2.10
+                server_name App.example.com other.example.com localhost my_host.example.com nginx
+                    192.0.2.10
                     "" ~^regex\\.example\\.com$ *.example.com .example.com;
             }}
             # server {{ server_name commented.example.com; }}
@@ -86,6 +87,7 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
     assert [(result.service, result.status) for result in results] == [
         ("localhost", "fail"),
         ("my_host.example.com", "fail"),
+        ("nginx", "fail"),
         ("other.example.com", "fail"),
         ("stream:9999", "fail"),
     ]
@@ -111,7 +113,7 @@ def test_a_complete_catalog_is_ok(tmp_path: Path) -> None:
         "streams": [{"name": "mqtt", "listen_port": 8883}],
     }
     assert check_coverage(catalog, conf) == [
-        CheckResult("nginx", "coverage", "ok", "every name nginx serves is in the catalog")
+        CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")
     ]
 
 
@@ -147,7 +149,7 @@ def test_run_all_omits_coverage_unless_asked(tmp_path: Path) -> None:
         skip_upstream=True,
         nginx_conf=None,
     )
-    assert covered == [CheckResult("nginx", "coverage", "skip", "no served nginx config to compare")]
+    assert covered == [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare")]
 
 
 def test_served_nginx_conf_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

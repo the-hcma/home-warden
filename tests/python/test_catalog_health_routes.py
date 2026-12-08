@@ -6,10 +6,18 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.app import create_app
 from app.catalog_checks import CheckResult
+
+
+@pytest.fixture(autouse=True)
+def _no_live_nginx_conf(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The route always compares the served nginx config, before the mocked run_all is called.
+    # A shell that points HOME_NGINX_CONF at a missing file would turn these tests into 404s.
+    monkeypatch.setattr("app.api.catalog_health_routes.served_nginx_conf", lambda: None)
 
 
 def make_client() -> TestClient:
@@ -99,6 +107,26 @@ def test_health_catalog_wires_skip_local_dns_and_port_into_run_all(tmp_path: Pat
     assert mock_run_all.call_args.kwargs["skip_client_cert"] is True
     assert mock_run_all.call_args.kwargs["client_ca_alert_days"] == 45
     assert mock_run_all.call_args.kwargs["client_crl_alert_days"] == 5
+
+
+def test_health_catalog_unparseable_nginx_config_returns_500(tmp_path: Path) -> None:
+    catalog_path = tmp_path / "services.json"
+    catalog_path.write_text(json.dumps({"services": [{"name": "svc", "kind": "static"}]}))
+    conf = tmp_path / "nginx.conf"
+    conf.write_text("http { server { server_name app.example.com } }\n")
+
+    client = make_client()
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.services_json_path", return_value=catalog_path),
+        patch("app.api.catalog_health_routes.served_nginx_conf", return_value=conf),
+    ):
+        resp = client.get(
+            "/health/catalog?skip_cert=true&skip_client_cert=true&skip_dns=true&skip_local_dns=true&skip_upstream=true"
+        )
+
+    assert resp.status_code == 500
+    assert "cannot parse" in resp.json()["detail"]
 
 
 def test_health_catalog_invalid_json_returns_500(tmp_path: Path) -> None:

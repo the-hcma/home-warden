@@ -13,6 +13,10 @@ from typing import Any
 
 from app.catalog_checks import CheckResult
 
+# Not a hostname `_exact_hostname` accepts (`<` is not a label character). The config-level
+# skip, all-clear and "cannot read" rows use it, so `server_name nginx` stays a missing name.
+CONFIG_COVERAGE_SERVICE = "<nginx>"
+
 
 def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
     """One result per served name the catalog does not already check.
@@ -21,13 +25,14 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
     A path that is not a file, or a config that cannot be read or parsed, is an error:
     an empty pass would hide the same omission this check exists to catch. The catch-all
     `server_name _`, an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`)
-    and an IP literal are not catalog services. A single-label name is, and so is an underscore
-    inside a label. Comparison ignores case.
+    and an IP literal are not catalog services. A single-label name is, including `nginx`, and so
+    is an underscore inside a label. Comparison ignores case. The skip and all-clear rows are
+    named `<nginx>`, which cannot collide with that name.
     An exact hostname brought in by `include` counts, in the context (`http` or `stream`)
     of the directive that included it.
     """
     if nginx_conf is None:
-        return [CheckResult("nginx", "coverage", "skip", "no served nginx config to compare")]
+        return [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare")]
     if not nginx_conf.is_file():
         raise FileNotFoundError(f"served nginx config not found: {nginx_conf}")
 
@@ -74,7 +79,9 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
             )
         )
     if not results:
-        results.append(CheckResult("nginx", "coverage", "ok", "every name nginx serves is in the catalog"))
+        results.append(
+            CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")
+        )
     return results
 
 
