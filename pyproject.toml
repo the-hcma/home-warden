@@ -38,7 +38,7 @@ dependencies = [
     "tiny-pki[cli]==1.0.0",
     "tldextract>=5.4.0",
     "urllib3==2.8.0",
-    "uvicorn[standard]>=0.54.0",
+    "uvicorn[standard]>=0.55.0",
 ]
 
 [project.scripts]
