@@ -169,7 +169,7 @@ build_web_ui_bundle() {
 
 main() {
   if ! home_nginx_conf="$(resolve_home_nginx_conf)"; then
-    echo "on-deploy: set HOME_NGINX_CONF to thehcma/home nginx/conf/nginx.conf" >&2
+    echo "on-deploy: set HOME_NGINX_CONF to the configuration repository's nginx/conf/nginx.conf" >&2
     exit 2
   fi
 

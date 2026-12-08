@@ -8,7 +8,7 @@ the-hcma/home-warden#54.
 Deliberately narrow in scope for this first landing: it renders `http {}`
 server blocks (proxy + static kinds) and `stream {}` blocks from the
 catalog, plus the shared TLS/access-control template every vhost gets. It
-does *not* flip the switch on migrating the live thehcma/home conf to
+does *not* flip the switch on migrating the live configuration-repository conf to
 catalog-driven generation -- that's an operator-reviewed follow-up once
 this output has been diffed against the real conf (#54's "Migrate the live
 conf" scope note). `background_units` is informational-only bookkeeping

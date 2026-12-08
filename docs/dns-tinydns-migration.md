@@ -1,12 +1,12 @@
 # tinydns → PowerDNS GeoIP migration
 
-Converts `thehcma/home`'s tinydns-format `dns/data` into the PowerDNS GeoIP-backend `zones.yml` + a matching `pdns.conf`, per [the-hcma/home-warden#108](https://github.com/the-hcma/home-warden/issues/108) (relocating the design from `thehcma/home#16`, a private repo). This doc also covers installing `pdns-server`/`pdns-recursor` and the reload-on-edit wiring.
+Converts the configuration repository's tinydns-format `dns/data` into the PowerDNS GeoIP-backend `zones.yml` + a matching `pdns.conf`, per [the-hcma/home-warden#108](https://github.com/the-hcma/home-warden/issues/108) (relocating the design from an earlier design issue in the configuration repository, a private repo). This doc also covers installing `pdns-server`/`pdns-recursor` and the reload-on-edit wiring.
 
 **Dedicated account: already handled.** Debian/Ubuntu's `pdns-server` package creates its own system account (`pdns`) via `adduser` in its postinst script and runs `pdns.service` as that account by default (the recursor runs as the same `pdns` user on Debian-likes too) — home-warden does not need to author a privilege-separation unit the way it did for nginx (whose socket-activation trick exists specifically to bind privileged ports without running nginx as root; the distro's own pdns packaging already solves the equivalent problem). See [#43](https://github.com/the-hcma/home-warden/issues/43) for the same question, still open, on nginx's own account.
 
 ## What it does
 
-- Parses exactly the tinydns line types `thehcma/home#16` identified as actually used: SOA (`Z`), NS with optional glue A (`&`), A+PTR (`=`), A-only (`+`), TXT (`'`), CNAME (`C`), and SRV via the generic record line (`:` type `33`, octal-escaped wire rdata). Any other line type is skipped and reported, never silently dropped.
+- Parses exactly the tinydns line types that the design issue in the configuration repository identified as actually used: SOA (`Z`), NS with optional glue A (`&`), A+PTR (`=`), A-only (`+`), TXT (`'`), CNAME (`C`), and SRV via the generic record line (`:` type `33`, octal-escaped wire rdata). Any other line type is skipped and reported, never silently dropped.
 - Buckets every record under the longest-matching zone apex, from the file's own `Z` (SOA) lines — the same apex-first, longest-match logic `app.catalog_checks.candidate_zone_names` uses for Cloudflare zone lookups, but against a closed set already known from the file.
 - Renders `zones.yml` (PowerDNS GeoIP-backend zone YAML — `launch=geoip`, no MaxMind/geo expansions, plain `records:` only) and `pdns.conf` (pointing the authoritative server at **loopback:853 only** — the recursor, unchanged, is what answers the real `:53` and forwards queries for these zones to loopback:853).
 
@@ -77,7 +77,7 @@ An address with several names needs only one PTR, so an A is not flagged as long
 | `C` | CNAME | `cname:` (single value) |
 | `:` type `33` | SRV | `srv:` — `"priority weight port target."` |
 
-Known, deliberate non-goals (per `thehcma/home#16`): geo-routing/MaxMind, DNSSEC, any tinydns line type not in the table above.
+Known, deliberate non-goals (per an earlier design issue in the configuration repository): geo-routing/MaxMind, DNSSEC, any tinydns line type not in the table above.
 
 ## Packages (Ubuntu/Debian)
 
@@ -87,7 +87,7 @@ sudo apt-get install pdns-server pdns-backend-geoip pdns-recursor bind9-dnsutils
 
 `bind9-dnsutils` provides `dig`, which the reload-on-edit path needs to verify the recursor (see below); without it, that path fails.
 
-No MaxMind/GeoLite database is needed — `render_pdns_conf` emits `geoip-database-files=` empty, and this repo's design deliberately never uses geo expansions (plain `records:` only). `dns/recursor.conf` (in `thehcma/home`) stays hand-maintained; it must forward every zone in `zones.yml` to loopback:853. The reload-on-edit path below checks that on every run and names any zone it's missing.
+No MaxMind/GeoLite database is needed — `render_pdns_conf` emits `geoip-database-files=` empty, and this repo's design deliberately never uses geo expansions (plain `records:` only). `dns/recursor.conf` (in the configuration repository) stays hand-maintained; it must forward every zone in `zones.yml` to loopback:853. The reload-on-edit path below checks that on every run and names any zone it's missing.
 
 `pdns-server` does not pull in `pdns-backend-geoip`, and its stock `/etc/powerdns/pdns.conf` binds `0.0.0.0:53`, which crash-loops against the recursor and `systemd-resolved` on the same host. `apt` restarts pdns as part of installing the backend, so expect that restart to fail until the generated `pdns.conf` replaces the stock one:
 
@@ -108,7 +108,7 @@ Recursor pitfalls found on the designated host (#128), for the hand-maintained `
 `scripts/setup-service` installs and enables the reload units (`etc/systemd/home-warden-pdns-reload.path`/`.service`) automatically, the same way it already manages `home-warden-reload.path` for nginx — opt-in via `PDNS_ZONES_YAML`:
 
 ```bash
-PDNS_ZONES_YAML=/path/to/thehcma/home/dns/zones.yml ./scripts/setup-service
+PDNS_ZONES_YAML=/path/to/config-repo/dns/zones.yml ./scripts/setup-service
 ```
 
 When `zones.yml` lives under `/home`, `setup-service` also installs a `pdns.service` drop-in (`/etc/systemd/system/pdns.service.d/home-warden.conf`: `ProtectHome=tmpfs` plus a read-only bind of the `zones.yml` directory), because the distro unit's `ProtectHome=true` otherwise hides the file from pdns entirely. It restarts pdns only when the drop-in changes. It refuses a directory that isn't a specific, non-hidden path under `/home/<user>/` (the same allowlist as nginx's sandbox binds), and fails unless the `pdns` account can search the directory and read the file, through world bits or through a group it belongs to (e.g. `chgrp pdns` plus `g+r`). It also fails on a `PDNS_ZONES_YAML` that goes through a symlink, since pdns can't follow one out of its sandbox — point it at the real path. If `zones.yml` later moves out of `/home`, the next `setup-service` run removes the drop-in.
@@ -165,7 +165,7 @@ dig @127.0.0.1 -p 853 _kerberos.<your-zone> TXT
 dig @127.0.0.1 -p 853 _ldap._tcp.<your-zone> SRV
 ```
 
-Substitute the real internal zone name(s) from `thehcma/home` (private repo) — deliberately not written out here, per `.cursor/rules/no-private-infra.mdc`.
+Substitute the real internal zone name(s) from the configuration repository (private) — deliberately not written out here, per `.cursor/rules/no-private-infra.mdc`.
 
 ## Serving the same zones from several DNS servers
 
@@ -179,4 +179,4 @@ Rolling this out to the other servers and retiring tinydns is tracked in [#175](
 
 ## Dropping the tinydns backend after cutover
 
-Once the GeoIP backend has been running cleanly for a while, `pdns-backend-tinydns` / `tinydns-data` can be removed from the host — keep them installed until that's actually confirmed, per `thehcma/home#16`'s own acceptance criteria.
+Once the GeoIP backend has been running cleanly for a while, `pdns-backend-tinydns` / `tinydns-data` can be removed from the host — keep them installed until that's actually confirmed, per the acceptance criteria of the design issue in the configuration repository.

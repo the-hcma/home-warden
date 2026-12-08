@@ -6,7 +6,7 @@ Usage:
   dns-tinydns-convert path/to/dns/data --outdir /stash/dns
 
 Writes <outdir>/zones.yml and <outdir>/pdns.conf (default outdir: `.`),
-per the-hcma/home#16's already-designed shape -- see that issue and
+per the already-designed shape in the design issue in the configuration repository -- see that issue and
 the-hcma/home-warden#108.
 
 Imports everything it can (#169): a line it can't parse, a record no

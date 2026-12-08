@@ -1,8 +1,8 @@
-"""Convert tinydns-format zone data (thehcma/home's `dns/data`) into
-PowerDNS GeoIP-backend zone YAML, per the record mapping the-hcma/home#16
+"""Convert tinydns-format zone data (the configuration repository's `dns/data`) into
+PowerDNS GeoIP-backend zone YAML, per the record mapping in the design issue in the configuration repository
 already worked out against the real file. See the-hcma/home-warden#108.
 
-Implements exactly the tinydns line types #16 identified as actually used
+Implements exactly the tinydns line types that design issue identified as actually used
 -- SOA (`Z`), NS with optional glue A (`&`), A+PTR (`=`), A-only (`+`),
 TXT (`'`), CNAME (`C`), and SRV via the generic record line (`:` type
 `33`, octal-escaped wire rdata) -- and never silently drops anything
@@ -173,7 +173,7 @@ def parse_tinydns_data(text: str, issues: list[ZoneIssue] | None = None) -> list
 
 def render_pdns_conf(zones_yaml_path: str) -> str:
     """Render the pdns.conf snippet pointing at `zones_yaml_path`, per
-    the-hcma/home#16's already-validated design: the authoritative
+    that design issue's already-validated design: the authoritative
     `pdns_server` listens only on loopback:853 (never the public/LAN
     :53), plain `records:` only (no MaxMind/geo expansions --
     `geoip-database-files=` stays empty), and the *recursor* (unchanged,

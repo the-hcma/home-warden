@@ -25,6 +25,7 @@ The longer-term goal: a one-stop front door for all home services, local and rem
 | Doc | Purpose |
 | --- | --- |
 | [docs/architecture-socket-activation.md](./docs/architecture-socket-activation.md) | How socket activation works; security posture and known gaps |
+| [docs/configuration-repository.md](./docs/configuration-repository.md) | The private repository that holds what home-warden serves and checks: suggested layout, settings, what never goes in it |
 | [docs/client-pki.md](./docs/client-pki.md) | Private client-certificate CA: purpose, threat model, lifecycle |
 | [docs/host-migration.md](./docs/host-migration.md) | Moving the front door to a replacement host: staged cutover, parity checks, rollback |
 | [docs/host-prerequisites.md](./docs/host-prerequisites.md) | Ubuntu 26 host install, day-2 ops, unit reference |
@@ -35,7 +36,7 @@ The longer-term goal: a one-stop front door for all home services, local and rem
 ## Install (service host)
 
 ```bash
-# Config source of truth: thehcma/home → nginx/conf/nginx.conf
+# Config source of truth: your private configuration repository (docs/configuration-repository.md) → nginx/conf/nginx.conf
 # Optional: HOME_NGINX_CONF=/path/to/nginx/conf/nginx.conf
 ./scripts/bootstrap                # verify prerequisites
 ./scripts/bootstrap --fix-packages # optional: sudo apt-get install -y missing packages

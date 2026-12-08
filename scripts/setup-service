@@ -24,8 +24,8 @@
 #   SERVICES_JSON_PATH=/path/to/services.json ./scripts/setup-service
 #
 # Env overrides:
-#   HOME_NGINX_CONF     Absolute path to thehcma/home nginx.conf
-#   PDNS_ZONES_YAML     Absolute path to thehcma/home dns/zones.yml — opt-in:
+#   HOME_NGINX_CONF     Absolute path to the configuration repository's nginx.conf
+#   PDNS_ZONES_YAML     Absolute path to the configuration repository's dns/zones.yml — opt-in:
 #                       enables the pdns reload-on-edit path unit (see
 #                       docs/dns-tinydns-migration.md, #108) when set or when
 #                       the default path below exists; skipped otherwise
@@ -33,7 +33,7 @@
 #                       enables the catalog-heal timer (see AGENTS.md's
 #                       Catalog Auto-Healing section, #57) when set or when
 #                       the default path below exists; skipped otherwise
-#   HOME_REPO_DIR       Checkout of thehcma/home (default: ~/home) — opt-in:
+#   HOME_REPO_DIR       Checkout of the configuration repository (default: ~/home) — opt-in:
 #                       enables the infrastructure-services check timer (see
 #                       AGENTS.md's Infrastructure Services section, #276)
 #                       when it holds dns/zones.yml or dhcp/dhcpd.conf;
@@ -154,8 +154,8 @@ preview_helper_dest="/usr/local/sbin/home-warden-nginx-test-candidate"
 readonly preview_helper_dest
 preview_helper_source="${repo_dir}/scripts/nginx-test-candidate"
 readonly preview_helper_source
-# nginx/conf is the current directory name in thehcma/home; nginx/server is the former one, still read so a
-# checkout that has not been renamed keeps working.
+# nginx/conf is the current directory name in the configuration repository; nginx/server is the former one, still
+# read so a checkout that has not been renamed keeps working.
 readonly default_home_nginx_conf="${HOME}/home/nginx/conf/nginx.conf"
 readonly legacy_home_nginx_conf="${HOME}/home/nginx/server/nginx.conf"
 readonly default_pdns_zones_yaml="${HOME}/home/dns/zones.yml"
@@ -1515,7 +1515,7 @@ main() {
   ensure_host_config
 
   if ! resolved="$(resolve_home_nginx_conf)"; then
-    echo "ERROR: set HOME_NGINX_CONF to thehcma/home nginx/conf/nginx.conf" >&2
+    echo "ERROR: set HOME_NGINX_CONF to the configuration repository's nginx/conf/nginx.conf" >&2
     exit 1
   fi
   home_nginx_conf="${resolved}"

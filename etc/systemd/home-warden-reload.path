@@ -1,4 +1,4 @@
-# Watch thehcma/home nginx server conf; trigger test-and-reload oneshot.
+# Watch the configuration repository's nginx server conf; trigger test-and-reload oneshot.
 # Template: etc/systemd/home-warden-reload.path — expanded by scripts/setup-service.
 #
 # Watches both the conf file and its directory:

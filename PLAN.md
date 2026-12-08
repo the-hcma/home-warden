@@ -34,7 +34,7 @@ In progress:
 | Bind 80/443 without running nginx as root | System `.socket` units → inherit fds in service |
 | Process runs as the home user | `User=` / `Group=` on the system `.service` |
 | Cert renewal without a long-lived root agent | `home-warden-certbot.service` + `.timer` |
-| Config owned by the user | Served conf lives in `thehcma/home`; pid/temp/logs under `~/scratch/home-warden/` |
+| Config owned by the user | Served conf lives in the configuration repository; pid/temp/logs under `~/scratch/home-warden/` |
 | Install story like siblings | `scripts/setup-service` (system units via sudo) + host guards |
 
 > nginx no longer runs as the home user: `home-warden-nginx.service` runs as a dedicated, purpose-named `home-warden-nginx` account ([#146](https://github.com/the-hcma/home-warden/pull/146)) that reads the operator's config and certs through group membership. The diagrams and unit sketches below still show the original `User=<owner>` plan.
@@ -84,7 +84,7 @@ Environment=NGINX=3:4;
 
 ## Repository layout
 
-> The tree below was the pre-implementation plan. It shipped differently: the *served* nginx config lives in the separate, private `thehcma/home` repo, not under `nginx/` here — `nginx/nginx.conf` in this repo is a CI-only syntax smoke-test fixture (`.github/workflows/ci.yml` runs `nginx -t` against it). `conf.d/`, `snippets/`, and `webroot/` were part of this original plan but never used (certs use DNS-01, not HTTP-01/webroot; the real conf tree lives in `thehcma/home`) — removed as part of the [docs cleanup](https://github.com/the-hcma/home-warden/issues/9). `etc/systemd/` holds all seven unit templates plus a `.path` unit for config-watch reload. See the actual [`etc/systemd/`](./etc/systemd/) and [`scripts/`](./scripts/) directories for the current, authoritative layout.
+> The tree below was the pre-implementation plan. It shipped differently: the *served* nginx config lives in a separate, private configuration repository, not under `nginx/` here — `nginx/nginx.conf` in this repo is a CI-only syntax smoke-test fixture (`.github/workflows/ci.yml` runs `nginx -t` against it). `conf.d/`, `snippets/`, and `webroot/` were part of this original plan but never used (certs use DNS-01, not HTTP-01/webroot; the real conf tree lives in the configuration repository) — removed as part of the [docs cleanup](https://github.com/the-hcma/home-warden/issues/9). `etc/systemd/` holds all seven unit templates plus a `.path` unit for config-watch reload. See the actual [`etc/systemd/`](./etc/systemd/) and [`scripts/`](./scripts/) directories for the current, authoritative layout.
 
 Live certs and private keys stay **outside** git (`~/conf/home-warden/certs/` or Let’s Encrypt live paths readable by the service user). Scratch (`~/scratch/home-warden/`) is ephemeral runtime only.
 
@@ -159,7 +159,7 @@ WantedBy=multi-user.target
 | 2 | Systemd units + setup-service | Install to `/etc/systemd/system/`, host guards | ✅ done |
 | 3 | Socket-activation proof | Bind 80/443 on a lab host; confirm `NGINX=` fds | ✅ done — live on the designated host |
 | 4 | TLS + certbot timer | First cert, renew dry-run, reload hook | ✅ done — DNS-01/Cloudflare, daily timer |
-| 5 | Upstream catalog | conf.d entries for sibling services | Moved to `thehcma/home` (the actual served conf lives there, not in this repo) |
+| 5 | Upstream catalog | conf.d entries for sibling services | Moved to the configuration repository (the actual served conf lives there, not in this repo) |
 | 6 | Docs | README install, ops runbook, failure modes | ✅ done — see docs/host-prerequisites.md and docs/architecture-socket-activation.md |
 
 ---
