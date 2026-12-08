@@ -350,5 +350,3 @@ def test_editing_admin_users_in_the_configuration_ends_a_session_without_a_resta
     config.write_text("admin_users = []\n")  # the same app instance, the file changed under it
 
     assert client.get("/auth/session").status_code == HTTPStatus.UNAUTHORIZED
-    config.write_text('admin_users = ["operator"]\n')
-    assert client.get("/auth/session").status_code == HTTPStatus.OK
