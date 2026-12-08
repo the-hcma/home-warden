@@ -51,7 +51,7 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
             server {{
                 listen 443 ssl;
                 listen [::]:443 ssl;
-                server_name app.example.com other.example.com;
+                server_name app.example.com other.example.com "" ~^regex\\.example\\.com$ *.example.com .example.com;
             }}
             # server {{ server_name commented.example.com; }}
             include {included};

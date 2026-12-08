@@ -19,9 +19,10 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
 
     `nginx_conf is None` (no `HOME_NGINX_CONF` and neither default file exists) is a skip.
     A path that is not a file, or a config that cannot be read or parsed, is an error:
-    an empty pass would hide the same omission this check exists to catch. `server_name _`
-    is the catch-all, not a service. Names brought in by `include` count, in the context
-    (`http` or `stream`) of the directive that included them.
+    an empty pass would hide the same omission this check exists to catch. `server_name _`,
+    an empty name, a regex (`~…`) and a wildcard (`*.example.com`, `.example.com`) are not
+    catalog services. An exact hostname brought in by `include` counts, in the context
+    (`http` or `stream`) of the directive that included it.
     """
     if nginx_conf is None:
         return [CheckResult("nginx", "coverage", "skip", "no served nginx config to compare")]
@@ -70,6 +71,25 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
     if not results:
         results.append(CheckResult("nginx", "coverage", "ok", "every name nginx serves is in the catalog"))
     return results
+
+
+def _exact_hostname(name: str) -> bool:
+    """True for a dotted hostname a catalog `server_name` can name exactly.
+
+    `_`, `""`, a regex and a wildcard match many requests. None of them is a service
+    entry, and a catalog of exact names can never clear them, so they are not coverage.
+    """
+    if name.startswith(("~", ".", "*")) or "*" in name:
+        return False
+    labels = name.split(".")
+    if len(labels) < 2:
+        return False
+    for label in labels:
+        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(character.isalnum() or character == "-" for character in label):
+            return False
+    return True
 
 
 def _listen_port(args: list[str]) -> int | None:
@@ -148,7 +168,7 @@ def _walk_directives(
             _walk_directives(block, "stream-server", files, names, ports)
         elif kind == "server_name" and context == "http-server":
             for arg in directive.get("args") or []:
-                if isinstance(arg, str) and arg != "_":
+                if isinstance(arg, str) and _exact_hostname(arg):
                     names.add(arg)
         elif kind == "listen" and context == "stream-server":
             args = directive.get("args") or []

@@ -45,7 +45,6 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
 
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_register import ensure_cert
@@ -60,10 +59,6 @@ _ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns"})
 # HealStepResult.action values that mean "this needs a human's attention" --
 # drives both alert-worthiness and the "did this fail" exit-code check.
 _ALERT_WORTHY_ACTIONS = frozenset({"alert-only", "failed", "cooldown"})
-
-
-class _CoverageForward(TypedDict, total=False):
-    nginx_conf: Path | None
 
 
 class _NoCoverage:
@@ -109,10 +104,11 @@ def heal_catalog(
     smtp_config: SmtpConfig | None,
     alert_to: str | None,
     nginx_conf: Path | None | _NoCoverage = _NO_COVERAGE,
+    coverage_error: str | None = None,
 ) -> list[HealStepResult]:
-    coverage_kwargs: _CoverageForward = {}
-    if not isinstance(nginx_conf, _NoCoverage):
-        coverage_kwargs["nginx_conf"] = nginx_conf
+    # Coverage is compared here, not inside run_all, so a missing or unparseable
+    # served config becomes one alert-only result. Raising would exit the timer
+    # before it renewed any cert or sent that alert.
     checks = run_all(
         catalog,
         certs_live_dir=certs_live_dir,
@@ -123,8 +119,16 @@ def heal_catalog(
         local_dns_port=local_dns_port,
         timeout=timeout,
         max_retries=max_retries,
-        **coverage_kwargs,
     )
+    if coverage_error is not None:
+        checks.append(CheckResult("nginx", "coverage", "fail", coverage_error))
+    elif not isinstance(nginx_conf, _NoCoverage):
+        from app.catalog_coverage import check_coverage
+
+        try:
+            checks.extend(check_coverage(catalog, nginx_conf))
+        except (FileNotFoundError, ValueError) as e:
+            checks.append(CheckResult("nginx", "coverage", "fail", str(e)))
 
     real_run = apply_cert or apply_dns
     services_by_name = {s.get("name", "<unnamed>"): s for s in catalog.get("services") or []}
@@ -157,6 +161,7 @@ def heal_catalog(
     ]
 
     if real_run:
+        results.extend(_recovered_coverage(results, state))
         for result in results:
             _maybe_alert(
                 result, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
@@ -231,6 +236,34 @@ def _heal_one(
     if check.dimension == "cert":
         return _heal_cert(check, service, cloudflare_credentials, certbot_domains_file, cert_renewer, cert_timeout)
     return _heal_dns(check, service, dns_target, cf_headers, timeout, max_retries, proxied)
+
+
+def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[HealStepResult]:
+    """Ok results for coverage names that were alerting and are no longer missing.
+
+    A name joins the catalog by disappearing from the check, not by coming back as ok,
+    so without this the recovery notice never fires and the state entry stays bad.
+    A skip, or a failure to read the config (`nginx` itself failing), did not compare
+    the names, so nothing is marked recovered.
+    """
+    coverage = [result for result in results if result.dimension == "coverage"]
+    compared = any(
+        result.action == "ok" or (result.action == "alert-only" and result.service != "nginx") for result in coverage
+    )
+    if not compared:
+        return []
+    still_missing = {result.service for result in coverage if result.action == "alert-only"}
+    recovered: list[HealStepResult] = []
+    for key, entry in state.items():
+        if not isinstance(entry, dict) or not key.endswith(":coverage:alert") or entry.get("last_status") != "bad":
+            continue
+        service = key.removesuffix(":coverage:alert")
+        if service in still_missing:
+            continue
+        recovered.append(
+            HealStepResult(service, "coverage", "ok", f"{service} is in the catalog, so coverage recovered")
+        )
+    return recovered
 
 
 def _heal_cert(
