@@ -6,7 +6,7 @@ This page suggests a layout, using documentation names only. Three locations are
 
 ## Suggested repository
 
-Create a private repository under your own account or organisation, for example `example-org/home-config`, and check it out on each host that runs home-warden (the default checkout directory the tools look for is `~/home`; set `HOME_REPO_DIR` to use another). `HOME_REPO_DIR` does not move the nginx and PowerDNS defaults, which still look under `~/home`: if your checkout is elsewhere, set `HOME_NGINX_CONF` and `PDNS_ZONES_YAML` to its files as well.
+Create a private repository under your own account or organisation, for example `example-org/home-config`, and check it out on each host that runs home-warden (the default checkout directory the tools look for is `~/home`; set `HOME_REPO_DIR` to use another). `HOME_REPO_DIR` does not move the nginx and PowerDNS defaults, which still look under `~/home`: if your checkout is elsewhere, set `HOME_NGINX_CONF` and `PDNS_ZONES_YAML` to its files as well. `setup-service` reads all three from the environment on every run and saves none of them, so set the same three to the same checkout on every run, later deployments included: a later run that leaves one out falls back to the default, and if `~/home` holds that file the units are rendered with the `~/home` path and not your checkout.
 
 ```text
 home-config/
@@ -25,7 +25,7 @@ home-config/
 
 ## What never goes in it, or in this repository
 
-Private keys, tokens, passwords, API credentials and certificates' key files are never committed to a repository, and a key committed to any repository must be treated as exposed. Keep each one on the host, readable only by the accounts that need it. The Cloudflare token that renews certificates is `conf/cloudflare.ini` in the home-warden checkout: gitignored (never force-added), mode 600, owned by the operator account that runs the certbot unit. TLS keys live in the certificate tree that certbot and `setup-service` manage (the `certs` directory under the home-warden conf directory, `~/conf/home-warden` by default): the operator account writes them, and `setup-service` makes them group-readable to the nginx service account and nobody else.
+Private keys, tokens, passwords, API credentials and certificates' key files are never committed to a repository, and a key committed to any repository must be treated as exposed. Keep each one on the host, readable only by the accounts that need it. The Cloudflare token that renews certificates is `conf/cloudflare.ini` in the home-warden checkout: gitignored (never force-added), mode 600, owned by the operator account that runs the certbot unit. TLS keys live in the certificate tree that certbot and `setup-service` manage (the `certs` directory under the home-warden conf directory, `~/conf/home-warden` by default): the operator account writes them, and `setup-service` makes them group-readable to the service group (`SERVICE_GROUP`, by default the service account's own group). Every account in that group can read the keys, and `setup-service` adds the operator account to it, so keep the group to the accounts that need it.
 
 ## Check that it agrees with itself
 
@@ -41,7 +41,7 @@ python3.12 -m venv /tmp/hw-venv   # home-warden needs Python 3.12 or later
 /tmp/hw-venv/bin/infra-agreement-check --home-dir ~/home-config
 ```
 
-Run it in the configuration repository's own CI as well, so a mistake in one file is found against the other before it is merged. A workflow step needs only the second form: check out the configuration repository, install the pinned commit, and run the command against the checkout (`--home-dir .`). Pinning the commit keeps a later change here from failing an unrelated pull request there; bump the pin in a pull request to take new checks. The command exits 0 when no check failed, 1 when one did, and 2 on any other error.
+For OpenVPN it compares the servers' pushes and networks with DHCP and the recursor; it does not compare a client configuration with its server, so a client with a wrong endpoint passes. Run it in the configuration repository's own CI as well, so a mistake in one file is found against the other before it is merged. A workflow step needs only the second form: check out the configuration repository, install the pinned commit, and run the command against the checkout (`--home-dir .`). Pinning the commit keeps a later change here from failing an unrelated pull request there; bump the pin in a pull request to take new checks. The command exits 0 when no check failed, 1 when one did, and 2 on any other error.
 
 ## Pointing the tools at it
 
