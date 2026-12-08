@@ -19,9 +19,10 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
 
     `nginx_conf is None` (no `HOME_NGINX_CONF` and neither default file exists) is a skip.
     A path that is not a file, or a config that cannot be read or parsed, is an error:
-    an empty pass would hide the same omission this check exists to catch. `server_name _`,
-    an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`) and an IP
-    literal are not catalog services. A single-label name is. Comparison ignores case.
+    an empty pass would hide the same omission this check exists to catch. The catch-all
+    `server_name _`, an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`)
+    and an IP literal are not catalog services. A single-label name is, and so is an underscore
+    inside a label. Comparison ignores case.
     An exact hostname brought in by `include` counts, in the context (`http` or `stream`)
     of the directive that included it.
     """
@@ -80,10 +81,10 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
 def _exact_hostname(name: str) -> bool:
     """True for a hostname a catalog `server_name` can name exactly.
 
-    `_`, an empty name, a regex, a wildcard and an IP literal are not catalog services.
-    A single label such as `localhost` is.
+    The catch-all `_`, an empty name, a regex, a wildcard and an IP literal are not catalog
+    services. A single label such as `localhost` is, and so is an underscore inside a label.
     """
-    if not name or name.startswith(("~", ".", "*")) or "*" in name:
+    if not name or name == "_" or name.startswith(("~", ".", "*")) or "*" in name:
         return False
     labels = name.split(".")
     if all(label.isdigit() for label in labels):
@@ -91,7 +92,7 @@ def _exact_hostname(name: str) -> bool:
     for label in labels:
         if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
             return False
-        if not all(character.isalnum() or character == "-" for character in label):
+        if not all(character.isalnum() or character in "-_" for character in label):
             return False
     return True
 

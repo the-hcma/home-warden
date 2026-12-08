@@ -51,7 +51,7 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
             server {{
                 listen 443 ssl;
                 listen [::]:443 ssl;
-                server_name App.example.com other.example.com localhost 192.0.2.10
+                server_name App.example.com other.example.com localhost my_host.example.com 192.0.2.10
                     "" ~^regex\\.example\\.com$ *.example.com .example.com;
             }}
             # server {{ server_name commented.example.com; }}
@@ -85,6 +85,7 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
 
     assert [(result.service, result.status) for result in results] == [
         ("localhost", "fail"),
+        ("my_host.example.com", "fail"),
         ("other.example.com", "fail"),
         ("stream:9999", "fail"),
     ]
@@ -192,3 +193,10 @@ def test_cli_parse_error_exits_2(
     monkeypatch.setattr("app.catalog_health_cli.served_nginx_conf", lambda: conf)
     assert main() == 2
     assert "cannot parse" in capsys.readouterr().err
+
+
+def test_the_heal_and_web_units_compare_the_nginx_config_setup_service_resolved() -> None:
+    root = Path(__file__).resolve().parents[2] / "etc" / "systemd"
+    line = 'Environment="HOME_NGINX_CONF=@@HOME_NGINX_CONF@@"'
+    for name in ("home-warden-catalog-heal.service", "home-warden.service"):
+        assert line in (root / name).read_text()

@@ -247,6 +247,29 @@ def test_parse_error_then_ok_recovers_once_without_a_second_nginx_row(tmp_path: 
     assert "recovered" in mock_send.call_args.args[1]["Subject"]
 
 
+def test_a_readable_config_that_still_omits_a_name_recovers_the_nginx_read(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    conf = tmp_path / "nginx.conf"
+    missing = CheckResult("forgotten.example.com", "coverage", "fail", "not in the catalog")
+    with (
+        patch("app.catalog_heal.run_all", return_value=[]),
+        patch("app.catalog_coverage.check_coverage", side_effect=ValueError("cannot parse nginx.conf")),
+        patch("app.catalog_heal.send_email"),
+    ):
+        _heal_nginx(state_path, conf)
+    with (
+        patch("app.catalog_heal.run_all", return_value=[]),
+        patch("app.catalog_coverage.check_coverage", return_value=[missing]),
+        patch("app.catalog_heal.send_email") as mock_send,
+    ):
+        results = _heal_nginx(state_path, conf)
+    assert results == [
+        HealStepResult("forgotten.example.com", "coverage", "alert-only", "not in the catalog"),
+        HealStepResult("nginx", "coverage", "ok", "the served nginx config can be read again"),
+    ]
+    assert "recovered" in mock_send.call_args.args[1]["Subject"]
+
+
 def test_coverage_skip_does_not_count_as_recovery(tmp_path: Path) -> None:
     state_path = tmp_path / "state.json"
     missing = CheckResult("forgotten.example.com", "coverage", "fail", "not in the catalog")

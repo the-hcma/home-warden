@@ -40,6 +40,9 @@ Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
 Environment=CONF_DIR=@@CONF_DIR@@
 Environment=CERTBOT_CONFIG_DIR=@@CONF_DIR@@/certs
 Environment=SERVICES_JSON_PATH=@@SERVICES_JSON_PATH@@
+# The config nginx was installed with. Coverage compares that file; without this a custom
+# HOME_NGINX_CONF is served but this timer still looks at ~/home/nginx/conf.
+Environment="HOME_NGINX_CONF=@@HOME_NGINX_CONF@@"
 Environment=HOME_WARDEN_RELOAD=0
 # Passed through to scripts/cert-renewer (see home-warden-certbot.service).
 Environment=SERVICE_GROUP=@@SERVICE_GROUP@@
