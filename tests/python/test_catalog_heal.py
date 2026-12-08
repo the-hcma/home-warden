@@ -201,6 +201,48 @@ def test_coverage_recovery_when_the_name_joins_the_catalog(tmp_path: Path) -> No
     mock_send.assert_not_called()
 
 
+def test_parse_error_then_ok_recovers_once_without_a_second_nginx_row(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    conf = tmp_path / "nginx.conf"
+    common = dict(
+        certs_live_dir=Path("/tmp/certs"),
+        alert_days=10,
+        cf_headers={"X-Auth-Email": "x"},
+        dns_target="203.0.113.10",
+        local_dns_port=853,
+        timeout=5,
+        max_retries=3,
+        apply_cert=True,
+        apply_dns=False,
+        cloudflare_credentials=Path("/tmp/cloudflare.ini"),
+        certbot_domains_file=Path("/tmp/certbot-domains"),
+        cert_renewer=Path("/tmp/cert-renewer"),
+        state_path=state_path,
+        cooldown_seconds=3600,
+        max_attempts_per_window=3,
+        attempt_window_seconds=86400,
+        resend_seconds=21600,
+        smtp_config=SMTP_READY,
+        alert_to="ops@example.com",
+        nginx_conf=conf,
+    )
+    ok = CheckResult("nginx", "coverage", "ok", "every name nginx serves is in the catalog")
+    with (
+        patch("app.catalog_heal.run_all", return_value=[]),
+        patch("app.catalog_coverage.check_coverage", side_effect=ValueError("cannot parse nginx.conf")),
+        patch("app.catalog_heal.send_email"),
+    ):
+        heal_catalog(CATALOG, **common)
+    with (
+        patch("app.catalog_heal.run_all", return_value=[]),
+        patch("app.catalog_coverage.check_coverage", return_value=[ok]),
+        patch("app.catalog_heal.send_email") as mock_send,
+    ):
+        results = heal_catalog(CATALOG, **common)
+    assert results == [HealStepResult("nginx", "coverage", "ok", "every name nginx serves is in the catalog")]
+    assert "recovered" in mock_send.call_args.args[1]["Subject"]
+
+
 def test_coverage_skip_does_not_count_as_recovery(tmp_path: Path) -> None:
     state_path = tmp_path / "state.json"
     missing = CheckResult("forgotten.example.com", "coverage", "fail", "not in the catalog")

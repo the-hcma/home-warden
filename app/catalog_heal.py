@@ -260,6 +260,13 @@ def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[Heal
         service = key.removesuffix(":coverage:alert")
         if service in still_missing:
             continue
+        if service == "nginx":
+            # This key is the unreadable-config alert, not a hostname. When this run already has
+            # an nginx result, that result clears it. Otherwise say the config can be read again.
+            if any(result.service == "nginx" for result in coverage):
+                continue
+            recovered.append(HealStepResult("nginx", "coverage", "ok", "the served nginx config can be read again"))
+            continue
         recovered.append(
             HealStepResult(service, "coverage", "ok", f"{service} is in the catalog, so coverage recovered")
         )
