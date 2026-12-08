@@ -7,6 +7,7 @@ live infrastructure or credentials").
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -381,6 +382,73 @@ def test_a_case_change_keeps_the_same_coverage_alert(tmp_path: Path) -> None:
     state = _load_state(state_path)
     assert [key for key in state if key.endswith(":coverage:alert")] == ["app.example.com:coverage:alert"]
     assert state["app.example.com:coverage:alert"]["last_status"] == "bad"
+
+
+def test_an_old_mixed_case_coverage_key_folds_into_the_same_alert(tmp_path: Path) -> None:
+    # A state file written before alerts were stored casefolded. The name is still missing.
+    state_path = tmp_path / "state.json"
+    noticed = time.time()
+    _save_state(
+        state_path,
+        {"APP.example.com:coverage:alert": {"last_status": "bad", "last_alert_epoch": noticed}},
+    )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(
+            [CheckResult("app.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert not any(result.action == "ok" for result in results)
+    state = _load_state(state_path)
+    assert [key for key in state if key.endswith(":coverage:alert")] == ["app.example.com:coverage:alert"]
+    assert state["app.example.com:coverage:alert"]["last_status"] == "bad"
+    assert state["app.example.com:coverage:alert"]["last_alert_epoch"] == noticed
+
+
+def test_a_bad_coverage_spelling_wins_and_the_later_notice_wins(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    noticed = time.time()
+    _save_state(
+        state_path,
+        {
+            "app.example.com:coverage:alert": {"last_status": "good", "last_alert_epoch": noticed + 10},
+            "APP.example.com:coverage:alert": {"last_status": "bad", "last_alert_epoch": noticed},
+        },
+    )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        _heal(
+            [CheckResult("app.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    state = _load_state(state_path)
+    assert state["app.example.com:coverage:alert"]["last_status"] == "bad"
+    assert state["app.example.com:coverage:alert"]["last_alert_epoch"] == noticed
+
+    # Both spellings are bad. The later notice is the old key, so keeping the new key's epoch would resend.
+    _save_state(
+        state_path,
+        {
+            "app.example.com:coverage:alert": {"last_status": "bad", "last_alert_epoch": 0},
+            "APP.example.com:coverage:alert": {"last_status": "bad", "last_alert_epoch": noticed},
+        },
+    )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        _heal(
+            [CheckResult("app.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert _load_state(state_path)["app.example.com:coverage:alert"]["last_alert_epoch"] == noticed
 
 
 def test_coverage_skip_does_not_count_as_recovery(tmp_path: Path) -> None:
