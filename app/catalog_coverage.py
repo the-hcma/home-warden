@@ -29,7 +29,7 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
     `server_name _`, an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`)
     and an IP literal are not catalog services. A single-label name is, including `nginx`, and so
     is an underscore inside a label. Comparison ignores case. A single trailing root dot is not part of
-    the name, so `app.example.com.` is `app.example.com`. The skip and all-clear rows are
+    the name on either side, so `app.example.com.` is `app.example.com`. The skip and all-clear rows are
     named `<nginx>`, which cannot collide with that name.
     An exact hostname brought in by `include` counts, in the context (`http` or `stream`)
     of the directive that included it. A stream `listen` range counts as every port in it.
@@ -54,7 +54,7 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
             continue
         server_name = service.get("server_name")
         if isinstance(server_name, str) and server_name:
-            catalog_names.add(server_name.casefold())
+            catalog_names.add(_without_root_dot(server_name).casefold())
     catalog_ports = {
         stream.get("listen_port")
         for stream in catalog.get("streams") or []

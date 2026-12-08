@@ -96,6 +96,22 @@ def test_omitted_names_and_stream_ports_fail_and_catalogued_ones_do_not(tmp_path
     assert "commented.example.com" not in {result.service for result in results}
 
 
+def test_a_catalog_trailing_root_dot_matches_nginx(tmp_path: Path) -> None:
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            server { listen 443 ssl; server_name app.example.com.; }
+        }
+        """,
+    )
+    catalog = {"services": [{"name": "app", "server_name": "app.example.com."}]}
+    assert check_coverage(catalog, conf) == [
+        CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")
+    ]
+
+
 def test_a_listen_range_counts_each_port(tmp_path: Path) -> None:
     conf = _write_conf(
         tmp_path,
