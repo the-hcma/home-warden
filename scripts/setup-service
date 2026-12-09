@@ -1761,6 +1761,7 @@ main() {
   fi
   echo "Healthcheck timer: systemctl list-timers home-warden-healthcheck.timer"
   echo "Dynamic DNS timer: systemctl list-timers home-warden-dynamic-dns.timer (enable names in the admin UI; see docs/dynamic-dns.md)"
+  echo "Dynamic DNS mail:  ~/.config/home-warden-dynamic-dns.env (see etc/home-warden-dynamic-dns.env.example)"
   echo "Healthcheck mail:  ~/.config/home-warden-healthcheck.env (see etc/home-warden-healthcheck.env.example)"
   if ((catalog_heal_enabled)); then
     echo "Catalog heal timer: systemctl list-timers home-warden-catalog-heal.timer"

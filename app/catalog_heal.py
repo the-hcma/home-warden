@@ -344,7 +344,9 @@ def _heal_dns(
     except DynamicDnsStorageError as exc:
         return HealStepResult(check.service, "dns", "failed", str(exc))
     if refusal:
-        return HealStepResult(check.service, "dns", "skip", refusal)
+        # The check already failed. Leaving it alert-only keeps the mail and the exit status, and does not
+        # look like a recovery, while still refusing to write a name dynamic DNS owns.
+        return HealStepResult(check.service, "dns", "alert-only", refusal)
     sync = sync_dns_record(
         check.service, service, dns_target, cf_headers, timeout, max_retries, proxied=proxied, dry_run=False
     )

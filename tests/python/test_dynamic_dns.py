@@ -808,6 +808,15 @@ def test_settings_routes_report_a_bad_value_and_an_unreadable_file(tmp_path: Pat
             config_file.chmod(0o600)
 
 
+def test_the_timer_can_read_the_catalog_heal_recipient() -> None:
+    service = (Path(__file__).resolve().parents[2] / "etc" / "systemd" / "home-warden-dynamic-dns.service").read_text()
+    catalog = service.index("EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-catalog-heal.env")
+    own = service.index("EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns.env")
+    assert catalog < own
+    example = (Path(__file__).resolve().parents[2] / "etc" / "home-warden-dynamic-dns.env.example").read_text()
+    assert "DYNAMIC_DNS_ALERT_TO" in example
+
+
 def test_dynamic_dns_routes_require_a_session() -> None:
     client = TestClient(create_app(session_secret="test-session-secret"), base_url="https://testserver")
     assert client.get("/settings/dynamic-dns").status_code == 401

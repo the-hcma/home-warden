@@ -864,7 +864,7 @@ def test_heal_dns_does_not_write_a_name_dynamic_dns_owns() -> None:
             DNS_FAIL, {"server_name": "app.example.com"}, "203.0.113.10", {"Authorization": "Bearer t"}, 1.0, 1, False
         )
     sync.assert_not_called()
-    assert result.action == "skip" and result.detail == refusal
+    assert result.action == "alert-only" and result.detail == refusal
 
 
 def test_heal_dns_fails_when_the_dynamic_dns_config_cannot_be_read() -> None:
