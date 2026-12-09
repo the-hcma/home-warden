@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import sys
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -192,6 +194,63 @@ def test_a_changed_address_updates_one_family_and_does_not_alert(tmp_path: Path)
     assert state.names[0].aaaa == "updated"
     assert calls == [("apex.example.com", [IPV4]), ("apex.example.com", [OTHER_STABLE])]
     assert alerts == []
+
+
+def test_a_leftover_record_stays_a_failure_instead_of_looking_unchanged(tmp_path: Path) -> None:
+    alerts: list[str] = []
+
+    def sync(name: str, _service: dict, _targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        return SyncResult(name, "manual", "leftover A 9.9.9.9")
+
+    path = tmp_path / "state.json"
+    with patch("app.dynamic_dns.sync_dns_address_set", sync), patch("app.dynamic_dns._snapshot"):
+        first = run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+            now=0,
+            resend_seconds=100,
+            alerter=_heard(alerts),
+        )
+        second = run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+            now=10,
+            resend_seconds=100,
+            alerter=_heard(alerts),
+        )
+    assert not first.ok and first.names[0].a == "failed"
+    assert "leftover" in first.error
+    assert not second.ok
+    assert alerts == [first.error]
+
+
+def test_a_bad_router_reply_falls_through_to_the_other_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Body:
+        def read(self, _n: int) -> bytes:
+            return f"{IPV4}\n".encode()
+
+        def __enter__(self) -> Body:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    def urlopen(request: urllib.request.Request, timeout: float):
+        assert timeout > 0
+        if "router" in request.full_url:
+            raise http.client.BadStatusLine("bad")
+        return Body()
+
+    monkeypatch.setattr("app.dynamic_dns.urllib.request.urlopen", urlopen)
+    assert discover_ipv4("http://router.example/status", timeout=1) == IPV4
 
 
 def test_a_failed_write_alerts(tmp_path: Path) -> None:

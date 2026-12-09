@@ -9,6 +9,7 @@ owns must not also be declared in `dns/external.yml` (`conflicting_owned_names`)
 from __future__ import annotations
 
 import datetime
+import http.client
 import ipaddress
 import json
 import os
@@ -48,6 +49,7 @@ _HOSTNAME = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 _MAX_FETCH_BYTES = 1_048_576
 _MAX_NAMES = 32
 _PROC_IF_INET6 = Path("/proc/net/if_inet6")
+_QUIET_SYNC = frozenset({"created", "updated", "noop", "would-create", "would-update"})
 _TEMPORARY = 0x01
 _TENTATIVE = 0x40
 _SKIP_FLAGS = _DADFAILED | _DEPRECATED | _TEMPORARY | _TENTATIVE
@@ -517,13 +519,18 @@ def _config_from(table: dict[str, object]) -> DynamicDnsConfig:
 
 
 def _family_status(result_status: str) -> str:
+    """Map a Cloudflare sync status onto the check table.
+
+    Anything other than a clean publish is a failure, including `manual` (a leftover record) and `skip`, so a later
+    run does not treat it as unchanged.
+    """
     if result_status in ("created", "updated"):
         return "updated"
     if result_status in ("would-create", "would-update"):
         return "would-update"
-    if result_status == "failed":
-        return "failed"
-    return "unchanged"
+    if result_status == "noop":
+        return "unchanged"
+    return "failed"
 
 
 def _fetch_text(url: str, timeout: float) -> str | None:
@@ -531,7 +538,7 @@ def _fetch_text(url: str, timeout: float) -> str | None:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = response.read(_MAX_FETCH_BYTES + 1)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
         return None
     if len(payload) > _MAX_FETCH_BYTES:
         raise DiscoveryError(f"response from {url} is larger than {_MAX_FETCH_BYTES} bytes")
@@ -788,8 +795,9 @@ def _sync_name(
         allow_other_family=True,
     )
     if not config.ipv6 or not found.ipv6:
-        if a_result.status == "failed":
-            detail = a_result.detail
+        trouble = _trouble(a_result.status, a_result.detail)
+        if trouble:
+            detail = trouble
         elif config.ipv6:
             detail = found.ipv6_note
         else:
@@ -808,13 +816,24 @@ def _sync_name(
         ttl=config.ttl,
         allow_other_family=True,
     )
-    details = [item.detail for item in (a_result, aaaa_result) if item.status == "failed"]
+    details = [
+        text
+        for text in (_trouble(a_result.status, a_result.detail), _trouble(aaaa_result.status, aaaa_result.detail))
+        if text
+    ]
     return DynamicDnsNameResult(
         a=_family_status(a_result.status),
         aaaa=_family_status(aaaa_result.status),
         detail="; ".join(details),
         name=name,
     )
+
+
+def _trouble(status: str, detail: str) -> str | None:
+    """The text to report when a sync status is not a clean publish, else None."""
+    if status in _QUIET_SYNC:
+        return None
+    return detail or status
 
 
 def _write_state(path: Path, state: DynamicDnsState) -> None:
