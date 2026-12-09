@@ -292,7 +292,13 @@ def _start_command(unit: str, scope: str) -> list[str]:
 
 
 def _start_unit(unit: str, scope: str, timeout: float) -> str | None:
-    """None when `systemctl start` exits 0. Otherwise the failure detail."""
+    """None when `systemctl start` exits 0. Otherwise the failure detail.
+
+    `timeout` is the heal check timeout (#343), not a separate start budget.
+    `systemctl start` waits until the unit is up, so a slow start is reported
+    as timed out even if systemd keeps the job. That still counts as the one
+    attempt. `--no-block` is not used: the contract is this bounded wait.
+    """
     try:
         completed = subprocess.run(
             _start_command(unit, scope),
