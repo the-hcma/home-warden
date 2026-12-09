@@ -96,6 +96,13 @@ def test_escaped_instance_name_is_checked() -> None:
     assert run.call_args.args[0][-1] == "app@foo\\x2dbar.service"
 
 
+def test_escaped_space_in_an_instance_name_is_checked() -> None:
+    result, run = _run({"host": "box.example", "scope": "system", "unit": "worker@some\\x20instance.service"})
+
+    assert result.status == "ok"
+    assert run.call_args.args[0][-1] == "worker@some\\x20instance.service"
+
+
 def test_failed_unit_fails() -> None:
     result, _run_call = _run(
         {"host": "box.example", "scope": "system", "unit": "example.service"},
@@ -167,22 +174,6 @@ def test_invalid_scope_fails_the_entry_without_probing() -> None:
 
     assert result.status == "fail"
     assert result.detail == "managed_by.scope must be user or system"
-    run.assert_not_called()
-
-
-def test_leading_dash_is_not_a_unit_name() -> None:
-    result, run = _run({"host": "box.example", "scope": "system", "unit": "-example.service"})
-
-    assert result.status == "fail"
-    assert "systemd unit name" in result.detail
-    run.assert_not_called()
-
-
-def test_leading_dot_is_not_a_unit_name() -> None:
-    result, run = _run({"host": "box.example", "scope": "system", "unit": ".example.service"})
-
-    assert result.status == "fail"
-    assert "systemd unit name" in result.detail
     run.assert_not_called()
 
 
@@ -298,6 +289,14 @@ def test_repo_only_is_a_skip() -> None:
 
     assert result.status == "skip"
     run.assert_not_called()
+
+
+def test_root_mount_unit_name_is_checked() -> None:
+    result, run = _run({"host": "box.example", "scope": "system", "unit": "-.mount"})
+
+    assert result == CheckResult("svc", "runtime", "ok", "-.mount is active")
+    assert run.call_args.args[0][-2] == "--"
+    assert run.call_args.args[0][-1] == "-.mount"
 
 
 def test_run_all_checks_a_stream_unit(tmp_path: Path) -> None:
@@ -436,6 +435,28 @@ def test_unit_name_with_a_slash_is_not_probed() -> None:
 
     assert result.status == "fail"
     assert "systemd unit name" in result.detail
+    run.assert_not_called()
+
+
+def test_units_member_without_a_unit_fails_without_probing() -> None:
+    with patch("app.catalog_runtime.subprocess.run") as run:
+        result = check_runtime(
+            "svc",
+            {
+                "managed_by": {
+                    "host": "box.example",
+                    "units": [
+                        {"scope": "system", "unit": "example.service"},
+                        {"name": "db.service", "scope": "system"},
+                    ],
+                }
+            },
+            hostname="box.example",
+            timeout=5,
+        )
+
+    assert result.status == "fail"
+    assert result.detail == "managed_by.units[1].unit must be a non-empty string"
     run.assert_not_called()
 
 

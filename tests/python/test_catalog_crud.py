@@ -452,6 +452,22 @@ def test_validate_service_rejects_a_unit_name_with_a_slash() -> None:
         )
 
 
+def test_validate_service_rejects_a_units_member_without_a_unit() -> None:
+    with pytest.raises(CatalogValidationError, match=r"managed_by\.units\[1\]\.unit must be a non-empty string"):
+        validate_service(
+            _proxy_service(
+                "one",
+                managed_by={
+                    "host": "box.example",
+                    "units": [
+                        {"scope": "system", "unit": "example.service"},
+                        {"name": "db.service", "scope": "system"},
+                    ],
+                },
+            )
+        )
+
+
 def test_validate_service_requires_scope_when_a_unit_is_set() -> None:
     with pytest.raises(CatalogValidationError, match="scope is required"):
         validate_service(_proxy_service("one", managed_by={"host": "box.example", "unit": "example.service"}))

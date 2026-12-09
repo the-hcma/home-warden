@@ -111,8 +111,13 @@ def parse_managed_by(value: object) -> ManagedBy:
             unit, scope, error = _one_unit(item.get("unit"), item.get("scope"), f"managed_by.units[{index}]")
             if error is not None:
                 return ManagedBy(error=error, host=host, units=())
-            if unit is not None:
-                collected.append((unit, scope))
+            if unit is None:
+                return ManagedBy(
+                    error=f"managed_by.units[{index}].unit must be a non-empty string",
+                    host=host,
+                    units=(),
+                )
+            collected.append((unit, scope))
 
     seen: set[tuple[str, str | None]] = set()
     unique: list[tuple[str, str | None]] = []
@@ -126,9 +131,9 @@ def parse_managed_by(value: object) -> ManagedBy:
 
 _PASSING_STATES = frozenset({"active", "reloading"})
 _SCOPES = frozenset({"system", "user"})
-# systemd unit names include a leading underscore and `\xNN` escapes (`-` in an instance is `\x2d`).
-# A slash, a leading dash or dot, or whitespace is rejected so a path or a flag is not passed through.
-_UNIT_NAME = re.compile(r"[A-Za-z0-9_\\][A-Za-z0-9:@_.\\-]{0,254}\Z")
+# Escaped systemd names use `\xHH` and may start with `-` (`-.mount` is `/`).
+# A slash or whitespace is still rejected. The name is passed after `--`.
+_UNIT_NAME = re.compile(r"[A-Za-z0-9:@_.\\-]{1,255}\Z")
 
 
 def _bus_unreachable(stderr: str) -> bool:
