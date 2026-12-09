@@ -477,6 +477,38 @@ class Pull(unittest.TestCase):
             module.pull_git(cfg, "fetch", "--prune", "origin", timeout=5)
         self.assertEqual(seen, [17, 5])
 
+    def test_a_head_that_cannot_be_read_after_the_merge_is_not_recorded_as_a_sync(self):
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_under_test", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_under_test", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+        }
+        real_pull_git = module.pull_git
+
+        def failing_rev_parse(cfg, *args, **kwargs):
+            # The two full-revision reads after the merge fail (a timeout, say). pull_head turns a failure into "?", and
+            # "?" equals "?": the check that HEAD is upstream must not read that as agreement.
+            if args[:1] == ("rev-parse",) and "--short" not in args and args[-1] in ("HEAD", "@{upstream}"):
+                return 1, "fatal: simulated failure"
+            return real_pull_git(cfg, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(module, "pull_git", failing_rev_parse):
+            code = module.pull(module.pull_settings())
+
+        self.assertEqual(code, 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-sync")))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
+
     def test_an_unknown_argument_is_a_usage_error(self):
         result = self.run_pull("--bogus")
         self.assertEqual(result.returncode, 2)

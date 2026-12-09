@@ -1397,6 +1397,12 @@ def pull(cfg):
         # keep the staleness alarm quiet while nothing merged can be applied.
         full_head = pull_head(cfg, "rev-parse", "HEAD")
         full_upstream = pull_head(cfg, "rev-parse", "@{upstream}")
+        if "?" in (full_head, full_upstream):  # pull_head's "no answer": two of them are not agreement
+            return pull_fail(
+                cfg,
+                "HOME_WARDENETTE_PULL_HEAD_UNREADABLE",
+                "head=%s cannot tell whether HEAD is upstream after the merge" % before,
+            )
         if full_head != full_upstream:
             counted, text = pull_git(cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
             counts = text.replace("\t", "/") if counted == 0 and text else "?"
