@@ -27,10 +27,12 @@ class ManagedBy:
 def check_runtime(name: str, entry: dict, *, hostname: str, timeout: float) -> CheckResult:
     """One `runtime` result for a service or a `stream:<name>` entry.
 
-    No declared unit is a skip. A unit whose `host` is not this machine is a skip.
-    A missing `host` or `scope`, or a unit that is not active, fails this entry
-    and leaves the rest of the catalog to be checked. The injected web UI vhost
-    is always a skip: it is not a catalog entry with a unit of its own.
+    No declared unit is a skip. A missing `host` or `scope` fails this entry
+    before the host is compared, so a named unit with no scope fails even when
+    that host is another machine. A fully scoped unit whose `host` is not this
+    machine is a skip. A unit that is not active fails this entry and leaves
+    the rest of the catalog to be checked. The injected web UI vhost is always
+    a skip: it is not a catalog entry with a unit of its own.
     """
     if name == WEB_UI_SERVICE_NAME:
         return CheckResult(name, "runtime", "skip", "web UI vhost has no unit of its own")
@@ -42,8 +44,6 @@ def check_runtime(name: str, entry: dict, *, hostname: str, timeout: float) -> C
         return CheckResult(name, "runtime", "skip", "no unit declared")
     if declared.host is None:
         return CheckResult(name, "runtime", "fail", "declaration does not name a host")
-    if not _host_is_this_machine(declared.host, hostname):
-        return CheckResult(name, "runtime", "skip", f"units run on {declared.host}, not this machine")
 
     scoped: list[tuple[str, str]] = []
     missing_scope: list[str] = []
@@ -55,6 +55,8 @@ def check_runtime(name: str, entry: dict, *, hostname: str, timeout: float) -> C
     if missing_scope:
         detail = "; ".join(f"{unit} has no scope" for unit in missing_scope)
         return CheckResult(name, "runtime", "fail", detail)
+    if not _host_is_this_machine(declared.host, hostname):
+        return CheckResult(name, "runtime", "skip", f"units run on {declared.host}, not this machine")
 
     problems: list[str] = []
     passing: list[str] = []

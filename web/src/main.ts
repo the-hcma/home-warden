@@ -50,6 +50,7 @@ type StreamUpstreamConfig = JsonObject & {
 };
 type StreamEntry = JsonObject & {
   listen_port: number;
+  managed_by?: ManagedBy;
   name: string;
   upstream: StreamUpstreamConfig;
 };
@@ -132,6 +133,7 @@ type SmtpSuggestionResponse = {
   tried: string[];
 };
 type ClientCertMode = "" | "off" | "optional" | "required";
+type UnitScope = "" | "system" | "user";
 type FormState = {
   allowCidrs: string;
   clientCertAllowCn: string;
@@ -143,6 +145,8 @@ type FormState = {
   forwardHostHeader: boolean;
   gzipDisabled: boolean;
   kind: ServiceKind;
+  managedByScope: UnitScope;
+  managedByUnitScopes: UnitScope[];
   name: string;
   serverName: string;
   staticListingPath: string;
@@ -155,6 +159,8 @@ type FormState = {
 };
 type StreamFormState = {
   listenPort: string;
+  managedByScope: UnitScope;
+  managedByUnitScopes: UnitScope[];
   name: string;
   upstreamHost: string;
   upstreamPort: string;
@@ -350,6 +356,49 @@ function appendCheckbox(
   form.append(input, document.createTextNode(" "), label, document.createElement("br"));
 }
 
+function appendManagedByScopes(
+  form: HTMLFormElement,
+  managedBy: ManagedBy | undefined,
+  singular: UnitScope,
+  unitScopes: readonly UnitScope[],
+  onSingular: (value: UnitScope) => void,
+  onUnit: (index: number, value: UnitScope) => void,
+): boolean {
+  if (managedBy === undefined) {
+    return false;
+  }
+  let shown = false;
+  const unit = managedBy["unit"];
+  if (typeof unit === "string" && unit.trim() !== "") {
+    appendUnitScopeSelect(form, `Scope for ${unit} (managed_by.scope)`, singular, onSingular);
+    shown = true;
+  }
+  const units = managedBy["units"];
+  if (Array.isArray(units)) {
+    for (let index = 0; index < units.length; index += 1) {
+      const item = units[index];
+      if (item === undefined || typeof item !== "object" || item === null || Array.isArray(item)) {
+        continue;
+      }
+      const name = item["unit"];
+      if (typeof name !== "string" || name.trim() === "") {
+        continue;
+      }
+      const current = unitScopes[index] ?? "";
+      appendUnitScopeSelect(
+        form,
+        `Scope for ${name} (managed_by.units[${String(index)}].scope)`,
+        current,
+        (value) => {
+          onUnit(index, value);
+        },
+      );
+      shown = true;
+    }
+  }
+  return shown;
+}
+
 function appendTextArea(
   form: HTMLFormElement,
   labelText: string,
@@ -390,12 +439,59 @@ function appendTextInput(
   return input;
 }
 
+function appendUnitScopeSelect(
+  form: HTMLFormElement,
+  labelText: string,
+  value: UnitScope,
+  onChange: (value: UnitScope) => void,
+): void {
+  const label = document.createElement("label");
+  const select = document.createElement("select");
+
+  label.textContent = labelText;
+  select.append(new Option("not set", ""), new Option("system", "system"), new Option("user", "user"));
+  select.value = value;
+  select.addEventListener("change", () => {
+    onChange(asUnitScope(select.value));
+  });
+  form.append(label, document.createElement("br"), select, document.createElement("br"));
+}
+
 async function applyCatalogMutation(request: CatalogMutationRequest): Promise<ApplyResponse> {
   return fetchJson<ApplyResponse>("/catalog/apply", {
     body: JSON.stringify(request),
     headers: { "Content-Type": "application/json" },
     method: "POST",
   });
+}
+
+function applyManagedByScopes(managedBy: ManagedBy, singular: UnitScope, unitScopes: readonly UnitScope[]): void {
+  const unit = managedBy["unit"];
+  if (typeof unit === "string" && unit.trim() !== "") {
+    writeUnitScope(managedBy, singular);
+  }
+  const units = managedBy["units"];
+  if (!Array.isArray(units)) {
+    return;
+  }
+  for (let index = 0; index < units.length; index += 1) {
+    const item = units[index];
+    const scope = unitScopes[index];
+    if (
+      item === undefined ||
+      typeof item !== "object" ||
+      item === null ||
+      Array.isArray(item) ||
+      scope === undefined
+    ) {
+      continue;
+    }
+    writeUnitScope(item, scope);
+  }
+}
+
+function asUnitScope(value: string): UnitScope {
+  return value === "system" || value === "user" ? value : "";
 }
 
 function blankFormState(): FormState {
@@ -410,6 +506,8 @@ function blankFormState(): FormState {
     forwardHostHeader: false,
     gzipDisabled: false,
     kind: "proxy",
+    managedByScope: "",
+    managedByUnitScopes: [],
     name: "",
     serverName: "",
     staticListingPath: "",
@@ -425,14 +523,16 @@ function blankFormState(): FormState {
 function blankStreamFormState(): StreamFormState {
   return {
     listenPort: "",
+    managedByScope: "",
+    managedByUnitScopes: [],
     name: "",
     upstreamHost: "",
     upstreamPort: "",
   };
 }
 
-function buildStreamFromForm(form: StreamFormState): StreamEntry {
-  return {
+function buildStreamFromForm(form: StreamFormState, base: StreamEntry | null): StreamEntry {
+  const stream: StreamEntry = {
     listen_port: Number(form.listenPort),
     name: form.name.trim(),
     upstream: {
@@ -440,11 +540,20 @@ function buildStreamFromForm(form: StreamFormState): StreamEntry {
       port: Number(form.upstreamPort),
     },
   };
+  if (base?.managed_by) {
+    const managedBy = cloneJson(base.managed_by);
+    applyManagedByScopes(managedBy, form.managedByScope, form.managedByUnitScopes);
+    stream.managed_by = managedBy;
+  }
+  return stream;
 }
 
 function streamToFormState(stream: StreamEntry): StreamFormState {
+  const scopes = scopesFromManagedBy(stream.managed_by);
   return {
     listenPort: String(stream.listen_port),
+    managedByScope: scopes.scope,
+    managedByUnitScopes: scopes.unitScopes,
     name: stream.name,
     upstreamHost: stream.upstream.host,
     upstreamPort: String(stream.upstream.port),
@@ -559,6 +668,10 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
     service.websocket = null;
   } else {
     delete service.websocket;
+  }
+
+  if (service.managed_by) {
+    applyManagedByScopes(service.managed_by, form.managedByScope, form.managedByUnitScopes);
   }
 
   return service;
@@ -1029,7 +1142,7 @@ function mountCatalogManager(root: HTMLElement): () => void {
     safeRender();
 
     try {
-      const nextStream = buildStreamFromForm(state.streamForm);
+      const nextStream = buildStreamFromForm(state.streamForm, state.originalStream);
       const request: CatalogMutationRequest = state.originalStream
         ? { action: "update", name: state.originalStream.name, service: nextStream, target: "stream" }
         : { action: "create", service: nextStream, target: "stream" };
@@ -1385,10 +1498,29 @@ function mountCatalogManager(root: HTMLElement): () => void {
       markPreviewStale();
     });
 
-    if (state.originalService?.managed_by) {
+    const managedBy = state.originalService?.managed_by;
+    const showedScopes = appendManagedByScopes(
+      form,
+      managedBy,
+      state.form.managedByScope,
+      state.form.managedByUnitScopes,
+      (value) => {
+        state.form.managedByScope = value;
+        markPreviewStale();
+      },
+      (index, value) => {
+        const next = state.form.managedByUnitScopes.slice();
+        next[index] = value;
+        state.form.managedByUnitScopes = next;
+        markPreviewStale();
+      },
+    );
+    if (managedBy) {
       const preserved = document.createElement("p");
-      preserved.textContent = "Advanced fields not shown here (managed_by) will be preserved on save.";
-      section.append(preserved);
+      preserved.textContent = showedScopes
+        ? "Host, unit names, repo, and note stay as they are. Set each unit's scope before preview."
+        : "Advanced fields not shown here (managed_by) will be preserved on save.";
+      form.append(preserved);
     }
 
     const cancelButton = document.createElement("button");
@@ -1448,6 +1580,30 @@ function mountCatalogManager(root: HTMLElement): () => void {
       },
       "number",
     );
+
+    const streamManagedBy = state.originalStream?.managed_by;
+    const showedStreamScopes = appendManagedByScopes(
+      form,
+      streamManagedBy,
+      state.streamForm.managedByScope,
+      state.streamForm.managedByUnitScopes,
+      (value) => {
+        state.streamForm.managedByScope = value;
+        markPreviewStale();
+      },
+      (index, value) => {
+        const next = state.streamForm.managedByUnitScopes.slice();
+        next[index] = value;
+        state.streamForm.managedByUnitScopes = next;
+        markPreviewStale();
+      },
+    );
+    if (streamManagedBy && showedStreamScopes) {
+      const preserved = document.createElement("p");
+      preserved.textContent =
+        "Host, unit names, repo, and note stay as they are. Set each unit's scope before preview.";
+      form.append(preserved);
+    }
 
     const cancelButton = document.createElement("button");
     cancelButton.textContent = state.originalStream ? "Cancel edit" : "Reset form";
@@ -3605,9 +3761,30 @@ async function renderAppShell(root: HTMLElement): Promise<void> {
 }
 
 
+function scopesFromManagedBy(managedBy: ManagedBy | undefined): { scope: UnitScope; unitScopes: UnitScope[] } {
+  if (managedBy === undefined) {
+    return { scope: "", unitScopes: [] };
+  }
+  const units = managedBy["units"];
+  const unitScopes: UnitScope[] = [];
+  if (Array.isArray(units)) {
+    for (const item of units) {
+      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+        const scope = item["scope"];
+        unitScopes.push(asUnitScope(typeof scope === "string" ? scope : ""));
+      } else {
+        unitScopes.push("");
+      }
+    }
+  }
+  const scope = managedBy["scope"];
+  return { scope: asUnitScope(typeof scope === "string" ? scope : ""), unitScopes };
+}
+
 function serviceToFormState(service: ServiceEntry): FormState {
   const clientCert = service.client_cert ?? {};
   const mode = clientCert["mode"];
+  const scopes = scopesFromManagedBy(service.managed_by);
   const verifyDepth = clientCert["verify_depth"];
   return {
     allowCidrs: (service.allow_cidrs ?? []).join("\n"),
@@ -3625,6 +3802,8 @@ function serviceToFormState(service: ServiceEntry): FormState {
     forwardHostHeader: service.forward_host_header === true,
     gzipDisabled: service.gzip === false,
     kind: service.kind,
+    managedByScope: scopes.scope,
+    managedByUnitScopes: scopes.unitScopes,
     name: service.name,
     serverName: service.server_name,
     staticListingPath: service.static?.listing_path ?? "",
@@ -3719,6 +3898,11 @@ function styleTableCell(cell: HTMLTableCellElement, header = false): void {
   if (header) {
     cell.classList.add("table__cell--header");
   }
+}
+
+function writeUnitScope(target: JsonObject, scope: UnitScope): void {
+  // null drops the key on update. An empty string would be stored and then rejected as a bad scope.
+  target["scope"] = scope === "" ? null : scope;
 }
 
 const root = document.getElementById("app");

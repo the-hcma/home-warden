@@ -5,44 +5,10 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from app.catalog_checks import CheckResult, run_all
 from app.catalog_runtime import check_runtime
-
-
-def _show(
-    active: str,
-    load: str = "loaded",
-    *,
-    returncode: int = 0,
-    stderr: str = "",
-    load_first: bool = False,
-) -> subprocess.CompletedProcess[str]:
-    active_line = f"ActiveState={active}"
-    load_line = f"LoadState={load}"
-    stdout = f"{load_line}\n{active_line}\n" if load_first else f"{active_line}\n{load_line}\n"
-    return subprocess.CompletedProcess(
-        args=["systemctl"],
-        returncode=returncode,
-        stdout=stdout,
-        stderr=stderr,
-    )
-
-
-def _run(
-    managed_by: object,
-    *,
-    hostname: str = "box.example",
-    show: subprocess.CompletedProcess[str] | None = None,
-):
-    entry: dict[str, object] = {"name": "svc"}
-    if managed_by is not None:
-        entry["managed_by"] = managed_by
-    completed = show if show is not None else _show("active")
-    with patch("app.catalog_runtime.subprocess.run", return_value=completed) as run:
-        result = check_runtime("svc", entry, hostname=hostname, timeout=5)
-    return result, run
 
 
 def test_activating_unit_fails() -> None:
@@ -226,6 +192,13 @@ def test_missing_scope_fails_without_probing() -> None:
     result, run = _run({"host": "box.example", "unit": "example.service"})
 
     assert result == CheckResult("svc", "runtime", "fail", "example.service has no scope")
+    run.assert_not_called()
+
+
+def test_missing_scope_on_another_host_fails_without_probing() -> None:
+    result, run = _run({"host": "other.example", "unit": "a.service"})
+
+    assert result == CheckResult("svc", "runtime", "fail", "a.service has no scope")
     run.assert_not_called()
 
 
@@ -489,3 +462,37 @@ def test_web_ui_vhost_is_skipped_even_with_a_unit() -> None:
 
     assert result == CheckResult("home-warden", "runtime", "skip", "web UI vhost has no unit of its own")
     run.assert_not_called()
+
+
+def _run(
+    managed_by: object,
+    *,
+    hostname: str = "box.example",
+    show: subprocess.CompletedProcess[str] | None = None,
+) -> tuple[CheckResult, MagicMock]:
+    entry: dict[str, object] = {"name": "svc"}
+    if managed_by is not None:
+        entry["managed_by"] = managed_by
+    completed = show if show is not None else _show("active")
+    with patch("app.catalog_runtime.subprocess.run", return_value=completed) as run:
+        result = check_runtime("svc", entry, hostname=hostname, timeout=5)
+    return result, run
+
+
+def _show(
+    active: str,
+    load: str = "loaded",
+    *,
+    returncode: int = 0,
+    stderr: str = "",
+    load_first: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    active_line = f"ActiveState={active}"
+    load_line = f"LoadState={load}"
+    stdout = f"{load_line}\n{active_line}\n" if load_first else f"{active_line}\n{load_line}\n"
+    return subprocess.CompletedProcess(
+        args=["systemctl"],
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
