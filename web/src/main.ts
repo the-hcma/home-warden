@@ -454,7 +454,8 @@ function appendUnitScopeSelect(
   select.addEventListener("change", () => {
     onChange(asUnitScope(select.value));
   });
-  form.append(label, document.createElement("br"), select, document.createElement("br"));
+  label.append(document.createElement("br"), select);
+  form.append(label, document.createElement("br"));
 }
 
 async function applyCatalogMutation(request: CatalogMutationRequest): Promise<ApplyResponse> {
