@@ -780,6 +780,35 @@ def test_cli_a_bad_credentials_file_is_a_failed_check(tmp_path: Path, monkeypatc
     assert saved["ok"] is False and "credentials" in saved["error"]
 
 
+def test_cli_an_unreadable_credentials_file_is_a_failed_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    creds = tmp_path / "cloudflare.ini"
+    creds.write_text("dns_cloudflare_api_token = supersecrettokenvaluehere\n")
+    creds.chmod(0o000)
+    state_file = tmp_path / "state.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dynamic-dns", "--timeout", "1", "--cloudflare-credentials", str(creds), "--state-file", str(state_file)],
+    )
+    monkeypatch.setattr("app.dynamic_dns_cli.enforce_host_guard", lambda _caller: True)
+    monkeypatch.setattr("app.dynamic_dns_cli.load_dynamic_dns_config_strict", lambda: _config(ipv6=False))
+    monkeypatch.setattr("app.dynamic_dns._fetch_text", lambda _url, _timeout: f"{IPV4}\n")
+    monkeypatch.setattr(
+        "app.dynamic_dns.sync_dns_address_set",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("sync")),
+    )
+    try:
+        assert dynamic_dns_main() == 1
+    finally:
+        creds.chmod(0o600)
+    err = capsys.readouterr().err
+    assert "Permission" in err or "permission" in err or "denied" in err
+    saved = json.loads(state_file.read_text())
+    assert saved["ok"] is False and saved["error"]
+
+
 def test_cli_a_discovery_failure_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     creds = tmp_path / "cloudflare.ini"
     creds.write_text("dns_cloudflare_api_token = supersecret\n")

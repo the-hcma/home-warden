@@ -397,6 +397,8 @@ function appendTextArea(
   form.append(label, document.createElement("br"), textarea, document.createElement("br"));
 }
 
+let appendTextInputSeq = 0;
+
 function appendTextInput(
   form: HTMLFormElement,
   labelText: string,
@@ -406,13 +408,16 @@ function appendTextInput(
 ): HTMLInputElement {
   const input = document.createElement("input");
   const label = document.createElement("label");
+  const inputId = `hw-input-${String(++appendTextInputSeq)}`;
 
+  input.id = inputId;
   input.type = type;
   input.value = value;
   input.addEventListener("input", () => {
     onChange(input.value);
   });
 
+  label.htmlFor = inputId;
   label.textContent = labelText;
   form.append(label, document.createElement("br"), input, document.createElement("br"));
   return input;

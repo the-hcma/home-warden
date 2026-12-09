@@ -69,7 +69,9 @@ def main() -> int:
         if config.enabled and config.names:
             try:
                 cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
+                # PermissionError (and other OSError) when the file exists but is unreadable must record a failed
+                # check and alert, same as a malformed credentials file — not crash the timer with the prior UI state.
                 credentials_error = str(exc)
     except DynamicDnsStorageError as exc:
         # Only an already-enabled job's broken config is a failed check. The timer is installed everywhere; a host

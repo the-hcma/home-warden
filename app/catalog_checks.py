@@ -462,9 +462,15 @@ def _load_pem_crls(data: bytes) -> list[x509.CertificateRevocationList]:
     return [x509.load_pem_x509_crl(block) for block in _PEM_CRL_RE.findall(data)]
 
 
+# Sentinel: dig is not runnable here (missing or not executable). Distinct from None, which means dig ran but
+# the query timed out or otherwise failed -- callers that soft-skip both still soft-skip (see `_unverified`),
+# while dynamic DNS's verify_noop path keeps a timeout failed until an authoritative answer matches.
+DIG_UNAVAILABLE = object()
+
+
 def _resolve_via_authoritative_ns(
     domain: str, record_type: str, nameserver: str, timeout: float, *, port: int | None = None, tries: int | None = None
-) -> list[str] | None:
+) -> list[str] | None | object:
     """Query `nameserver` directly for `domain`'s `record_type` records via
     `dig`, bypassing any resolver cache -- a zone's own authoritative
     nameservers skip a public resolver's TTL caching, but they can still
@@ -480,11 +486,9 @@ def _resolve_via_authoritative_ns(
     authoritative server's loopback:853, per #108) -- omitted (the
     default) for a real public nameserver, always on port 53.
 
-    Returns the list of answer values, or None when `dig` itself isn't
-    available in this environment, or the query otherwise couldn't be
-    answered (e.g. nothing listening) -- an environment limitation, not a
-    DNS failure; callers should treat None as "couldn't verify," distinct
-    from an empty list, which means "asked and got no answer" (NXDOMAIN).
+    Returns the list of answer values; `DIG_UNAVAILABLE` when dig itself isn't runnable; None when dig ran but the
+    query timed out or failed (nothing listening, non-zero exit). An empty list means dig asked and got no answer
+    (NXDOMAIN). Soft-skip callers use `_unverified`; dynamic DNS's verify_noop treats None as still failing.
     """
     cmd = ["dig", "+short"]
     if tries is not None:
@@ -500,13 +504,22 @@ def _resolve_via_authoritative_ns(
             timeout=timeout,
             check=False,
         )
+    except FileNotFoundError:
+        return DIG_UNAVAILABLE
+    except PermissionError:
+        # dig present but not executable: same environment limitation as a missing binary.
+        return DIG_UNAVAILABLE
     except (OSError, subprocess.TimeoutExpired):
-        # FileNotFoundError and PermissionError (dig present but not executable) are both OSError:
-        # treat either as "couldn't verify", same as a timeout, so callers can still finish the run.
+        # Other OSError (e.g. EMFILE) and a timed-out query: dig was runnable, the ask failed.
         return None
     if proc.returncode != 0:
         return None
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _unverified(answers: list[str] | None | object) -> bool:
+    """True when dig could not produce an answer to check: dig missing, or a timed-out/failed query."""
+    return answers is None or answers is DIG_UNAVAILABLE
 
 
 def candidate_zone_names(domain: str):
@@ -725,7 +738,7 @@ def check_local_dns(name: str, service: dict, *, local_dns_port: int, timeout: f
     zone_found = False
     for candidate in candidate_zone_names(host):
         soa = _resolve_via_authoritative_ns(candidate, "SOA", "127.0.0.1", timeout, port=local_dns_port)
-        if soa is None:
+        if _unverified(soa):
             return CheckResult(name, "local_dns", "skip", "no local PowerDNS reachable on this host to verify against")
         if soa:
             zone_found = True
@@ -734,11 +747,12 @@ def check_local_dns(name: str, service: dict, *, local_dns_port: int, timeout: f
         return CheckResult(name, "local_dns", "skip", f"{host} is not served by the local PowerDNS zone")
 
     a_answers = _resolve_via_authoritative_ns(host, "A", "127.0.0.1", timeout, port=local_dns_port)
-    if a_answers is None:
+    if _unverified(a_answers):
         return CheckResult(name, "local_dns", "skip", "no local PowerDNS reachable on this host to verify against")
     aaaa_answers = _resolve_via_authoritative_ns(host, "AAAA", "127.0.0.1", timeout, port=local_dns_port)
-    if aaaa_answers is None:
+    if _unverified(aaaa_answers):
         return CheckResult(name, "local_dns", "skip", "no local PowerDNS reachable on this host to verify against")
+    assert isinstance(a_answers, list) and isinstance(aaaa_answers, list)
     answers = a_answers + aaaa_answers
     if not answers:
         return CheckResult(
@@ -1209,7 +1223,7 @@ def sync_dns_record(
         answers, attempts = wait_for_authoritative_answer(
             lambda: _resolve_via_authoritative_ns(domain, record_type, nameservers[0], timeout), _has_target
         )
-        if answers is not None and not _has_target(answers):
+        if isinstance(answers, list) and not _has_target(answers):
             return SyncResult(
                 name,
                 "failed",
@@ -1223,16 +1237,16 @@ def sync_dns_record(
 
 
 def wait_for_authoritative_answer(
-    resolve: Callable[[], list[str] | None], accepts: Callable[[list[str]], bool]
-) -> tuple[list[str] | None, int]:
+    resolve: Callable[[], list[str] | None | object], accepts: Callable[[list[str]], bool]
+) -> tuple[list[str] | None | object, int]:
     """Ask `resolve` (one authoritative query) until `accepts` its answer, up to DNS_SYNC_ANSWER_TRIES times
     DNS_SYNC_ANSWER_DELAY_S apart. A zone's nameserver can still serve the old record for a moment after the API
     accepted a write, so one disagreeing answer right after a write is not a failure yet.
 
-    Returns (the last real answer, how many queries were made). An answer of None (no dig, no reply) before any real
-    answer ends the wait at once: there is nothing to wait for. A None after a real answer is one query that could not
-    be answered, not a pass: the wait goes on, and if no later query is accepted the last real answer is returned, so
-    a disagreement seen earlier is still reported as one."""
+    Returns (the last real answer, how many queries were made). An unverified answer (`DIG_UNAVAILABLE` or None)
+    before any real answer ends the wait at once: there is nothing to wait for. The same after a real answer is one
+    query that could not be answered, not a pass: the wait goes on, and if no later query is accepted the last real
+    answer is returned, so a disagreement seen earlier is still reported as one."""
     tries = _answer_tries()
     delay = _answer_delay()
     last_real: list[str] | None = None
@@ -1242,10 +1256,11 @@ def wait_for_authoritative_answer(
             time.sleep(delay)
         answers = resolve()
         attempts += 1
-        if answers is None:
+        if _unverified(answers):
             if last_real is None:
-                return None, attempts
+                return answers, attempts
             continue
+        assert isinstance(answers, list)
         last_real = answers
         if accepts(answers):
             break

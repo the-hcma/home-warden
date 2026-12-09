@@ -14,6 +14,7 @@ import urllib.parse
 
 from app.catalog_checks import (
     CF_API_BASE,
+    DIG_UNAVAILABLE,
     SyncResult,
     _cf_request,
     _resolve_via_authoritative_ns,
@@ -195,20 +196,30 @@ def sync_dns_address_set(
             lambda: _resolve_via_authoritative_ns(domain, record_type, nameservers[0], timeout),
             lambda found: not _missing_noop(found) and not _unexpected_noop(found),
         )
-        if answers is not None:
-            not_answered = _missing_noop(answers)
-            unexpected = _unexpected_noop(answers)
-            if not_answered or unexpected:
-                problem = (
-                    f"missing {', '.join(not_answered)}" if not_answered else f"also answers {', '.join(unexpected)}"
-                )
-                return SyncResult(
-                    name,
-                    "failed",
-                    f"API already has {record_type}={', '.join(wanted)} but {nameservers[0]} answers {answers}, "
-                    f"{problem} (checked {attempts} time(s)); ask it again with "
-                    f"`dig +short {domain} {record_type} @{nameservers[0]}`",
-                )
+        if answers is DIG_UNAVAILABLE:
+            # dig missing here: soft-skip, same as other sync paths. A timed-out query (None) must stay failed —
+            # otherwise a prior stale-nameserver failure would recover and later runs would skip verification forever.
+            return SyncResult(name, "noop", f"{record_type}={', '.join(wanted)} already correct in zone {zone_name}")
+        if answers is None:
+            return SyncResult(
+                name,
+                "failed",
+                f"API already has {record_type}={', '.join(wanted)} but {nameservers[0]} did not answer "
+                f"(checked {attempts} time(s)); ask it again with "
+                f"`dig +short {domain} {record_type} @{nameservers[0]}`",
+            )
+        assert isinstance(answers, list)
+        not_answered = _missing_noop(answers)
+        unexpected = _unexpected_noop(answers)
+        if not_answered or unexpected:
+            problem = f"missing {', '.join(not_answered)}" if not_answered else f"also answers {', '.join(unexpected)}"
+            return SyncResult(
+                name,
+                "failed",
+                f"API already has {record_type}={', '.join(wanted)} but {nameservers[0]} answers {answers}, "
+                f"{problem} (checked {attempts} time(s)); ask it again with "
+                f"`dig +short {domain} {record_type} @{nameservers[0]}`",
+            )
         return SyncResult(name, "noop", f"{record_type}={', '.join(wanted)} already correct in zone {zone_name}")
     if dry_run:
         verb = "would-update" if (moves or retag) else "would-create"
@@ -288,7 +299,7 @@ def sync_dns_address_set(
             lambda: _resolve_via_authoritative_ns(domain, record_type, nameservers[0], timeout),
             lambda found: not _missing(found) and not _unexpected(found),
         )
-        if answers is not None:
+        if isinstance(answers, list):
             not_answered = _missing(answers)
             unexpected = _unexpected(answers)
             if not_answered or unexpected:
