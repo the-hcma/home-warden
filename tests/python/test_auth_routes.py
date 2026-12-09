@@ -350,3 +350,15 @@ def test_editing_admin_users_in_the_configuration_ends_a_session_without_a_resta
     config.write_text("admin_users = []\n")  # the same app instance, the file changed under it
 
     assert client.get("/auth/session").status_code == HTTPStatus.UNAUTHORIZED
+
+
+def test_using_a_session_does_not_re_issue_or_extend_its_cookie() -> None:
+    client = _client_with_admins(["operator"])
+    login = client.post("/auth/login", json={"username": "operator", "password": "pam-ok"})
+    assert login.status_code == HTTPStatus.OK
+    assert SESSION_COOKIE_NAME in login.cookies  # the cookie is issued once, at login
+
+    for _ in range(3):
+        used = client.get("/auth/session")
+        assert used.status_code == HTTPStatus.OK
+        assert "set-cookie" not in used.headers  # so its lifetime counts from the login, however often it is used
