@@ -153,3 +153,22 @@ def test_duplicate_cname_owner_fails(tmp_path: Path) -> None:
     )
     status, detail = _by_check(home)[CHECK_RPZ_SHAPE]
     assert status == "fail" and "duplicate" in detail
+
+
+def test_relative_cname_target_is_resolved_against_origin(tmp_path: Path) -> None:
+    """A relative `rpz-passthru` under a non-root $ORIGIN must not count as the RPZ bypass."""
+    home = _home(tmp_path)
+    _write(
+        home,
+        "dns/rpz-allow.zone",
+        """\
+$ORIGIN other.example.
+@ IN SOA localhost. root.localhost. 1 3600 600 86400 60
+@ IN NS localhost.
+lan.example.test. CNAME rpz-passthru
+*.lan.example.test. CNAME rpz-passthru
+""",
+    )
+    status, detail = _by_check(home)[CHECK_RPZ_SHAPE]
+    assert status == "fail"
+    assert "rpz-passthru" in detail

@@ -178,9 +178,11 @@ def _parse_rpz_zone(path: Path, *, allow: bool) -> _ParsedRpz:
         if rtype == "NS":
             out.has_ns = True
             continue
-        # CNAME
-        target = rdata.rstrip(".")
-        target_abs = f"{target}." if target else "."
+        # CNAME: resolve a relative target against $ORIGIN (a trailing-dot target is already absolute).
+        target_abs = _resolve_rdata_name(rdata, origin)
+        if target_abs is None:
+            out.problems.append(f"{name}:{lineno}: CNAME target is empty")
+            continue
         if allow:
             if target_abs.lower() != "rpz-passthru.":
                 out.problems.append(f"{name}:{lineno}: allow file CNAME must be rpz-passthru., got {rdata}")
@@ -201,6 +203,21 @@ def _resolve_owner(token: str, origin: str) -> str | None:
         return token
     # Relative: glue under origin. Refuse so a missing trailing dot cannot silently nest under the wrong apex.
     return None
+
+
+def _resolve_rdata_name(token: str, origin: str) -> str | None:
+    """Absolute DNS name for a CNAME target, applying $ORIGIN when the token is relative."""
+    raw = token.strip()
+    if raw == ".":
+        return "."
+    if not raw:
+        return None
+    if raw.endswith("."):
+        return raw
+    # Relative: under origin. Origin "." means "root", so relative "rpz-passthru" → "rpz-passthru.".
+    if origin == ".":
+        return f"{raw}."
+    return f"{raw}.{origin}"
 
 
 def _absolute(zone: str) -> str:

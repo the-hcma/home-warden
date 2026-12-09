@@ -43,11 +43,16 @@ DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_RETRIES = 2
 DEFAULT_MIN_RATIO = 0.5
 DEFAULT_MAIL_CMD = "/usr/sbin/sendmail -t"
+# HaGeZi Multi NORMAL is a few MiB; refuse anything much larger so a runaway response cannot fill the disk.
+DEFAULT_MAX_BYTES = 32 * 1024 * 1024
 
+# Owner is optional so a blank-owner continuation line (`  NS localhost.`) reuses the previous owner.
 _RR_LINE = re.compile(
-    r"^(?P<owner>\S+)\s+(?:(?P<ttl>\d+)\s+)?(?:IN\s+)?(?P<rtype>SOA|NS|CNAME)\s+(?P<rdata>.+?)\s*$",
+    r"^(?:(?P<owner>\S+)\s+)?(?:(?P<ttl>\d+)\s+)?(?:IN\s+)?(?P<rtype>SOA|NS|CNAME)\s+(?P<rdata>.+?)\s*$",
     re.IGNORECASE,
 )
+_OWNER_OK = re.compile(r"^(?:@|(?:\*\.)?(?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_-]+\.?|[A-Za-z0-9_-]+)$")
+_HOSTNAME_OK = re.compile(r"^(?:[A-Za-z0-9_-]+\.)*[A-Za-z0-9_-]+\.?$")
 _TRANSIENT = (
     TimeoutError,
     socket.timeout,
@@ -214,19 +219,32 @@ def validate_ads_rpz(body: bytes, *, previous_size: int, min_ratio: float) -> st
     has_ns = False
     owners: set[str] = set()
     saw_rr = False
+    last_owner: str | None = None
     for lineno, raw in enumerate(text.splitlines(), start=1):
-        line = raw.split(";", 1)[0].strip()
-        if not line:
+        # Keep leading whitespace so a blank-owner continuation (`  NS localhost.`) is visible.
+        without_comment = raw.split(";", 1)[0].rstrip()
+        if not without_comment.strip():
             continue
-        upper = line.upper()
+        upper = without_comment.lstrip().upper()
         if upper.startswith("$ORIGIN") or upper.startswith("$TTL"):
             continue
+        line = without_comment.strip()
         match = _RR_LINE.match(line)
         if match is None:
             return f"line {lineno}: only SOA, NS and CNAME . records are allowed"
-        owner = match.group("owner").lower()
+        owner_tok = match.group("owner")
         rtype = match.group("rtype").upper()
         rdata = match.group("rdata").strip()
+        # Blank owner (omitted token, as in HaGeZi `  NS localhost.`) reuses the previous owner.
+        if owner_tok is None:
+            if last_owner is None:
+                return f"line {lineno}: blank owner with no previous owner to reuse"
+            owner = last_owner
+        else:
+            owner = owner_tok.lower()
+            if ".." in owner or not _OWNER_OK.match(owner):
+                return f"line {lineno}: invalid owner {owner_tok}"
+            last_owner = owner
         saw_rr = True
         if owner in owners and rtype == "CNAME":
             return f"line {lineno}: duplicate owner {owner}"
@@ -238,8 +256,14 @@ def validate_ads_rpz(body: bytes, *, previous_size: int, min_ratio: float) -> st
         elif rtype == "SOA":
             if has_soa:
                 return f"line {lineno}: duplicate SOA"
+            soa_problem = _soa_rdata_problem(rdata)
+            if soa_problem:
+                return f"line {lineno}: {soa_problem}"
             has_soa = True
         elif rtype == "NS":
+            ns_problem = _ns_rdata_problem(rdata)
+            if ns_problem:
+                return f"line {lineno}: {ns_problem}"
             has_ns = True
     if not saw_rr:
         return "download has no SOA/NS/CNAME records"
@@ -247,6 +271,27 @@ def validate_ads_rpz(body: bytes, *, previous_size: int, min_ratio: float) -> st
         return "download has no SOA"
     if not has_ns:
         return "download has no NS"
+    return None
+
+
+def _soa_rdata_problem(rdata: str) -> str | None:
+    """SOA needs mname, rname, and five unsigned integers (serial refresh retry expire minimum)."""
+    parts = rdata.split()
+    if len(parts) < 7:
+        return f"SOA RDATA needs mname rname and five timers, got {rdata}"
+    mname, rname = parts[0], parts[1]
+    if not _HOSTNAME_OK.match(mname) or not _HOSTNAME_OK.match(rname):
+        return f"SOA mname/rname must be hostnames, got {rdata}"
+    for token in parts[2:7]:
+        if not re.fullmatch(r"[0-9]+", token):
+            return f"SOA timers must be unsigned integers, got {rdata}"
+    return None
+
+
+def _ns_rdata_problem(rdata: str) -> str | None:
+    parts = rdata.split()
+    if len(parts) != 1 or not _HOSTNAME_OK.match(parts[0]):
+        return f"NS RDATA must be one hostname, got {rdata}"
     return None
 
 
@@ -282,12 +327,25 @@ def _atomic_install(path: Path, body: bytes) -> None:
         raise
 
 
-def _http_get(url: str, timeout: float, connect_timeout: float) -> bytes:
-    # urllib takes one timeout; use the larger bound and keep connect_timeout documented for operators.
+def _http_get(url: str, timeout: float, connect_timeout: float, max_bytes: int = DEFAULT_MAX_BYTES) -> bytes:
+    # urllib takes one timeout for connect+read; enforce a byte cap so a slow or unbounded body cannot run forever.
     effective = max(timeout, connect_timeout)
     request = urllib.request.Request(url, method="GET", headers={"User-Agent": "home-warden-rpz-ads-fetch/1"})
     with urllib.request.urlopen(request, timeout=effective) as response:
-        return response.read()
+        chunks: list[bytes] = []
+        total = 0
+        deadline = time.monotonic() + effective
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"download exceeded {effective}s")
+            chunk = response.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"download exceeds max size of {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
 
 
 def _run_reload(cmd: tuple[str, ...]) -> None:
@@ -312,8 +370,9 @@ def _send_mail(config: FetchConfig, subject: str, body: str) -> bool:
 
 def _handle_outage(config: FetchConfig, result: FetchResult, mail_fn: Callable[[str, str], bool]) -> None:
     state = _load_state(config.state_file)
-    if state.get("outage"):
-        return  # already mailed for this outage
+    # Retry mail when a prior attempt failed (mailed=false); only skip once a successful send is recorded.
+    if state.get("outage") and state.get("mailed"):
+        return
     subject = "home-warden: ads RPZ fetch failing"
     body = f"{result.code}: {result.detail}\nurl={config.url}\npath={config.path}\n"
     mailed = mail_fn(subject, body)

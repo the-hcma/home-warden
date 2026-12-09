@@ -51,6 +51,29 @@ def test_validate_accepts_a_minimal_hagezi_shaped_zone() -> None:
     assert validate_ads_rpz(GOOD_ZONE, previous_size=0, min_ratio=0.5) is None
 
 
+def test_validate_accepts_blank_owner_ns_continuation() -> None:
+    body = b"""\
+$TTL 300
+@ SOA localhost. root.localhost. 1 43200 3600 86400 300
+  NS localhost.
+tracker.example.test CNAME .
+"""
+    assert validate_ads_rpz(body, previous_size=0, min_ratio=0.5) is None
+
+
+def test_validate_rejects_malformed_soa_ns_and_owner() -> None:
+    assert "SOA" in (validate_ads_rpz(b"@ SOA broken\n@ NS localhost.\n", previous_size=0, min_ratio=0.5) or "")
+    assert "NS" in (validate_ads_rpz(b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS broken..\n", previous_size=0, min_ratio=0.5) or "")
+    assert "invalid owner" in (
+        validate_ads_rpz(
+            b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS localhost.\nfoo..example CNAME .\n",
+            previous_size=0,
+            min_ratio=0.5,
+        )
+        or ""
+    )
+
+
 def test_validate_rejects_empty_and_truncated_and_non_nxdomain() -> None:
     assert validate_ads_rpz(b"", previous_size=0, min_ratio=0.5) == "download is empty"
     assert "truncated" in (validate_ads_rpz(GOOD_ZONE.rstrip(b"\n"), previous_size=0, min_ratio=0.5) or "")
@@ -102,6 +125,28 @@ def test_run_fetch_mails_once_per_outage(tmp_path: Path) -> None:
     assert not first.ok and not second.ok
     assert len(mails) == 1
     assert json.loads(config.state_file.read_text())["outage"] is True
+
+
+def test_run_fetch_retries_outage_mail_after_a_failed_send(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    mails: list[str] = []
+    attempts = {"n": 0}
+
+    def boom(url: str, timeout: float) -> bytes:
+        raise TimeoutError("slow")
+
+    def flaky_mail(subject: str, body: str) -> bool:
+        attempts["n"] += 1
+        mails.append(subject)
+        return attempts["n"] >= 2
+
+    first = run_fetch(config, fetch=boom, mail=flaky_mail)
+    second = run_fetch(config, fetch=boom, mail=flaky_mail)
+    third = run_fetch(config, fetch=boom, mail=flaky_mail)
+    assert not first.ok and not second.ok and not third.ok
+    assert len(mails) == 2
+    state = json.loads(config.state_file.read_text())
+    assert state["outage"] is True and state["mailed"] is True
 
 
 def test_run_fetch_dry_run_does_not_write(tmp_path: Path) -> None:
