@@ -719,6 +719,36 @@ def test_ipv6_turning_on_or_off_or_losing_the_stable_address_is_published(tmp_pa
     assert lost.ipv6 == ""
 
 
+def test_settings_routes_report_a_bad_value_and_an_unreadable_file(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('fqdn = "warden.example.com"\n')
+    client = _client()
+    with (
+        patch("app.api.dynamic_dns_routes.enforce_host_guard", return_value=True),
+        patch("app.dynamic_dns.config_path", return_value=config_file),
+    ):
+        bad_name = client.put(
+            "/settings/dynamic-dns",
+            json={"enabled": True, "ipv6": False, "names": ["not a name"], "router_status_url": "", "ttl": 120},
+        )
+        bad_ttl = client.put(
+            "/settings/dynamic-dns",
+            json={"enabled": False, "ipv6": True, "names": [], "router_status_url": "", "ttl": 0},
+        )
+        assert bad_name.status_code == 422
+        assert bad_ttl.status_code == 422
+        config_file.chmod(0)
+        try:
+            assert client.get("/settings/dynamic-dns").status_code == 500
+            unreadable = client.put(
+                "/settings/dynamic-dns",
+                json={"enabled": False, "ipv6": True, "names": [], "router_status_url": "", "ttl": 120},
+            )
+            assert unreadable.status_code == 409
+        finally:
+            config_file.chmod(0o600)
+
+
 def test_dynamic_dns_routes_require_a_session() -> None:
     client = TestClient(create_app(session_secret="test-session-secret"), base_url="https://testserver")
     assert client.get("/settings/dynamic-dns").status_code == 401

@@ -212,6 +212,12 @@ def main() -> int:
         return 2
     # (service, target) pairs: the catalog services at --target, then the --dns-only names at theirs.
     jobs = [(s, args.target) for s in services] + [(svc, target or args.target) for svc, target in extras]
+    code, protected = _protected_names()
+    if code:
+        return code
+    blocked = _refuse_owned_names([str(service.get("server_name") or "") for service, _target in jobs], protected)
+    if blocked:
+        return blocked
     try:
         for _, job_target in jobs:
             _validate_target(job_target)
@@ -302,19 +308,15 @@ def _declared(args: argparse.Namespace) -> int:
     try:
         declared = load_declared(args.declared)
         cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
-        protected = owned_names()
-    except (FileNotFoundError, ValueError, DynamicDnsStorageError) as e:
+    except (FileNotFoundError, ValueError) as e:
         print(f"catalog-dns-sync: {e}", file=sys.stderr)
         return 2
-    overlap = conflicting_owned_names([record.name for record in declared.records], protected)
-    if overlap:
-        print(
-            "catalog-dns-sync: "
-            + ", ".join(overlap)
-            + " is kept current by dynamic DNS; remove it from the declared file before applying",
-            file=sys.stderr,
-        )
-        return 1
+    code, protected = _protected_names()
+    if code:
+        return code
+    blocked = _refuse_owned_names([record.name for record in declared.records], protected)
+    if blocked:
+        return blocked
     if cf_headers is None:
         print(f"catalog-dns-sync: no Cloudflare credentials at {args.cloudflare_credentials}", file=sys.stderr)
         return 2
@@ -495,6 +497,27 @@ def _mode_conflicts(args: argparse.Namespace) -> list[str]:
     return conflicts
 
 
+def _protected_names() -> tuple[int, frozenset[str]]:
+    """(exit code, names the dynamic DNS job owns). Exit 2 when that config cannot be read."""
+    try:
+        return 0, owned_names()
+    except DynamicDnsStorageError as exc:
+        print(f"catalog-dns-sync: {exc}", file=sys.stderr)
+        return 2, frozenset()
+
+
+def _refuse_owned_names(names: list[str], protected: frozenset[str]) -> int | None:
+    """1 when `names` includes one dynamic DNS keeps current, else None. Printing is the refusal."""
+    overlap = conflicting_owned_names(names, protected)
+    if not overlap:
+        return None
+    print(
+        "catalog-dns-sync: " + ", ".join(overlap) + " is kept current by dynamic DNS; this command will not write it",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def _restore(args: argparse.Namespace) -> int:
     try:
         snapshot = load_snapshot(args.restore)
@@ -505,6 +528,12 @@ def _restore(args: argparse.Namespace) -> int:
     if cf_headers is None:
         print(f"catalog-dns-sync: no Cloudflare credentials at {args.cloudflare_credentials}", file=sys.stderr)
         return 2
+    code, protected = _protected_names()
+    if code:
+        return code
+    blocked = _refuse_owned_names([str(entry.get("name") or "") for entry in snapshot["entries"]], protected)
+    if blocked:
+        return blocked
     results = restore_snapshot(
         snapshot,
         cf_headers,

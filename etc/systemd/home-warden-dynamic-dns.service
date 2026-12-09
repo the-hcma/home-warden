@@ -25,7 +25,10 @@ Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
 Environment=CONF_DIR=@@CONF_DIR@@
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns.env
 ExecStart=@@REPO_DIR@@/scripts/dynamic-dns
-TimeoutStartSec=3min
+# Each name can wait on the authoritative nameserver after the A write and again after the AAAA write.
+# 45 minutes covers the full wait for the 32-name cap, so systemd does not kill the process before the
+# state file is written. A kill there would drop the alert and snapshot again on the next run.
+TimeoutStartSec=45min
 TimeoutStopSec=30s
 StandardOutput=append:@@SCRATCH_DIR@@/dynamic-dns.log
 StandardError=append:@@SCRATCH_DIR@@/dynamic-dns.log
