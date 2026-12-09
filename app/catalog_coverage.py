@@ -27,7 +27,9 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
 
     `nginx_conf is None` (no `HOME_NGINX_CONF` and neither default file exists) is a skip.
     A path that is not a file, or a config that cannot be read or parsed, is an error:
-    an empty pass would hide the same omission this check exists to catch. An include that
+    an empty pass would hide the same omission this check exists to catch. crossplane's context
+    check is left off: it rejects stream `server_name` and `set`, which nginx 1.28 allows, and
+    that rejection would hide the listen ports. An include that
     returns to a file already being read is that kind of error, and so is a wildcard include
     whose directory cannot be listed. A wildcard that matches nothing is not. A relative
     include is resolved from the main config file, including one written inside an included
@@ -157,11 +159,13 @@ def _main_config_dir(files: list[dict[str, Any]]) -> str:
 def _parsed_nginx(path: Path) -> list[dict[str, Any]]:
     """crossplane's parse of `path`, including files it pulled in via `include`.
 
+    Context checks are off. crossplane's table rejects stream `server_name` and `set`, which
+    nginx 1.28 allows, and that failure would hide every listen port in the file.
     Raises ValueError when it did not parse.
     """
     import crossplane
 
-    parsed = crossplane.parse(str(path))
+    parsed = crossplane.parse(str(path), check_ctx=False)
     if not isinstance(parsed, dict) or parsed.get("status") != "ok":
         detail = parsed.get("errors") if isinstance(parsed, dict) else parsed
         raise ValueError(f"cannot parse {path}: {detail}")

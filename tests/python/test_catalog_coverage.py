@@ -172,6 +172,25 @@ def test_a_numeric_single_label_is_a_hostname(tmp_path: Path) -> None:
     assert [result.service for result in results] == ["12345"]
 
 
+def test_a_stream_server_name_and_set_still_report_the_port(tmp_path: Path) -> None:
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        stream {
+            server {
+                listen 8883;
+                server_name mqtt.example.com;
+                set $name mqtt;
+                proxy_pass 127.0.0.1:18883;
+            }
+        }
+        """,
+    )
+    results = check_coverage({"services": [], "streams": []}, conf)
+    assert [result.service for result in results] == ["stream:8883"]
+
+
 def test_a_trailing_root_dot_is_the_same_hostname(tmp_path: Path) -> None:
     conf = _write_conf(
         tmp_path,
