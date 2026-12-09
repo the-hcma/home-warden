@@ -15,14 +15,18 @@ Cloudflare API token.
 
 from __future__ import annotations
 
+import fcntl
 import os
+import tempfile
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.home_warden_config import config_path
 
 SMTP_TABLE = "smtp"
+_UPDATE_ATTEMPTS = 5
 DEFAULT_PORT = 25
 
 _CONFIG_HEADER = "# home-warden web UI config."
@@ -67,12 +71,14 @@ class SmtpConfigUpdate:
 
 def delete_smtp_config(path: Path | None = None) -> None:
     """Remove the [smtp] table, leaving any other config.toml keys intact."""
-    resolved = config_path(path)
-    data = _read_toml_dict_for_write(resolved)
-    if SMTP_TABLE not in data:
-        return
-    del data[SMTP_TABLE]
-    _write_toml_dict(resolved, data)
+
+    def remove(data: dict[str, object]) -> bool:
+        if SMTP_TABLE not in data:
+            return False
+        del data[SMTP_TABLE]
+        return True
+
+    _update_config(config_path(path), remove)
 
 
 def load_smtp_config(path: Path | None = None) -> SmtpConfig | None:
@@ -90,33 +96,36 @@ def load_smtp_config_strict(path: Path | None = None) -> SmtpConfig | None:
 
 
 def save_smtp_config(update: SmtpConfigUpdate, path: Path | None = None) -> SmtpConfig:
-    """Upsert the [smtp] table, preserving every other top-level config.toml key."""
-    resolved = config_path(path)
-    data = _read_toml_dict_for_write(resolved)
+    """Upsert the [smtp] table, preserving every other top-level config.toml key (`admin_users` included, as it is on
+    disk at the moment of the write, not as it was when this call started)."""
+    saved: list[SmtpConfig] = []
 
-    password = update.password
-    if password is None:
-        existing = data.get(SMTP_TABLE)
-        password = _str(existing, "password") if isinstance(existing, dict) else ""
+    def upsert(data: dict[str, object]) -> bool:
+        password = update.password
+        if password is None:
+            existing = data.get(SMTP_TABLE)
+            password = _str(existing, "password") if isinstance(existing, dict) else ""
+        config = SmtpConfig(
+            from_address=update.from_address.strip(),
+            host=update.host.strip(),
+            mail_domain=update.mail_domain.strip(),
+            password=password,
+            port=update.port,
+            username=update.username.strip(),
+        )
+        data[SMTP_TABLE] = {
+            "from_address": config.from_address,
+            "host": config.host,
+            "mail_domain": config.mail_domain,
+            "password": config.password,
+            "port": config.port,
+            "username": config.username,
+        }
+        saved[:] = [config]
+        return True
 
-    config = SmtpConfig(
-        from_address=update.from_address.strip(),
-        host=update.host.strip(),
-        mail_domain=update.mail_domain.strip(),
-        password=password,
-        port=update.port,
-        username=update.username.strip(),
-    )
-    data[SMTP_TABLE] = {
-        "from_address": config.from_address,
-        "host": config.host,
-        "mail_domain": config.mail_domain,
-        "password": config.password,
-        "port": config.port,
-        "username": config.username,
-    }
-    _write_toml_dict(resolved, data)
-    return config
+    _update_config(config_path(path), upsert)
+    return saved[0]
 
 
 def smtp_send_ready(config: SmtpConfig | None) -> bool:
@@ -168,6 +177,30 @@ def _int(table: dict[str, object], key: str, default: int) -> int:
     return default
 
 
+def _parse_for_write(path: Path, raw: bytes) -> dict[str, object]:
+    """Strict parse for the read-modify-write path -- a file that exists but fails to parse must never be silently
+    overwritten (see SmtpConfigStorageError). Only a genuinely absent (empty) file starts from {}."""
+    if not raw:
+        return {}
+    try:
+        return tomllib.loads(raw.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SmtpConfigStorageError(
+            f"{path} exists but could not be read as TOML -- refusing to overwrite it: {exc}"
+        ) from exc
+
+
+def _read_bytes(path: Path) -> bytes:
+    """The file's bytes, or b"" when it is genuinely absent. Anything else that stops it being read is an error: a file
+    that cannot be looked at must not be treated as empty and overwritten."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+    except OSError as exc:
+        raise SmtpConfigStorageError(f"{path} could not be read -- refusing to overwrite it: {exc}") from exc
+
+
 def _read_toml_dict(path: Path) -> dict[str, object]:
     """Lenient read for GET-style consumers (this module's own
     load_smtp_config): a malformed file degrades to "nothing configured"
@@ -182,15 +215,6 @@ def _read_toml_dict(path: Path) -> dict[str, object]:
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _read_toml_dict_for_write(path: Path) -> dict[str, object]:
-    """Strict read for the read-modify-write save/delete path -- a file
-    that exists but fails to parse must never be silently overwritten
-    (see SmtpConfigStorageError). Only a genuinely absent file starts
-    from {}.
-    """
-    return _read_toml_dict_strict(path, "refusing to overwrite it")
 
 
 def _read_toml_dict_strict(path: Path, consequence: str) -> dict[str, object]:
@@ -264,30 +288,62 @@ def _toml_string(value: str) -> str:
     return '"' + "".join(out) + '"'
 
 
-def _write_toml_dict(path: Path, data: dict[str, object]) -> None:
+def _update_config(path: Path, change: Callable[[dict[str, object]], bool]) -> None:
+    """Read-modify-write of config.toml that cannot undo an edit made while it runs.
+
+    The file also holds `admin_users`, so a write built from a stale read could put back an account an operator has
+    just removed. The update therefore takes an exclusive lock (serialising this process's own writers), parses the
+    file as it is, applies `change` (which returns False when there is nothing to write), writes the result to a
+    temporary file, and replaces the file only if its bytes are still exactly what was read; if an editor got in
+    between, it starts again from the new contents. The replace is atomic, so a crash never leaves a truncated config
+    behind."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        text = _dump_toml(data)
-    except TypeError as exc:
-        raise SmtpConfigStorageError(f"{path} holds a value this writer can't serialize back to TOML: {exc}") from exc
-
+        lock_fd = os.open(f"{path}.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise SmtpConfigStorageError(f"cannot take the lock for {path}: {exc}") from exc
     try:
-        # O_CREAT|O_TRUNC with mode=0o600 directly on open, not a
-        # write-then-chmod -- matches app/home_warden_auth.py's
-        # ensure_session_secret precedent: mode= only applies at file
-        # creation, so a stray write-then-chmod leaves a real window (and,
-        # on a crash between the two calls, permanently) where this file
-        # -- now holding a relay password -- is readable at the process
-        # umask's default (typically 0644) rather than operator-only.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, text.encode("utf-8"))
-        finally:
-            os.close(fd)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        for _ in range(_UPDATE_ATTEMPTS):
+            before = _read_bytes(path)
+            data = _parse_for_write(path, before)
+            if not change(data):
+                return
+            try:
+                text = _dump_toml(data)
+            except TypeError as exc:
+                raise SmtpConfigStorageError(
+                    f"{path} holds a value this writer can't serialize back to TOML: {exc}"
+                ) from exc
+            temp = _write_temp(path, text)
+            try:
+                if _read_bytes(path) == before:
+                    try:
+                        os.replace(temp, path)
+                    except OSError as exc:
+                        raise SmtpConfigStorageError(f"failed to write {path}: {exc}") from exc
+                    return
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+        raise SmtpConfigStorageError(f"{path} kept changing while it was being updated; nothing was written")
+    finally:
+        os.close(lock_fd)
+
+
+def _write_temp(path: Path, text: str) -> str:
+    """The new contents in a private temporary file next to `path` (mkstemp creates it 0600, so the relay password is
+    never readable at the umask's default, not even briefly), flushed to disk."""
+    try:
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".tmp")
     except OSError as exc:
         raise SmtpConfigStorageError(f"failed to write {path}: {exc}") from exc
-    # Belt-and-suspenders for a pre-existing file that predates this fix
-    # and was left at a looser mode -- os.open's mode= only takes effect
-    # when it creates the file, so an already-present 0644 file wouldn't
-    # otherwise be tightened here.
-    path.chmod(0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        os.unlink(name)
+        raise SmtpConfigStorageError(f"failed to write {path}: {exc}") from exc
+    return name

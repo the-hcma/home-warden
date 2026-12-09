@@ -284,3 +284,76 @@ def test_an_admin_user_name_with_a_quote_survives_a_save(tmp_path: Path) -> None
     save_smtp_config(_update(), path)
 
     assert load_config(path).admin_users == ('odd"name',)
+
+
+def test_an_edit_made_while_saving_is_not_undone(tmp_path: Path, monkeypatch) -> None:
+    import app.smtp_config as smtp_config
+
+    path = tmp_path / "config.toml"
+    path.write_text('fqdn = "warden.example.com"\nadmin_users = ["example-operator", "removed-later"]\n')
+    real_write_temp = smtp_config._write_temp
+    edits = []
+
+    def write_temp_after_an_operator_edit(target: Path, text: str) -> str:
+        if not edits:  # the operator removes an account after this save has read the file, before it replaces it
+            edits.append(True)
+            target.write_text('fqdn = "warden.example.com"\nadmin_users = ["example-operator"]\n')
+        return real_write_temp(target, text)
+
+    monkeypatch.setattr(smtp_config, "_write_temp", write_temp_after_an_operator_edit)
+
+    save_smtp_config(_update(), path)
+
+    assert load_config(path).admin_users == ("example-operator",)  # the removal survived
+    assert load_smtp_config(path) is not None  # and the save was still applied, on top of the new contents
+
+
+def test_a_config_that_keeps_changing_is_left_untouched_and_reported(tmp_path: Path, monkeypatch) -> None:
+    import app.smtp_config as smtp_config
+
+    path = tmp_path / "config.toml"
+    original = 'admin_users = ["example-operator"]\n'
+    path.write_text(original)
+    real_write_temp = smtp_config._write_temp
+    counter = iter(range(100))
+
+    def always_changing(target: Path, text: str) -> str:
+        target.write_text(f'admin_users = ["example-operator"]\n# edit {next(counter)}\n')
+        return real_write_temp(target, text)
+
+    monkeypatch.setattr(smtp_config, "_write_temp", always_changing)
+
+    with pytest.raises(SmtpConfigStorageError, match="kept changing"):
+        save_smtp_config(_update(), path)
+
+    assert load_smtp_config(path) is None  # nothing was written over the operator's edits
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]  # and no temporary file is left behind
+
+
+def test_a_failed_write_leaves_the_existing_config_intact(tmp_path: Path, monkeypatch) -> None:
+    import app.smtp_config as smtp_config
+
+    path = tmp_path / "config.toml"
+    original = 'fqdn = "warden.example.com"\nadmin_users = ["example-operator"]\n'
+    path.write_text(original)
+
+    def failing_replace(*args, **kwargs) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(smtp_config.os, "replace", failing_replace)
+
+    with pytest.raises(SmtpConfigStorageError, match="disk full"):
+        save_smtp_config(_update(), path)
+
+    assert path.read_text() == original
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_saving_to_a_missing_file_creates_it_private_and_leaves_no_temporary_file(tmp_path: Path) -> None:
+    path = tmp_path / "home-warden" / "config.toml"
+
+    save_smtp_config(_update(), path)
+
+    assert (path.stat().st_mode & 0o777) == 0o600
+    assert load_smtp_config(path) is not None
+    assert sorted(p.name for p in path.parent.iterdir()) == ["config.toml", "config.toml.lock"]
