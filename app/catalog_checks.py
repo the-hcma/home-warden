@@ -462,15 +462,26 @@ def _load_pem_crls(data: bytes) -> list[x509.CertificateRevocationList]:
     return [x509.load_pem_x509_crl(block) for block in _PEM_CRL_RE.findall(data)]
 
 
-# Sentinel: dig is not runnable here (missing or not executable). Distinct from None, which means dig ran but
-# the query timed out or otherwise failed -- callers that soft-skip both still soft-skip (see `_unverified`),
-# while dynamic DNS's verify_noop path keeps a timeout failed until an authoritative answer matches.
-DIG_UNAVAILABLE = object()
+class DigUnavailable:
+    """Sentinel: dig is not runnable here (missing or not executable). Distinct from None (dig ran but the query
+    timed out or failed). Soft-skip callers treat both via `_unverified`; dynamic DNS's verify_noop keeps a timeout
+    failed until an authoritative answer matches."""
+
+    __slots__ = ()
+
+
+DIG_UNAVAILABLE = DigUnavailable()
 
 
 def _resolve_via_authoritative_ns(
-    domain: str, record_type: str, nameserver: str, timeout: float, *, port: int | None = None, tries: int | None = None
-) -> list[str] | None | object:
+    domain: str,
+    record_type: str,
+    nameserver: str,
+    timeout: float,
+    *,
+    port: int | None = None,
+    tries: int | None = None,
+) -> list[str] | None | DigUnavailable:
     """Query `nameserver` directly for `domain`'s `record_type` records via
     `dig`, bypassing any resolver cache -- a zone's own authoritative
     nameservers skip a public resolver's TTL caching, but they can still
@@ -517,7 +528,7 @@ def _resolve_via_authoritative_ns(
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def _unverified(answers: list[str] | None | object) -> bool:
+def _unverified(answers: list[str] | None | DigUnavailable) -> bool:
     """True when dig could not produce an answer to check: dig missing, or a timed-out/failed query."""
     return answers is None or answers is DIG_UNAVAILABLE
 
@@ -1237,8 +1248,8 @@ def sync_dns_record(
 
 
 def wait_for_authoritative_answer(
-    resolve: Callable[[], list[str] | None | object], accepts: Callable[[list[str]], bool]
-) -> tuple[list[str] | None | object, int]:
+    resolve: Callable[[], list[str] | None | DigUnavailable], accepts: Callable[[list[str]], bool]
+) -> tuple[list[str] | None | DigUnavailable, int]:
     """Ask `resolve` (one authoritative query) until `accepts` its answer, up to DNS_SYNC_ANSWER_TRIES times
     DNS_SYNC_ANSWER_DELAY_S apart. A zone's nameserver can still serve the old record for a moment after the API
     accepted a write, so one disagreeing answer right after a write is not a failure yet.
