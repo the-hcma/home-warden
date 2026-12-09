@@ -171,7 +171,8 @@ usage() {
 Usage: setup-service [--status] [--dry-run] [--confirm-host] [--repin-host] [-h|--help]
 
 Install/enable home-warden-nginx.socket + home-warden-nginx.service into /etc/systemd/system,
-plus certbot timer, conf-watch path unit, and healthcheck timer. Also installs
+plus certbot timer, conf-watch path unit, healthcheck timer, and dynamic-DNS timer
+(disabled in config until names are enabled; see docs/dynamic-dns.md and #337). Also installs
 the pdns zones.yml reload-on-edit path unit when PDNS_ZONES_YAML is set (or
 its default path exists) — skipped otherwise; see #108. Also installs the
 catalog-heal timer when SERVICES_JSON_PATH is set (or its default path

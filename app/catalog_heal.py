@@ -240,8 +240,10 @@ def _heal_one(
     if check.dimension == "dns":
         try:
             refusal = refused_owned_name(str(service.get("server_name") or ""))
-        except DynamicDnsStorageError:
-            refusal = None
+        except DynamicDnsStorageError as exc:
+            # Before the attempt counter. An unreadable dynamic-DNS config is not a heal attempt: a later
+            # run must still say the file is broken instead of reporting a cooldown or attempt cap.
+            return HealStepResult(check.service, "dns", "alert-only", str(exc))
         if refusal:
             # Before the attempt counter. A name dynamic DNS owns is not a heal attempt, and a later
             # run must still say so instead of reporting a cooldown.
