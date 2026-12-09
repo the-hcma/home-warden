@@ -537,7 +537,8 @@ def test_coverage_skip_does_not_count_as_recovery(tmp_path: Path) -> None:
     mock_send.assert_not_called()
 
 
-def test_runtime_without_apply_runtime_does_not_start(tmp_path: Path) -> None:
+def test_runtime_without_apply_runtime_does_not_start(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("app.catalog_heal.socket.gethostname", lambda: "box.example")
     check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
     state_path = tmp_path / "state.json"
     with (
@@ -577,6 +578,35 @@ def test_runtime_without_apply_runtime_does_not_start(tmp_path: Path) -> None:
         )
     run.assert_not_called()
     assert dns_run == [HealStepResult("svc", "runtime", "alert-only", "example.service is inactive")]
+
+
+def test_runtime_dry_run_of_a_bad_declaration_is_alert_only(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    cases = [
+        (_runtime_service(scope=None), "example.service has no scope"),
+        (
+            {"services": [{"name": "svc", "managed_by": {"scope": "system", "unit": "example.service"}}]},
+            "declaration does not name a host",
+        ),
+        ({"services": [{"name": "svc", "managed_by": "nope"}]}, "managed_by must be an object"),
+    ]
+    for index, (catalog, detail) in enumerate(cases):
+        state_path = tmp_path / f"state-{index}.json"
+        with (
+            patch("app.catalog_heal.send_email") as mock_send,
+            patch("app.catalog_runtime.subprocess.run") as run,
+        ):
+            results = _heal(
+                [check],
+                apply_cert=False,
+                apply_dns=False,
+                catalog=catalog,
+                state_path=state_path,
+            )
+        mock_send.assert_not_called()
+        run.assert_not_called()
+        assert results == [HealStepResult("svc", "runtime", "alert-only", detail)]
+        assert not state_path.exists()
 
 
 def test_apply_runtime_does_not_renew_a_cert_or_write_dns(tmp_path: Path) -> None:

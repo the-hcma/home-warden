@@ -259,6 +259,14 @@ def _heal_one(
     if check.dimension not in _ACTIONABLE_DIMENSIONS:
         return HealStepResult(check.service, check.dimension, "alert-only", check.detail)
 
+    if check.dimension == "runtime":
+        # Before the dry-run preview and the attempt counter. A declaration that cannot
+        # be started is not something --apply-runtime would do, so the preview must not
+        # say would-heal, and a later run must still say what is wrong.
+        refusal = runtime_restart_refusal(check.service, service, hostname=hostname)
+        if refusal is not None:
+            return HealStepResult(check.service, "runtime", "alert-only", refusal)
+
     if not real_run:
         return HealStepResult(check.service, check.dimension, "would-heal", check.detail)
 
@@ -282,13 +290,6 @@ def _heal_one(
             # Before the attempt counter. A name dynamic DNS owns is not a heal attempt, and a later
             # run must still say so instead of reporting a cooldown.
             return HealStepResult(check.service, "dns", "alert-only", refusal)
-
-    if check.dimension == "runtime":
-        # Before the attempt counter. A declaration that cannot be started is not a heal
-        # attempt: a later run must still say what is wrong instead of reporting a cooldown.
-        refusal = runtime_restart_refusal(check.service, service, hostname=hostname)
-        if refusal is not None:
-            return HealStepResult(check.service, "runtime", "alert-only", refusal)
 
     key = f"{check.service}:{check.dimension}"
     stored = state.get(key)
