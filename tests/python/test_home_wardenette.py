@@ -377,6 +377,13 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
         self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
 
+    def test_a_number_too_long_for_int_is_an_environment_error_not_a_traceback(self):
+        for name in ("HOME_WARDENETTE_LIVE_GRACE", "HOME_WARDENETTE_STEP_TIMEOUT"):
+            code, out = self.gate(**{name: "9" * 5000})  # ASCII digits, but past Python's int conversion limit
+            self.assertEqual(code, 2, (name, out[:300]))
+            self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+            self.assertNotIn("Traceback", out)
+
     def test_a_setting_that_looks_like_a_digit_but_is_not_a_number_is_an_environment_error(self):
         for value in ("\u00b2", "\u2460", "1\u00b2", "", "-1", "1.5", " 3"):
             code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE=value)
@@ -403,6 +410,45 @@ class Check(GateCase):
         self.assertIn("cannot import yaml", str(caught.exception))
         with mock.patch.object(module, "run", lambda cmd, timeout, **_: (0, "")):
             module.check_validator_environment()  # an interpreter that has it is silent
+
+    def _broken_yaml_probe(self, module):
+        from unittest import mock
+
+        return mock.patch.object(
+            module, "check_validator_environment", side_effect=module.Gate("HOME_WARDENETTE_VALIDATOR_ENV", "no yaml")
+        )
+
+    def test_a_missing_pyyaml_does_not_stop_a_held_or_unchanged_gate(self):
+        module = self.load_module()
+        self.gate()  # confirms the starting commit
+        code, out = self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)  # nothing to validate: PyYAML is not needed
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        os.makedirs(self.state, exist_ok=True)
+        self.write(os.path.join(self.state, "HOLD"), "")
+        code, out = self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_HELD", out)
+
+    def test_a_missing_pyyaml_does_not_stop_a_commit_that_touches_nothing_validated(self):
+        module = self.load_module()
+        self.gate()
+        self.commit({"README.md": "not in any area\n"})
+        self.sync()
+        code, out = self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_NOTHING_RELEVANT", out)
+
+    def test_a_missing_pyyaml_is_reported_when_a_validator_has_to_run(self):
+        module = self.load_module()
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        code, out = self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATOR_ENV", out)
 
     def test_where_the_repository_lives_has_no_default(self):
         for name in ("HOME_WARDENETTE_GIT_DIR", "HOME_WARDENETTE_MIRROR"):

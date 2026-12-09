@@ -477,6 +477,15 @@ class Pull(unittest.TestCase):
             module.pull_git(cfg, "fetch", "--prune", "origin", timeout=5)
         self.assertEqual(seen, [17, 5])
 
+    def test_git_trace_output_does_not_turn_a_healthy_pull_into_a_failure(self):
+        # GIT_TRACE writes a different line to stderr for each git call. The revisions read after the merge must come from
+        # stdout alone, or two healthy reads would "differ" and the pull would report a fast-forward failure.
+        self.push_upstream("b.txt", "two")
+        result = self.run_pull(GIT_TRACE="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("NOT_FAST_FORWARD", result.stdout + result.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "last-sync")))
+
     def test_a_head_that_cannot_be_read_after_the_merge_is_not_recorded_as_a_sync(self):
         import importlib.machinery
         import importlib.util

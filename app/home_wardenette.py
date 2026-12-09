@@ -117,9 +117,14 @@ class Gate(Exception):
 def number(name: str, default: str) -> int:
     value = os.environ.get(name, default)
     # isdigit() is true for characters such as "²" that int() rejects: accept only the ASCII digits 0-9.
-    if not (value.isascii() and value.isdecimal()):
-        raise Gate("HOME_WARDENETTE_BAD_SETTING", "%s must be a number of seconds, not %r" % (name, value))
-    return int(value)
+    try:
+        if not (value.isascii() and value.isdecimal()):
+            raise ValueError(value)
+        return int(value)
+    except ValueError:  # also a run of digits longer than Python's int conversion limit
+        raise Gate(
+            "HOME_WARDENETTE_BAD_SETTING", "%s must be a number of seconds, not %r" % (name, value[:40])
+        ) from None
 
 
 def required(name):
@@ -1060,6 +1065,10 @@ def evaluate(cfg, head, areas, waited, snap):
             "tracked symlink(s) lead out of the verified files: %s" % ", ".join(unsafe[:3]),
         )
 
+    if (
+        areas
+    ):  # a held, busy, unchanged or nothing-to-validate run never needs the validators' interpreter to be complete
+        check_validator_environment()
     validators = {"dns": validate_dns, "dhcp": validate_dhcp, "postfix": validate_postfix}
     failed = []
     for area in areas:
@@ -1170,7 +1179,7 @@ def pull_settings():
 
 
 def pull_git(
-    cfg, *args, timeout=None
+    cfg, *args, timeout=None, merge_stderr=True
 ):  # timeout=None: the same bound as the network steps, so a hung checkout cannot stall any call
     """(exit status, output). The only way --pull runs git: explicit git directory and work tree, no hooks, no fsmonitor, never a
     prompt. The caller's environment is kept (the deploy key and the SSH alias come from the puller's home). A timeout ends the whole
@@ -1189,7 +1198,7 @@ def pull_git(
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
             text=True,
             env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
             cwd="/",
@@ -1215,8 +1224,11 @@ def pull_git(
 
 
 def pull_head(cfg, *args):
-    status, out = pull_git(cfg, *args)
-    return out.splitlines()[0] if status == 0 and out else "?"
+    """One revision id from `git rev-parse`, read from stdout alone and checked to be hexadecimal, or "?": diagnostics on
+    stderr (GIT_TRACE, a warning) must never be mistaken for, or compared as, a commit id."""
+    status, out = pull_git(cfg, *args, merge_stderr=False)
+    first = out.splitlines()[0] if status == 0 and out else ""
+    return first if re.fullmatch(r"[0-9a-f]{7,64}", first) else "?"
 
 
 def pull_age(cfg, name):
@@ -1449,7 +1461,6 @@ def main(argv=None):
         cfg["apply"] = args.apply
         if args.status:
             return status(cfg)
-        check_validator_environment()
         os.makedirs(cfg["state"], exist_ok=True)
         with open(os.path.join(cfg["state"], "lock"), "w") as lock:
             try:
