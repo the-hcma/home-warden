@@ -137,6 +137,20 @@ def test_a_listen_range_counts_each_port(tmp_path: Path) -> None:
     ]
 
 
+def test_a_numeric_single_label_is_a_hostname(tmp_path: Path) -> None:
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            server { listen 443 ssl; server_name 12345 192.0.2.10; }
+        }
+        """,
+    )
+    results = check_coverage({"services": []}, conf)
+    assert [result.service for result in results] == ["12345"]
+
+
 def test_a_trailing_root_dot_is_the_same_hostname(tmp_path: Path) -> None:
     conf = _write_conf(
         tmp_path,

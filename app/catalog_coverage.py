@@ -8,6 +8,7 @@ backend; a person adds the entry, and the existing dimensions take over from the
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +28,9 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
     an empty pass would hide the same omission this check exists to catch. An include that
     returns to a file already being read is that kind of error. The catch-all
     `server_name _`, an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`)
-    and an IP literal are not catalog services. A single-label name is, including `nginx`, and so
-    is an underscore inside a label. Comparison ignores case. A single trailing root dot is not part of
+    and an IP address are not catalog services. A single-label name is, including `nginx` and a
+    numeric label such as `12345`, and so is an underscore inside a label. Comparison ignores case.
+    A single trailing root dot is not part of
     the name on either side, so `app.example.com.` is `app.example.com`. The skip and all-clear rows are
     named `<nginx>`, which cannot collide with that name.
     An exact hostname brought in by `include` counts, in the context (`http` or `stream`)
@@ -91,19 +93,26 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
 def _exact_hostname(name: str) -> bool:
     """True for a hostname a catalog `server_name` can name exactly.
 
-    The catch-all `_`, an empty name, a regex, a wildcard and an IP literal are not catalog
-    services. A single label such as `localhost` is, and so is an underscore inside a label.
+    The catch-all `_`, an empty name, a regex, a wildcard and an IP address are not catalog
+    services. A single label such as `localhost` or `12345` is, and so is an underscore inside a label.
     """
-    if not name or name == "_" or name.startswith(("~", ".", "*")) or "*" in name:
+    if not name or name == "_" or name.startswith(("~", ".", "*")) or "*" in name or _ip_literal(name):
         return False
     labels = name.split(".")
-    if all(label.isdigit() for label in labels):
-        return False
     for label in labels:
         if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
             return False
         if not all(character.isalnum() or character in "-_" for character in label):
             return False
+    return True
+
+
+def _ip_literal(name: str) -> bool:
+    """True when `name` is an IP address. A numeric label such as `12345` is not one."""
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
     return True
 
 

@@ -165,9 +165,14 @@ def heal_catalog(
         _fold_coverage_alert_keys(state)
         results.extend(_recovered_coverage(results, state))
         for result in results:
+            if result.dimension == "coverage":
+                continue
             _maybe_alert(
                 result, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
             )
+        _send_coverage_alerts(
+            results, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
+        )
         _save_state(state_path, state)
 
     return results
@@ -349,14 +354,10 @@ def _maybe_alert(
     smtp_config: SmtpConfig | None,
     alert_to: str | None,
 ) -> None:
-    # A coverage skip did not compare the config. Leaving the previous alert in place means a
-    # later real comparison is what clears it, instead of a "recovered" mail for a check that did not run.
-    if result.dimension == "coverage" and result.action == "skip":
-        return
+    # Coverage notices are one message for the run. `_send_coverage_alerts` owns their records.
     if result.dimension == "coverage":
-        key = _coverage_alert_key(result.service)
-    else:
-        key = f"{result.service}:{result.dimension}:alert"
+        return
+    key = f"{result.service}:{result.dimension}:alert"
     entry = state.setdefault(key, {})
     was_bad = entry.get("last_status") == "bad"
     is_bad = result.action in _ALERT_WORTHY_ACTIONS
@@ -429,6 +430,59 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
     except Exception as e:
         friendly = smtp_friendly_error(e, host=params.host)
         print(f"catalog-heal: ALERT SEND FAILED ({friendly}): {subject}\n{body}", file=sys.stderr)
+
+
+def _send_coverage_alerts(
+    results: list[HealStepResult],
+    state: dict,
+    *,
+    now: float,
+    resend_seconds: float,
+    smtp_config: SmtpConfig | None,
+    alert_to: str | None,
+) -> None:
+    """One notice for the coverage failures due this run, and one for the recoveries.
+
+    Each name keeps its own alert record, so a listen range does not send once per port.
+    A skip did not compare the config, so it leaves that record as it is.
+    """
+    failing: list[HealStepResult] = []
+    recovering: list[HealStepResult] = []
+    for result in results:
+        if result.dimension != "coverage" or result.action == "skip":
+            continue
+        key = _coverage_alert_key(result.service)
+        entry = state.setdefault(key, {})
+        was_bad = entry.get("last_status") == "bad"
+        is_bad = result.action in _ALERT_WORTHY_ACTIONS
+        entry["last_status"] = "bad" if is_bad else "good"
+        if is_bad:
+            last_alert = entry.get("last_alert_epoch", 0.0)
+            if not isinstance(last_alert, int | float):
+                last_alert = 0.0
+            if was_bad and now - last_alert < resend_seconds:
+                continue
+            failing.append(result)
+        elif was_bad:
+            recovering.append(result)
+    if failing:
+        lines = [f"{result.service}: action={result.action}\n{result.detail}" for result in failing]
+        _send_alert(
+            subject="home-warden catalog-heal: coverage needs attention",
+            body="\n".join(lines),
+            smtp_config=smtp_config,
+            alert_to=alert_to,
+        )
+        for result in failing:
+            state[_coverage_alert_key(result.service)]["last_alert_epoch"] = now
+    if recovering:
+        lines = [f"{result.service}: {result.detail}" for result in recovering]
+        _send_alert(
+            subject="home-warden catalog-heal: coverage recovered",
+            body="\n".join(lines),
+            smtp_config=smtp_config,
+            alert_to=alert_to,
+        )
 
 
 def _load_state(path: Path) -> dict:
