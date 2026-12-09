@@ -116,7 +116,8 @@ class Gate(Exception):
 
 def number(name: str, default: str) -> int:
     value = os.environ.get(name, default)
-    if not value.isdigit():
+    # isdigit() is true for characters such as "²" that int() rejects: accept only the ASCII digits 0-9.
+    if not (value.isascii() and value.isdecimal()):
         raise Gate("HOME_WARDENETTE_BAD_SETTING", "%s must be a number of seconds, not %r" % (name, value))
     return int(value)
 
@@ -472,6 +473,35 @@ def validate_postfix(cfg):
         shutil.rmtree(stage, ignore_errors=True)
 
 
+# Runs a script as `python script args` would, except that an uncaught exception ends the process with status 2 ("could not
+# run") and not Python's own 1. check-live-dns uses 1 for "the answers differ", so a broken interpreter or a missing module
+# must not look like DNS that is behind: the gate would reload it and purge its cache over and over.
+_LAUNCHER = (
+    "import runpy, sys, traceback\n"
+    "path = sys.argv[1]\n"
+    "sys.argv = sys.argv[1:]\n"
+    "try:\n"
+    "    runpy.run_path(path, run_name='__main__')\n"
+    "except SystemExit:\n"
+    "    raise\n"
+    "except BaseException:\n"
+    "    traceback.print_exc()\n"
+    "    sys.exit(2)\n"
+)
+
+
+def check_validator_environment():
+    """The validators run with this program's own interpreter (`sys.executable -I`) and some of them import PyYAML. An
+    interpreter without it (a bare venv, a different Python than the one that installed this program) would make every
+    validation fail with an import error that reads like a bad commit, so say what is wrong, once, before anything runs."""
+    status, out = run([sys.executable, "-I", "-c", "import yaml"], 30)
+    if status != 0:
+        raise Gate(
+            "HOME_WARDENETTE_VALIDATOR_ENV",
+            "the validators run with %s, which cannot import yaml (PyYAML): %s" % (sys.executable, out.strip()[-200:]),
+        )
+
+
 def live_dns(cfg):
     return run(
         [
@@ -480,6 +510,8 @@ def live_dns(cfg):
             "-B",
             "-X",
             "pycache_prefix=" + os.path.join(cfg["tree"], ".pyc"),
+            "-c",
+            _LAUNCHER,
             script(cfg, "dns", "scripts", "check-live-dns"),
             "--zones",
             script(cfg, "dns", "zones.yml"),
@@ -1360,6 +1392,19 @@ def pull(cfg):
                 "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
                 "head=%s ahead/behind=%s %s" % (before, counts, (out.splitlines() or [""])[0][:160]),
             )
+        # `merge --ff-only` also succeeds, changing nothing, when HEAD is ahead of upstream. The gate refuses such a checkout
+        # (HEAD must equal its upstream), so a pull that left one must not count as a sync: it would clear the outage state and
+        # keep the staleness alarm quiet while nothing merged can be applied.
+        full_head = pull_head(cfg, "rev-parse", "HEAD")
+        full_upstream = pull_head(cfg, "rev-parse", "@{upstream}")
+        if full_head != full_upstream:
+            counted, text = pull_git(cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+            counts = text.replace("\t", "/") if counted == 0 and text else "?"
+            return pull_fail(
+                cfg,
+                "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
+                "head=%s ahead/behind=%s HEAD is not upstream after the merge" % (before, counts),
+            )
         after = pull_head(cfg, "rev-parse", "--short", "HEAD")
         write_state(cfg, "last-sync", str(int(time.time())))
         drop_state(cfg, "first-failure", "alerted", "last-error")
@@ -1398,6 +1443,7 @@ def main(argv=None):
         cfg["apply"] = args.apply
         if args.status:
             return status(cfg)
+        check_validator_environment()
         os.makedirs(cfg["state"], exist_ok=True)
         with open(os.path.join(cfg["state"], "lock"), "w") as lock:
             try:

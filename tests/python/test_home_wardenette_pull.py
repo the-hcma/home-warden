@@ -239,6 +239,20 @@ class Pull(unittest.TestCase):
         self.assertIn("NOTE: HOME_WARDENETTE_PULL_UPDATED from=%s to=%s files=1" % (before, after), result.stdout)
         self.assertTrue(os.path.exists(os.path.join(self.checkout, "b.txt")))
 
+    def test_a_checkout_that_is_only_ahead_of_upstream_is_not_a_successful_pull(self):
+        # `merge --ff-only` exits 0 and changes nothing when HEAD is ahead of upstream. The gate rejects such a checkout, so
+        # recording a sync would clear the outage state and keep the staleness alarm quiet while nothing can be applied.
+        self.run_pull()  # a first, successful pull stamps last-sync and clears everything
+        self.assertTrue(os.path.exists(os.path.join(self.state, "last-sync")))
+        os.unlink(os.path.join(self.state, "last-sync"))
+        self.commit(self.checkout, "local.txt", "local")  # one local commit, upstream has not moved
+        result = self.run_pull()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("ERROR: HOME_WARDENETTE_PULL_NOT_FAST_FORWARD", result.stdout)
+        self.assertIn("ahead/behind=1/0", result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-sync")))  # no sync was recorded
+        self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))  # the outage clock started
+
     def test_a_diverged_checkout_fails_with_the_counts_and_is_not_merged(self):
         self.commit(self.checkout, "local.txt", "local")
         self.push_upstream("b.txt", "two")

@@ -377,10 +377,32 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
         self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
 
+    def test_a_setting_that_looks_like_a_digit_but_is_not_a_number_is_an_environment_error(self):
+        for value in ("\u00b2", "\u2460", "1\u00b2", "", "-1", "1.5", " 3"):
+            code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE=value)
+            self.assertEqual(code, 2, (value, out))
+            self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+            self.assertNotIn("Traceback", out)
+
     def test_a_non_numeric_setting_is_an_environment_error_not_a_crash(self):
         code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE="soon")
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+
+    def test_an_interpreter_that_cannot_import_yaml_is_reported_before_anything_runs(self):
+        module = self.load_module()
+        from unittest import mock
+
+        with mock.patch.object(
+            module, "run", lambda cmd, timeout, **_: (1, "ModuleNotFoundError: No module named 'yaml'")
+        ):
+            with self.assertRaises(module.Gate) as caught:
+                module.check_validator_environment()
+        self.assertEqual(caught.exception.code, "HOME_WARDENETTE_VALIDATOR_ENV")
+        self.assertEqual(caught.exception.status, 2)
+        self.assertIn("cannot import yaml", str(caught.exception))
+        with mock.patch.object(module, "run", lambda cmd, timeout, **_: (0, "")):
+            module.check_validator_environment()  # an interpreter that has it is silent
 
     def test_where_the_repository_lives_has_no_default(self):
         for name in ("HOME_WARDENETTE_GIT_DIR", "HOME_WARDENETTE_MIRROR"):
@@ -809,6 +831,21 @@ class Apply(GateCase):
         code, out = self.gate("--check", **self.apply_env)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.calls(), [])
+
+    def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self):
+        # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
+        # interpreter or a missing module must not make the gate reload DNS (and purge its cache) over and over.
+        self.change(
+            {
+                "dns/zones.yml": "ok 2\nMARK=%s\n" % self.live,
+                "dns/scripts/check-live-dns": "import a_module_that_is_not_installed_anywhere\n",
+            }
+        )
+        code, out = self.apply(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(self.calls(), [], out)  # nothing was reloaded
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
 
     def test_a_dns_change_reloads_rediscovers_purges_and_mails_once(self):
         self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
