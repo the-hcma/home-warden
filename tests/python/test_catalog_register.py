@@ -14,6 +14,7 @@ from unittest.mock import patch
 from app.catalog_checks import CheckResult, SyncResult
 from app.catalog_crud import CatalogNotFoundError, CatalogValidationError, GixyResult, NginxTestResult, PreviewResult
 from app.catalog_register import RegisterStepResult, append_domain, read_domains, register_service
+from app.dynamic_dns import DynamicDnsStorageError
 
 CATALOG = {"services": [{"name": "svc", "kind": "proxy", "server_name": "app.example.com"}]}
 LOCAL_DNS_FAIL = CheckResult("svc", "local_dns", "fail", "no record")
@@ -393,3 +394,21 @@ def test_register_does_not_write_a_name_dynamic_dns_owns() -> None:
     sync.assert_not_called()
     dns = next(step for step in results if step.step == "external_dns")
     assert dns.status == "skip" and dns.detail == refusal
+
+
+def test_register_fails_external_dns_when_the_dynamic_dns_config_cannot_be_read() -> None:
+    with (
+        patch("app.catalog_register.get_service", return_value=CATALOG["services"][0]),
+        patch("app.catalog_register.check_local_dns", return_value=LOCAL_DNS_OK),
+        patch("app.catalog_register.check_upstream", return_value=UPSTREAM_OK),
+        patch(
+            "app.catalog_register.refused_owned_name",
+            side_effect=DynamicDnsStorageError("config.toml cannot be read"),
+        ),
+        patch("app.catalog_register.sync_dns_record") as sync,
+        patch("app.catalog_register.ensure_cert") as cert,
+    ):
+        results = register_service("svc", CATALOG, **_base_kwargs(apply=True))
+    sync.assert_not_called()
+    cert.assert_not_called()
+    assert results[-1] == RegisterStepResult("external_dns", "failed", "config.toml cannot be read")

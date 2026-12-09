@@ -867,6 +867,21 @@ def test_heal_dns_does_not_write_a_name_dynamic_dns_owns() -> None:
     assert result.action == "alert-only" and result.detail == refusal
 
 
+def test_a_refused_dns_heal_does_not_spend_the_attempt_budget(tmp_path: Path) -> None:
+    refusal = "app.example.com is kept current by dynamic DNS; this command will not write it"
+    state = tmp_path / "state.json"
+    with (
+        patch("app.catalog_heal.refused_owned_name", return_value=refusal),
+        patch("app.catalog_heal.sync_dns_record") as sync,
+    ):
+        first = _heal([DNS_FAIL], apply_cert=False, apply_dns=True, state_path=state)
+        second = _heal([DNS_FAIL], apply_cert=False, apply_dns=True, state_path=state)
+    sync.assert_not_called()
+    assert first == [HealStepResult("svc", "dns", "alert-only", refusal)]
+    assert second == first
+    assert json.loads(state.read_text()).get("svc:dns", {}).get("attempts", 0) == 0
+
+
 def test_heal_dns_fails_when_the_dynamic_dns_config_cannot_be_read() -> None:
     with (
         patch("app.catalog_heal.refused_owned_name", side_effect=DynamicDnsStorageError("config.toml cannot be read")),

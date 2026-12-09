@@ -237,6 +237,16 @@ def _heal_one(
     if not dimension_apply:
         return HealStepResult(check.service, check.dimension, "alert-only", check.detail)
 
+    if check.dimension == "dns":
+        try:
+            refusal = refused_owned_name(str(service.get("server_name") or ""))
+        except DynamicDnsStorageError:
+            refusal = None
+        if refusal:
+            # Before the attempt counter. A name dynamic DNS owns is not a heal attempt, and a later
+            # run must still say so instead of reporting a cooldown.
+            return HealStepResult(check.service, "dns", "alert-only", refusal)
+
     key = f"{check.service}:{check.dimension}"
     entry = state.setdefault(key, {})
     window_start = entry.get("window_start_epoch", 0.0)
