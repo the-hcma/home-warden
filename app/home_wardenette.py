@@ -498,7 +498,7 @@ _LAUNCHER = (
 )
 
 
-def check_validator_environment():
+def check_validator_environment() -> None:
     """The validators run with this program's own interpreter (`sys.executable -I`) and some of them import PyYAML. An
     interpreter without it (a bare venv, a different Python than the one that installed this program) would make every
     validation fail with an import error that reads like a bad commit, so say what is wrong, once, before anything runs."""

@@ -239,7 +239,7 @@ class Pull(unittest.TestCase):
         self.assertIn("NOTE: HOME_WARDENETTE_PULL_UPDATED from=%s to=%s files=1" % (before, after), result.stdout)
         self.assertTrue(os.path.exists(os.path.join(self.checkout, "b.txt")))
 
-    def test_a_checkout_that_is_only_ahead_of_upstream_is_not_a_successful_pull(self):
+    def test_a_checkout_that_is_only_ahead_of_upstream_is_not_a_successful_pull(self) -> None:
         # `merge --ff-only` exits 0 and changes nothing when HEAD is ahead of upstream. The gate rejects such a checkout, so
         # recording a sync would clear the outage state and keep the staleness alarm quiet while nothing can be applied.
         self.run_pull()  # a first, successful pull stamps last-sync and clears everything
@@ -477,7 +477,7 @@ class Pull(unittest.TestCase):
             module.pull_git(cfg, "fetch", "--prune", "origin", timeout=5)
         self.assertEqual(seen, [17, 5])
 
-    def test_git_trace_output_does_not_turn_a_healthy_pull_into_a_failure(self):
+    def test_git_trace_output_does_not_turn_a_healthy_pull_into_a_failure(self) -> None:
         # GIT_TRACE writes a different line to stderr for each git call. The revisions read after the merge must come from
         # stdout alone, or two healthy reads would "differ" and the pull would report a fast-forward failure.
         self.push_upstream("b.txt", "two")
@@ -486,14 +486,14 @@ class Pull(unittest.TestCase):
         self.assertNotIn("NOT_FAST_FORWARD", result.stdout + result.stderr)
         self.assertTrue(os.path.exists(os.path.join(self.state, "last-sync")))
 
-    def test_git_trace_output_does_not_inflate_the_updated_file_count(self):
+    def test_git_trace_output_does_not_inflate_the_updated_file_count(self) -> None:
         self.run_pull()
         self.push_upstream("b.txt", "two")
         result = self.run_pull(GIT_TRACE="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("files=1", result.stdout)  # one changed file, not one per trace line
 
-    def test_a_short_abbreviation_setting_does_not_hide_an_update(self):
+    def test_a_short_abbreviation_setting_does_not_hide_an_update(self) -> None:
         git(self.checkout, "config", "core.abbrev", "4")  # git allows as few as 4 characters
         self.run_pull()
         self.push_upstream("b.txt", "two")
@@ -504,9 +504,11 @@ class Pull(unittest.TestCase):
         unchanged = self.run_pull()
         self.assertIn("HOME_WARDENETTE_PULL_UNCHANGED", unchanged.stdout)
 
-    def test_a_head_that_cannot_be_read_after_the_merge_is_not_recorded_as_a_sync(self):
+    def test_a_head_that_cannot_be_read_after_the_merge_is_not_recorded_as_a_sync(self) -> None:
+        import contextlib
         import importlib.machinery
         import importlib.util
+        import io
         from unittest import mock
 
         loader = importlib.machinery.SourceFileLoader("wardenette_pull_under_test", SCRIPT)
@@ -514,25 +516,42 @@ class Pull(unittest.TestCase):
         assert spec is not None
         module = importlib.util.module_from_spec(spec)
         loader.exec_module(module)
-        env = {
-            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
-            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
-            "HOME_WARDENETTE_PULL_STATE": self.state,
-            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
-        }
+        env = dict(GIT_ENV)  # the isolated git environment the other tests use
+        env.update(
+            {
+                "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+                "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+                "HOME_WARDENETTE_PULL_STATE": self.state,
+                "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            }
+        )
         real_pull_git = module.pull_git
+        merged = []
 
-        def failing_rev_parse(cfg, *args, **kwargs):
-            # Every full-revision read fails (a timeout, say), the starting HEAD included. pull_head turns a failure into
-            # "?", and "?" equals "?": the check that HEAD is upstream must not read that as agreement.
-            if args[:1] == ("rev-parse",) and args[-1] in ("HEAD", "@{upstream}"):
+        def failing_rev_parse_after_the_merge(cfg: dict, *args: str, **kwargs: object) -> tuple[int, str]:
+            # The fetch and the merge run for real. Only afterwards do the full-revision reads fail (a timeout, say):
+            # pull_head turns a failure into "?", and "?" equals "?", which the check that HEAD is upstream must not
+            # read as agreement.
+            result = real_pull_git(cfg, *args, **kwargs)
+            if args[:1] == ("merge",) and result[0] == 0:
+                merged.append(True)
+            if merged and args[:1] == ("rev-parse",) and args[-1] in ("HEAD", "@{upstream}"):
                 return 1, "fatal: simulated failure"
-            return real_pull_git(cfg, *args, **kwargs)
+            return result
 
-        with mock.patch.dict(os.environ, env), mock.patch.object(module, "pull_git", failing_rev_parse):
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(module, "pull_git", failing_rev_parse_after_the_merge),
+            contextlib.redirect_stdout(out),
+        ):
             code = module.pull(module.pull_settings())
 
-        self.assertEqual(code, 1)
+        self.assertTrue(merged, "the merge did not run")
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn(
+            "HOME_WARDENETTE_PULL_HEAD_UNREADABLE", out.getvalue()
+        )  # reached the guard, not an earlier failure
         self.assertFalse(os.path.exists(os.path.join(self.state, "last-sync")))
         self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
 
