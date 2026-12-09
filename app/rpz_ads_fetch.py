@@ -367,7 +367,28 @@ def _http_get(url: str, timeout: float, connect_timeout: float, max_bytes: int =
             if total > max_bytes:
                 raise ValueError(f"download exceeds max size of {max_bytes} bytes")
             chunks.append(chunk)
-        return b"".join(chunks)
+        body = b"".join(chunks)
+        _reject_incomplete_body(body, response.headers)
+        return body
+
+
+def _reject_incomplete_body(body: bytes, headers: object) -> None:
+    """Refuse a truncated download when Content-Length is present and disagrees with the body size."""
+    raw = None
+    if headers is not None:
+        getter = getattr(headers, "get", None)
+        if callable(getter):
+            raw = getter("Content-Length")
+    if raw is None or raw == "":
+        return
+    try:
+        expected = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid Content-Length {raw!r}") from exc
+    if expected < 0:
+        raise ValueError(f"invalid Content-Length {raw!r}")
+    if len(body) != expected:
+        raise ValueError(f"incomplete download: got {len(body)} bytes, Content-Length {expected}")
 
 
 def _bind_response_timeout(response: object, timeout: float) -> None:

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.rpz_ads_fetch import FetchConfig, run_fetch, validate_ads_rpz
+from app.rpz_ads_fetch import FetchConfig, _reject_incomplete_body, run_fetch, validate_ads_rpz
 
 GOOD_ZONE = b"""\
 ; HaGeZi's Multi NORMAL
@@ -98,6 +98,14 @@ def test_validate_rejects_a_far_smaller_download() -> None:
 def test_validate_rejects_duplicate_cname_owners() -> None:
     body = GOOD_ZONE + b"tracker.example.test CNAME .\n"
     assert "duplicate" in (validate_ads_rpz(body, previous_size=0, min_ratio=0.5) or "")
+
+
+def test_reject_incomplete_body_when_content_length_disagrees() -> None:
+    _reject_incomplete_body(b"abc", {"Content-Length": "3"})
+    with pytest.raises(ValueError, match="incomplete download"):
+        _reject_incomplete_body(b"ab", {"Content-Length": "3"})
+    # No Content-Length → nothing to enforce.
+    _reject_incomplete_body(b"ab", {})
 
 
 def test_validate_rejects_soa_with_extra_rdata_fields() -> None:
