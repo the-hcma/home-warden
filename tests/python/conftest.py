@@ -25,3 +25,5 @@ def _no_answer_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     # sets it in its own body.
     monkeypatch.setenv("DNS_SYNC_ANSWER_DELAY_S", "0")
     monkeypatch.setenv("DNS_SYNC_ANSWER_TRIES", "7")
+    # An invalid DYNAMIC_DNS_RESEND_SEC in the operator's environment would abort CLI tests before they run.
+    monkeypatch.delenv("DYNAMIC_DNS_RESEND_SEC", raising=False)

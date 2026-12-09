@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 from app.catalog_checks import CheckResult, SyncResult
 from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
-from app.catalog_heal import HealStepResult, _load_state, _save_state, heal_catalog
+from app.catalog_heal import HealStepResult, _heal_dns, _load_state, _save_state, heal_catalog
 from app.catalog_register import RegisterStepResult
+from app.dynamic_dns import DynamicDnsStorageError
 from app.smtp_config import SmtpConfig
 
 CATALOG = {"services": [{"name": "svc", "kind": "proxy", "server_name": "app.example.com"}]}
@@ -851,6 +852,63 @@ def test_load_state_corrupt_file_is_empty(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     path.write_text("{not json")
     assert _load_state(path) == {}
+
+
+def test_heal_dns_does_not_write_a_name_dynamic_dns_owns() -> None:
+    refusal = "app.example.com is kept current by dynamic DNS; this command will not write it"
+    with (
+        patch("app.catalog_heal.refused_owned_name", return_value=refusal),
+        patch("app.catalog_heal.sync_dns_record") as sync,
+    ):
+        result = _heal_dns(
+            DNS_FAIL, {"server_name": "app.example.com"}, "203.0.113.10", {"Authorization": "Bearer t"}, 1.0, 1, False
+        )
+    sync.assert_not_called()
+    assert result.action == "alert-only" and result.detail == refusal
+
+
+def test_a_refused_dns_heal_does_not_spend_the_attempt_budget(tmp_path: Path) -> None:
+    refusal = "app.example.com is kept current by dynamic DNS; this command will not write it"
+    state = tmp_path / "state.json"
+    with (
+        patch("app.catalog_heal.refused_owned_name", return_value=refusal),
+        patch("app.catalog_heal.sync_dns_record") as sync,
+    ):
+        first = _heal([DNS_FAIL], apply_cert=False, apply_dns=True, state_path=state)
+        second = _heal([DNS_FAIL], apply_cert=False, apply_dns=True, state_path=state)
+    sync.assert_not_called()
+    assert first == [HealStepResult("svc", "dns", "alert-only", refusal)]
+    assert second == first
+    assert json.loads(state.read_text()).get("svc:dns", {}).get("attempts", 0) == 0
+
+
+def test_heal_dns_fails_when_the_dynamic_dns_config_cannot_be_read() -> None:
+    with (
+        patch("app.catalog_heal.refused_owned_name", side_effect=DynamicDnsStorageError("config.toml cannot be read")),
+        patch("app.catalog_heal.sync_dns_record") as sync,
+    ):
+        result = _heal_dns(
+            DNS_FAIL, {"server_name": "app.example.com"}, "203.0.113.10", {"Authorization": "Bearer t"}, 1.0, 1, False
+        )
+    sync.assert_not_called()
+    assert result.action == "failed" and "cannot be read" in result.detail
+
+
+def test_an_unreadable_dynamic_dns_config_does_not_spend_the_attempt_budget(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    with (
+        patch(
+            "app.catalog_heal.refused_owned_name",
+            side_effect=DynamicDnsStorageError("config.toml cannot be read"),
+        ),
+        patch("app.catalog_heal.sync_dns_record") as sync,
+    ):
+        first = _heal([DNS_FAIL], apply_cert=False, apply_dns=True, state_path=state)
+        second = _heal([DNS_FAIL], apply_cert=False, apply_dns=True, state_path=state)
+    sync.assert_not_called()
+    assert first == [HealStepResult("svc", "dns", "alert-only", "config.toml cannot be read")]
+    assert second == first
+    assert json.loads(state.read_text()).get("svc:dns", {}).get("attempts", 0) == 0
 
 
 def test_save_and_load_state_round_trips(tmp_path: Path) -> None:

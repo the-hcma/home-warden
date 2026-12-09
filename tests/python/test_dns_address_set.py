@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 
 from app import dns_address_set
+from app.catalog_checks import DIG_UNAVAILABLE
 from app.dns_address_set import parse_address_set, sync_dns_address_set
 
 
@@ -118,6 +119,33 @@ def test_a_name_already_holding_the_set_is_a_noop_and_writes_nothing(cloudflare)
     fake = cloudflare([{"type": "A", "content": "192.0.2.30"}, {"type": "A", "content": "192.0.2.9"}])
     result = _sync(["192.0.2.9", "192.0.2.30"])
     assert result.status == "noop"
+    assert fake.writes() == []
+
+
+def test_noop_with_verify_noop_fails_when_the_nameserver_is_stale(cloudflare) -> None:
+    fake = cloudflare(
+        [{"type": "A", "content": "192.0.2.30"}, {"type": "A", "content": "192.0.2.9"}],
+        dig=["192.0.2.1"],
+    )
+    result = _sync(["192.0.2.9", "192.0.2.30"], verify_noop=True)
+    assert result.status == "failed" and "API already has" in result.detail
+    assert fake.writes() == []
+
+
+def test_noop_with_verify_noop_stays_noop_when_dig_is_unavailable(cloudflare) -> None:
+    fake = cloudflare(
+        [{"type": "A", "content": "192.0.2.30"}, {"type": "A", "content": "192.0.2.9"}], dig=DIG_UNAVAILABLE
+    )
+    result = _sync(["192.0.2.9", "192.0.2.30"], verify_noop=True)
+    assert result.status == "noop"
+    assert fake.writes() == []
+
+
+def test_noop_with_verify_noop_fails_when_the_nameserver_does_not_answer(cloudflare) -> None:
+    # None is a timed-out/failed dig query (dig itself is runnable): must not soft-recover to noop.
+    fake = cloudflare([{"type": "A", "content": "192.0.2.30"}, {"type": "A", "content": "192.0.2.9"}], dig=None)
+    result = _sync(["192.0.2.9", "192.0.2.30"], verify_noop=True)
+    assert result.status == "failed" and "did not answer" in result.detail
     assert fake.writes() == []
 
 

@@ -6,6 +6,7 @@ operator only has to learn one convention.
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -99,6 +100,18 @@ def dns_sync_target() -> str | None:
     hasn't configured it yet, not a stale/wrong guess.
     """
     return os.environ.get("DNS_SYNC_TARGET")
+
+
+def dynamic_dns_alert_resend_seconds() -> float:
+    """How often an ongoing dynamic-DNS failure re-alerts (`DYNAMIC_DNS_RESEND_SEC`, default 6 hours)."""
+    raw = os.environ.get("DYNAMIC_DNS_RESEND_SEC", str(6 * 3600))
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"DYNAMIC_DNS_RESEND_SEC must be a finite number of seconds, got {raw!r}") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"DYNAMIC_DNS_RESEND_SEC must be finite and >= 0, got {raw!r}")
+    return value
 
 
 def local_pdns_port() -> int:
@@ -213,8 +226,46 @@ def heal_alert_to() -> str | None:
     default (unlike SMTP host/from, which come from the operator-saved
     [smtp] config.toml table), since a wrong guess here would silently
     alert nobody or the wrong person.
+
+    When the env var is unset, also reads `CATALOG_HEAL_ALERT_TO` from
+    `~/.config/home-warden-catalog-heal.env` (via `$HOME/.config`, matching the
+    unit templates' `EnvironmentFile=-@@HOME_DIR@@/.config/...`, not
+    `$XDG_CONFIG_HOME`, which can differ) so units that must not EnvironmentFile
+    that file (dynamic DNS: a SCRATCH_DIR there would override the setup-generated
+    state path) still share the recipient.
     """
-    return os.environ.get("CATALOG_HEAL_ALERT_TO") or None
+    value = os.environ.get("CATALOG_HEAL_ALERT_TO")
+    if value:
+        return value
+    # Match the unit templates' EnvironmentFile=-@@HOME_DIR@@/.config/... (not $XDG_CONFIG_HOME, which can differ).
+    return _env_file_value(Path.home() / ".config" / "home-warden-catalog-heal.env", "CATALOG_HEAL_ALERT_TO")
+
+
+def _env_file_value(path: Path, key: str) -> str | None:
+    """The value of `key` in a systemd-style EnvironmentFile, or None when absent/unreadable.
+
+    Later assignments win, matching systemd's EnvironmentFile parsing. Whitespace around `=` is
+    allowed (`KEY = value`), as in systemd's env-file parser.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        # An unreadable or non-UTF-8 file is the same as missing: the caller falls back to no
+        # recipient rather than aborting the job that only needs the address optionally.
+        return None
+    found: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        name, _, raw_value = stripped.partition("=")
+        if name.strip() != key:
+            continue
+        value = raw_value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        found = value or None
+    return found
 
 
 def home_repo_dir() -> Path:

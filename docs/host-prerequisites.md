@@ -46,7 +46,7 @@ Subsequent runs on the same host need no flag:
 
 ## nginx service account
 
-nginx (`home-warden-nginx.service`) runs as its own locked system account, `home-warden-nginx`, with a group of the same name. The certbot, healthcheck, and catalog-heal units keep running as you, the operator.
+nginx (`home-warden-nginx.service`) runs as its own locked system account, `home-warden-nginx`, with a group of the same name. The certbot, healthcheck, dynamic-DNS, and catalog-heal units keep running as you, the operator.
 
 ### Why a dedicated account
 
@@ -274,7 +274,7 @@ All units are **system** units installed by `setup-service` (need `sudo` for sta
 ./scripts/setup-service --status
 systemctl status home-warden-nginx.socket home-warden-nginx.service \
   home-warden-certbot.timer home-warden-reload.path \
-  home-warden-healthcheck.timer --no-pager
+  home-warden-healthcheck.timer home-warden-dynamic-dns.timer --no-pager
 # Add home-warden.service when the admin UI fqdn is set in ~/.config/home-warden/config.toml.
 ```
 
@@ -290,6 +290,8 @@ systemctl status home-warden-nginx.socket home-warden-nginx.service \
 | `home-warden-reload.service` | Oneshot: `nginx -t` then reload (no `[Install]`) | Activated only by the path unit |
 | `home-warden-healthcheck.timer` | Every minute → healthcheck | `systemctl list-timers home-warden-healthcheck.timer`; `sudo systemctl start home-warden-healthcheck.service` |
 | `home-warden-healthcheck.service` | Oneshot probe + optional email (no `[Install]`) | Activated by the timer or manual `start` |
+| `home-warden-dynamic-dns.timer` | Every 2 minutes → publish this host's addresses for names enabled in Settings ([docs/dynamic-dns.md](./dynamic-dns.md)) | `systemctl list-timers home-warden-dynamic-dns.timer`; `sudo systemctl start home-warden-dynamic-dns.service` |
+| `home-warden-dynamic-dns.service` | Oneshot publisher (no `[Install]`; does nothing until enabled with a name) | Activated by the timer or manual `start` |
 | `home-warden-client-pki-crl.timer` | Daily 04:45 → re-sign the client CA's CRL; installed once the store has a CA ([docs/client-pki.md](./client-pki.md)) | `systemctl list-timers home-warden-client-pki-crl.timer`; `sudo systemctl start home-warden-client-pki-crl.service` |
 | `home-warden-client-pki-crl.service` | Oneshot `scripts/client-pki crl` (no `[Install]`) | Activated by the timer or manual `start` |
 
@@ -304,6 +306,7 @@ Logs (also listed above):
 | cert renewer | `~/scratch/home-warden/cert-renewer.log` |
 | config reload oneshot | `~/scratch/home-warden/nginx-test-and-reload.log` |
 | healthcheck | `~/scratch/home-warden/healthcheck.log` |
+| dynamic DNS | `~/scratch/home-warden/dynamic-dns.log` |
 
 ## Config watch → nginx -t → reload
 

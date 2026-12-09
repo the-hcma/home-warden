@@ -1,0 +1,42 @@
+# Oneshot: point the names in [dynamic_dns] at this host's public addresses (#337).
+# Template: etc/systemd/home-warden-dynamic-dns.service — expanded by scripts/setup-service.
+#
+# No [Install] — activated only by home-warden-dynamic-dns.timer (or a manual start).
+# The job no-ops until [dynamic_dns] is enabled in the admin UI. It never deletes a record.
+# Mail goes out when a check starts failing, again after the resend interval, and once when it
+# recovers. DYNAMIC_DNS_ALERT_TO lives in ~/.config/home-warden-dynamic-dns.env. When that is
+# unset, CATALOG_HEAL_ALERT_TO is read from the environment or from
+# ~/.config/home-warden-catalog-heal.env (Python opens that file; this unit does not EnvironmentFile
+# it, so a SCRATCH_DIR there cannot move the state file away from the web UI). Saved SMTP settings
+# are also required; without a recipient the same notice is written to this unit's log.
+
+[Unit]
+Description=home-warden dynamic DNS (oneshot)
+Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/dynamic-dns.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@@OWNER@@
+# No Group=: systemd then uses the owner's own primary group, whatever it is called on this host.
+WorkingDirectory=@@REPO_DIR@@
+Environment="PATH=@@HOME_DIR@@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="HOME=@@HOME_DIR@@"
+Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"
+Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"
+Environment="CONF_DIR=@@CONF_DIR@@"
+# certbot.env first so CLOUDFLARE_CREDENTIALS (and related) match cert-renewer and the web UI.
+# dynamic-dns.env last so its own variables win. Do not EnvironmentFile catalog-heal.env: systemd
+# lets EnvironmentFile override Environment=, which would let a SCRATCH_DIR there relocate state.
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns.env
+ExecStart="@@REPO_DIR@@/scripts/dynamic-dns"
+# Each name can wait on the authoritative nameserver after the A write and again after the AAAA write.
+# At the defaults that wait is 32 names x 2 families x 5 tries x 2 seconds, about 11 minutes, before API
+# retries. 45 minutes covers that budget, so systemd does not kill the process before the state file is
+# written. A kill there would drop the alert and snapshot again on the next run.
+TimeoutStartSec=45min
+TimeoutStopSec=30s
+StandardOutput=append:@@SCRATCH_DIR@@/dynamic-dns.log
+StandardError=append:@@SCRATCH_DIR@@/dynamic-dns.log

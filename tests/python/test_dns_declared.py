@@ -32,6 +32,7 @@ from app.dns_declared import (
     undeclared_records,
     zone_conflicts,
 )
+from app.dynamic_dns import DynamicDnsStorageError
 
 GOOD = """\
 zone: example.com
@@ -187,6 +188,16 @@ def test_reconcile_leaves_a_zone_that_already_matches_alone(zone, declared_file)
     results = _reconcile(load_declared(declared_file()))
     assert [r.status for r in results] == ["noop", "noop", "noop", "noop"], [r.detail for r in results]
     assert fake.writes() == []
+
+
+def test_reconcile_does_not_write_a_name_dynamic_dns_owns(zone, declared_file) -> None:
+    fake = zone(LIVE)
+    results = _reconcile(load_declared(declared_file()), skip_names=frozenset({"apex.example.com"}))
+    by_service = {r.service: r.status for r in results}
+    assert by_service["apex.example.com A"] == "manual"
+    assert by_service["apex.example.com AAAA"] == "manual"
+    assert by_service["www.example.com CNAME"] == "noop"
+    assert [body.get("name") for _method, body in fake.writes()] == []
 
 
 def test_reconcile_creates_and_adjusts_only_what_differs(zone, declared_file) -> None:
@@ -404,6 +415,7 @@ def _cli(monkeypatch, tmp_path: Path, declared_file, extra: list[str], *, result
     argv += ["--snapshot-dir", str(tmp_path / "snaps"), *extra]
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(catalog_dns_sync_cli, "enforce_host_guard", lambda caller: True)
+    monkeypatch.setattr(catalog_dns_sync_cli, "owned_names", lambda path=None: frozenset())
     sent: list[ChangeMail] = []
     reconciled: list[bool] = []
     snaps: list[Path] = []
@@ -421,6 +433,28 @@ def _cli(monkeypatch, tmp_path: Path, declared_file, extra: list[str], *, result
     monkeypatch.setattr(catalog_dns_sync_cli, "write_snapshot", lambda path, snap: snaps.append(path))
     monkeypatch.setattr(catalog_dns_sync_cli, "send", lambda mail, to, cmd: sent.append(mail) or mail_ok)
     return sent, reconciled, snaps
+
+
+def test_cli_a_name_dynamic_dns_owns_is_refused_before_any_snapshot(
+    monkeypatch, tmp_path, declared_file, capsys
+) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, [])
+    monkeypatch.setattr(catalog_dns_sync_cli, "owned_names", lambda path=None: frozenset({"apex.example.com"}))
+    assert catalog_dns_sync_cli.main() == 1
+    assert reconciled == [] and snaps == [] and sent == []
+    err = capsys.readouterr().err
+    assert "apex.example.com" in err and "dynamic DNS" in err
+
+
+def test_cli_an_unreadable_dynamic_dns_config_is_a_usage_error(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    _cli(monkeypatch, tmp_path, declared_file, [])
+
+    def unreadable(path=None) -> frozenset[str]:
+        raise DynamicDnsStorageError("config.toml cannot be read")
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "owned_names", unreadable)
+    assert catalog_dns_sync_cli.main() == 2
+    assert "cannot be read" in capsys.readouterr().err
 
 
 def test_cli_a_real_run_snapshots_reconciles_and_mails_the_change(monkeypatch, tmp_path, declared_file, capsys) -> None:

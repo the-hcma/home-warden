@@ -14,6 +14,7 @@ import urllib.parse
 
 from app.catalog_checks import (
     CF_API_BASE,
+    DIG_UNAVAILABLE,
     SyncResult,
     _cf_request,
     _resolve_via_authoritative_ns,
@@ -58,12 +59,15 @@ def sync_dns_address_set(
     ttl: int | None = None,
     allow_extra: bool = False,
     allow_other_family: bool = False,
+    verify_noop: bool = False,
 ) -> SyncResult:
     """Reconcile the A/AAAA records of `service["server_name"]` to exactly `targets` (see the module doc).
 
     Statuses are the ones `sync_dns_record` uses, plus "manual" when `allow_extra` left unwanted records.
     `allow_other_family` lets the name also hold records of the other address family (a name with both an A and an
-    AAAA, declared as two sets): they are neither touched nor counted as unwanted. A CNAME still conflicts."""
+    AAAA, declared as two sets): they are neither touched nor counted as unwanted. A CNAME still conflicts.
+    `verify_noop` asks the authoritative nameserver even when the API already matches (dynamic DNS after a failed
+    nameserver check); other callers keep the fast noop path."""
     domain = service.get("server_name")
     if not domain:
         return SyncResult(name, "skip", "no server_name on this catalog entry")
@@ -176,6 +180,46 @@ def sync_dns_address_set(
             return SyncResult(
                 name, "manual", f"{record_type}={', '.join(wanted)} present for {domain}{left_note}: delete by hand"
             )
+        # API already matches. Dynamic DNS optionally still asks the nameserver (`verify_noop`): a prior failed
+        # check can leave Cloudflare correct while the authoritative answer is stale, and mapping that to
+        # "unchanged" would let later runs skip forever. Other callers keep the fast path.
+        if dry_run or not verify_noop or not verify_resolution or proxied or not nameservers:
+            return SyncResult(name, "noop", f"{record_type}={', '.join(wanted)} already correct in zone {zone_name}")
+
+        def _unexpected_noop(answers: list[str]) -> list[str]:
+            return sorted({a.rstrip(".") for a in answers} - set(wanted)) if not allow_extra else []
+
+        def _missing_noop(answers: list[str]) -> list[str]:
+            return [address for address in wanted if address not in {a.rstrip(".") for a in answers}]
+
+        answers, attempts = wait_for_authoritative_answer(
+            lambda: _resolve_via_authoritative_ns(domain, record_type, nameservers[0], timeout),
+            lambda found: not _missing_noop(found) and not _unexpected_noop(found),
+        )
+        if answers is DIG_UNAVAILABLE:
+            # dig missing here: soft-skip, same as other sync paths. A timed-out query (None) must stay failed —
+            # otherwise a prior stale-nameserver failure would recover and later runs would skip verification forever.
+            return SyncResult(name, "noop", f"{record_type}={', '.join(wanted)} already correct in zone {zone_name}")
+        if answers is None:
+            return SyncResult(
+                name,
+                "failed",
+                f"API already has {record_type}={', '.join(wanted)} but {nameservers[0]} did not answer "
+                f"(checked {attempts} time(s)); ask it again with "
+                f"`dig +short {domain} {record_type} @{nameservers[0]}`",
+            )
+        assert isinstance(answers, list)
+        not_answered = _missing_noop(answers)
+        unexpected = _unexpected_noop(answers)
+        if not_answered or unexpected:
+            problem = f"missing {', '.join(not_answered)}" if not_answered else f"also answers {', '.join(unexpected)}"
+            return SyncResult(
+                name,
+                "failed",
+                f"API already has {record_type}={', '.join(wanted)} but {nameservers[0]} answers {answers}, "
+                f"{problem} (checked {attempts} time(s)); ask it again with "
+                f"`dig +short {domain} {record_type} @{nameservers[0]}`",
+            )
         return SyncResult(name, "noop", f"{record_type}={', '.join(wanted)} already correct in zone {zone_name}")
     if dry_run:
         verb = "would-update" if (moves or retag) else "would-create"
@@ -255,7 +299,7 @@ def sync_dns_address_set(
             lambda: _resolve_via_authoritative_ns(domain, record_type, nameservers[0], timeout),
             lambda found: not _missing(found) and not _unexpected(found),
         )
-        if answers is not None:
+        if isinstance(answers, list):
             not_answered = _missing(answers)
             unexpected = _unexpected(answers)
             if not_answered or unexpected:

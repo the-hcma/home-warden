@@ -156,7 +156,8 @@ def smtp_send_ready(config: SmtpConfig | None) -> bool:
 
 def _dump_toml(data: dict[str, object]) -> str:
     """Minimal TOML writer for this file's bounded shape: top-level scalars
-    (today: `fqdn`) and `admin_users` (a list of strings) plus at most one level of table nesting (`[smtp]`).
+    (today: `fqdn`) and `admin_users` (a list of strings) plus at most one level of table nesting (`[smtp]`,
+    `[dynamic_dns]`). A table value may be a scalar or an array of scalars.
     Regenerates the file from scratch rather than patching text in place --
     simpler and safer than a partial-text editor for a file this repo fully
     owns the shape of, at the cost of not preserving hand-added comments
@@ -167,15 +168,15 @@ def _dump_toml(data: dict[str, object]) -> str:
     tables = {key: value for key, value in data.items() if isinstance(value, dict)}
 
     for key, value in scalars.items():
-        lines.append(f"{key} = {_toml_scalar(value)}")
+        lines.append(f"{_toml_key(key)} = {_toml_scalar(value)}")
 
     for table_name, table in tables.items():
         if not table:
             continue
         lines.append("")
-        lines.append(f"[{table_name}]")
+        lines.append(f"[{_toml_key(table_name)}]")
         for key, value in table.items():
-            lines.append(f"{key} = {_toml_scalar(value)}")
+            lines.append(f"{_toml_key(key)} = {_toml_scalar(value)}")
 
     lines.append("")
     return "\n".join(lines)
@@ -248,11 +249,13 @@ def _read_toml_dict(path: Path) -> dict[str, object]:
 
 
 def _read_toml_dict_strict(path: Path, consequence: str) -> dict[str, object]:
-    if not path.is_file():
-        return {}
+    # Only a genuinely missing file is "nothing saved". A directory (or any other unreadable path) must
+    # raise so ownership checks cannot treat job-owned names as free.
     try:
         with path.open("rb") as config_file:
             data = tomllib.load(config_file)
+    except FileNotFoundError:
+        return {}
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise SmtpConfigStorageError(f"{path} exists but could not be read as TOML -- {consequence}: {exc}") from exc
     if not isinstance(data, dict):
@@ -279,6 +282,13 @@ def _str(table: dict[str, object], key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _toml_key(key: str) -> str:
+    """A TOML key: bare when it is letters, digits, `_` or `-`; otherwise a basic string."""
+    if key and all(char.isalnum() or char in "_-" for char in key):
+        return key
+    return _toml_string(key)
+
+
 def _toml_scalar(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -286,10 +296,10 @@ def _toml_scalar(value: object) -> str:
         return str(value)
     if isinstance(value, str):
         return _toml_string(value)
-    if isinstance(value, list) and all(isinstance(item, str) for item in value):
-        # `admin_users`: the one list this file holds. Rewriting the file must keep it, or saving the SMTP settings
-        # would lock every operator out of the web UI.
-        return "[" + ", ".join(_toml_string(item) for item in value) + "]"
+    if isinstance(value, list):
+        # A list is a one-line array of the same scalars (`admin_users`, dynamic DNS names). Nested tables stay
+        # unsupported. Rewriting the file must keep `admin_users`, or saving settings would lock every operator out.
+        return "[" + ", ".join(_toml_scalar(item) for item in value) + "]"
     raise TypeError(f"unsupported TOML scalar type: {type(value).__name__}")
 
 

@@ -49,6 +49,7 @@ from pathlib import Path
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
 from app.catalog_register import ensure_cert
+from app.dynamic_dns import DynamicDnsStorageError, refused_owned_name
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
@@ -236,6 +237,18 @@ def _heal_one(
     if not dimension_apply:
         return HealStepResult(check.service, check.dimension, "alert-only", check.detail)
 
+    if check.dimension == "dns":
+        try:
+            refusal = refused_owned_name(str(service.get("server_name") or ""))
+        except DynamicDnsStorageError as exc:
+            # Before the attempt counter. An unreadable dynamic-DNS config is not a heal attempt: a later
+            # run must still say the file is broken instead of reporting a cooldown or attempt cap.
+            return HealStepResult(check.service, "dns", "alert-only", str(exc))
+        if refusal:
+            # Before the attempt counter. A name dynamic DNS owns is not a heal attempt, and a later
+            # run must still say so instead of reporting a cooldown.
+            return HealStepResult(check.service, "dns", "alert-only", refusal)
+
     key = f"{check.service}:{check.dimension}"
     entry = state.setdefault(key, {})
     window_start = entry.get("window_start_epoch", 0.0)
@@ -338,6 +351,14 @@ def _heal_dns(
 ) -> HealStepResult:
     if not dns_target:
         return HealStepResult(check.service, "dns", "failed", "no dns_target configured -- cannot heal external DNS")
+    try:
+        refusal = refused_owned_name(str(service.get("server_name") or ""))
+    except DynamicDnsStorageError as exc:
+        return HealStepResult(check.service, "dns", "failed", str(exc))
+    if refusal:
+        # The check already failed. Leaving it alert-only keeps the mail and the exit status, and does not
+        # look like a recovery, while still refusing to write a name dynamic DNS owns.
+        return HealStepResult(check.service, "dns", "alert-only", refusal)
     sync = sync_dns_record(
         check.service, service, dns_target, cf_headers, timeout, max_retries, proxied=proxied, dry_run=False
     )

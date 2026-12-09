@@ -907,16 +907,27 @@ def test_resolve_via_authoritative_ns_empty_answer() -> None:
     assert answers == []
 
 
-def test_resolve_via_authoritative_ns_dig_missing_returns_none() -> None:
+def test_resolve_via_authoritative_ns_dig_missing_returns_unavailable() -> None:
     # An environment without `dig` installed can't verify -- that's a
     # limitation of the environment, not a DNS failure; callers must not
-    # treat this the same as "asked and got no answer" (== []).
+    # treat this the same as "asked and got no answer" (== []) or a timed-out query (None).
+    from app.catalog_checks import DIG_UNAVAILABLE
+
     with patch("subprocess.run", side_effect=FileNotFoundError()):
         answers = _resolve_via_authoritative_ns("app.example.com", "A", "ns1.example.net", timeout=5)
-    assert answers is None
+    assert answers is DIG_UNAVAILABLE
+
+
+def test_resolve_via_authoritative_ns_dig_not_executable_returns_unavailable() -> None:
+    from app.catalog_checks import DIG_UNAVAILABLE
+
+    with patch("subprocess.run", side_effect=PermissionError("[Errno 13] Permission denied")):
+        answers = _resolve_via_authoritative_ns("app.example.com", "A", "ns1.example.net", timeout=5)
+    assert answers is DIG_UNAVAILABLE
 
 
 def test_resolve_via_authoritative_ns_timeout_returns_none() -> None:
+    # dig was runnable; the query itself failed — distinct from DIG_UNAVAILABLE.
     with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="dig", timeout=5)):
         answers = _resolve_via_authoritative_ns("app.example.com", "A", "ns1.example.net", timeout=5)
     assert answers is None

@@ -264,6 +264,48 @@ def test_cli_reports_failures_via_exit_code(monkeypatch, tmp_path: Path, capsys)
     assert out[0]["status"] == "failed"
 
 
+def test_cli_a_catalog_sync_refuses_a_name_dynamic_dns_owns(monkeypatch, tmp_path: Path, capsys) -> None:
+    synced = _dns_only_setup(monkeypatch, tmp_path, [])
+    monkeypatch.setattr("app.catalog_dns_sync_cli.owned_names", lambda path=None: frozenset({"app.example.com"}))
+    assert main() == 1
+    assert synced == []
+    err = capsys.readouterr().err
+    assert "app.example.com" in err and "dynamic DNS" in err
+
+
+def test_cli_restore_refuses_a_name_dynamic_dns_owns(monkeypatch, tmp_path: Path, capsys) -> None:
+    snapshot = tmp_path / "snap.json"
+    snapshot.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {"name": "app.example.com", "records": [{"content": "203.0.113.10", "ttl": 120}]},
+                ],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "catalog-dns-sync",
+            "--restore",
+            str(snapshot),
+            "--cloudflare-credentials",
+            str(_write_credentials(tmp_path)),
+        ],
+    )
+    monkeypatch.setattr("app.catalog_dns_sync_cli.enforce_host_guard", lambda caller: True)
+    monkeypatch.setattr("app.catalog_dns_sync_cli.owned_names", lambda path=None: frozenset({"app.example.com"}))
+    restored: list[bool] = []
+    monkeypatch.setattr("app.catalog_dns_sync_cli.restore_snapshot", lambda *_a, **_k: restored.append(True) or [])
+    assert main() == 1
+    assert restored == []
+    err = capsys.readouterr().err
+    assert "app.example.com" in err and "dynamic DNS" in err
+
+
 def test_cli_restore_cannot_be_combined_with_dns_only(monkeypatch, capsys) -> None:
     monkeypatch.setattr(sys, "argv", ["catalog-dns-sync", "--restore", "snap.json", "--dns-only", "mail.example.com"])
     monkeypatch.setattr("app.catalog_dns_sync_cli.enforce_host_guard", lambda caller: True)
@@ -445,10 +487,12 @@ def _dns_only_setup(
 @pytest.fixture(autouse=True)
 def _no_network_snapshot(monkeypatch, tmp_path: Path) -> None:
     # A real (non-dry-run) sync snapshots first (#190); keep these CLI tests off the network.
+    # owned_names reads the operator's config.toml; these tests own no dynamic DNS names unless one says so.
     monkeypatch.setenv("SCRATCH_DIR", str(tmp_path / "scratch"))
     monkeypatch.setattr(
         "app.catalog_dns_sync_cli.take_snapshot", lambda *a, **kw: {"version": 1, "taken_at": "t", "entries": []}
     )
+    monkeypatch.setattr("app.catalog_dns_sync_cli.owned_names", lambda path=None: frozenset())
 
 
 def _write_credentials(tmp_path: Path) -> Path:

@@ -38,6 +38,7 @@ from pathlib import Path
 
 from app.catalog_checks import CheckResult, check_local_dns, check_upstream, sync_dns_record
 from app.catalog_crud import CatalogNotFoundError, CatalogValidationError, get_service, render_preview
+from app.dynamic_dns import DynamicDnsStorageError, refused_owned_name
 
 
 @dataclass
@@ -88,10 +89,17 @@ def register_service(
     if upstream.status == "failed":
         return results
 
-    dns_result = sync_dns_record(
-        name, service, dns_target, cf_headers, timeout, max_retries, proxied=proxied, dry_run=not apply
-    )
-    external_dns = RegisterStepResult("external_dns", dns_result.status, dns_result.detail)
+    try:
+        refusal = refused_owned_name(str(service.get("server_name") or ""))
+    except DynamicDnsStorageError as exc:
+        return [*results, RegisterStepResult("external_dns", "failed", str(exc))]
+    if refusal:
+        external_dns = RegisterStepResult("external_dns", "skip", refusal)
+    else:
+        dns_result = sync_dns_record(
+            name, service, dns_target, cf_headers, timeout, max_retries, proxied=proxied, dry_run=not apply
+        )
+        external_dns = RegisterStepResult("external_dns", dns_result.status, dns_result.detail)
     results.append(external_dns)
     if external_dns.status == "failed":
         return results

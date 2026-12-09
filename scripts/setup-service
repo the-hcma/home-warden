@@ -171,7 +171,8 @@ usage() {
 Usage: setup-service [--status] [--dry-run] [--confirm-host] [--repin-host] [-h|--help]
 
 Install/enable home-warden-nginx.socket + home-warden-nginx.service into /etc/systemd/system,
-plus certbot timer, conf-watch path unit, and healthcheck timer. Also installs
+plus certbot timer, conf-watch path unit, healthcheck timer, and dynamic-DNS timer
+(disabled in config until names are enabled; see docs/dynamic-dns.md and #337). Also installs
 the pdns zones.yml reload-on-edit path unit when PDNS_ZONES_YAML is set (or
 its default path exists) — skipped otherwise; see #108. Also installs the
 catalog-heal timer when SERVICES_JSON_PATH is set (or its default path
@@ -682,6 +683,35 @@ check_prerequisites() {
     echo "ERROR: missing healthcheck unit templates under ${unit_template_dir}" >&2
     missing=1
   fi
+  if [[ ! -f "${unit_template_dir}/home-warden-dynamic-dns.service" || ! -f "${unit_template_dir}/home-warden-dynamic-dns.timer" ]]; then
+    echo "ERROR: missing dynamic-dns unit templates under ${unit_template_dir}" >&2
+    missing=1
+  fi
+  if [[ ! -x "${repo_dir}/scripts/dynamic-dns" ]]; then
+    echo "ERROR: scripts/dynamic-dns missing or not executable" >&2
+    missing=1
+  fi
+  # The timer is installed unconditionally and its service runs scripts/dynamic-dns through uv.
+  if [[ ! -x "${HOME}/.local/bin/uv" ]] && ! PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" command -v uv >/dev/null 2>&1; then
+    echo "ERROR: uv not found in ${HOME}/.local/bin or the system PATH; the dynamic-dns unit runs scripts/dynamic-dns through uv" \
+      "(install it: https://docs.astral.sh/uv/)" >&2
+    missing=1
+  fi
+  # The dynamic-dns unit is always installed, so its substituted paths must pass the sed-safety check even when
+  # catalog-heal / infra-health / the web UI are off and their own path checks are skipped.
+  local ddns_label ddns_value ddns_problem
+  for ddns_label in repo_dir HOME scratch_dir conf_dir XDG_CONFIG_HOME; do
+    case "${ddns_label}" in
+      HOME) ddns_value="${HOME}" ;;
+      XDG_CONFIG_HOME) ddns_value="${XDG_CONFIG_HOME:-${HOME}/.config}" ;;
+      *) ddns_value="${!ddns_label}" ;;
+    esac
+    if ddns_problem="$(unit_path_problem "${ddns_value}")"; then
+      echo "ERROR: ${ddns_label} (${ddns_value@Q}) ${ddns_problem};" \
+        "the dynamic-dns unit cannot be installed with it" >&2
+      missing=1
+    fi
+  done
   if ((catalog_heal_enabled)); then
     if [[ ! -f "${services_json}" ]]; then
       echo "ERROR: SERVICES_JSON_PATH not found: ${services_json}" >&2
@@ -837,7 +867,7 @@ prepare_scratch() {
     run ln -sfn /usr/lib/nginx/modules "${scratch_dir}/modules"
   fi
   if ((dry_run)); then
-    echo "DRY-RUN: would touch ${scratch_dir}/{home-warden,cert-renewer,nginx-test-and-reload,healthcheck,catalog-heal,infra-health,client-pki-crl,web}.log and logs/{error,access}.log"
+    echo "DRY-RUN: would touch ${scratch_dir}/{home-warden,cert-renewer,nginx-test-and-reload,healthcheck,catalog-heal,dynamic-dns,infra-health,client-pki-crl,web}.log and logs/{error,access}.log"
   else
     local log
     for log in \
@@ -846,6 +876,7 @@ prepare_scratch() {
       "${scratch_dir}/nginx-test-and-reload.log" \
       "${scratch_dir}/healthcheck.log" \
       "${scratch_dir}/catalog-heal.log" \
+      "${scratch_dir}/dynamic-dns.log" \
       "${scratch_dir}/infra-health.log" \
       "${scratch_dir}/client-pki-crl.log" \
       "${scratch_dir}/web.log" \
@@ -1389,6 +1420,7 @@ print_status() {
       "reload_path:home-warden-reload.path" \
       "pdns_reload_path:home-warden-pdns-reload.path" \
       "healthcheck_timer:home-warden-healthcheck.timer" \
+      "dynamic_dns_timer:home-warden-dynamic-dns.timer" \
       "catalog_heal_timer:home-warden-catalog-heal.timer" \
       "infra_health_timer:home-warden-infra-health.timer" \
       "client_pki_crl_timer:home-warden-client-pki-crl.timer" \
@@ -1618,6 +1650,8 @@ main() {
   install_host_resolver_dropin
   expand_unit "${unit_template_dir}/home-warden-healthcheck.service" "${system_unit_dir}/home-warden-healthcheck.service"
   expand_unit "${unit_template_dir}/home-warden-healthcheck.timer" "${system_unit_dir}/home-warden-healthcheck.timer"
+  expand_unit "${unit_template_dir}/home-warden-dynamic-dns.service" "${system_unit_dir}/home-warden-dynamic-dns.service"
+  expand_unit "${unit_template_dir}/home-warden-dynamic-dns.timer" "${system_unit_dir}/home-warden-dynamic-dns.timer"
   if ((catalog_heal_enabled)); then
     expand_unit "${unit_template_dir}/home-warden-catalog-heal.service" "${system_unit_dir}/home-warden-catalog-heal.service"
     expand_unit "${unit_template_dir}/home-warden-catalog-heal.timer" "${system_unit_dir}/home-warden-catalog-heal.timer"
@@ -1674,6 +1708,7 @@ main() {
     run sudo systemctl restart systemd-resolved.service
   fi
   run sudo systemctl enable --now home-warden-healthcheck.timer
+  run sudo systemctl enable --now home-warden-dynamic-dns.timer
   if ((catalog_heal_enabled)); then
     run sudo systemctl enable --now home-warden-catalog-heal.timer
   fi
@@ -1747,6 +1782,8 @@ main() {
     echo "Zone watch:        systemctl status home-warden-pdns-reload.path"
   fi
   echo "Healthcheck timer: systemctl list-timers home-warden-healthcheck.timer"
+  echo "Dynamic DNS timer: systemctl list-timers home-warden-dynamic-dns.timer (enable names in the admin UI; see docs/dynamic-dns.md)"
+  echo "Dynamic DNS mail:  ~/.config/home-warden-dynamic-dns.env (see etc/home-warden-dynamic-dns.env.example)"
   echo "Healthcheck mail:  ~/.config/home-warden-healthcheck.env (see etc/home-warden-healthcheck.env.example)"
   if ((catalog_heal_enabled)); then
     echo "Catalog heal timer: systemctl list-timers home-warden-catalog-heal.timer"

@@ -30,7 +30,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from app.catalog_checks import _resolve_via_authoritative_ns
+from app.catalog_checks import _resolve_via_authoritative_ns, _unverified
 from app.infra_catalog import (
     ROLE_DHCP4,
     ROLE_DHCP6,
@@ -83,13 +83,14 @@ def probe_catalog(catalog: InfraCatalog, *, timeout: float, workers: int = 1) ->
 def probe_dns(address: str, name: str, role: str, timeout: float) -> InfraResult:
     """Ask `address` for the A record of `name`; ok when the answer is a list that holds an address."""
     answers = _resolve_via_authoritative_ns(name, "A", address, timeout, tries=1)
-    if answers is None:
+    if _unverified(answers):
         return InfraResult(
             address,
             f"no usable answer to an A query for {name} within the probe limit (dig may be missing or have failed)",
             role,
             "fail",
         )
+    assert isinstance(answers, list)
     # `dig +short` prints a CNAME target as well as addresses: only an IPv4 address is an A answer.
     addresses = [answer for answer in answers if _is_ipv4(answer)]
     if not addresses:
