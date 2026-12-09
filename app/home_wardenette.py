@@ -1110,8 +1110,9 @@ def evaluate(cfg, head, areas, waited, snap):
             write_state(cfg, "applied-areas", "%s %s" % (head, ",".join(done)))
         else:
             drop_state(cfg, "applied-areas")
-    elif status != 0 and cfg.get("baseline"):
-        # The first run only records where things stand: a server that is behind is reported, never a reason to stay unconfirmed.
+    elif status == 1 and cfg.get("baseline"):
+        # The first run only records where things stand: a server that is behind is reported, never a reason to stay
+        # unconfirmed. A check that could not run (any other status) says nothing about the server: it takes the grace path.
         note("HOME_WARDENETTE_BASELINE_LIVE_DNS_NOT_CLEAN", head=head[:7], exit=status)
     elif status != 0:
         # 1 = answers differ (the reload has not happened yet); anything else = the check itself could not run.

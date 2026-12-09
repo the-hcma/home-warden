@@ -1181,6 +1181,21 @@ class Apply(GateCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(len([c for c in self.calls() if "purge" in c]), before + 1)
 
+    def test_a_live_check_that_cannot_run_does_not_confirm_the_baseline(self) -> None:
+        shutil.rmtree(self.state)  # a host that never confirmed anything
+        self.commit(
+            {
+                "dns/zones.yml": "ok 1\nMARK=%s\n" % self.live,
+                "dns/scripts/check-live-dns": "import sys\nsys.exit(2)\n",
+            }
+        )
+        self.sync()
+        code, out = self.apply(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(code, 1, out)  # reported through the grace path, as on any other run
+        self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+
     def test_live_dns_that_is_behind_does_not_keep_the_baseline_from_being_recorded(self):
         shutil.rmtree(self.state)  # a host that never confirmed anything
         self.commit({"dns/zones.yml": "ok 1\nMARK=%s\n" % self.live})
