@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import email.message
 import json
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -98,6 +100,20 @@ def test_validate_rejects_duplicate_cname_owners() -> None:
     assert "duplicate" in (validate_ads_rpz(body, previous_size=0, min_ratio=0.5) or "")
 
 
+def test_validate_rejects_malformed_directives_and_dotdot_cname() -> None:
+    bad_ttl = b"$TTL not-a-number\n" + GOOD_ZONE
+    assert "malformed $TTL" in (validate_ads_rpz(bad_ttl, previous_size=0, min_ratio=0.5) or "")
+    unknown = b"$TTL_BROKEN 300\n" + GOOD_ZONE
+    assert "unknown directive" in (validate_ads_rpz(unknown, previous_size=0, min_ratio=0.5) or "")
+    bad_origin = b"$ORIGIN !!!\n" + GOOD_ZONE
+    assert "malformed $ORIGIN" in (validate_ads_rpz(bad_origin, previous_size=0, min_ratio=0.5) or "")
+    # rstrip(".") would turn ".." into "" and wrongly accept it as NXDOMAIN.
+    header = b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS localhost.\n"
+    assert "NXDOMAIN" in (
+        validate_ads_rpz(header + b"evil.example.test CNAME ..\n", previous_size=0, min_ratio=0.5) or ""
+    )
+
+
 def test_run_fetch_installs_atomically_and_is_mode_0644(tmp_path: Path) -> None:
     config = _config(tmp_path)
     result = run_fetch(config, fetch=lambda url, timeout: GOOD_ZONE)
@@ -163,6 +179,32 @@ def test_run_fetch_dry_run_does_not_write(tmp_path: Path) -> None:
     assert not config.path.exists()
 
 
+def test_run_fetch_dry_run_does_not_touch_outage_state(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.state_file.write_text(json.dumps({"outage": True, "mailed": True}) + "\n")
+    mails: list[str] = []
+    ok = run_fetch(
+        config,
+        dry_run=True,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        mail=lambda subject, body: mails.append(subject) or True,
+    )
+    assert ok.ok and ok.code == "DRY_RUN_OK"
+    assert json.loads(config.state_file.read_text()) == {"outage": True, "mailed": True}
+    assert mails == []
+
+    bad = run_fetch(
+        config,
+        dry_run=True,
+        fetch=lambda url, timeout: b"not a zone",
+        mail=lambda subject, body: mails.append(subject) or True,
+    )
+    assert not bad.ok and bad.code == "VALIDATE_FAILED"
+    assert json.loads(config.state_file.read_text()) == {"outage": True, "mailed": True}
+    assert mails == []
+    assert not config.path.exists()
+
+
 def test_run_fetch_runs_reload_after_install(tmp_path: Path) -> None:
     seen: list[tuple[str, ...]] = []
     config = _config(tmp_path, reload_cmd=("rec_control", "reload-lua-config"))
@@ -197,7 +239,7 @@ def test_permanent_http_error_does_not_retry(tmp_path: Path, monkeypatch: pytest
 
     def bad(url: str, timeout: float) -> bytes:
         calls["n"] += 1
-        raise ValueError("permanent")
+        raise urllib.error.HTTPError(url, 404, "Not Found", email.message.Message(), None)
 
     monkeypatch.setattr("app.rpz_ads_fetch.time.sleep", sleeps.append)
     result = run_fetch(
@@ -206,4 +248,23 @@ def test_permanent_http_error_does_not_retry(tmp_path: Path, monkeypatch: pytest
         mail=lambda subject, body: True,
     )
     assert not result.ok and result.code == "FETCH_FAILED" and calls["n"] == 1
+    assert "HTTP 404" in result.detail
     assert sleeps == []
+
+
+def test_transient_http_408_and_429_are_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def flaky(url: str, timeout: float) -> bytes:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(url, 429, "Too Many", email.message.Message(), None)
+        if calls["n"] == 2:
+            raise urllib.error.HTTPError(url, 408, "Timeout", email.message.Message(), None)
+        return GOOD_ZONE
+
+    monkeypatch.setattr("app.rpz_ads_fetch.time.sleep", sleeps.append)
+    result = run_fetch(_config(tmp_path, retries=3), fetch=flaky)
+    assert result.ok and calls["n"] == 3
+    assert sleeps == [1, 2]

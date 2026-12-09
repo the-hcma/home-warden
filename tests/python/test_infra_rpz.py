@@ -172,3 +172,55 @@ lan.example.test. CNAME rpz-passthru
     status, detail = _by_check(home)[CHECK_RPZ_SHAPE]
     assert status == "fail"
     assert "rpz-passthru" in detail
+
+
+def test_invalid_utf8_is_a_shape_failure_not_a_crash(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    path = home / "dns" / "rpz-block.zone"
+    path.write_bytes(b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS localhost.\n\xff\xfe\n")
+    status, detail = _by_check(home)[CHECK_RPZ_SHAPE]
+    assert status == "fail"
+    assert "cannot be read" in detail
+
+
+def test_malformed_soa_ns_and_directives_fail_shape(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "dns/rpz-block.zone",
+        """\
+$ORIGIN .
+$TTL not-a-number
+@ IN SOA broken
+@ IN NS broken..
+""",
+    )
+    status, detail = _by_check(home)[CHECK_RPZ_SHAPE]
+    assert status == "fail"
+    assert "malformed $TTL" in detail or "SOA" in detail or "NS" in detail
+
+    _write(
+        home,
+        "dns/rpz-block.zone",
+        """\
+$ORIGIN .
+$TTL 60
+not-apex.example.test. IN SOA localhost. root.localhost. 1 3600 600 86400 60
+@ IN NS localhost.
+""",
+    )
+    status, detail = _by_check(home)[CHECK_RPZ_SHAPE]
+    assert status == "fail" and "apex" in detail
+
+    _write(
+        home,
+        "dns/rpz-block.zone",
+        """\
+$ORIGIN .
+$TTL_BROKEN 60
+@ IN SOA localhost. root.localhost. 1 3600 600 86400 60
+@ IN NS localhost.
+""",
+    )
+    status, detail = _by_check(home)[CHECK_RPZ_SHAPE]
+    assert status == "fail" and "unknown directive" in detail

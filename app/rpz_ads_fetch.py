@@ -145,38 +145,43 @@ def run_fetch(
             body = fetch_fn(config.url, config.timeout_sec)
             break
         except urllib.error.HTTPError as exc:
-            # 4xx is permanent; 5xx is transient. URLError alone is often a connect failure.
-            if 400 <= exc.code < 500:
+            # Most 4xx are permanent; 408/429 are transient (timeout / rate limit). 5xx is transient.
+            if 400 <= exc.code < 500 and exc.code not in (408, 429):
                 result = FetchResult(False, "FETCH_FAILED", f"HTTP {exc.code} for {config.url}")
-                _handle_outage(config, result, mail_fn)
+                if not dry_run:
+                    _handle_outage(config, result, mail_fn)
                 return result
             last_error = f"transient HTTP {exc.code} attempt={attempt}/{attempts}"
             if attempt >= attempts:
                 result = FetchResult(False, "FETCH_FAILED", last_error)
-                _handle_outage(config, result, mail_fn)
+                if not dry_run:
+                    _handle_outage(config, result, mail_fn)
                 return result
             time.sleep(min(2 ** (attempt - 1), 8))
         except (*_TRANSIENT, urllib.error.URLError) as exc:
             last_error = f"transient fetch failure attempt={attempt}/{attempts}: {exc}"
             if attempt >= attempts:
                 result = FetchResult(False, "FETCH_FAILED", last_error)
-                _handle_outage(config, result, mail_fn)
+                if not dry_run:
+                    _handle_outage(config, result, mail_fn)
                 return result
             time.sleep(min(2 ** (attempt - 1), 8))
         except Exception as exc:  # permanent: unexpected failure from a custom fetch or decoder
             result = FetchResult(False, "FETCH_FAILED", f"fetch failed: {exc}")
-            _handle_outage(config, result, mail_fn)
+            if not dry_run:
+                _handle_outage(config, result, mail_fn)
             return result
     assert body is not None
 
     problem = validate_ads_rpz(body, previous_size=previous_size, min_ratio=config.min_ratio)
     if problem:
         result = FetchResult(False, "VALIDATE_FAILED", problem)
-        _handle_outage(config, result, mail_fn)
+        if not dry_run:
+            _handle_outage(config, result, mail_fn)
         return result
 
     if dry_run:
-        _clear_outage(config)
+        # Dry-run must not touch outage state or send mail — only say the download would validate.
         return FetchResult(True, "DRY_RUN_OK", f"validated bytes={len(body)}", bytes_written=len(body))
 
     try:
@@ -225,10 +230,24 @@ def validate_ads_rpz(body: bytes, *, previous_size: int, min_ratio: float) -> st
         without_comment = raw.split(";", 1)[0].rstrip()
         if not without_comment.strip():
             continue
-        upper = without_comment.lstrip().upper()
-        if upper.startswith("$ORIGIN") or upper.startswith("$TTL"):
-            continue
         line = without_comment.strip()
+        directive_parts = line.split(None, 1)
+        directive = directive_parts[0].upper()
+        if directive == "$ORIGIN":
+            parts = line.split()
+            if len(parts) != 2:
+                return f"line {lineno}: malformed $ORIGIN"
+            origin_tok = parts[1]
+            if origin_tok != "." and not _HOSTNAME_OK.match(origin_tok.rstrip(".")):
+                return f"line {lineno}: malformed $ORIGIN"
+            continue
+        if directive == "$TTL":
+            parts = line.split()
+            if len(parts) != 2 or not re.fullmatch(r"[0-9]+", parts[1]):
+                return f"line {lineno}: malformed $TTL"
+            continue
+        if directive.startswith("$"):
+            return f"line {lineno}: unknown directive {directive_parts[0]}"
         match = _RR_LINE.match(line)
         if match is None:
             return f"line {lineno}: only SOA, NS and CNAME . records are allowed"
@@ -250,8 +269,8 @@ def validate_ads_rpz(body: bytes, *, previous_size: int, min_ratio: float) -> st
             return f"line {lineno}: duplicate owner {owner}"
         if rtype == "CNAME":
             owners.add(owner)
-            target = rdata.rstrip(".")
-            if target != "":
+            # Exact NXDOMAIN target only — rstrip(".") would turn ".." / "..." into "".
+            if rdata != ".":
                 return f"line {lineno}: CNAME must be . (NXDOMAIN), got {rdata}"
         elif rtype == "SOA":
             if has_soa:
@@ -328,7 +347,8 @@ def _atomic_install(path: Path, body: bytes) -> None:
 
 
 def _http_get(url: str, timeout: float, connect_timeout: float, max_bytes: int = DEFAULT_MAX_BYTES) -> bytes:
-    # urllib takes one timeout for connect+read; enforce a byte cap so a slow or unbounded body cannot run forever.
+    # urllib takes one timeout for connect+read; enforce a byte cap and re-bind the socket timeout each
+    # chunk so a slow trickle cannot keep one blocking read alive past the overall deadline.
     effective = max(timeout, connect_timeout)
     request = urllib.request.Request(url, method="GET", headers={"User-Agent": "home-warden-rpz-ads-fetch/1"})
     with urllib.request.urlopen(request, timeout=effective) as response:
@@ -336,8 +356,10 @@ def _http_get(url: str, timeout: float, connect_timeout: float, max_bytes: int =
         total = 0
         deadline = time.monotonic() + effective
         while True:
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(f"download exceeded {effective}s")
+            _bind_response_timeout(response, remaining)
             chunk = response.read(64 * 1024)
             if not chunk:
                 break
@@ -346,6 +368,18 @@ def _http_get(url: str, timeout: float, connect_timeout: float, max_bytes: int =
                 raise ValueError(f"download exceeds max size of {max_bytes} bytes")
             chunks.append(chunk)
         return b"".join(chunks)
+
+
+def _bind_response_timeout(response: object, timeout: float) -> None:
+    """Tighten the response socket so one read cannot outrun the remaining overall deadline."""
+    try:
+        fp = getattr(response, "fp", None)
+        raw = getattr(fp, "raw", None) if fp is not None else None
+        sock = getattr(raw, "_sock", None) if raw is not None else None
+        if sock is not None:
+            sock.settimeout(max(timeout, 0.1))
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
 
 
 def _run_reload(cmd: tuple[str, ...]) -> None:

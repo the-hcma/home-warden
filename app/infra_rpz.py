@@ -32,6 +32,7 @@ _RECURSOR_NAME = "dns/recursor.yml"
 
 # Absolute owner (trailing dot) or `@` (zone apex under $ORIGIN). Relative owners are refused.
 _OWNER_ABS = re.compile(r"^(?:@|[A-Za-z0-9_.*=-]+\.)$")
+_HOSTNAME_OK = re.compile(r"^(?:[A-Za-z0-9_-]+\.)*[A-Za-z0-9_-]+\.?$")
 _RR_LINE = re.compile(
     r"^(?P<owner>\S+)\s+(?:(?P<ttl>\d+)\s+)?(?:IN\s+)?(?P<rtype>SOA|NS|CNAME)\s+(?P<rdata>.+?)\s*$",
     re.IGNORECASE,
@@ -136,7 +137,7 @@ def _parse_rpz_zone(path: Path, *, allow: bool) -> _ParsedRpz:
     name = _ALLOW_NAME if allow else _BLOCK_NAME
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         out.problems.append(f"{name} cannot be read: {exc}")
         return out
     origin = "."
@@ -144,14 +145,26 @@ def _parse_rpz_zone(path: Path, *, allow: bool) -> _ParsedRpz:
         line = raw.split(";", 1)[0].strip()
         if not line:
             continue
-        if line.upper().startswith("$ORIGIN"):
+        directive_parts = line.split(None, 1)
+        directive = directive_parts[0].upper()
+        if directive == "$ORIGIN":
             parts = line.split()
             if len(parts) != 2:
                 out.problems.append(f"{name}:{lineno}: malformed $ORIGIN")
                 continue
-            origin = parts[1] if parts[1].endswith(".") else f"{parts[1]}."
+            origin_tok = parts[1]
+            if origin_tok != "." and not _HOSTNAME_OK.match(origin_tok.rstrip(".")):
+                out.problems.append(f"{name}:{lineno}: malformed $ORIGIN")
+                continue
+            origin = origin_tok if origin_tok.endswith(".") else f"{origin_tok}."
             continue
-        if line.upper().startswith("$TTL"):
+        if directive == "$TTL":
+            parts = line.split()
+            if len(parts) != 2 or not re.fullmatch(r"[0-9]+", parts[1]):
+                out.problems.append(f"{name}:{lineno}: malformed $TTL")
+            continue
+        if directive.startswith("$"):
+            out.problems.append(f"{name}:{lineno}: unknown directive {directive_parts[0]}")
             continue
         match = _RR_LINE.match(line)
         if match is None:
@@ -172,10 +185,25 @@ def _parse_rpz_zone(path: Path, *, allow: bool) -> _ParsedRpz:
             out.problems.append(f"{name}:{lineno}: duplicate owner {owner} {rtype}")
             continue
         out.owners_seen.add(owner_rtype_key)
+        apex = "@" if origin == "." else origin.lower()
         if rtype == "SOA":
+            if owner_key != apex:
+                out.problems.append(f"{name}:{lineno}: SOA must be at the zone apex")
+                continue
+            soa_problem = _soa_rdata_problem(rdata)
+            if soa_problem:
+                out.problems.append(f"{name}:{lineno}: {soa_problem}")
+                continue
             out.has_soa = True
             continue
         if rtype == "NS":
+            if owner_key != apex:
+                out.problems.append(f"{name}:{lineno}: NS must be at the zone apex")
+                continue
+            ns_problem = _ns_rdata_problem(rdata)
+            if ns_problem:
+                out.problems.append(f"{name}:{lineno}: {ns_problem}")
+                continue
             out.has_ns = True
             continue
         # CNAME: resolve a relative target against $ORIGIN (a trailing-dot target is already absolute).
@@ -193,6 +221,26 @@ def _parse_rpz_zone(path: Path, *, allow: bool) -> _ParsedRpz:
                 continue
         out.triggers.add((owner_key, "cname", target_abs.lower()))
     return out
+
+
+def _soa_rdata_problem(rdata: str) -> str | None:
+    parts = rdata.split()
+    if len(parts) < 7:
+        return f"SOA RDATA needs mname rname and five timers, got {rdata}"
+    mname, rname = parts[0], parts[1]
+    if not _HOSTNAME_OK.match(mname) or not _HOSTNAME_OK.match(rname):
+        return f"SOA mname/rname must be hostnames, got {rdata}"
+    for token in parts[2:7]:
+        if not re.fullmatch(r"[0-9]+", token):
+            return f"SOA timers must be unsigned integers, got {rdata}"
+    return None
+
+
+def _ns_rdata_problem(rdata: str) -> str | None:
+    parts = rdata.split()
+    if len(parts) != 1 or not _HOSTNAME_OK.match(parts[0]):
+        return f"NS RDATA must be one hostname, got {rdata}"
+    return None
 
 
 def _resolve_owner(token: str, origin: str) -> str | None:
