@@ -903,11 +903,32 @@ def test_the_timer_can_read_the_catalog_heal_recipient(tmp_path: Path, monkeypat
     assert "DYNAMIC_DNS_ALERT_TO" in example
     from app.catalog_health_settings import heal_alert_to
 
-    env_file = tmp_path / "home-warden-catalog-heal.env"
-    env_file.write_text("CATALOG_HEAL_ALERT_TO=ops@example.com\nSCRATCH_DIR=/tmp/wrong\n")
+    config_dir = tmp_path / ".config"
+    config_dir.mkdir()
+    (config_dir / "home-warden-catalog-heal.env").write_text(
+        "CATALOG_HEAL_ALERT_TO=ops@example.com\nSCRATCH_DIR=/tmp/wrong\n"
+    )
     monkeypatch.delenv("CATALOG_HEAL_ALERT_TO", raising=False)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "other-xdg"))
     assert heal_alert_to() == "ops@example.com"
+
+
+def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> None:
+    from app.dynamic_dns import record_config_failure
+
+    state_path = tmp_path / "state.json"
+    previous = _state()
+    state_path.write_text("{}")
+    alerts: list[str] = []
+    with (
+        patch("app.dynamic_dns.load_dynamic_dns_state", return_value=previous),
+        patch("app.dynamic_dns._alert", side_effect=lambda message, _to: alerts.append(message) or True),
+    ):
+        state = record_config_failure("injected config error", state_path=state_path, alert_to="ops@example.com")
+    assert state.ok is False and state.error == "injected config error"
+    assert state.names == ()
+    assert alerts and "injected config error" in alerts[0]
 
 
 def test_dynamic_dns_routes_require_a_session() -> None:

@@ -2,7 +2,9 @@
 
 Reads `[dynamic_dns]` from config.toml, discovers this host's public addresses, and updates the configured
 Cloudflare names when an address has changed. Exit 0 when the check succeeded (nothing to do, unchanged, or
-updated). Exit 1 when discovery or a write failed. Exit 2 on a usage or host-guard error.
+updated). Exit 1 when discovery or a write failed, or when an enabled job's config.toml cannot be read (that path
+records a failed check and alerts, then a later readable check can report recovery). Exit 2 on a usage or
+host-guard error.
 
 A successful update does not send mail. A new failure emails `$DYNAMIC_DNS_ALERT_TO`, or `$CATALOG_HEAL_ALERT_TO`
 when that is unset, if SMTP settings are saved. The same failure emails again after `$DYNAMIC_DNS_RESEND_SEC`

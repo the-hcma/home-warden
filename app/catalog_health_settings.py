@@ -236,8 +236,8 @@ def heal_alert_to() -> str | None:
     value = os.environ.get("CATALOG_HEAL_ALERT_TO")
     if value:
         return value
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    return _env_file_value(config_home / "home-warden-catalog-heal.env", "CATALOG_HEAL_ALERT_TO")
+    # Match the unit templates' EnvironmentFile=-@@HOME_DIR@@/.config/... (not $XDG_CONFIG_HOME, which can differ).
+    return _env_file_value(Path.home() / ".config" / "home-warden-catalog-heal.env", "CATALOG_HEAL_ALERT_TO")
 
 
 def _env_file_value(path: Path, key: str) -> str | None:

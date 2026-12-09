@@ -442,11 +442,10 @@ def record_config_failure(
         previous = load_dynamic_dns_state(resolved)
     except DynamicDnsStorageError:
         previous = None
-    names = tuple(item.name for item in previous.names) if previous is not None and previous.names else ()
+    # enabled + a placeholder name so _alert_plan treats this as a monitored failure (recovery can still fire).
     config = DynamicDnsConfig(
         enabled=True,
-        ipv6=True if previous is None else bool(previous.ipv6) or previous.ipv6_note != "",
-        names=names or ("(unreadable-config)",),
+        names=("(unreadable-config)",),
         ttl=previous.ttl if previous is not None else DEFAULT_TTL,
     )
     return _finish(
@@ -460,7 +459,7 @@ def record_config_failure(
         ipv4=previous.ipv4 if previous is not None else "",
         ipv6=previous.ipv6 if previous is not None else "",
         ipv6_note=previous.ipv6_note if previous is not None else "",
-        names=previous.names if previous is not None else (),
+        names=(),
         error=error,
         ok=False,
         snapshot_key=None,
