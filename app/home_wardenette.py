@@ -114,13 +114,21 @@ class Gate(Exception):
         self.code, self.status = code, status
 
 
+MAX_SECONDS = (
+    31_536_000  # one year: more than any timeout or grace period here means, and well inside what a deadline holds
+)
+
+
 def number(name: str, default: str) -> int:
     value = os.environ.get(name, default)
     # isdigit() is true for characters such as "²" that int() rejects: accept only the ASCII digits 0-9.
     try:
         if not (value.isascii() and value.isdecimal()):
             raise ValueError(value)
-        return int(value)
+        result = int(value)
+        if result > MAX_SECONDS:  # subprocess raises OverflowError when it turns a huge timeout into a deadline
+            raise ValueError(value)
+        return result
     except ValueError:  # also a run of digits longer than Python's int conversion limit
         raise Gate(
             "HOME_WARDENETTE_BAD_SETTING", "%s must be a number of seconds, not %r" % (name, value[:40])
@@ -502,7 +510,7 @@ def check_validator_environment() -> None:
     """The validators run with this program's own interpreter (`sys.executable -I`) and some of them import PyYAML. An
     interpreter without it (a bare venv, a different Python than the one that installed this program) would make every
     validation fail with an import error that reads like a bad commit, so say what is wrong, once, before anything runs."""
-    status, out = run([sys.executable, "-I", "-c", "import yaml"], 30)
+    status, out = run([sys.executable, "-I", "-B", "-c", "import yaml"], 30)
     if status != 0:
         raise Gate(
             "HOME_WARDENETTE_VALIDATOR_ENV",
@@ -1070,7 +1078,11 @@ def evaluate(cfg, head, areas, waited, snap):
 
     # Every evaluated run needs the interpreter to be complete: the validators import PyYAML, and so does the live DNS check
     # that runs even when no area changed. A held, busy or unchanged run never gets here, and so never needs it.
-    check_validator_environment()
+    try:
+        check_validator_environment()
+    except Gate as exc:  # through problem(), so the operator is mailed once per commit and --status shows it
+        problem(cfg, head, exc.code, str(exc))
+        return exc.status
     validators = {"dns": validate_dns, "dhcp": validate_dhcp, "postfix": validate_postfix}
     failed = []
     for area in areas:

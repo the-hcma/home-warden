@@ -384,6 +384,25 @@ class Check(GateCase):
             self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
             self.assertNotIn("Traceback", out)
 
+    def test_a_number_that_fits_int_but_not_a_timeout_is_an_environment_error(self) -> None:
+        # subprocess raises OverflowError when it turns such a value into a deadline.
+        for name in ("HOME_WARDENETTE_STEP_TIMEOUT", "HOME_WARDENETTE_LIVE_GRACE", "HOME_WARDENETTE_SETTLE"):
+            code, out = self.gate(**{name: "9" * 400})
+            self.assertEqual(code, 2, (name, out[:300]))
+            self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+            self.assertNotIn("Traceback", out)
+
+    def test_the_yaml_probe_does_not_write_bytecode_into_the_interpreter_environment(self) -> None:
+        module = self.load_module()
+        from unittest import mock
+
+        seen: list = []
+        with mock.patch.object(module, "run", lambda cmd, timeout, **_: (seen.append(cmd), (0, ""))[1]):
+            module.check_validator_environment()
+        self.assertIn(
+            "-B", seen[0]
+        )  # -I ignores PYTHONDONTWRITEBYTECODE; a root-owned .pyc in a user's pipx env is a trap
+
     def test_a_setting_that_looks_like_a_digit_but_is_not_a_number_is_an_environment_error(self) -> None:
         for value in ("\u00b2", "\u2460", "1\u00b2", "", "-1", "1.5", " 3"):
             code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE=value)
@@ -447,9 +466,15 @@ class Check(GateCase):
         self.gate()
         self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
         self.sync()
+        before = self.mail_count()
         code, out = self.run_in_process(module, self._broken_yaml_probe(module))
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_VALIDATOR_ENV", out)
+        self.assertEqual(self.mail_count(), before + 1, out)  # the operator is told, not only stderr
+        with open(os.path.join(self.state, "last-error")) as handle:
+            self.assertIn("HOME_WARDENETTE_VALIDATOR_ENV", handle.read())  # and --status shows it
+        self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(self.mail_count(), before + 1)  # once per commit
 
     def test_where_the_repository_lives_has_no_default(self):
         for name in ("HOME_WARDENETTE_GIT_DIR", "HOME_WARDENETTE_MIRROR"):
