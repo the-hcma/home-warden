@@ -71,7 +71,10 @@ def get_dynamic_dns_settings() -> DynamicDnsConfigOut:
 @router.get("/settings/dynamic-dns/state", response_model=DynamicDnsStateOut | None)
 def get_dynamic_dns_state() -> DynamicDnsStateOut | None:
     _require_host_guard("dynamic-dns-state-get-api")
-    state = load_dynamic_dns_state()
+    try:
+        state = load_dynamic_dns_state()
+    except DynamicDnsStorageError as exc:
+        raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
     if state is None:
         return None
     return _state_out(state)

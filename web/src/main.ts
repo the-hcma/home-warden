@@ -2473,45 +2473,53 @@ function mountDnsView(root: HTMLElement): () => void {
     state.refreshing = hasData;
     safeRender();
 
-    try {
-      const data = await readDnsRecords();
-      if (disposed || currentRequest !== requestVersion) {
-        return;
+    const recordsDone = (async () => {
+      try {
+        const data = await readDnsRecords();
+        if (disposed || currentRequest !== requestVersion) {
+          return;
+        }
+        state.data = data;
+        state.error = null;
+      } catch (error: unknown) {
+        if (disposed || currentRequest !== requestVersion) {
+          return;
+        }
+        const message = error instanceof Error ? error.message : "Failed to load DNS records";
+        state.error = hasData && source !== "initial" ? `Refresh failed: ${message}` : message;
+      } finally {
+        if (disposed || currentRequest !== requestVersion) {
+          return;
+        }
+        state.loading = false;
+        state.refreshing = false;
+        safeRender();
       }
-      state.data = data;
-      state.error = null;
-    } catch (error: unknown) {
-      if (disposed || currentRequest !== requestVersion) {
-        return;
-      }
-      const message = error instanceof Error ? error.message : "Failed to load DNS records";
-      state.error = hasData && source !== "initial" ? `Refresh failed: ${message}` : message;
-    }
+    })();
 
-    if (disposed || currentRequest !== requestVersion) {
-      return;
-    }
-    state.loading = false;
-    state.refreshing = false;
-    safeRender();
+    const dynamicDone = (async () => {
+      try {
+        const dynamic = await readDynamicDnsState();
+        if (disposed || currentRequest !== requestVersion) {
+          return;
+        }
+        state.dynamic = dynamic;
+        state.dynamicError = null;
+      } catch (error: unknown) {
+        if (disposed || currentRequest !== requestVersion) {
+          return;
+        }
+        state.dynamicError = error instanceof Error ? error.message : "Failed to load the dynamic DNS check";
+      } finally {
+        if (disposed || currentRequest !== requestVersion) {
+          return;
+        }
+        state.dynamicLoading = false;
+        safeRender();
+      }
+    })();
 
-    try {
-      state.dynamic = await readDynamicDnsState();
-      if (disposed || currentRequest !== requestVersion) {
-        return;
-      }
-      state.dynamicError = null;
-    } catch (error: unknown) {
-      if (disposed || currentRequest !== requestVersion) {
-        return;
-      }
-      state.dynamicError = error instanceof Error ? error.message : "Failed to load the dynamic DNS check";
-    }
-    state.dynamicLoading = false;
-    if (disposed || currentRequest !== requestVersion) {
-      return;
-    }
-    safeRender();
+    await Promise.all([recordsDone, dynamicDone]);
   }
 
   function render(): void {

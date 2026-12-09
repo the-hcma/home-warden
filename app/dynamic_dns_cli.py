@@ -32,6 +32,7 @@ from app.dynamic_dns import (
     DynamicDnsStorageError,
     dynamic_dns_state_path,
     load_dynamic_dns_config_strict,
+    record_config_failure,
     run_dynamic_dns,
 )
 from app.timefmt import format_timestamp
@@ -68,8 +69,21 @@ def main() -> int:
             except ValueError as exc:
                 credentials_error = str(exc)
     except DynamicDnsStorageError as exc:
+        # An unreadable/invalid config for a scheduled run is a failed check, not a disabled job: record it and
+        # alert so the DNS page and mail path show the problem, and a later valid check can report recovery.
         print(f"dynamic-dns: {exc}", file=sys.stderr)
-        return 2
+        if not args.dry_run:
+            try:
+                record_config_failure(
+                    str(exc),
+                    state_path=args.state_file,
+                    alert_to=args.alert_to,
+                    resend_seconds=dynamic_dns_alert_resend_seconds(),
+                )
+            except ValueError as resend_exc:
+                print(f"dynamic-dns: {resend_exc}", file=sys.stderr)
+                return 2
+        return 1
     try:
         state = run_dynamic_dns(
             config,

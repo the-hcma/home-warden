@@ -12,6 +12,7 @@ import datetime
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -23,9 +24,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.catalog_checks import SyncResult
 from app.catalog_health_settings import scratch_dir
 from app.dns_address_set import sync_dns_address_set
 from app.dns_cutover import take_snapshot, write_snapshot
+from app.dns_declared import AUTO_TTL, TTL_MAX, TTL_MIN
 from app.home_warden_config import config_path
 from app.smtp_config import (
     SmtpConfigStorageError,
@@ -68,6 +71,8 @@ class DiscoveredAddresses:
     ipv4: str
     ipv6: str | None
     ipv6_note: str
+    ipv4_error: str = ""
+    ipv6_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -114,7 +119,7 @@ class DynamicDnsUpdate:
 
 def conflicting_owned_names(names: tuple[str, ...] | list[str], owned: frozenset[str]) -> list[str]:
     """Declared names this job keeps current, sorted. Declared sync must not write them."""
-    return sorted({name for name in names if name.lower() in owned})
+    return sorted({name for name in names if name.strip().lower().rstrip(".") in owned})
 
 
 def discover_addresses(
@@ -129,17 +134,28 @@ def discover_addresses(
     IPv4 comes from the optional router status URL and from `IPV4_FALLBACK_URL`. When both answer they must
     agree. IPv6 is read from `/proc/net/if_inet6` (or `proc_if_inet6`). A temporary, deprecated or tentative
     address is never published: none available leaves `ipv6` empty and explains why in `ipv6_note`, which is
-    not a discovery failure. Failing to read the file, when IPv6 is enabled, is.
+    not a discovery failure. Failing to read the file, when IPv6 is enabled, is recorded in `ipv6_error` and
+    does not block a successful IPv4 publish (and the reverse).
     """
-    if timeout <= 0:
-        raise ValueError(f"timeout must be positive, got {timeout}")
-    ipv4 = discover_ipv4(config.router_status_url, timeout=timeout, fetch=fetch)
+    _require_positive_timeout(timeout)
+    ipv4 = ""
+    ipv4_error = ""
+    try:
+        ipv4 = discover_ipv4(config.router_status_url, timeout=timeout, fetch=fetch)
+    except DiscoveryError as exc:
+        ipv4_error = str(exc)
     if not config.ipv6:
-        return DiscoveredAddresses(ipv4=ipv4, ipv6=None, ipv6_note="")
-    text = _read_if_inet6(proc_if_inet6 or _PROC_IF_INET6)
-    ipv6 = select_stable_ipv6(text)
-    note = "" if ipv6 else "no stable global IPv6 address; temporary addresses are not published"
-    return DiscoveredAddresses(ipv4=ipv4, ipv6=ipv6, ipv6_note=note)
+        return DiscoveredAddresses(ipv4=ipv4, ipv6=None, ipv6_note="", ipv4_error=ipv4_error)
+    ipv6: str | None = None
+    ipv6_note = ""
+    ipv6_error = ""
+    try:
+        text = _read_if_inet6(proc_if_inet6 or _PROC_IF_INET6)
+        ipv6 = select_stable_ipv6(text)
+        ipv6_note = "" if ipv6 else "no stable global IPv6 address; temporary addresses are not published"
+    except DiscoveryError as exc:
+        ipv6_error = str(exc)
+    return DiscoveredAddresses(ipv4=ipv4, ipv6=ipv6, ipv6_note=ipv6_note, ipv4_error=ipv4_error, ipv6_error=ipv6_error)
 
 
 def discover_ipv4(
@@ -201,14 +217,24 @@ def load_dynamic_dns_config_strict(path: Path | None = None) -> DynamicDnsConfig
 
 
 def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
-    """The last check, or None when there is no readable state file."""
+    """The last check, or None when there is no state file yet.
+
+    An unreadable or invalid state file raises DynamicDnsStorageError so the UI can say the last check is
+    unavailable instead of pretending no check has run.
+    """
     resolved = path or dynamic_dns_state_path()
     try:
-        data = json.loads(resolved.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raw = resolved.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise DynamicDnsStorageError(f"could not read dynamic DNS state at {resolved}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DynamicDnsStorageError(f"dynamic DNS state at {resolved} is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
-        return None
+        raise DynamicDnsStorageError(f"dynamic DNS state at {resolved} must be a JSON object")
     names: list[DynamicDnsNameResult] = []
     raw_names = data.get("names")
     if isinstance(raw_names, list):
@@ -287,14 +313,17 @@ def run_dynamic_dns(
     this run would publish something the last snapshot did not already cover. A dry run writes neither
     Cloudflare nor the state file, and sends no mail.
     """
-    if timeout <= 0:
-        raise ValueError(f"timeout must be positive, got {timeout}")
-    if resend_seconds < 0:
-        raise ValueError(f"resend_seconds must be >= 0, got {resend_seconds}")
+    _require_positive_timeout(timeout)
+    if not math.isfinite(resend_seconds) or resend_seconds < 0:
+        raise ValueError(f"resend_seconds must be finite and >= 0, got {resend_seconds}")
     resolved_state = state_path or dynamic_dns_state_path()
     moment = time.time() if now is None else now
     notify = alerter or (lambda message: _alert(message, alert_to))
-    previous = load_dynamic_dns_state(resolved_state)
+    try:
+        previous = load_dynamic_dns_state(resolved_state)
+    except DynamicDnsStorageError:
+        # A corrupt state file must not block publishing; the next successful check replaces it.
+        previous = None
 
     def finish(
         *,
@@ -325,12 +354,21 @@ def run_dynamic_dns(
 
     if not config.enabled or not config.names:
         return finish(ipv4="", ipv6="", ipv6_note="", names=(), error="", ok=True, snapshot_key=None)
-    try:
-        found = discover_addresses(config, timeout=timeout, fetch=fetch, proc_if_inet6=proc_if_inet6)
-    except DiscoveryError as exc:
-        return finish(ipv4="", ipv6="", ipv6_note="", names=(), error=str(exc), ok=False, snapshot_key=None)
+    found = discover_addresses(config, timeout=timeout, fetch=fetch, proc_if_inet6=proc_if_inet6)
+    discovery_errors = [text for text in (found.ipv4_error, found.ipv6_error if config.ipv6 else "") if text]
+    usable = bool(found.ipv4) or (config.ipv6 and bool(found.ipv6))
+    if not usable:
+        return finish(
+            ipv4=found.ipv4,
+            ipv6=found.ipv6 or "",
+            ipv6_note=found.ipv6_note,
+            names=(),
+            error="; ".join(discovery_errors) or found.ipv6_note or "no public address discovered",
+            ok=False,
+            snapshot_key=None,
+        )
 
-    if _can_skip(previous, found, config):
+    if not discovery_errors and _can_skip(previous, found, config):
         unchanged = tuple(
             DynamicDnsNameResult(a="unchanged", aaaa=_aaaa_skip(config, found), detail="", name=name)
             for name in config.names
@@ -375,14 +413,57 @@ def run_dynamic_dns(
         _sync_name(name, found, config, cf_headers, timeout, max_retries, dry_run=dry_run) for name in config.names
     ]
     failed = [item for item in results if item.a == "failed" or item.aaaa == "failed"]
+    error_parts = list(discovery_errors)
+    error_parts.extend(f"{item.name}: {item.detail}" for item in failed)
     return finish(
         ipv4=found.ipv4,
         ipv6=found.ipv6 or "",
         ipv6_note=found.ipv6_note,
         names=tuple(results),
-        error="" if not failed else "; ".join(f"{item.name}: {item.detail}" for item in failed),
-        ok=not failed,
+        error="; ".join(error_parts),
+        ok=not error_parts,
         snapshot_key=key,
+    )
+
+
+def record_config_failure(
+    error: str,
+    *,
+    state_path: Path | None = None,
+    alert_to: str | None = None,
+    resend_seconds: float = 6 * 3600,
+) -> DynamicDnsState:
+    """Persist a failed check and alert when `[dynamic_dns]` cannot be read for a scheduled run.
+
+    DNS writes stay refused (there is no config to publish from). The next readable check can report recovery.
+    """
+    resolved = state_path or dynamic_dns_state_path()
+    try:
+        previous = load_dynamic_dns_state(resolved)
+    except DynamicDnsStorageError:
+        previous = None
+    names = tuple(item.name for item in previous.names) if previous is not None and previous.names else ()
+    config = DynamicDnsConfig(
+        enabled=True,
+        ipv6=True if previous is None else bool(previous.ipv6) or previous.ipv6_note != "",
+        names=names or ("(unreadable-config)",),
+        ttl=previous.ttl if previous is not None else DEFAULT_TTL,
+    )
+    return _finish(
+        config,
+        previous=previous,
+        resolved_state=resolved,
+        dry_run=False,
+        notify=lambda message: _alert(message, alert_to),
+        now=time.time(),
+        resend_seconds=resend_seconds,
+        ipv4=previous.ipv4 if previous is not None else "",
+        ipv6=previous.ipv6 if previous is not None else "",
+        ipv6_note=previous.ipv6_note if previous is not None else "",
+        names=previous.names if previous is not None else (),
+        error=error,
+        ok=False,
+        snapshot_key=None,
     )
 
 
@@ -526,12 +607,14 @@ def _config_from_strict(table: dict[str, object]) -> DynamicDnsConfig:
 def _config_from(table: dict[str, object]) -> DynamicDnsConfig:
     ttl = table.get("ttl", DEFAULT_TTL)
     ttl_value = ttl if isinstance(ttl, int) and not isinstance(ttl, bool) else DEFAULT_TTL
+    if ttl_value != AUTO_TTL and not TTL_MIN <= ttl_value <= TTL_MAX:
+        ttl_value = DEFAULT_TTL
     return DynamicDnsConfig(
         enabled=_bool(table, "enabled", False),
         ipv6=_bool(table, "ipv6", True),
         names=_names_from(table.get("names")),
         router_status_url=_str(table, "router_status_url"),
-        ttl=ttl_value if 1 <= ttl_value <= 86400 else DEFAULT_TTL,
+        ttl=ttl_value,
     )
 
 
@@ -672,9 +755,12 @@ def _normalize_router_url(value: str) -> str:
 
 
 def _normalize_ttl(ttl: int) -> int:
-    if isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= 86400:
-        raise ValueError("ttl must be a whole number of seconds from 1 to 86400")
-    return ttl
+    """Cloudflare accepts automatic TTL (1) or 60–86400 on standard plans; reject 2–59 before saving."""
+    if isinstance(ttl, bool) or not isinstance(ttl, int):
+        raise ValueError(f"ttl must be `1` (automatic) or a whole number from {TTL_MIN} to {TTL_MAX}")
+    if ttl == AUTO_TTL or TTL_MIN <= ttl <= TTL_MAX:
+        return ttl
+    raise ValueError(f"ttl must be `1` (automatic) or a whole number from {TTL_MIN} to {TTL_MAX}, not {ttl}")
 
 
 def _one_name(raw: str) -> str:
@@ -707,9 +793,14 @@ def _plain_ipv4(text: str) -> str | None:
         address = ipaddress.ip_address(candidate)
     except ValueError:
         return None
-    if not isinstance(address, ipaddress.IPv4Address) or not address.is_global:
+    if not isinstance(address, ipaddress.IPv4Address) or not address.is_global or address.is_multicast:
         return None
     return str(address)
+
+
+def _require_positive_timeout(timeout: float) -> None:
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be finite and positive, got {timeout}")
 
 
 def _publish_key(config: DynamicDnsConfig, found: DiscoveredAddresses) -> str:
@@ -821,7 +912,7 @@ def _strict_ttl(table: dict[str, object]) -> int:
         return DEFAULT_TTL
     value = table["ttl"]
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("ttl must be a whole number of seconds from 1 to 86400")
+        raise ValueError(f"ttl must be `1` (automatic) or a whole number from {TTL_MIN} to {TTL_MAX}")
     return _normalize_ttl(value)
 
 
@@ -836,19 +927,32 @@ def _sync_name(
     dry_run: bool,
 ) -> DynamicDnsNameResult:
     service = {"name": name, "server_name": name}
-    a_result = sync_dns_address_set(
-        name,
-        service,
-        [found.ipv4],
-        cf_headers,
-        timeout,
-        max_retries,
-        proxied=False,
-        dry_run=dry_run,
-        verify_resolution=not dry_run,
-        ttl=config.ttl,
-        allow_other_family=True,
-    )
+    if found.ipv4:
+        a_result = sync_dns_address_set(
+            name,
+            service,
+            [found.ipv4],
+            cf_headers,
+            timeout,
+            max_retries,
+            proxied=False,
+            dry_run=dry_run,
+            verify_resolution=not dry_run,
+            ttl=config.ttl,
+            allow_other_family=True,
+        )
+    else:
+        a_result = SyncResult(name, "failed", found.ipv4_error or "no IPv4 address discovered")
+    if found.ipv6_error and config.ipv6:
+        aaaa_status = "failed"
+        aaaa_detail = found.ipv6_error
+        details = [text for text in (_trouble(a_result.status, a_result.detail), aaaa_detail) if text]
+        return DynamicDnsNameResult(
+            a=_family_status(a_result.status),
+            aaaa=aaaa_status,
+            detail="; ".join(details),
+            name=name,
+        )
     if not config.ipv6 or not found.ipv6:
         trouble = _trouble(a_result.status, a_result.detail)
         if trouble:

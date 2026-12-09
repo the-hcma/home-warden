@@ -831,16 +831,23 @@ def test_settings_routes_report_a_bad_value_and_an_unreadable_file(tmp_path: Pat
         )
         assert bad_name.status_code == 422
         assert bad_ttl.status_code == 422
-        config_file.chmod(0)
-        try:
+        # Inject the storage error: chmod(0) is not reliable on a privileged runner that can still read the file.
+        with (
+            patch(
+                "app.api.dynamic_dns_routes.load_dynamic_dns_config_strict",
+                side_effect=DynamicDnsStorageError("injected"),
+            ),
+            patch(
+                "app.api.dynamic_dns_routes.save_dynamic_dns_config",
+                side_effect=DynamicDnsStorageError("injected"),
+            ),
+        ):
             assert client.get("/settings/dynamic-dns").status_code == 500
             unreadable = client.put(
                 "/settings/dynamic-dns",
                 json={"enabled": False, "ipv6": True, "names": [], "router_status_url": "", "ttl": 120},
             )
             assert unreadable.status_code == 409
-        finally:
-            config_file.chmod(0o600)
 
 
 def test_setup_refuses_to_install_the_timer_without_uv() -> None:
@@ -852,9 +859,13 @@ def test_setup_refuses_to_install_the_timer_without_uv() -> None:
 
 def test_the_timer_can_read_the_catalog_heal_recipient() -> None:
     service = (Path(__file__).resolve().parents[2] / "etc" / "systemd" / "home-warden-dynamic-dns.service").read_text()
+    certbot = service.index("EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env")
     catalog = service.index("EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-catalog-heal.env")
     own = service.index("EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns.env")
-    assert catalog < own
+    scratch = service.index('Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"')
+    assert certbot < catalog < own < scratch
+    assert "Group=@@OWNER@@" not in service
+    assert 'ExecStart="@@REPO_DIR@@/scripts/dynamic-dns"' in service
     example = (Path(__file__).resolve().parents[2] / "etc" / "home-warden-dynamic-dns.env.example").read_text()
     assert "DYNAMIC_DNS_ALERT_TO" in example
 

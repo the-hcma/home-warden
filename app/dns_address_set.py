@@ -176,6 +176,36 @@ def sync_dns_address_set(
             return SyncResult(
                 name, "manual", f"{record_type}={', '.join(wanted)} present for {domain}{left_note}: delete by hand"
             )
+        # API already matches. Still ask the nameserver when verification is on: a prior failed check can leave
+        # the zone correct in Cloudflare while the authoritative answer is still stale, and mapping that to
+        # "unchanged" would let later runs skip forever.
+        if dry_run or not verify_resolution or proxied or not nameservers:
+            return SyncResult(name, "noop", f"{record_type}={', '.join(wanted)} already correct in zone {zone_name}")
+
+        def _unexpected_noop(answers: list[str]) -> list[str]:
+            return sorted({a.rstrip(".") for a in answers} - set(wanted)) if not allow_extra else []
+
+        def _missing_noop(answers: list[str]) -> list[str]:
+            return [address for address in wanted if address not in {a.rstrip(".") for a in answers}]
+
+        answers, attempts = wait_for_authoritative_answer(
+            lambda: _resolve_via_authoritative_ns(domain, record_type, nameservers[0], timeout),
+            lambda found: not _missing_noop(found) and not _unexpected_noop(found),
+        )
+        if answers is not None:
+            not_answered = _missing_noop(answers)
+            unexpected = _unexpected_noop(answers)
+            if not_answered or unexpected:
+                problem = (
+                    f"missing {', '.join(not_answered)}" if not_answered else f"also answers {', '.join(unexpected)}"
+                )
+                return SyncResult(
+                    name,
+                    "failed",
+                    f"API already has {record_type}={', '.join(wanted)} but {nameservers[0]} answers {answers}, "
+                    f"{problem} (checked {attempts} time(s)); ask it again with "
+                    f"`dig +short {domain} {record_type} @{nameservers[0]}`",
+                )
         return SyncResult(name, "noop", f"{record_type}={', '.join(wanted)} already correct in zone {zone_name}")
     if dry_run:
         verb = "would-update" if (moves or retag) else "would-create"

@@ -215,7 +215,9 @@ def main() -> int:
     code, protected = _protected_names()
     if code:
         return code
-    blocked = _refuse_owned_names([str(service.get("server_name") or "") for service, _target in jobs], protected)
+    blocked = _refuse_owned_names(
+        [_normalize_name(str(service.get("server_name") or "")) for service, _target in jobs], protected
+    )
     if blocked:
         return blocked
     try:

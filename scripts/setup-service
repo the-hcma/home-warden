@@ -697,6 +697,21 @@ check_prerequisites() {
       "(install it: https://docs.astral.sh/uv/)" >&2
     missing=1
   fi
+  # The dynamic-dns unit is always installed, so its substituted paths must pass the sed-safety check even when
+  # catalog-heal / infra-health / the web UI are off and their own path checks are skipped.
+  local ddns_label ddns_value ddns_problem
+  for ddns_label in repo_dir HOME scratch_dir conf_dir XDG_CONFIG_HOME; do
+    case "${ddns_label}" in
+      HOME) ddns_value="${HOME}" ;;
+      XDG_CONFIG_HOME) ddns_value="${XDG_CONFIG_HOME:-${HOME}/.config}" ;;
+      *) ddns_value="${!ddns_label}" ;;
+    esac
+    if ddns_problem="$(unit_path_problem "${ddns_value}")"; then
+      echo "ERROR: ${ddns_label} (${ddns_value@Q}) ${ddns_problem};" \
+        "the dynamic-dns unit cannot be installed with it" >&2
+      missing=1
+    fi
+  done
   if ((catalog_heal_enabled)); then
     if [[ ! -f "${services_json}" ]]; then
       echo "ERROR: SERVICES_JSON_PATH not found: ${services_json}" >&2

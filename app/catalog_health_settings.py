@@ -6,6 +6,7 @@ operator only has to learn one convention.
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -103,7 +104,14 @@ def dns_sync_target() -> str | None:
 
 def dynamic_dns_alert_resend_seconds() -> float:
     """How often an ongoing dynamic-DNS failure re-alerts (`DYNAMIC_DNS_RESEND_SEC`, default 6 hours)."""
-    return float(os.environ.get("DYNAMIC_DNS_RESEND_SEC", str(6 * 3600)))
+    raw = os.environ.get("DYNAMIC_DNS_RESEND_SEC", str(6 * 3600))
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"DYNAMIC_DNS_RESEND_SEC must be a finite number of seconds, got {raw!r}") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"DYNAMIC_DNS_RESEND_SEC must be finite and >= 0, got {raw!r}")
+    return value
 
 
 def local_pdns_port() -> int:
