@@ -63,7 +63,14 @@ tracker.example.test CNAME .
 
 def test_validate_rejects_malformed_soa_ns_and_owner() -> None:
     assert "SOA" in (validate_ads_rpz(b"@ SOA broken\n@ NS localhost.\n", previous_size=0, min_ratio=0.5) or "")
-    assert "NS" in (validate_ads_rpz(b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS broken..\n", previous_size=0, min_ratio=0.5) or "")
+    assert "NS" in (
+        validate_ads_rpz(
+            b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS broken..\n",
+            previous_size=0,
+            min_ratio=0.5,
+        )
+        or ""
+    )
     assert "invalid owner" in (
         validate_ads_rpz(
             b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS localhost.\nfoo..example CNAME .\n",
