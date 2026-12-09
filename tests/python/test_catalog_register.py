@@ -376,3 +376,20 @@ def test_append_domain_inserts_missing_leading_newline(tmp_path: Path) -> None:
     path.write_text("app.example.com")
     append_domain(path, "other.example.com")
     assert path.read_text() == "app.example.com\nother.example.com\n"
+
+
+def test_register_does_not_write_a_name_dynamic_dns_owns() -> None:
+    refusal = "app.example.com is kept current by dynamic DNS; this command will not write it"
+    with (
+        patch("app.catalog_register.get_service", return_value=CATALOG["services"][0]),
+        patch("app.catalog_register.check_local_dns", return_value=LOCAL_DNS_OK),
+        patch("app.catalog_register.check_upstream", return_value=UPSTREAM_OK),
+        patch("app.catalog_register.refused_owned_name", return_value=refusal),
+        patch("app.catalog_register.sync_dns_record") as sync,
+        patch("app.catalog_register.ensure_cert", return_value=RegisterStepResult("cert", "skip", "not run")),
+        patch("app.catalog_register.render_preview", return_value=OK_PREVIEW),
+    ):
+        results = register_service("svc", CATALOG, **_base_kwargs(apply=True))
+    sync.assert_not_called()
+    dns = next(step for step in results if step.step == "external_dns")
+    assert dns.status == "skip" and dns.detail == refusal

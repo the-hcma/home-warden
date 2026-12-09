@@ -49,6 +49,7 @@ from pathlib import Path
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
 from app.catalog_register import ensure_cert
+from app.dynamic_dns import DynamicDnsStorageError, refused_owned_name
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
@@ -338,6 +339,12 @@ def _heal_dns(
 ) -> HealStepResult:
     if not dns_target:
         return HealStepResult(check.service, "dns", "failed", "no dns_target configured -- cannot heal external DNS")
+    try:
+        refusal = refused_owned_name(str(service.get("server_name") or ""))
+    except DynamicDnsStorageError as exc:
+        return HealStepResult(check.service, "dns", "failed", str(exc))
+    if refusal:
+        return HealStepResult(check.service, "dns", "skip", refusal)
     sync = sync_dns_record(
         check.service, service, dns_target, cf_headers, timeout, max_retries, proxied=proxied, dry_run=False
     )

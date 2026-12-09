@@ -243,6 +243,17 @@ def owned_names(path: Path | None = None) -> frozenset[str]:
     return frozenset(name.lower() for name in config.names)
 
 
+def refused_owned_name(name: str) -> str | None:
+    """Why another home-warden path must not write `name`, or None when this job does not own it.
+
+    Raises DynamicDnsStorageError when the config cannot be read, so the caller cannot assume the name is free.
+    """
+    hits = conflicting_owned_names([name], owned_names())
+    if not hits:
+        return None
+    return f"{hits[0]} is kept current by dynamic DNS; this command will not write it"
+
+
 def run_dynamic_dns(
     config: DynamicDnsConfig,
     *,
