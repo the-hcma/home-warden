@@ -18,6 +18,7 @@ from __future__ import annotations
 import fcntl
 import os
 import tempfile
+import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from pathlib import Path
 from app.home_warden_config import config_path
 
 SMTP_TABLE = "smtp"
+_LOCK_WAIT_SECONDS = 10.0
 _UPDATE_ATTEMPTS = 5
 DEFAULT_PORT = 25
 
@@ -58,7 +60,9 @@ class SmtpConfigUpdate:
     stored password" (mirrors domesti-bot's draft-password contract) --
     the web UI never re-sends a password it didn't just receive from the
     operator, so a blank field must not silently clear a working relay
-    credential.
+    credential. It keeps it only for the relay it was saved for: if host,
+    port or username differ from the stored ones when the write happens, the
+    password is cleared, never carried over to another relay.
     """
 
     from_address: str
@@ -103,8 +107,17 @@ def save_smtp_config(update: SmtpConfigUpdate, path: Path | None = None) -> Smtp
     def upsert(data: dict[str, object]) -> bool:
         password = update.password
         if password is None:
-            existing = data.get(SMTP_TABLE)
-            password = _str(existing, "password") if isinstance(existing, dict) else ""
+            # "Keep the stored password" -- but only for the relay it was saved for. This is decided here, against the
+            # table as it is at this attempt, not from an earlier read: if the file changed under the save (an edit
+            # that pointed it at another relay), the new relay's password must not be carried over to this one.
+            current = _smtp_config_from(data)
+            same_relay = (
+                current is not None
+                and current.host.strip() == update.host.strip()
+                and current.port == update.port
+                and current.username.strip() == update.username.strip()
+            )
+            password = current.password if current is not None and same_relay else ""
         config = SmtpConfig(
             from_address=update.from_address.strip(),
             host=update.host.strip(),
@@ -175,6 +188,23 @@ def _int(table: dict[str, object], key: str, default: int) -> int:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return default
+
+
+def _lock(lock_fd: int, path: Path) -> None:
+    """Take the exclusive lock, waiting at most _LOCK_WAIT_SECONDS: a writer that never lets go must not hang the web
+    request behind it, so the save fails with an error the page can show."""
+    deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise SmtpConfigStorageError(
+                    f"{path} is being updated by another process (the lock was not released in "
+                    f"{_LOCK_WAIT_SECONDS:g} seconds); nothing was written"
+                ) from None
+            time.sleep(0.05)
 
 
 def _parse_for_write(path: Path, raw: bytes) -> dict[str, object]:
@@ -306,7 +336,7 @@ def _update_config(path: Path, change: Callable[[dict[str, object]], bool]) -> N
     except OSError as exc:
         raise SmtpConfigStorageError(f"cannot take the lock for {path}: {exc}") from exc
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock(lock_fd, path)
         for _ in range(_UPDATE_ATTEMPTS):
             before = _read_bytes(path)
             data = _parse_for_write(path, before)
