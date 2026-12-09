@@ -45,12 +45,20 @@ def check_runtime(name: str, entry: dict, *, hostname: str, timeout: float) -> C
     if not _host_is_this_machine(declared.host, hostname):
         return CheckResult(name, "runtime", "skip", f"units run on {declared.host}, not this machine")
 
+    scoped: list[tuple[str, str]] = []
+    missing_scope: list[str] = []
+    for unit, scope in declared.units:
+        if scope == "system" or scope == "user":
+            scoped.append((unit, scope))
+        else:
+            missing_scope.append(unit)
+    if missing_scope:
+        detail = "; ".join(f"{unit} has no scope" for unit in missing_scope)
+        return CheckResult(name, "runtime", "fail", detail)
+
     problems: list[str] = []
     passing: list[str] = []
-    for unit, scope in declared.units:
-        if scope not in _SCOPES:
-            problems.append(f"{unit} has no scope")
-            continue
+    for unit, scope in scoped:
         problem, state = _query_unit(unit, scope, timeout)
         if state is None:
             problems.append(f"{unit}: {problem or 'systemctl show returned no state'}")
@@ -118,7 +126,9 @@ def parse_managed_by(value: object) -> ManagedBy:
 
 _PASSING_STATES = frozenset({"active", "reloading"})
 _SCOPES = frozenset({"system", "user"})
-_UNIT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9:@_.-]{0,254}\Z")
+# systemd unit names include a leading underscore and `\xNN` escapes (`-` in an instance is `\x2d`).
+# A slash, a leading dash or dot, or whitespace is rejected so a path or a flag is not passed through.
+_UNIT_NAME = re.compile(r"[A-Za-z0-9_\\][A-Za-z0-9:@_.\\-]{0,254}\Z")
 
 
 def _bus_unreachable(stderr: str) -> bool:
@@ -137,7 +147,6 @@ def _command(unit: str, scope: str) -> list[str]:
             "--no-pager",
             "--property=ActiveState",
             "--property=LoadState",
-            "--value",
             "--",
             unit,
         ]
@@ -207,11 +216,21 @@ def _query_unit(unit: str, scope: str, timeout: float) -> tuple[str | None, tupl
 
 
 def _states(stdout: str) -> tuple[str, str] | None:
-    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-    if len(lines) < 2:
-        return None
-    active = lines[0].split("=", 1)[1] if "=" in lines[0] else lines[0]
-    load = lines[1].split("=", 1)[1] if "=" in lines[1] else lines[1]
+    """Read ActiveState and LoadState by name.
+
+    systemd 259 prints LoadState before ActiveState even when ActiveState is requested first,
+    so line order is not property order. `--value` would hide the names and swap the two states.
+    """
+    found: dict[str, str] = {}
+    for line in stdout.splitlines():
+        text = line.strip()
+        if "=" not in text:
+            continue
+        key, value = text.split("=", 1)
+        if key in {"ActiveState", "LoadState"} and value:
+            found[key] = value
+    active = found.get("ActiveState")
+    load = found.get("LoadState")
     if not active or not load:
         return None
     return active, load

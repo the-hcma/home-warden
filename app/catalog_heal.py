@@ -359,6 +359,9 @@ def _maybe_alert(
     # Coverage notices are one message for the run. `_send_coverage_alerts` owns their records.
     if result.dimension == "coverage":
         return
+    # A skip did not observe this dimension, so it must not clear an earlier failure or send a recovery.
+    if result.action == "skip":
+        return
     key = f"{result.service}:{result.dimension}:alert"
     entry = state.setdefault(key, {})
     was_bad = entry.get("last_status") == "bad"

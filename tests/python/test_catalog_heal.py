@@ -499,6 +499,51 @@ def test_runtime_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
     assert real_run == [HealStepResult("svc", "runtime", "alert-only", "example.service is inactive")]
 
 
+def test_runtime_ok_after_a_failure_sends_recovery(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    with patch("app.catalog_heal.send_email") as mock_send:
+        _heal(
+            [CheckResult("svc", "runtime", "fail", "example.service is inactive")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_called_once()
+    with patch("app.catalog_heal.send_email") as mock_send:
+        _heal(
+            [CheckResult("svc", "runtime", "ok", "example.service is active")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_called_once()
+    assert _load_state(state_path)["svc:runtime:alert"]["last_status"] == "good"
+
+
+def test_runtime_skip_does_not_clear_a_failure_alert(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    with patch("app.catalog_heal.send_email"):
+        _heal(
+            [CheckResult("svc", "runtime", "fail", "example.service is inactive")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        _heal(
+            [CheckResult("svc", "runtime", "skip", "units run on other.example, not this machine")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert _load_state(state_path)["svc:runtime:alert"]["last_status"] == "bad"
+
+
 def test_upstream_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
     results = _heal([UPSTREAM_FAIL], apply_cert=True, apply_dns=True, state_path=tmp_path / "state.json")
     assert results == [HealStepResult("svc", "upstream", "alert-only", "unreachable")]

@@ -17,11 +17,15 @@ def _show(
     *,
     returncode: int = 0,
     stderr: str = "",
+    load_first: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    active_line = f"ActiveState={active}"
+    load_line = f"LoadState={load}"
+    stdout = f"{load_line}\n{active_line}\n" if load_first else f"{active_line}\n{load_line}\n"
     return subprocess.CompletedProcess(
         args=["systemctl"],
         returncode=returncode,
-        stdout=f"{active}\n{load}\n",
+        stdout=stdout,
         stderr=stderr,
     )
 
@@ -59,8 +63,11 @@ def test_active_system_unit_passes_without_the_user_flag() -> None:
     command = run.call_args.args[0]
     assert command[0] == "systemctl"
     assert "--user" not in command
+    assert "--value" not in command
     assert "show" in command
     assert "--no-ask-password" in command
+    assert "--property=ActiveState" in command
+    assert "--property=LoadState" in command
     assert command[-1] == "example.service"
     assert run.call_args.kwargs["timeout"] == 5
 
@@ -80,6 +87,13 @@ def test_deactivating_unit_fails() -> None:
 
     assert result.status == "fail"
     assert result.detail == "example.service is deactivating"
+
+
+def test_escaped_instance_name_is_checked() -> None:
+    result, run = _run({"host": "box.example", "scope": "system", "unit": "app@foo\\x2dbar.service"})
+
+    assert result.status == "ok"
+    assert run.call_args.args[0][-1] == "app@foo\\x2dbar.service"
 
 
 def test_failed_unit_fails() -> None:
@@ -156,6 +170,43 @@ def test_invalid_scope_fails_the_entry_without_probing() -> None:
     run.assert_not_called()
 
 
+def test_leading_dash_is_not_a_unit_name() -> None:
+    result, run = _run({"host": "box.example", "scope": "system", "unit": "-example.service"})
+
+    assert result.status == "fail"
+    assert "systemd unit name" in result.detail
+    run.assert_not_called()
+
+
+def test_leading_dot_is_not_a_unit_name() -> None:
+    result, run = _run({"host": "box.example", "scope": "system", "unit": ".example.service"})
+
+    assert result.status == "fail"
+    assert "systemd unit name" in result.detail
+    run.assert_not_called()
+
+
+def test_leading_underscore_unit_name_is_checked() -> None:
+    result, run = _run({"host": "box.example", "scope": "system", "unit": "_worker.service"})
+
+    assert result == CheckResult("svc", "runtime", "ok", "_worker.service is active")
+    run.assert_called_once()
+
+
+def test_load_state_before_active_state_still_names_the_active_state() -> None:
+    ok, _ok_run = _run(
+        {"host": "box.example", "scope": "system", "unit": "example.service"},
+        show=_show("active", load_first=True),
+    )
+    failed, _failed_run = _run(
+        {"host": "box.example", "scope": "system", "unit": "example.service"},
+        show=_show("inactive", load_first=True),
+    )
+
+    assert ok == CheckResult("svc", "runtime", "ok", "example.service is active")
+    assert failed.detail == "example.service is inactive"
+
+
 def test_malformed_managed_by_fails_the_entry() -> None:
     result, run = _run(["example.service"])
 
@@ -208,6 +259,28 @@ def test_note_without_a_unit_is_a_skip() -> None:
 
     assert result.status == "skip"
     assert result.detail == "no unit declared"
+    run.assert_not_called()
+
+
+def test_one_missing_scope_does_not_probe_the_others() -> None:
+    with patch("app.catalog_runtime.subprocess.run") as run:
+        result = check_runtime(
+            "svc",
+            {
+                "managed_by": {
+                    "host": "box.example",
+                    "units": [
+                        {"scope": "system", "unit": "example.service"},
+                        {"unit": "example-db.service"},
+                    ],
+                }
+            },
+            hostname="box.example",
+            timeout=5,
+        )
+
+    assert result.status == "fail"
+    assert result.detail == "example-db.service has no scope"
     run.assert_not_called()
 
 
