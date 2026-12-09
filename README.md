@@ -18,6 +18,7 @@ The longer-term goal: a one-stop front door for all home services, local and rem
 - **Automatic config-watch reload** (`home-warden-reload.path`) — edits to the home nginx conf trigger `nginx -t` then a reload; bad syntax never reaches live workers.
 - **Cert renewal** (`home-warden-certbot.timer`, daily) — DNS-01 via Cloudflare, `scripts/cert-renewer`, reloads nginx after a successful renew.
 - **Healthcheck email alarms** (`home-warden-healthcheck.timer`, every minute) — probes the live service and HTTPS endpoint; emails on failure and recovery.
+- **Dynamic public DNS** (`home-warden-dynamic-dns.timer`, every 2 minutes) — keeps the names configured in the admin UI pointed at this host. See [docs/dynamic-dns.md](./docs/dynamic-dns.md).
 - **Host-pinned by design** — every mutating script refuses to run anywhere but the one host it's been explicitly confirmed on (`scripts/lib/host-guard`); see [Designated host](./docs/host-prerequisites.md#designated-host).
 
 ## Docs
@@ -27,6 +28,7 @@ The longer-term goal: a one-stop front door for all home services, local and rem
 | [docs/architecture-socket-activation.md](./docs/architecture-socket-activation.md) | How socket activation works; security posture and known gaps |
 | [docs/configuration-repository.md](./docs/configuration-repository.md) | The private repository that holds what home-warden serves and checks: suggested layout, settings, what never goes in it |
 | [docs/client-pki.md](./docs/client-pki.md) | Private client-certificate CA: purpose, threat model, lifecycle |
+| [docs/dynamic-dns.md](./docs/dynamic-dns.md) | Public A/AAAA updates for this host, configured and checked in the admin UI |
 | [docs/host-migration.md](./docs/host-migration.md) | Moving the front door to a replacement host: staged cutover, parity checks, rollback |
 | [docs/host-prerequisites.md](./docs/host-prerequisites.md) | Ubuntu 26 host install, day-2 ops, unit reference |
 | [PLAN.md](./PLAN.md) | Original design rationale, phases, open questions |

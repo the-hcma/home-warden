@@ -266,8 +266,35 @@ type InfraViewState = {
   loading: boolean;
   refreshing: boolean;
 };
+type DynamicDnsConfigOut = {
+  enabled: boolean;
+  ipv6: boolean;
+  names: string[];
+  router_status_url: string;
+  ttl: number;
+};
+type DynamicDnsNameOut = {
+  a: string;
+  aaaa: string;
+  detail: string;
+  name: string;
+};
+type DynamicDnsStateOut = {
+  checked_at: string;
+  checked_at_display: string;
+  enabled: boolean;
+  error: string;
+  ipv4: string;
+  ipv6: string;
+  ipv6_note: string;
+  names: DynamicDnsNameOut[];
+  ok: boolean;
+  ttl: number;
+};
 type DnsViewState = {
   data: DnsRecordsResponse | null;
+  dynamic: DynamicDnsStateOut | null;
+  dynamicError: string | null;
   error: string | null;
   loading: boolean;
   refreshing: boolean;
@@ -2416,6 +2443,8 @@ function mountLoginForm(root: HTMLElement): void {
 function mountDnsView(root: HTMLElement): () => void {
   const state: DnsViewState = {
     data: null,
+    dynamic: null,
+    dynamicError: null,
     error: null,
     loading: true,
     refreshing: false,
@@ -2459,6 +2488,18 @@ function mountDnsView(root: HTMLElement): () => void {
     if (disposed || currentRequest !== requestVersion) {
       return;
     }
+    try {
+      state.dynamic = await readDynamicDnsState();
+      state.dynamicError = null;
+    } catch (error: unknown) {
+      if (disposed || currentRequest !== requestVersion) {
+        return;
+      }
+      state.dynamicError = error instanceof Error ? error.message : "Failed to load the dynamic DNS check";
+    }
+    if (disposed || currentRequest !== requestVersion) {
+      return;
+    }
     state.loading = false;
     state.refreshing = false;
     safeRender();
@@ -2497,7 +2538,7 @@ function mountDnsView(root: HTMLElement): () => void {
     if (state.loading && !state.data) {
       const loadingNode = document.createElement("p");
       loadingNode.textContent = "Loading DNS records…";
-      container.append(controls, loadingNode);
+      container.append(controls, renderDynamicDnsCheck(), loadingNode);
       root.replaceChildren(container);
       return;
     }
@@ -2505,13 +2546,74 @@ function mountDnsView(root: HTMLElement): () => void {
     if (!state.data) {
       const emptyNode = document.createElement("p");
       emptyNode.textContent = "DNS record data is not available yet.";
-      container.append(controls, emptyNode);
+      container.append(controls, renderDynamicDnsCheck(), emptyNode);
       root.replaceChildren(container);
       return;
     }
 
-    container.append(controls, renderDnsTable(state.data));
+    container.append(controls, renderDynamicDnsCheck(), renderDnsTable(state.data));
     root.replaceChildren(container);
+  }
+
+  function renderDynamicDnsCheck(): HTMLElement {
+    const section = document.createElement("section");
+    const title = document.createElement("h3");
+    const summary = document.createElement("p");
+    title.textContent = "Dynamic DNS";
+    styleSection(section);
+    section.append(title);
+    if (state.dynamicError) {
+      summary.classList.add("error-banner");
+      summary.textContent = state.dynamicError;
+      section.append(summary);
+      return section;
+    }
+    const check = state.dynamic;
+    if (!check) {
+      summary.textContent = "No dynamic DNS check has run yet.";
+      section.append(summary);
+      return section;
+    }
+    summary.classList.add(check.ok ? "message" : "error-banner");
+    if (!check.enabled) {
+      summary.textContent = `Dynamic DNS is off. Last looked at ${check.checked_at_display}.`;
+    } else if (!check.ok) {
+      summary.textContent = `Check failed at ${check.checked_at_display}: ${check.error}`;
+    } else {
+      const addresses = [check.ipv4, check.ipv6].filter((address) => address !== "");
+      summary.textContent = `Last check ${check.checked_at_display}. Addresses: ${addresses.join(", ") || "(none)"}.`;
+    }
+    section.append(summary);
+    if (check.ipv6_note) {
+      const note = document.createElement("p");
+      note.classList.add("message");
+      note.textContent = check.ipv6_note;
+      section.append(note);
+    }
+    if (check.names.length > 0) {
+      const table = document.createElement("table");
+      const header = document.createElement("tr");
+      styleTable(table);
+      for (const label of ["Name", "A", "AAAA", "Detail"]) {
+        const cell = document.createElement("th");
+        cell.textContent = label;
+        styleTableCell(cell, true);
+        header.append(cell);
+      }
+      table.append(header);
+      for (const name of check.names) {
+        const row = document.createElement("tr");
+        for (const value of [name.name, name.a, name.aaaa, name.detail]) {
+          const cell = document.createElement("td");
+          cell.textContent = value;
+          styleTableCell(cell);
+          row.append(cell);
+        }
+        table.append(row);
+      }
+      section.append(table);
+    }
+    return section;
   }
 
   function renderDnsTable(data: DnsRecordsResponse): HTMLElement {
@@ -2899,6 +3001,115 @@ function formatTimestamp(value: Date | null | string | undefined): string {
   return `${local} ${part("timeZoneName")} (${date.toISOString().slice(0, 19)}Z)`;
 }
 
+function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
+  const card = document.createElement("section");
+  const heading = document.createElement("h2");
+  const lead = document.createElement("p");
+  const status = document.createElement("p");
+  const form = document.createElement("form");
+  const enabledLabel = document.createElement("label");
+  const enabledInput = document.createElement("input");
+  const ipv6Label = document.createElement("label");
+  const ipv6Input = document.createElement("input");
+  const namesLabel = document.createElement("label");
+  const namesInput = document.createElement("textarea");
+  const saveButton = document.createElement("button");
+  let request = 0;
+
+  styleSection(card);
+  heading.textContent = "Dynamic DNS";
+  lead.classList.add("message");
+  lead.textContent =
+    "Keep these names pointed at this host. The timer publishes a stable IPv6 address and leaves temporary ones unpublished. The Cloudflare token is the one already in conf/cloudflare.ini.";
+  enabledInput.type = "checkbox";
+  ipv6Input.type = "checkbox";
+  ipv6Input.checked = true;
+  enabledLabel.append(enabledInput, " Enabled");
+  ipv6Label.append(ipv6Input, " Publish IPv6");
+  namesLabel.textContent = "Names, one per line";
+  namesInput.rows = 4;
+  form.noValidate = true;
+  saveButton.type = "submit";
+  saveButton.textContent = "Save dynamic DNS";
+  form.append(enabledLabel, document.createElement("br"), ipv6Label, document.createElement("br"));
+  form.append(namesLabel, document.createElement("br"), namesInput, document.createElement("br"));
+  const ttlInput = appendTextInput(form, "Record TTL (seconds)", "120", () => {}, "number");
+  const routerInput = appendTextInput(form, "Router status URL (optional)", "", () => {});
+  form.append(saveButton);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void save();
+  });
+  status.textContent = "Loading dynamic DNS settings…";
+  card.append(heading, lead, status, form);
+  void load();
+  return card;
+
+  async function load(): Promise<void> {
+    const current = ++request;
+    try {
+      const config = await readDynamicDnsConfig();
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      enabledInput.checked = config.enabled;
+      ipv6Input.checked = config.ipv6;
+      namesInput.value = config.names.join("\n");
+      ttlInput.value = String(config.ttl);
+      routerInput.value = config.router_status_url;
+      status.classList.remove("error-banner");
+      status.textContent = config.enabled ? "Dynamic DNS is on." : "Dynamic DNS is off. Saving turns the timer's behavior on or off; the timer itself stays installed.";
+    } catch (error: unknown) {
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      status.classList.add("error-banner");
+      status.textContent = error instanceof Error ? error.message : "Failed to load dynamic DNS settings";
+    }
+  }
+
+  async function save(): Promise<void> {
+    const current = ++request;
+    saveButton.disabled = true;
+    const ttl = Number(ttlInput.value);
+    try {
+      const saved = await fetchJson<DynamicDnsConfigOut>("/settings/dynamic-dns", {
+        body: JSON.stringify({
+          enabled: enabledInput.checked,
+          ipv6: ipv6Input.checked,
+          names: namesInput.value
+            .split("\n")
+            .map((name) => name.trim())
+            .filter((name) => name !== ""),
+          router_status_url: routerInput.value.trim(),
+          ttl: Number.isInteger(ttl) ? ttl : 0,
+        }),
+        headers: { "Content-Type": "application/json" },
+        method: "PUT",
+      });
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      enabledInput.checked = saved.enabled;
+      ipv6Input.checked = saved.ipv6;
+      namesInput.value = saved.names.join("\n");
+      ttlInput.value = String(saved.ttl);
+      routerInput.value = saved.router_status_url;
+      status.classList.remove("error-banner");
+      status.classList.add("message");
+      status.textContent = "Saved. The next timer run uses these settings.";
+    } catch (error: unknown) {
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      status.classList.add("error-banner");
+      status.textContent = error instanceof Error ? error.message : "Failed to save dynamic DNS settings";
+    } finally {
+      saveButton.disabled = false;
+    }
+  }
+}
+
 function mountSettingsPanel(root: HTMLElement): () => void {
   // Inputs are built ONCE and never torn down/rebuilt on a keystroke --
   // only their .value is ever set imperatively (on initial load, on save,
@@ -2979,7 +3190,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   styleSection(card);
   currentHost.classList.add("message");
   card.append(heading, lead, currentHost, statusHost, form, testHeading, testForm);
-  root.replaceChildren(card);
+  root.replaceChildren(card, mountDynamicDnsCard(() => disposed));
 
   updateButtons();
   updateStatus();
@@ -3330,6 +3541,14 @@ async function readInfrastructureAgreement(): Promise<AgreementResponse> {
     method: "GET",
     signal: AbortSignal.timeout(INFRASTRUCTURE_TIMEOUT_MS),
   });
+}
+
+async function readDynamicDnsConfig(): Promise<DynamicDnsConfigOut> {
+  return fetchJson<DynamicDnsConfigOut>("/settings/dynamic-dns", { method: "GET" });
+}
+
+async function readDynamicDnsState(): Promise<DynamicDnsStateOut | null> {
+  return fetchJson<DynamicDnsStateOut | null>("/settings/dynamic-dns/state", { method: "GET" });
 }
 
 async function readDnsRecords(): Promise<DnsRecordsResponse> {

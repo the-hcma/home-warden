@@ -189,6 +189,16 @@ def test_reconcile_leaves_a_zone_that_already_matches_alone(zone, declared_file)
     assert fake.writes() == []
 
 
+def test_reconcile_does_not_write_a_name_dynamic_dns_owns(zone, declared_file) -> None:
+    fake = zone(LIVE)
+    results = _reconcile(load_declared(declared_file()), skip_names=frozenset({"apex.example.com"}))
+    by_service = {r.service: r.status for r in results}
+    assert by_service["apex.example.com A"] == "manual"
+    assert by_service["apex.example.com AAAA"] == "manual"
+    assert by_service["www.example.com CNAME"] == "noop"
+    assert [body.get("name") for _method, body in fake.writes()] == []
+
+
 def test_reconcile_creates_and_adjusts_only_what_differs(zone, declared_file) -> None:
     fake = zone(
         [

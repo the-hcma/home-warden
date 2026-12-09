@@ -69,6 +69,7 @@ from app.dns_declared import (
     undeclared_records,
     zone_conflicts,
 )
+from app.dynamic_dns import DynamicDnsStorageError, conflicting_owned_names, owned_names
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -301,9 +302,19 @@ def _declared(args: argparse.Namespace) -> int:
     try:
         declared = load_declared(args.declared)
         cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
-    except (FileNotFoundError, ValueError) as e:
+        protected = owned_names()
+    except (FileNotFoundError, ValueError, DynamicDnsStorageError) as e:
         print(f"catalog-dns-sync: {e}", file=sys.stderr)
         return 2
+    overlap = conflicting_owned_names([record.name for record in declared.records], protected)
+    if overlap:
+        print(
+            "catalog-dns-sync: "
+            + ", ".join(overlap)
+            + " is kept current by dynamic DNS; remove it from the declared file before applying",
+            file=sys.stderr,
+        )
+        return 1
     if cf_headers is None:
         print(f"catalog-dns-sync: no Cloudflare credentials at {args.cloudflare_credentials}", file=sys.stderr)
         return 2
@@ -354,6 +365,7 @@ def _declared(args: argparse.Namespace) -> int:
         args.max_retries,
         dry_run=args.dry_run,
         verify_resolution=not args.no_verify_resolution,
+        skip_names=protected,
     )
     if args.verbose:
         for r in results:

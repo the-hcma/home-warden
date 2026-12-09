@@ -1,0 +1,326 @@
+"""Dynamic DNS discovery, updates, settings, and the settings API (#337)."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api.app import create_app
+from app.catalog_checks import SyncResult
+from app.dynamic_dns import (
+    DynamicDnsConfig,
+    DynamicDnsNameResult,
+    DynamicDnsState,
+    DynamicDnsUpdate,
+    conflicting_owned_names,
+    discover_addresses,
+    discover_ipv4,
+    load_dynamic_dns_config,
+    owned_names,
+    run_dynamic_dns,
+    save_dynamic_dns_config,
+    select_stable_ipv6,
+)
+from app.smtp_config import SmtpConfigUpdate, load_smtp_config, save_smtp_config
+
+IPV4 = "1.2.3.4"
+OTHER_IPV4 = "1.2.3.5"
+STABLE = "2606:4700:4700::1001"
+OTHER_STABLE = "2606:4700:4700::1111"
+TEMPORARY = "2606:4700:4700::1"
+
+
+def _proc(address: str, flags: int) -> str:
+    raw = ipaddress.IPv6Address(address).exploded.replace(":", "")
+    return f"{raw} 01 40 00 {flags:02x} eth0\n"
+
+
+def _config(**overrides: object) -> DynamicDnsConfig:
+    values: dict[str, object] = {
+        "enabled": True,
+        "ipv6": True,
+        "names": ("apex.example.com",),
+        "router_status_url": "",
+        "ttl": 120,
+    }
+    values.update(overrides)
+    return DynamicDnsConfig(**values)  # type: ignore[arg-type]
+
+
+def _state(**overrides: object) -> DynamicDnsState:
+    values: dict[str, object] = {
+        "checked_at": "2026-12-08T22:00:00Z",
+        "enabled": True,
+        "error": "",
+        "ipv4": IPV4,
+        "ipv6": STABLE,
+        "ipv6_note": "",
+        "names": (DynamicDnsNameResult(a="unchanged", aaaa="unchanged", detail="", name="apex.example.com"),),
+        "ok": True,
+        "ttl": 120,
+    }
+    values.update(overrides)
+    return DynamicDnsState(**values)  # type: ignore[arg-type]
+
+
+def _agree(url: str, timeout: float) -> str:
+    assert timeout > 0
+    if url.endswith("/status"):
+        return json.dumps({"wan": {"localIpAddress": IPV4}})
+    return f"{IPV4}\n"
+
+
+def test_select_stable_ipv6_ignores_temporary_and_picks_the_lowest_stable() -> None:
+    text = _proc(TEMPORARY, 0x01) + _proc(OTHER_STABLE, 0x80) + _proc(STABLE, 0x80) + _proc(STABLE, 0x20)
+    assert select_stable_ipv6(text) == STABLE
+
+
+def test_select_stable_ipv6_is_none_when_every_address_is_temporary() -> None:
+    assert select_stable_ipv6(_proc(TEMPORARY, 0x01)) is None
+
+
+def test_ipv4_sources_must_agree() -> None:
+    def disagree(url: str, timeout: float) -> str:
+        assert timeout > 0
+        if url.endswith("/status"):
+            return json.dumps({"wan": {"localIpAddress": IPV4}})
+        return f"{OTHER_IPV4}\n"
+
+    with pytest.raises(Exception, match="disagree"):
+        discover_ipv4("http://router.example/status", timeout=1, fetch=disagree)
+
+
+def test_ipv4_uses_the_http_fallback_when_the_router_does_not_answer() -> None:
+    def fallback_only(url: str, timeout: float) -> str | None:
+        assert timeout > 0
+        if url.endswith("/status"):
+            return None
+        return f"{IPV4}\n"
+
+    assert discover_ipv4("http://router.example/status", timeout=1, fetch=fallback_only) == IPV4
+
+
+def test_discover_addresses_skips_ipv6_when_disabled(tmp_path: Path) -> None:
+    found = discover_addresses(_config(ipv6=False), timeout=1, fetch=_agree, proc_if_inet6=tmp_path / "missing")
+    assert found.ipv4 == IPV4
+    assert found.ipv6 is None
+
+
+def test_discover_addresses_leaves_aaaa_alone_when_only_temporary_ipv6_exists(tmp_path: Path) -> None:
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(TEMPORARY, 0x01))
+    found = discover_addresses(_config(), timeout=1, fetch=_agree, proc_if_inet6=proc)
+    assert found.ipv4 == IPV4
+    assert found.ipv6 is None
+    assert "temporary" in found.ipv6_note
+
+
+def test_an_unchanged_address_does_not_call_cloudflare(tmp_path: Path) -> None:
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(STABLE, 0x80))
+    state_path = tmp_path / "state.json"
+    previous = _state()
+    state_path.write_text("{}")
+    alerts: list[str] = []
+    with (
+        patch("app.dynamic_dns.load_dynamic_dns_state", return_value=previous),
+        patch("app.dynamic_dns.sync_dns_address_set") as sync,
+        patch("app.dynamic_dns._alert", side_effect=alerts.append),
+    ):
+        state = run_dynamic_dns(
+            _config(),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=state_path,
+            fetch=_agree,
+            proc_if_inet6=proc,
+            alerter=alerts.append,
+        )
+    assert state.ok
+    assert state.names[0].a == "unchanged"
+    assert state.names[0].aaaa == "unchanged"
+    sync.assert_not_called()
+    assert alerts == []
+
+
+def test_a_changed_address_updates_one_family_and_does_not_alert(tmp_path: Path) -> None:
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(OTHER_STABLE, 0x80))
+    calls: list[tuple[str, list[str]]] = []
+
+    def sync(name: str, _service: dict, targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        calls.append((name, targets))
+        kind = "AAAA" if ":" in targets[0] else "A"
+        return SyncResult(name, "noop" if kind == "A" else "updated", f"{kind} set")
+
+    with (
+        patch("app.dynamic_dns.load_dynamic_dns_state", return_value=_state()),
+        patch("app.dynamic_dns.sync_dns_address_set", sync),
+        patch("app.dynamic_dns._snapshot"),
+    ):
+        alerts: list[str] = []
+        state = run_dynamic_dns(
+            _config(),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=tmp_path / "state.json",
+            fetch=_agree,
+            proc_if_inet6=proc,
+            alerter=alerts.append,
+        )
+    assert state.ok
+    assert state.names[0].a == "unchanged"
+    assert state.names[0].aaaa == "updated"
+    assert calls == [("apex.example.com", [IPV4]), ("apex.example.com", [OTHER_STABLE])]
+    assert alerts == []
+
+
+def test_a_failed_write_alerts(tmp_path: Path) -> None:
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(STABLE, 0x80))
+
+    def sync(name: str, _service: dict, _targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        return SyncResult(name, "failed", "Cloudflare write failed")
+
+    alerts: list[str] = []
+    with (
+        patch("app.dynamic_dns.load_dynamic_dns_state", return_value=None),
+        patch("app.dynamic_dns.sync_dns_address_set", sync),
+        patch("app.dynamic_dns._snapshot"),
+    ):
+        state = run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=tmp_path / "state.json",
+            fetch=_agree,
+            proc_if_inet6=proc,
+            alerter=alerts.append,
+        )
+    assert not state.ok
+    assert state.names[0].a == "failed"
+    assert alerts == ["apex.example.com: Cloudflare write failed"]
+
+
+def test_save_roundtrips_names_and_keeps_the_smtp_table(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    save_smtp_config(
+        SmtpConfigUpdate(
+            from_address="alerts@example.com",
+            host="smtp.example.com",
+            mail_domain="example.com",
+            password="s3cret",
+            port=587,
+            username="alerts",
+        ),
+        path,
+    )
+    saved = save_dynamic_dns_config(
+        DynamicDnsUpdate(
+            enabled=True,
+            ipv6=True,
+            names=("Apex.Example.com", "www.example.com"),
+            router_status_url="http://router.example/status",
+            ttl=120,
+        ),
+        path,
+    )
+    assert saved.names == ("apex.example.com", "www.example.com")
+    assert load_dynamic_dns_config(path).names == saved.names
+    assert load_smtp_config(path) is not None
+    assert load_smtp_config(path).password == "s3cret"  # type: ignore[union-attr]
+    assert owned_names(path) == frozenset({"apex.example.com", "www.example.com"})
+    assert conflicting_owned_names(["www.example.com", "other.example.com"], owned_names(path)) == ["www.example.com"]
+
+
+def test_owned_names_are_empty_when_the_job_is_disabled(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    save_dynamic_dns_config(
+        DynamicDnsUpdate(enabled=False, ipv6=True, names=("apex.example.com",), router_status_url="", ttl=120),
+        path,
+    )
+    assert owned_names(path) == frozenset()
+
+
+def test_a_bad_name_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="DNS name"):
+        save_dynamic_dns_config(
+            DynamicDnsUpdate(enabled=True, ipv6=False, names=("not a name",), router_status_url="", ttl=120),
+            tmp_path / "config.toml",
+        )
+
+
+def _client() -> TestClient:
+    client = TestClient(
+        create_app(authenticate_user=lambda _username, _password: True, session_secret="test-session-secret"),
+        base_url="https://testserver",
+    )
+    assert client.post("/auth/login", json={"username": "tester", "password": "irrelevant"}).status_code == 200
+    return client
+
+
+def test_settings_and_state_routes(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    state_file = tmp_path / "state.json"
+    client = _client()
+    with (
+        patch("app.api.dynamic_dns_routes.enforce_host_guard", return_value=True),
+        patch("app.dynamic_dns.config_path", return_value=config_file),
+        patch("app.dynamic_dns.dynamic_dns_state_path", return_value=state_file),
+    ):
+        initial = client.get("/settings/dynamic-dns")
+        assert initial.status_code == 200
+        assert initial.json()["enabled"] is False
+        saved = client.put(
+            "/settings/dynamic-dns",
+            json={
+                "enabled": True,
+                "ipv6": False,
+                "names": ["apex.example.com"],
+                "router_status_url": "",
+                "ttl": 120,
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.json()["names"] == ["apex.example.com"]
+        assert client.get("/settings/dynamic-dns/state").json() is None
+        state_file.write_text(
+            json.dumps(
+                {
+                    "checked_at": "2026-12-08T22:44:00Z",
+                    "enabled": True,
+                    "error": "",
+                    "ipv4": IPV4,
+                    "ipv6": "",
+                    "ipv6_note": "",
+                    "names": [{"a": "unchanged", "aaaa": "skipped", "detail": "", "name": "apex.example.com"}],
+                    "ok": True,
+                    "ttl": 120,
+                }
+            )
+        )
+        body = client.get("/settings/dynamic-dns/state").json()
+    assert body["ok"] is True
+    assert body["names"][0]["a"] == "unchanged"
+    assert "2026-12-08" in body["checked_at_display"]
+
+
+def test_dynamic_dns_routes_require_a_session() -> None:
+    client = TestClient(create_app(session_secret="test-session-secret"), base_url="https://testserver")
+    assert client.get("/settings/dynamic-dns").status_code == 401
+    assert client.get("/settings/dynamic-dns/state").status_code == 401
+    assert (
+        client.put(
+            "/settings/dynamic-dns",
+            json={"enabled": False, "ipv6": True, "names": [], "router_status_url": "", "ttl": 120},
+        ).status_code
+        == 401
+    )

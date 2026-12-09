@@ -1,0 +1,94 @@
+"""One-shot CLI for dynamic DNS: `dynamic-dns` (see pyproject.toml) / `scripts/dynamic-dns`.
+
+Reads `[dynamic_dns]` from config.toml, discovers this host's public addresses, and updates the configured
+Cloudflare names when an address has changed. Exit 0 when the check succeeded (nothing to do, unchanged, or
+updated). Exit 1 when discovery or a write failed. Exit 2 on a usage or host-guard error.
+
+A successful update does not send mail. A failure emails `$DYNAMIC_DNS_ALERT_TO`, or `$CATALOG_HEAL_ALERT_TO`
+when that is unset, if SMTP settings are saved. The systemd timer runs this with no flags.
+
+Refuses to run anywhere but the host pinned by `scripts/setup-service --confirm-host`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from app.catalog_checks import parse_cloudflare_credentials
+from app.catalog_health_settings import (
+    cloudflare_credentials_path,
+    enforce_host_guard,
+    heal_alert_to,
+    max_retries,
+    scratch_dir,
+    timeout_seconds,
+)
+from app.dynamic_dns import (
+    DynamicDnsStorageError,
+    dynamic_dns_state_path,
+    load_dynamic_dns_config_strict,
+    run_dynamic_dns,
+)
+from app.timefmt import format_timestamp
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Update configured Cloudflare names to this host's public addresses.")
+    parser.add_argument("--cloudflare-credentials", type=Path, default=cloudflare_credentials_path())
+    parser.add_argument("--timeout", type=float, default=timeout_seconds())
+    parser.add_argument("--max-retries", type=int, default=max_retries())
+    parser.add_argument("--state-file", type=Path, default=dynamic_dns_state_path())
+    parser.add_argument("--snapshot-dir", type=Path, default=scratch_dir() / "dns-sync-snapshots")
+    parser.add_argument("--alert-to", default=os.environ.get("DYNAMIC_DNS_ALERT_TO") or heal_alert_to())
+    parser.add_argument("--dry-run", action="store_true", help="Show what would change; write nothing and send no mail")
+    return parser
+
+
+def main() -> int:
+    try:
+        args = build_arg_parser().parse_args()
+    except ValueError as exc:
+        print(f"dynamic-dns: {exc}", file=sys.stderr)
+        return 2
+    if not enforce_host_guard("dynamic-dns"):
+        print("dynamic-dns: this host is not the designated home-warden host", file=sys.stderr)
+        return 2
+    try:
+        config = load_dynamic_dns_config_strict()
+        cf_headers = None
+        if config.enabled and config.names:
+            cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
+    except (DynamicDnsStorageError, ValueError) as exc:
+        print(f"dynamic-dns: {exc}", file=sys.stderr)
+        return 2
+    state = run_dynamic_dns(
+        config,
+        cf_headers=cf_headers,
+        timeout=args.timeout,
+        max_retries=args.max_retries,
+        state_path=args.state_file,
+        snapshot_dir=args.snapshot_dir,
+        dry_run=args.dry_run,
+        alert_to=args.alert_to,
+    )
+    when = format_timestamp(state.checked_at) if state.checked_at else ""
+    if not config.enabled:
+        print(f"dynamic-dns: disabled ({when})")
+        return 0
+    if not config.names:
+        print(f"dynamic-dns: no names configured ({when})")
+        return 0
+    if not state.ok:
+        print(f"dynamic-dns: failed ({when}): {state.error}", file=sys.stderr)
+        return 1
+    changed = [item.name for item in state.names if item.a == "updated" or item.aaaa == "updated"]
+    if changed:
+        print(f"dynamic-dns: updated {', '.join(changed)} ({when})")
+    else:
+        print(f"dynamic-dns: unchanged ({when})")
+    if state.ipv6_note:
+        print(f"dynamic-dns: {state.ipv6_note}", file=sys.stderr)
+    return 0

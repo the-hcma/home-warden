@@ -1,0 +1,14 @@
+# Every-two-minutes timer for home-warden-dynamic-dns.service.
+# Template: etc/systemd/home-warden-dynamic-dns.timer — expanded by scripts/setup-service.
+
+[Unit]
+Description=home-warden dynamic DNS — every 2 minutes
+Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/dynamic-dns.md
+
+[Timer]
+OnCalendar=*-*-* *:0/2:00
+Persistent=true
+Unit=home-warden-dynamic-dns.service
+
+[Install]
+WantedBy=timers.target

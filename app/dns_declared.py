@@ -158,11 +158,25 @@ def reconcile(
     *,
     dry_run: bool = False,
     verify_resolution: bool = True,
+    skip_names: frozenset[str] = frozenset(),
 ) -> list[SyncResult]:
-    """Sync every declared record, in file order, and return one result per name and type."""
+    """Sync every declared record, in file order, and return one result per name and type.
+
+    `skip_names` (lowercased) are names dynamic DNS keeps current. Those records are not written; each comes
+    back `manual` so the apply fails closed instead of putting a stale address back.
+    """
     results: list[SyncResult] = []
     for record in declared.records:
         label = f"{record.name} {record.rtype}"
+        if record.name.lower() in skip_names:
+            results.append(
+                SyncResult(
+                    label,
+                    "manual",
+                    f"{record.name} is kept current by dynamic DNS; remove it from the declared file",
+                )
+            )
+            continue
         service = {"name": label, "server_name": record.name}
         common = {
             "proxied": record.proxied,

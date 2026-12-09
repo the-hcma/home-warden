@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Keep the names in config.toml's [dynamic_dns] table pointed at this host.
+# Thin wrapper around the dynamic-dns console script. See docs/dynamic-dns.md.
+#
+# Usage:
+#   ./scripts/dynamic-dns
+#   ./scripts/dynamic-dns --dry-run
+
+set -euo pipefail
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${repo_dir}"
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "dynamic-dns: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
+  exit 1
+fi
+
+exec uv run dynamic-dns "$@"
