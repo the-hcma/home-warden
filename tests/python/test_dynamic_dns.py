@@ -136,6 +136,57 @@ def test_discover_addresses_keeps_ipv6_when_ipv4_fails(tmp_path: Path) -> None:
     assert found.ipv6 == STABLE
 
 
+def test_run_publishes_ipv6_when_ipv4_discovery_fails(tmp_path: Path) -> None:
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(STABLE, 0x00))
+    calls: list[list[str]] = []
+
+    def sync(name, _service, targets, *_args, **_kwargs):
+        calls.append(list(targets))
+        kind = "AAAA" if ":" in targets[0] else "A"
+        return SyncResult(name, "updated", f"{kind} set")
+
+    with patch("app.dynamic_dns.sync_dns_address_set", sync), patch("app.dynamic_dns._snapshot"):
+        state = run_dynamic_dns(
+            _config(),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=0,
+            state_path=tmp_path / "state.json",
+            fetch=lambda _url, _timeout: None,
+            proc_if_inet6=proc,
+            alert_to=None,
+            alerter=lambda _message: True,
+        )
+    assert calls == [[STABLE]]
+    assert state.ok is False and state.names[0].a == "failed" and state.names[0].aaaa == "updated"
+    assert "no IPv4" in state.error
+
+
+def test_run_publishes_ipv4_when_ipv6_listing_is_unreadable(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    def sync(name, _service, targets, *_args, **_kwargs):
+        calls.append(list(targets))
+        return SyncResult(name, "updated", "A set")
+
+    with patch("app.dynamic_dns.sync_dns_address_set", sync), patch("app.dynamic_dns._snapshot"):
+        state = run_dynamic_dns(
+            _config(),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=0,
+            state_path=tmp_path / "state.json",
+            fetch=_agree,
+            proc_if_inet6=tmp_path / "missing-if-inet6",
+            alert_to=None,
+            alerter=lambda _message: True,
+        )
+    assert calls == [[IPV4]]
+    assert state.ok is False and state.names[0].a == "updated" and state.names[0].aaaa == "failed"
+    assert "could not read IPv6" in state.error
+
+
 def test_multicast_ipv4_is_rejected() -> None:
     from app.dynamic_dns import _normalize_ttl, _plain_ipv4
 
@@ -888,6 +939,19 @@ def test_setup_refuses_to_install_the_timer_without_uv() -> None:
     start = text.index('if [[ ! -x "${repo_dir}/scripts/dynamic-dns" ]]; then')
     block = text[start : text.index("if ((catalog_heal_enabled)); then", start)]
     assert "uv not found" in block and "dynamic-dns unit" in block and "missing=1" in block
+    assert 'for ddns_label in repo_dir HOME scratch_dir conf_dir XDG_CONFIG_HOME; do' in block
+    assert "the dynamic-dns unit cannot be installed with it" in block
+
+
+def test_dynamic_dns_alert_resend_seconds_rejects_non_finite_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.catalog_health_settings import dynamic_dns_alert_resend_seconds
+
+    monkeypatch.setenv("DYNAMIC_DNS_RESEND_SEC", "3600")
+    assert dynamic_dns_alert_resend_seconds() == 3600.0
+    for bad in ("nan", "inf", "-1", "nope"):
+        monkeypatch.setenv("DYNAMIC_DNS_RESEND_SEC", bad)
+        with pytest.raises(ValueError, match="DYNAMIC_DNS_RESEND_SEC"):
+            dynamic_dns_alert_resend_seconds()
 
 
 def test_the_timer_can_read_the_catalog_heal_recipient(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
