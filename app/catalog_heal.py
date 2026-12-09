@@ -7,12 +7,13 @@ trigger, then repairs what home-warden can actually fix on its own --
           scripts/cert-renewer unchanged).
   dns  -- sync_dns_record (#109's Cloudflare write path, reused as-is).
 
-coverage, local_dns, runtime, upstream and client_cert are alert-only, not healed here.
+coverage, local_dns, upstream and client_cert are alert-only, not healed here.
 A coverage failure (#335) means nginx serves a name the catalog does not list, so
 there is nothing to renew or restart until a person adds the entry. A runtime
-failure (#342) means a unit declared for this machine is not active; this module
-does not restart it. local_dns, upstream and client_cert stay alert-only for the
-reasons below.
+failure (#342) means a unit declared for this machine is not active. This module
+starts that unit only when apply_runtime is set (#343): one `systemctl start`
+per down unit, never `restart`, and never a unit on another host. local_dns,
+upstream and client_cert stay alert-only for the reasons below.
 #108 never grew a live "add a record to zones.yml" primitive (only converter +
 verify + reload-on-edit), upstream health is a sibling service's own
 lifecycle home-warden doesn't own (see AGENTS.md's Service Registration
@@ -20,29 +21,33 @@ Orchestration section and #57's own non-goals), and the client CRL has its
 own refresh timer (#160), so a client_cert failure means that timer or the
 CA needs a human -- surfacing loudly is the honest "fix" for all three.
 
-Confirm-first, but *per dimension*: `apply_cert`/`apply_dns` gate cert and
-DNS independently rather than sharing one flag. Neither set (the CLI
-default) previews every dimension without changing anything or sending
-any alert -- a dry run is a manual look, not a scheduled pass, so it
-neither mutates flap-protection state nor counts against the
-alert-resend window. Cert healing is safe to run unattended (matches
-`scripts/cert-renewer`'s existing daily timer, and a bad cert-renewal
-attempt just fails, it doesn't point anything anywhere) so the systemd
-timer always passes `--apply-cert`. External-DNS healing can silently
-repoint a live domain if the drift-detection logic itself has a bug, so
-the timer never passes `--apply-dns` -- a real DNS repair only happens
-when an operator runs `catalog-heal --apply-dns` by hand after reading
-the alert. A real run (either apply flag set) touches `heal_state_path()` and sends
-mail; a dimension whose own apply flag is unset in a real run still
-reports `alert-only`, not `would-heal` -- "would-heal" means "this is a
-dry-run preview, nothing acted", while "alert-only" means "this run was
-real, but this dimension wasn't authorized to write".
+Confirm-first, but *per dimension*: `apply_cert`/`apply_dns`/`apply_runtime`
+gate cert, DNS, and unit start independently rather than sharing one flag.
+None set (the CLI default) previews every dimension without changing
+anything or sending any alert -- a dry run is a manual look, not a
+scheduled pass, so it neither mutates flap-protection state nor counts
+against the alert-resend window. A down unit previews as `would-heal`.
+Cert healing is safe to run unattended (matches `scripts/cert-renewer`'s
+existing daily timer, and a bad cert-renewal attempt just fails, it
+doesn't point anything anywhere) so the systemd timer always passes
+`--apply-cert`. External-DNS healing can silently repoint a live domain
+if the drift-detection logic itself has a bug, so the timer never passes
+`--apply-dns` -- a real DNS repair only happens when an operator runs
+`catalog-heal --apply-dns` by hand after reading the alert. Starting the
+wrong unit is worse than an alert, so the timer never passes
+`--apply-runtime` either. A real run (any apply flag set) touches
+`heal_state_path()` and sends mail; a dimension whose own apply flag is
+unset in a real run still reports `alert-only`, not `would-heal` --
+"would-heal" means "this is a dry-run preview, nothing acted", while
+"alert-only" means "this run was real, but this dimension wasn't
+authorized to write".
 """
 
 from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import time
 from dataclasses import dataclass
@@ -51,14 +56,14 @@ from pathlib import Path
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
 from app.catalog_register import ensure_cert
+from app.catalog_runtime import runtime_restart_refusal, start_down_units
 from app.dynamic_dns import DynamicDnsStorageError, refused_owned_name
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
-# CheckResult.dimension values app.catalog_heal can actually repair --
-# "client_cert", "coverage", "local_dns", "runtime" and "upstream" are deliberately excluded, see
-# module docstring.
-_ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns"})
+# CheckResult.dimension values app.catalog_heal can actually repair.
+# "client_cert", "coverage", "local_dns" and "upstream" stay alert-only.
+_ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns", "runtime"})
 
 # HealStepResult.action values that mean "this needs a human's attention" --
 # drives both alert-worthiness and the "did this fail" exit-code check.
@@ -95,6 +100,7 @@ def heal_catalog(
     max_retries: int,
     apply_cert: bool,
     apply_dns: bool,
+    apply_runtime: bool = False,
     proxied: bool = False,
     cloudflare_credentials: Path,
     certbot_domains_file: Path,
@@ -134,15 +140,16 @@ def heal_catalog(
         except (OSError, ValueError) as e:
             checks.append(CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", str(e)))
 
-    real_run = apply_cert or apply_dns
-    services_by_name = {s.get("name", "<unnamed>"): s for s in catalog.get("services") or []}
+    real_run = apply_cert or apply_dns or apply_runtime
+    entries = _catalog_entries(catalog)
     state = _load_state(state_path) if real_run else {}
     now = time.time()
+    hostname = socket.gethostname()
 
     results = [
         _heal_one(
             check,
-            services_by_name.get(check.service) or {},
+            entries.get(check.service) or {},
             state=state,
             now=now,
             dns_target=dns_target,
@@ -152,6 +159,8 @@ def heal_catalog(
             real_run=real_run,
             apply_cert=apply_cert,
             apply_dns=apply_dns,
+            apply_runtime=apply_runtime,
+            hostname=hostname,
             proxied=proxied,
             cloudflare_credentials=cloudflare_credentials,
             certbot_domains_file=certbot_domains_file,
@@ -179,6 +188,22 @@ def heal_catalog(
         _save_state(state_path, state)
 
     return results
+
+
+def _catalog_entries(catalog: dict) -> dict[str, dict]:
+    """Services by name, plus each stream as `stream:<name>`.
+
+    A runtime check for a stream is named that way. Looking up only `services`
+    would refuse the start as "no unit declared" and never see the stream's unit.
+    """
+    entries: dict[str, dict] = {}
+    for service in catalog.get("services") or []:
+        entries[service.get("name", "<unnamed>")] = service
+    for stream in catalog.get("streams") or []:
+        name = stream.get("name")
+        if isinstance(name, str) and name:
+            entries[f"stream:{name}"] = stream
+    return entries
 
 
 def _coverage_alert_key(service: str) -> str:
@@ -216,6 +241,8 @@ def _heal_one(
     real_run: bool,
     apply_cert: bool,
     apply_dns: bool,
+    apply_runtime: bool,
+    hostname: str,
     proxied: bool,
     cloudflare_credentials: Path,
     certbot_domains_file: Path,
@@ -235,7 +262,12 @@ def _heal_one(
     if not real_run:
         return HealStepResult(check.service, check.dimension, "would-heal", check.detail)
 
-    dimension_apply = apply_cert if check.dimension == "cert" else apply_dns
+    if check.dimension == "cert":
+        dimension_apply = apply_cert
+    elif check.dimension == "dns":
+        dimension_apply = apply_dns
+    else:
+        dimension_apply = apply_runtime
     if not dimension_apply:
         return HealStepResult(check.service, check.dimension, "alert-only", check.detail)
 
@@ -250,6 +282,13 @@ def _heal_one(
             # Before the attempt counter. A name dynamic DNS owns is not a heal attempt, and a later
             # run must still say so instead of reporting a cooldown.
             return HealStepResult(check.service, "dns", "alert-only", refusal)
+
+    if check.dimension == "runtime":
+        # Before the attempt counter. A declaration that cannot be started is not a heal
+        # attempt: a later run must still say what is wrong instead of reporting a cooldown.
+        refusal = runtime_restart_refusal(check.service, service, hostname=hostname)
+        if refusal is not None:
+            return HealStepResult(check.service, "runtime", "alert-only", refusal)
 
     key = f"{check.service}:{check.dimension}"
     entry = state.setdefault(key, {})
@@ -279,7 +318,14 @@ def _heal_one(
 
     if check.dimension == "cert":
         return _heal_cert(check, service, cloudflare_credentials, certbot_domains_file, cert_renewer, cert_timeout)
-    return _heal_dns(check, service, dns_target, cf_headers, timeout, max_retries, proxied)
+    if check.dimension == "dns":
+        return _heal_dns(check, service, dns_target, cf_headers, timeout, max_retries, proxied)
+    return _heal_runtime(check, service, hostname=hostname, timeout=timeout)
+
+
+def _heal_runtime(check: CheckResult, service: dict, *, hostname: str, timeout: float) -> HealStepResult:
+    action, detail = start_down_units(check.service, service, hostname=hostname, timeout=timeout)
+    return HealStepResult(check.service, "runtime", action, detail)
 
 
 def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[HealStepResult]:

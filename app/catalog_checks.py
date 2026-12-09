@@ -30,7 +30,8 @@ check_local_dns and check_upstream as fail-fast preconditions).
 name the served nginx config fronts must already be in this catalog.
 
 `runtime` (#342) is a per-service dimension. It reads `managed_by` and asks
-whether the declared unit is active on this host. It does not restart one.
+whether the declared unit is active on this host. It does not start one.
+`catalog-heal --apply-runtime` is the only start (#343).
 """
 
 from __future__ import annotations

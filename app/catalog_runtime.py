@@ -1,7 +1,9 @@
-"""Read-only check that a catalog entry's unit on this host is active (#342).
+"""Whether a catalog entry's unit on this host is active (#342, #343).
 
-`managed_by` names the unit. This module asks `systemctl show` once per unit
-and does not start, restart, or otherwise change it. Restart stays with #343.
+`managed_by` names the unit. `check_runtime` asks `systemctl show` once per unit
+and does not change it. `start_down_units` runs `systemctl start` for units that
+are down. Only catalog-heal calls it, and only when the operator passed
+`--apply-runtime`.
 """
 
 from __future__ import annotations
@@ -131,6 +133,68 @@ def parse_managed_by(value: object) -> ManagedBy:
     return ManagedBy(error=None, host=host, units=tuple(unique))
 
 
+def runtime_restart_refusal(name: str, entry: dict, *, hostname: str) -> str | None:
+    """Why this entry must not be started, or None when its units may be.
+
+    The same gates as a runtime failure or skip, except a unit that is merely
+    down. A parse error, no unit, no host, a missing scope, another host, or
+    the web UI vhost refuses the start and must not call systemctl.
+    """
+    if name == WEB_UI_SERVICE_NAME:
+        return "web UI vhost has no unit of its own"
+    declared = parse_managed_by(entry.get("managed_by"))
+    if declared.error is not None:
+        return declared.error
+    if not declared.units:
+        return "no unit declared"
+    if declared.host is None:
+        return "declaration does not name a host"
+    missing_scope = [unit for unit, scope in declared.units if scope != "system" and scope != "user"]
+    if missing_scope:
+        return "; ".join(f"{unit} has no scope" for unit in missing_scope)
+    if not _host_is_this_machine(declared.host, hostname):
+        return f"units run on {declared.host}, not this machine"
+    return None
+
+
+def start_down_units(name: str, entry: dict, *, hostname: str, timeout: float) -> tuple[str, str]:
+    """Start each declared unit on this host that is not active. One start each.
+
+    Returns `healed`, `failed`, or `alert-only`, plus the detail. A refusal is
+    `alert-only` and does not call systemctl. A unit that is `active` or
+    `reloading` and `loaded` is left alone. Every other unit gets one
+    `systemctl start`, including when `systemctl show` itself failed. There is
+    no second start in this call.
+    """
+    refusal = runtime_restart_refusal(name, entry, hostname=hostname)
+    if refusal is not None:
+        return "alert-only", refusal
+
+    declared = parse_managed_by(entry.get("managed_by"))
+    started: list[str] = []
+    failed: list[str] = []
+    for unit, scope in declared.units:
+        if scope != "system" and scope != "user":
+            return "alert-only", f"{unit} has no scope"
+        state = _query_unit(unit, scope, timeout)[1]
+        if state is not None:
+            active, load = state
+            if active in _PASSING_STATES and load == "loaded":
+                continue
+        error = _start_unit(unit, scope, timeout)
+        if error is None:
+            started.append(unit)
+        else:
+            failed.append(f"{unit}: {error}")
+    if failed:
+        parts = [f"started {unit}" for unit in started]
+        parts.extend(failed)
+        return "failed", "; ".join(parts)
+    if started:
+        return "healed", "; ".join(f"started {unit}" for unit in started)
+    return "healed", "already active"
+
+
 _PASSING_STATES = frozenset({"active", "reloading"})
 _SCOPES = frozenset({"system", "user"})
 # Escaped systemd names use `\xHH` and may start with `-` (`-.mount` is `/`).
@@ -193,15 +257,12 @@ def _optional_text(value: object, label: str) -> tuple[str | None, str | None]:
 
 
 def _query_unit(unit: str, scope: str, timeout: float) -> tuple[str | None, tuple[str, str] | None]:
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-    if scope == "user":
-        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
     try:
         completed = subprocess.run(
             _command(unit, scope),
             capture_output=True,
             check=False,
-            env=env,
+            env=_unit_env(scope),
             text=True,
             timeout=timeout,
         )
@@ -220,6 +281,40 @@ def _query_unit(unit: str, scope: str, timeout: float) -> tuple[str | None, tupl
     detail = completed.stderr.strip().splitlines()
     reason = detail[0] if detail else f"exit {completed.returncode}"
     return f"systemctl show failed: {reason}", None
+
+
+def _start_command(unit: str, scope: str) -> list[str]:
+    command = ["systemctl"]
+    if scope == "user":
+        command.append("--user")
+    command.extend(["start", "--no-ask-password", "--no-pager", "--", unit])
+    return command
+
+
+def _start_unit(unit: str, scope: str, timeout: float) -> str | None:
+    """None when `systemctl start` exits 0. Otherwise the failure detail."""
+    try:
+        completed = subprocess.run(
+            _start_command(unit, scope),
+            capture_output=True,
+            check=False,
+            env=_unit_env(scope),
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return f"systemctl start timed out after {timeout:g}s"
+    except OSError as error:
+        return f"systemctl start failed: {error}"
+    if completed.returncode == 0:
+        return None
+    if _bus_unreachable(completed.stderr):
+        if scope == "user":
+            return "user manager is not reachable"
+        return "system bus is not reachable"
+    detail = completed.stderr.strip().splitlines()
+    reason = detail[0] if detail else f"exit {completed.returncode}"
+    return f"systemctl start failed: {reason}"
 
 
 def _states(stdout: str) -> tuple[str, str] | None:
@@ -241,3 +336,16 @@ def _states(stdout: str) -> tuple[str, str] | None:
     if not active or not load:
         return None
     return active, load
+
+
+def _unit_env(scope: str) -> dict[str, str]:
+    """The environment a systemctl call may see. Nothing from the caller but PATH.
+
+    A user unit needs its manager's runtime dir. The session bus address is not
+    passed: systemd finds the user bus from that dir, and a copied session bus
+    would point at the wrong user.
+    """
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    if scope == "user":
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    return env
