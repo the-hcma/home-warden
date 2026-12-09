@@ -123,6 +123,19 @@ def test_update_stream_rejects_collision_with_another_entry() -> None:
         update_stream(catalog, "mqtt2", {"listen_port": 8883})
 
 
+def test_validate_stream_keeps_managed_by() -> None:
+    validated = validate_stream(
+        _stream("mqtt", managed_by={"host": "box.example", "scope": "user", "unit": "mqtt.service"})
+    )
+
+    assert validated["managed_by"] == {"host": "box.example", "scope": "user", "unit": "mqtt.service"}
+
+
+def test_validate_stream_requires_scope_when_a_unit_is_set() -> None:
+    with pytest.raises(CatalogValidationError, match="scope is required"):
+        validate_stream(_stream("mqtt", managed_by={"host": "box.example", "unit": "mqtt.service"}))
+
+
 def test_validate_stream_accepts_a_valid_entry() -> None:
     validated = validate_stream(_stream("mqtt"))
 

@@ -22,6 +22,7 @@ from typing import Literal
 from app.catalog_checks import load_catalog
 from app.catalog_health_settings import certs_live_dir, services_json_path
 from app.catalog_render import RenderContext, render_catalog
+from app.catalog_runtime import parse_managed_by
 from app.home_warden_config import catalog_with_web_ui_service, config_path, load_config
 
 GIXY_SKIPS = "proxy_buffering_off,proxy_pass_normalized"
@@ -190,6 +191,7 @@ def validate_stream(stream: dict) -> dict:
         raise CatalogValidationError(f"stream {name!r} upstream.port must be an integer between 1 and 65535")
 
     candidate["upstream"] = {"host": host.strip(), "port": port}
+    _validate_managed_by(candidate, f"stream {name!r}")
     return candidate
 
 
@@ -300,6 +302,7 @@ def validate_service(service: dict) -> dict:
     _optional_bool(candidate, "websocket")
     _optional_string_list(candidate, "allow_cidrs")
     _optional_object(candidate, "managed_by")
+    _validate_managed_by(candidate, f"service {name!r}")
 
     client_cert = candidate.get("client_cert")
     if client_cert is not None:
@@ -593,6 +596,18 @@ def _validate_client_cert(client_cert: object, service_name: str) -> None:
         raise CatalogValidationError(
             f"service {service_name!r} client_cert.verify_depth must be a non-negative integer"
         )
+
+
+def _validate_managed_by(entry: dict, label: str) -> None:
+    """Require `scope` once a unit is named. A catalog with no unit still loads."""
+    value = entry.get("managed_by")
+    if value is None:
+        return
+    declared = parse_managed_by(value)
+    if declared.error is not None:
+        raise CatalogValidationError(f"{label} {declared.error}")
+    if any(scope is None for _, scope in declared.units):
+        raise CatalogValidationError(f"{label} managed_by.scope is required when a unit is set")
 
 
 def _validate_proxy_service(service: dict, service_name: str) -> None:

@@ -1282,8 +1282,7 @@ def test_run_all_respects_skip_flags(tmp_path: Path) -> None:
         skip_local_dns=True,
         skip_upstream=False,
     )
-    assert len(results) == 1
-    assert results[0].dimension == "upstream"
+    assert [(result.dimension, result.status) for result in results] == [("upstream", "skip"), ("runtime", "skip")]
 
 
 def test_run_all_includes_local_dns_dimension_by_default() -> None:
@@ -1311,7 +1310,7 @@ def test_run_all_includes_local_dns_dimension_by_default() -> None:
             skip_dns=True,
             skip_upstream=True,
         )
-    assert [r.dimension for r in results] == ["local_dns"]
+    assert [r.dimension for r in results] == ["local_dns", "runtime"]
     mock_check.assert_called_once_with("svc", catalog["services"][0], local_dns_port=853, timeout=1)
 
 
@@ -1940,7 +1939,7 @@ def test_run_all_checks_every_dimension_for_the_web_ui_service(tmp_path: Path) -
         )
 
     assert {r.service for r in results} == {"home-warden"}
-    assert {r.dimension for r in results} == {"cert", "client_cert", "dns", "local_dns", "upstream"}
+    assert {r.dimension for r in results} == {"cert", "client_cert", "dns", "local_dns", "runtime", "upstream"}
 
 
 def test_check_stream_upstream_ok() -> None:
@@ -2078,7 +2077,11 @@ def test_run_all_includes_streams_with_applicable_dimensions(tmp_path: Path) -> 
             max_retries=0,
         )
 
-    assert [(r.service, r.dimension) for r in results] == [("stream:mqtt", "local_dns"), ("stream:mqtt", "upstream")]
+    assert [(r.service, r.dimension) for r in results] == [
+        ("stream:mqtt", "local_dns"),
+        ("stream:mqtt", "upstream"),
+        ("stream:mqtt", "runtime"),
+    ]
     resolve.assert_called_once_with("h", 1)
     assert dns.call_args.args[1]["kind"] == "proxy"
 
@@ -2098,7 +2101,7 @@ def test_run_all_stream_respects_skip_flags(tmp_path: Path) -> None:
         skip_upstream=True,
     )
 
-    assert results == []
+    assert results == [CheckResult("stream:mqtt", "runtime", "skip", "no unit declared")]
 
 
 def test_resolve_via_authoritative_ns_with_tries_asks_dig_for_one_attempt() -> None:
