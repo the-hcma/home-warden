@@ -1,0 +1,148 @@
+"""Offline tests for the ads RPZ fetcher (thehcma/home#143)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from app.rpz_ads_fetch import FetchConfig, run_fetch, validate_ads_rpz
+
+GOOD_ZONE = b"""\
+; HaGeZi's Multi NORMAL
+$TTL 300
+@ SOA localhost. root.localhost. 1 43200 3600 86400 300
+@ NS localhost.
+tracker.example.test CNAME .
+ads.example.test CNAME .
+"""
+
+
+def _config(tmp_path: Path, **overrides: object) -> FetchConfig:
+    path = tmp_path / "rpz" / "ads.rpz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    base = dict(
+        url="https://example.test/rpz/multi.txt",
+        path=path,
+        timeout_sec=5.0,
+        connect_timeout_sec=2.0,
+        retries=1,
+        min_ratio=0.5,
+        reload_cmd=(),
+        mail_cmd=("sendmail", "-t"),
+        alert_to="root@example.test",
+        state_file=tmp_path / "state.json",
+    )
+    base.update(overrides)
+    return FetchConfig(**base)  # type: ignore[arg-type]
+
+
+def test_validate_accepts_a_minimal_hagezi_shaped_zone() -> None:
+    assert validate_ads_rpz(GOOD_ZONE, previous_size=0, min_ratio=0.5) is None
+
+
+def test_validate_rejects_empty_and_truncated_and_non_nxdomain() -> None:
+    assert validate_ads_rpz(b"", previous_size=0, min_ratio=0.5) == "download is empty"
+    assert "truncated" in (validate_ads_rpz(GOOD_ZONE.rstrip(b"\n"), previous_size=0, min_ratio=0.5) or "")
+    bad = GOOD_ZONE + b"evil.example.test CNAME other.example.test.\n"
+    assert "NXDOMAIN" in (validate_ads_rpz(bad, previous_size=0, min_ratio=0.5) or "")
+
+
+def test_validate_rejects_a_far_smaller_download() -> None:
+    problem = validate_ads_rpz(GOOD_ZONE, previous_size=len(GOOD_ZONE) * 10, min_ratio=0.5)
+    assert problem is not None and "far smaller" in problem
+
+
+def test_validate_rejects_duplicate_cname_owners() -> None:
+    body = GOOD_ZONE + b"tracker.example.test CNAME .\n"
+    assert "duplicate" in (validate_ads_rpz(body, previous_size=0, min_ratio=0.5) or "")
+
+
+def test_run_fetch_installs_atomically_and_is_mode_0644(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    result = run_fetch(config, fetch=lambda url, timeout: GOOD_ZONE)
+    assert result.ok and result.code == "UPDATED"
+    assert config.path.read_bytes() == GOOD_ZONE
+    assert config.path.stat().st_mode & 0o777 == 0o644
+
+
+def test_run_fetch_keeps_the_last_good_file_on_a_bad_download(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.path.write_bytes(GOOD_ZONE)
+    mails: list[tuple[str, str]] = []
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: b"not a zone",
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+    )
+    assert not result.ok and result.code == "VALIDATE_FAILED"
+    assert config.path.read_bytes() == GOOD_ZONE
+    assert len(mails) == 1
+
+
+def test_run_fetch_mails_once_per_outage(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    mails: list[str] = []
+
+    def boom(url: str, timeout: float) -> bytes:
+        raise TimeoutError("slow")
+
+    first = run_fetch(config, fetch=boom, mail=lambda subject, body: mails.append(subject) or True)
+    second = run_fetch(config, fetch=boom, mail=lambda subject, body: mails.append(subject) or True)
+    assert not first.ok and not second.ok
+    assert len(mails) == 1
+    assert json.loads(config.state_file.read_text())["outage"] is True
+
+
+def test_run_fetch_dry_run_does_not_write(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    result = run_fetch(config, dry_run=True, fetch=lambda url, timeout: GOOD_ZONE)
+    assert result.ok and result.code == "DRY_RUN_OK"
+    assert not config.path.exists()
+
+
+def test_run_fetch_runs_reload_after_install(tmp_path: Path) -> None:
+    seen: list[tuple[str, ...]] = []
+    config = _config(tmp_path, reload_cmd=("rec_control", "reload-lua-config"))
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        reload=lambda cmd: seen.append(cmd),
+    )
+    assert result.ok
+    assert seen == [("rec_control", "reload-lua-config")]
+
+
+def test_run_fetch_retries_transient_then_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def flaky(url: str, timeout: float) -> bytes:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError("once")
+        return GOOD_ZONE
+
+    monkeypatch.setattr("app.rpz_ads_fetch.time.sleep", sleeps.append)
+    result = run_fetch(_config(tmp_path, retries=2), fetch=flaky)
+    assert result.ok and calls["n"] == 2
+    assert sleeps == [1]
+
+
+def test_permanent_http_error_does_not_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def bad(url: str, timeout: float) -> bytes:
+        calls["n"] += 1
+        raise ValueError("permanent")
+
+    monkeypatch.setattr("app.rpz_ads_fetch.time.sleep", sleeps.append)
+    result = run_fetch(
+        _config(tmp_path, retries=3),
+        fetch=bad,
+        mail=lambda subject, body: True,
+    )
+    assert not result.ok and result.code == "FETCH_FAILED" and calls["n"] == 1
+    assert sleeps == []

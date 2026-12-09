@@ -1,0 +1,376 @@
+"""Fetch and install the HaGeZi ads RPZ for PowerDNS Recursor (thehcma/home#143).
+
+Downloads a Response Policy Zone feed, validates it, and atomically replaces the live file under the
+recursor's RPZ directory. Keeps the last good file on any failure. Unattended: one `NOTE:` / `ERROR:`
+line per outcome, explicit timeouts, bounded retries for transient failures only, no prompts.
+
+Environment (all optional except the live path when not passed as a flag):
+
+- `RPZ_ADS_URL` — feed URL (default: HaGeZi Multi NORMAL `rpz/multi.txt`).
+- `RPZ_ADS_PATH` — live file the recursor loads (e.g. `/var/lib/pdns-recursor/rpz/ads.rpz`).
+- `RPZ_ADS_TIMEOUT_SEC` — per-attempt HTTP timeout (default 60).
+- `RPZ_ADS_CONNECT_TIMEOUT_SEC` — connect timeout (default 10); folded into the request timeout.
+- `RPZ_ADS_RETRIES` — extra attempts after the first for transient errors only (default 2).
+- `RPZ_ADS_MIN_RATIO` — reject a download smaller than this fraction of the last good size (default 0.5).
+- `RPZ_ADS_RELOAD_CMD` — optional shell-split command after a successful install (`rec_control reload-lua-config`).
+- `RPZ_ADS_MAIL_CMD` — `sendmail -t` argv for outage mail (default `/usr/sbin/sendmail -t`); empty disables mail.
+- `RPZ_ADS_ALERT_TO` — recipient for fetch-outage mail; unset skips mail.
+- `RPZ_ADS_STATE_FILE` — JSON state for once-per-outage mail (default next to the live file as `.ads-fetch-state.json`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urlparse
+
+DEFAULT_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/rpz/multi.txt"
+DEFAULT_TIMEOUT = 60
+DEFAULT_CONNECT_TIMEOUT = 10
+DEFAULT_RETRIES = 2
+DEFAULT_MIN_RATIO = 0.5
+DEFAULT_MAIL_CMD = "/usr/sbin/sendmail -t"
+
+_RR_LINE = re.compile(
+    r"^(?P<owner>\S+)\s+(?:(?P<ttl>\d+)\s+)?(?:IN\s+)?(?P<rtype>SOA|NS|CNAME)\s+(?P<rdata>.+?)\s*$",
+    re.IGNORECASE,
+)
+_TRANSIENT = (
+    TimeoutError,
+    socket.timeout,
+    ConnectionError,
+)
+
+
+@dataclass(frozen=True)
+class FetchConfig:
+    url: str
+    path: Path
+    timeout_sec: float
+    connect_timeout_sec: float
+    retries: int
+    min_ratio: float
+    reload_cmd: tuple[str, ...]
+    mail_cmd: tuple[str, ...]
+    alert_to: str
+    state_file: Path
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    ok: bool
+    code: str
+    detail: str
+    bytes_written: int = 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Fetch and install the ads RPZ feed for PowerDNS Recursor.")
+    parser.add_argument("--url", default=None, help="Feed URL (default: RPZ_ADS_URL or HaGeZi Multi NORMAL)")
+    parser.add_argument("--path", type=Path, default=None, help="Live ads.rpz path (default: RPZ_ADS_PATH)")
+    parser.add_argument("--dry-run", action="store_true", help="Validate a download without replacing the live file")
+    return parser
+
+
+def config_from_env(args: argparse.Namespace) -> FetchConfig:
+    path_raw = args.path or os.environ.get("RPZ_ADS_PATH")
+    if not path_raw:
+        raise ValueError("RPZ_ADS_PATH or --path is required")
+    path = Path(path_raw)
+    timeout = _positive_float(os.environ.get("RPZ_ADS_TIMEOUT_SEC", str(DEFAULT_TIMEOUT)), "RPZ_ADS_TIMEOUT_SEC")
+    connect = _positive_float(
+        os.environ.get("RPZ_ADS_CONNECT_TIMEOUT_SEC", str(DEFAULT_CONNECT_TIMEOUT)),
+        "RPZ_ADS_CONNECT_TIMEOUT_SEC",
+    )
+    retries = _non_negative_int(os.environ.get("RPZ_ADS_RETRIES", str(DEFAULT_RETRIES)), "RPZ_ADS_RETRIES")
+    min_ratio = _ratio(os.environ.get("RPZ_ADS_MIN_RATIO", str(DEFAULT_MIN_RATIO)), "RPZ_ADS_MIN_RATIO")
+    reload_raw = os.environ.get("RPZ_ADS_RELOAD_CMD", "").strip()
+    mail_raw = os.environ.get("RPZ_ADS_MAIL_CMD", DEFAULT_MAIL_CMD).strip()
+    alert_to = os.environ.get("RPZ_ADS_ALERT_TO", "").strip()
+    state_raw = os.environ.get("RPZ_ADS_STATE_FILE", "").strip()
+    state_file = Path(state_raw) if state_raw else path.parent / ".ads-fetch-state.json"
+    url = args.url or os.environ.get("RPZ_ADS_URL", DEFAULT_URL)
+    _require_http_url(url)
+    return FetchConfig(
+        url=url,
+        path=path,
+        timeout_sec=timeout,
+        connect_timeout_sec=connect,
+        retries=retries,
+        min_ratio=min_ratio,
+        reload_cmd=tuple(shlex.split(reload_raw)) if reload_raw else (),
+        mail_cmd=tuple(shlex.split(mail_raw)) if mail_raw else (),
+        alert_to=alert_to,
+        state_file=state_file,
+    )
+
+
+def run_fetch(
+    config: FetchConfig,
+    *,
+    dry_run: bool = False,
+    fetch: Callable[[str, float], bytes] | None = None,
+    reload: Callable[[tuple[str, ...]], None] | None = None,
+    mail: Callable[[str, str], bool] | None = None,
+) -> FetchResult:
+    """Download, validate, install. `fetch`/`reload`/`mail` are injectable for offline tests."""
+    fetch_fn = fetch or (lambda url, timeout: _http_get(url, timeout, config.connect_timeout_sec))
+    reload_fn = reload or _run_reload
+    mail_fn = mail or (lambda subject, body: _send_mail(config, subject, body))
+
+    previous_size = config.path.stat().st_size if config.path.is_file() else 0
+    body: bytes | None = None
+    last_error = ""
+    attempts = 1 + config.retries
+    for attempt in range(1, attempts + 1):
+        try:
+            body = fetch_fn(config.url, config.timeout_sec)
+            break
+        except urllib.error.HTTPError as exc:
+            # 4xx is permanent; 5xx is transient. URLError alone is often a connect failure.
+            if 400 <= exc.code < 500:
+                result = FetchResult(False, "FETCH_FAILED", f"HTTP {exc.code} for {config.url}")
+                _handle_outage(config, result, mail_fn)
+                return result
+            last_error = f"transient HTTP {exc.code} attempt={attempt}/{attempts}"
+            if attempt >= attempts:
+                result = FetchResult(False, "FETCH_FAILED", last_error)
+                _handle_outage(config, result, mail_fn)
+                return result
+            time.sleep(min(2 ** (attempt - 1), 8))
+        except (*_TRANSIENT, urllib.error.URLError) as exc:
+            last_error = f"transient fetch failure attempt={attempt}/{attempts}: {exc}"
+            if attempt >= attempts:
+                result = FetchResult(False, "FETCH_FAILED", last_error)
+                _handle_outage(config, result, mail_fn)
+                return result
+            time.sleep(min(2 ** (attempt - 1), 8))
+        except Exception as exc:  # permanent: unexpected failure from a custom fetch or decoder
+            result = FetchResult(False, "FETCH_FAILED", f"fetch failed: {exc}")
+            _handle_outage(config, result, mail_fn)
+            return result
+    assert body is not None
+
+    problem = validate_ads_rpz(body, previous_size=previous_size, min_ratio=config.min_ratio)
+    if problem:
+        result = FetchResult(False, "VALIDATE_FAILED", problem)
+        _handle_outage(config, result, mail_fn)
+        return result
+
+    if dry_run:
+        _clear_outage(config)
+        return FetchResult(True, "DRY_RUN_OK", f"validated bytes={len(body)}", bytes_written=len(body))
+
+    try:
+        _atomic_install(config.path, body)
+    except OSError as exc:
+        result = FetchResult(False, "INSTALL_FAILED", f"could not install {config.path}: {exc}")
+        _handle_outage(config, result, mail_fn)
+        return result
+
+    if config.reload_cmd:
+        try:
+            reload_fn(config.reload_cmd)
+        except Exception as exc:
+            # File is already replaced; surface the reload failure but do not roll back (last good is the new file).
+            result = FetchResult(False, "RELOAD_FAILED", f"installed but reload failed: {exc}", bytes_written=len(body))
+            _handle_outage(config, result, mail_fn)
+            return result
+
+    _clear_outage(config)
+    return FetchResult(True, "UPDATED", f"path={config.path} bytes={len(body)}", bytes_written=len(body))
+
+
+def validate_ads_rpz(body: bytes, *, previous_size: int, min_ratio: float) -> str | None:
+    """Return a problem string, or None when the body is an acceptable ads RPZ."""
+    if not body:
+        return "download is empty"
+    # A cut-off mid-line usually means no final newline after the last record.
+    if not body.endswith((b"\n", b"\r\n")):
+        return "download looks truncated (no trailing newline)"
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return f"download is not UTF-8: {exc}"
+    if previous_size > 0 and len(body) < previous_size * min_ratio:
+        return (
+            f"download is far smaller than the last good file "
+            f"(got {len(body)} bytes, previous {previous_size}, min_ratio={min_ratio})"
+        )
+    has_soa = False
+    has_ns = False
+    owners: set[str] = set()
+    saw_rr = False
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split(";", 1)[0].strip()
+        if not line:
+            continue
+        upper = line.upper()
+        if upper.startswith("$ORIGIN") or upper.startswith("$TTL"):
+            continue
+        match = _RR_LINE.match(line)
+        if match is None:
+            return f"line {lineno}: only SOA, NS and CNAME . records are allowed"
+        owner = match.group("owner").lower()
+        rtype = match.group("rtype").upper()
+        rdata = match.group("rdata").strip()
+        saw_rr = True
+        if owner in owners and rtype == "CNAME":
+            return f"line {lineno}: duplicate owner {owner}"
+        if rtype == "CNAME":
+            owners.add(owner)
+            target = rdata.rstrip(".")
+            if target != "":
+                return f"line {lineno}: CNAME must be . (NXDOMAIN), got {rdata}"
+        elif rtype == "SOA":
+            if has_soa:
+                return f"line {lineno}: duplicate SOA"
+            has_soa = True
+        elif rtype == "NS":
+            has_ns = True
+    if not saw_rr:
+        return "download has no SOA/NS/CNAME records"
+    if not has_soa:
+        return "download has no SOA"
+    if not has_ns:
+        return "download has no NS"
+    return None
+
+
+def main() -> int:
+    try:
+        args = build_arg_parser().parse_args()
+        config = config_from_env(args)
+    except ValueError as exc:
+        print(f"ERROR: BAD_CONFIG {exc}", file=sys.stderr)
+        return 2
+    result = run_fetch(config, dry_run=args.dry_run)
+    if result.ok:
+        print(f"NOTE: {result.code} {result.detail}")
+        return 0
+    print(f"ERROR: {result.code} {result.detail}", file=sys.stderr)
+    return 1
+
+
+def _atomic_install(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Temp file in the same directory so rename is atomic on the same filesystem.
+    fd, tmp_name = tempfile.mkstemp(prefix=".ads-rpz-", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _http_get(url: str, timeout: float, connect_timeout: float) -> bytes:
+    # urllib takes one timeout; use the larger bound and keep connect_timeout documented for operators.
+    effective = max(timeout, connect_timeout)
+    request = urllib.request.Request(url, method="GET", headers={"User-Agent": "home-warden-rpz-ads-fetch/1"})
+    with urllib.request.urlopen(request, timeout=effective) as response:
+        return response.read()
+
+
+def _run_reload(cmd: tuple[str, ...]) -> None:
+    subprocess.run(cmd, check=True, timeout=60)
+
+
+def _send_mail(config: FetchConfig, subject: str, body: str) -> bool:
+    if not config.alert_to or not config.mail_cmd:
+        return False
+    message = f"To: {config.alert_to}\nSubject: {subject}\nContent-Type: text/plain; charset=UTF-8\n\n{body}\n"
+    try:
+        subprocess.run(
+            config.mail_cmd,
+            input=message.encode(),
+            check=True,
+            timeout=30,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _handle_outage(config: FetchConfig, result: FetchResult, mail_fn: Callable[[str, str], bool]) -> None:
+    state = _load_state(config.state_file)
+    if state.get("outage"):
+        return  # already mailed for this outage
+    subject = "home-warden: ads RPZ fetch failing"
+    body = f"{result.code}: {result.detail}\nurl={config.url}\npath={config.path}\n"
+    mailed = mail_fn(subject, body)
+    _save_state(config.state_file, {"outage": True, "mailed": mailed, "code": result.code})
+
+
+def _clear_outage(config: FetchConfig) -> None:
+    state = _load_state(config.state_file)
+    if not state.get("outage"):
+        _save_state(config.state_file, {"outage": False})
+        return
+    _save_state(config.state_file, {"outage": False, "recovered": True})
+
+
+def _load_state(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+
+def _save_state(path: Path, data: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _positive_float(raw: str, name: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive number, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive number, got {raw!r}")
+    return value
+
+
+def _non_negative_int(raw: str, name: str) -> int:
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise ValueError(f"{name} must be a non-negative integer, got {raw!r}")
+    return int(raw)
+
+
+def _ratio(raw: str, name: str) -> float:
+    value = _positive_float(raw, name)
+    if value > 1:
+        raise ValueError(f"{name} must be between 0 and 1, got {raw!r}")
+    return value
+
+
+def _require_http_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"URL must be http(s) with a host, got {url!r}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
