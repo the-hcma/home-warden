@@ -37,7 +37,7 @@ type ServiceEntry = JsonObject & {
   forward_host_header?: boolean | null;
   gzip?: boolean | null;
   kind: ServiceKind;
-  managed_by?: ManagedBy;
+  managed_by?: ManagedBy | null;
   name: string;
   server_name: string;
   static?: null | StaticConfig;
@@ -50,7 +50,7 @@ type StreamUpstreamConfig = JsonObject & {
 };
 type StreamEntry = JsonObject & {
   listen_port: number;
-  managed_by?: ManagedBy;
+  managed_by?: ManagedBy | null;
   name: string;
   upstream: StreamUpstreamConfig;
 };
@@ -358,13 +358,13 @@ function appendCheckbox(
 
 function appendManagedByScopes(
   form: HTMLFormElement,
-  managedBy: ManagedBy | undefined,
+  managedBy: ManagedBy | null | undefined,
   singular: UnitScope,
   unitScopes: readonly UnitScope[],
   onSingular: (value: UnitScope) => void,
   onUnit: (index: number, value: UnitScope) => void,
 ): boolean {
-  if (managedBy === undefined) {
+  if (managedBy === undefined || managedBy === null) {
     return false;
   }
   let shown = false;
@@ -3761,8 +3761,8 @@ async function renderAppShell(root: HTMLElement): Promise<void> {
 }
 
 
-function scopesFromManagedBy(managedBy: ManagedBy | undefined): { scope: UnitScope; unitScopes: UnitScope[] } {
-  if (managedBy === undefined) {
+function scopesFromManagedBy(managedBy: ManagedBy | null | undefined): { scope: UnitScope; unitScopes: UnitScope[] } {
+  if (managedBy === undefined || managedBy === null) {
     return { scope: "", unitScopes: [] };
   }
   const units = managedBy["units"];
