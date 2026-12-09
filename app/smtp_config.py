@@ -297,6 +297,9 @@ def _update_config(path: Path, change: Callable[[dict[str, object]], bool]) -> N
     temporary file, and replaces the file only if its bytes are still exactly what was read; if an editor got in
     between, it starts again from the new contents. The replace is atomic, so a crash never leaves a truncated config
     behind."""
+    # A config.toml that is a symlink (kept in a managed directory, say) is updated where it points: replacing the link
+    # itself would detach the file the operator manages, and later edits to it would no longer reach this process.
+    path = Path(os.path.realpath(path))
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         lock_fd = os.open(f"{path}.lock", os.O_WRONLY | os.O_CREAT, 0o600)

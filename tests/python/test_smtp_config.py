@@ -357,3 +357,34 @@ def test_saving_to_a_missing_file_creates_it_private_and_leaves_no_temporary_fil
     assert (path.stat().st_mode & 0o777) == 0o600
     assert load_smtp_config(path) is not None
     assert sorted(p.name for p in path.parent.iterdir()) == ["config.toml", "config.toml.lock"]
+
+
+def test_a_symlinked_config_is_updated_where_it_points_and_stays_a_symlink(tmp_path: Path) -> None:
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    target = managed / "config.toml"
+    target.write_text('fqdn = "warden.example.com"\nadmin_users = ["example-operator"]\n')
+    link_dir = tmp_path / "home-warden"
+    link_dir.mkdir()
+    link = link_dir / "config.toml"
+    link.symlink_to(target)
+
+    save_smtp_config(_update(), link)
+
+    assert link.is_symlink() and link.resolve() == target.resolve()  # the link was not replaced
+    assert load_smtp_config(target) is not None  # the change landed in the file it points to
+    target.write_text('fqdn = "warden.example.com"\nadmin_users = []\n')  # a later edit of the managed file...
+    assert load_config(link).admin_users == ()  # ...still reaches the path this process reads
+    assert not [p for p in link_dir.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_a_dangling_symlinked_config_is_created_at_its_target(tmp_path: Path) -> None:
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    link = tmp_path / "config.toml"
+    link.symlink_to(managed / "config.toml")  # the target does not exist yet
+
+    save_smtp_config(_update(), link)
+
+    assert link.is_symlink()
+    assert (managed / "config.toml").is_file() and load_smtp_config(link) is not None
