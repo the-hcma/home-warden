@@ -392,6 +392,15 @@ class Check(GateCase):
             self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
             self.assertNotIn("Traceback", out)
 
+    def test_the_largest_accepted_timeout_still_runs_and_one_more_is_refused(self) -> None:
+        code, out = self.gate(HOME_WARDENETTE_STEP_TIMEOUT="2000000", HOME_WARDENETTE_LIVE_GRACE="2000000")
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertEqual(code, 0, out)
+        code, out = self.gate(HOME_WARDENETTE_STEP_TIMEOUT="2000001")
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+
     def test_the_yaml_probe_does_not_write_bytecode_into_the_interpreter_environment(self) -> None:
         module = self.load_module()
         from unittest import mock

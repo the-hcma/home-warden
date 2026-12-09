@@ -114,9 +114,8 @@ class Gate(Exception):
         self.code, self.status = code, status
 
 
-MAX_SECONDS = (
-    31_536_000  # one year: more than any timeout or grace period here means, and well inside what a deadline holds
-)
+# About 23 days: poll() takes milliseconds in a C int (24.8 days), and a timeout gets 60 seconds added.
+MAX_SECONDS = 2_000_000
 
 
 def number(name: str, default: str) -> int:
