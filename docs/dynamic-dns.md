@@ -6,7 +6,7 @@ The timer is `home-warden-dynamic-dns.timer`, every 2 minutes, installed by `scr
 
 It publishes the WAN IPv4 (an optional router status URL, then `https://checkip.amazonaws.com`; when both answer they must agree) and, when IPv6 is on, one stable global address from this host. Temporary, deprecated and tentative addresses are not published, and an AAAA record is not removed when none is stable. A and AAAA are updated independently, and only when the address or the settings changed since the last successful check. Records are DNS-only. Nothing is deleted.
 
-Credentials are `conf/cloudflare.ini`, the same file certbot and `dns-sync` use. A failure emails `DYNAMIC_DNS_ALERT_TO`, or `CATALOG_HEAL_ALERT_TO` when that is unset, through the saved SMTP settings. An unchanged check and a successful update do not send mail.
+Credentials are `conf/cloudflare.ini`, the same file certbot and `dns-sync` use. A new failure emails `DYNAMIC_DNS_ALERT_TO`, or `CATALOG_HEAL_ALERT_TO` when that is unset, through the saved SMTP settings. The same failure emails again after `DYNAMIC_DNS_RESEND_SEC` (default 6 hours), and one email goes out when the check succeeds again. An unchanged check does not send mail. A snapshot of the current records is taken before a write, and again only when the addresses or the settings to publish have changed, so retrying one failure does not fill the snapshot directory.
 
 A name this job owns (the job is enabled and the name is in the list) must not also appear in `dns/external.yml`. `dns-sync --declared` refuses to apply while one does, because applying the file would put the declared address back. See [declared-public-dns.md](declared-public-dns.md).
 

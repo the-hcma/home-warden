@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from app.dynamic_dns import (
     save_dynamic_dns_config,
     select_stable_ipv6,
 )
+from app.dynamic_dns_cli import main as dynamic_dns_main
 from app.smtp_config import SmtpConfigUpdate, load_smtp_config, save_smtp_config
 
 IPV4 = "1.2.3.4"
@@ -311,6 +313,248 @@ def test_settings_and_state_routes(tmp_path: Path) -> None:
     assert body["ok"] is True
     assert body["names"][0]["a"] == "unchanged"
     assert "2026-12-08" in body["checked_at_display"]
+
+
+def _noop(name: str, _service: dict, _targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+    return SyncResult(name, "noop", "")
+
+
+def test_a_discovery_failure_alerts_once_until_the_resend_interval_then_on_recovery(tmp_path: Path) -> None:
+    alerts: list[str] = []
+    path = tmp_path / "state.json"
+
+    def run(now: float, fetch):
+        return run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=fetch,
+            now=now,
+            resend_seconds=100,
+            alerter=alerts.append,
+        )
+
+    first = run(1_000, lambda _url, _timeout: None)
+    second = run(1_050, lambda _url, _timeout: None)
+    third = run(1_100, lambda _url, _timeout: None)
+    assert first.error == second.error
+    assert alerts == [first.error, first.error]
+    assert second.alert_epoch == 1_000 and third.alert_epoch == 1_100
+    with patch("app.dynamic_dns.sync_dns_address_set", _noop), patch("app.dynamic_dns._snapshot"):
+        recovered = run(1_200, _agree)
+        quiet = run(1_300, _agree)
+    assert recovered.ok and not recovered.alerting
+    assert quiet.ok and alerts == [first.error, first.error, "recovered"]
+
+
+def test_missing_credentials_alert_once_per_resend_interval(tmp_path: Path) -> None:
+    alerts: list[str] = []
+    path = tmp_path / "state.json"
+
+    def run(now: float) -> None:
+        state = run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers=None,
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+            now=now,
+            resend_seconds=100,
+            alerter=alerts.append,
+        )
+        assert state.error == "no Cloudflare credentials configured"
+
+    run(0)
+    run(50)
+    assert alerts == ["no Cloudflare credentials configured"]
+
+
+def test_ttl_names_and_enabling_are_not_an_unchanged_check(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def sync(name: str, _service: dict, _targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        calls.append(name)
+        return SyncResult(name, "noop", "")
+
+    path = tmp_path / "state.json"
+    with patch("app.dynamic_dns.sync_dns_address_set", sync), patch("app.dynamic_dns._snapshot"):
+        run_dynamic_dns(
+            _config(enabled=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+        )
+        assert calls == []
+        run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+        )
+        assert calls == ["apex.example.com"]
+        calls.clear()
+        run_dynamic_dns(
+            _config(ipv6=False, ttl=300),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+        )
+        assert calls == ["apex.example.com"]
+        calls.clear()
+        run_dynamic_dns(
+            _config(ipv6=False, names=("apex.example.com", "www.example.com")),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+        )
+    assert calls == ["apex.example.com", "www.example.com"]
+
+
+def test_a_failed_write_is_retried_without_a_new_snapshot_until_the_address_changes(tmp_path: Path) -> None:
+    snaps: list[str] = []
+    alerts: list[str] = []
+
+    def sync(name: str, _service: dict, _targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        return SyncResult(name, "failed", "Cloudflare write failed")
+
+    def snapshot(*_args: object, **_kwargs: object) -> None:
+        snaps.append("snap")
+
+    path = tmp_path / "state.json"
+    with patch("app.dynamic_dns.sync_dns_address_set", sync), patch("app.dynamic_dns._snapshot", snapshot):
+        run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+            now=0,
+            resend_seconds=100,
+            alerter=alerts.append,
+        )
+        run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+            now=10,
+            resend_seconds=100,
+            alerter=alerts.append,
+        )
+        assert snaps == ["snap"]
+        assert alerts == ["apex.example.com: Cloudflare write failed"]
+
+        def other(url: str, timeout: float) -> str:
+            assert timeout > 0
+            return f"{OTHER_IPV4}\n"
+
+        run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=other,
+            now=20,
+            resend_seconds=100,
+            alerter=alerts.append,
+        )
+    assert snaps == ["snap", "snap"]
+    assert len(alerts) == 1
+
+
+def test_cli_dry_run_says_what_it_would_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    config_file = tmp_path / "config.toml"
+    save_dynamic_dns_config(
+        DynamicDnsUpdate(enabled=True, ipv6=False, names=("apex.example.com",), router_status_url="", ttl=120),
+        config_file,
+    )
+    creds = tmp_path / "cloudflare.ini"
+    creds.write_text("dns_cloudflare_api_token = supersecret\n")
+    state_file = tmp_path / "state.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "dynamic-dns",
+            "--dry-run",
+            "--timeout",
+            "1",
+            "--cloudflare-credentials",
+            str(creds),
+            "--state-file",
+            str(state_file),
+            "--snapshot-dir",
+            str(tmp_path / "snaps"),
+        ],
+    )
+    monkeypatch.setattr("app.dynamic_dns_cli.enforce_host_guard", lambda _caller: True)
+    monkeypatch.setattr(
+        "app.dynamic_dns_cli.load_dynamic_dns_config_strict", lambda: load_dynamic_dns_config(config_file)
+    )
+
+    def would(name: str, _service: dict, _targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        return SyncResult(name, "would-update", "A set")
+
+    def no_snapshot(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("snapshot")
+
+    monkeypatch.setattr("app.dynamic_dns._fetch_text", lambda _url, _timeout: f"{IPV4}\n")
+    monkeypatch.setattr("app.dynamic_dns.sync_dns_address_set", would)
+    monkeypatch.setattr("app.dynamic_dns._snapshot", no_snapshot)
+    assert dynamic_dns_main() == 0
+    assert "would update apex.example.com" in capsys.readouterr().out
+    assert not state_file.exists()
+
+
+def test_cli_refuses_an_undesignated_host_and_a_bad_timeout(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    monkeypatch.setattr(sys, "argv", ["dynamic-dns"])
+    monkeypatch.setattr("app.dynamic_dns_cli.enforce_host_guard", lambda _caller: False)
+    assert dynamic_dns_main() == 2
+    assert "designated" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", ["dynamic-dns", "--timeout", "0"])
+    monkeypatch.setattr("app.dynamic_dns_cli.enforce_host_guard", lambda _caller: True)
+    monkeypatch.setattr("app.dynamic_dns_cli.load_dynamic_dns_config_strict", lambda: _config(enabled=False, names=()))
+    assert dynamic_dns_main() == 2
+    assert "timeout" in capsys.readouterr().err
+
+
+def test_cli_a_discovery_failure_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    creds = tmp_path / "cloudflare.ini"
+    creds.write_text("dns_cloudflare_api_token = supersecret\n")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "dynamic-dns",
+            "--timeout",
+            "1",
+            "--cloudflare-credentials",
+            str(creds),
+            "--state-file",
+            str(tmp_path / "s.json"),
+        ],
+    )
+    monkeypatch.setattr("app.dynamic_dns_cli.enforce_host_guard", lambda _caller: True)
+    monkeypatch.setattr("app.dynamic_dns_cli.load_dynamic_dns_config_strict", lambda: _config(ipv6=False))
+    monkeypatch.setattr("app.dynamic_dns._fetch_text", lambda _url, _timeout: None)
+    assert dynamic_dns_main() == 1
+    assert "failed" in capsys.readouterr().err
 
 
 def test_dynamic_dns_routes_require_a_session() -> None:

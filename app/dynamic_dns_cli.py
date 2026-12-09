@@ -4,8 +4,9 @@ Reads `[dynamic_dns]` from config.toml, discovers this host's public addresses, 
 Cloudflare names when an address has changed. Exit 0 when the check succeeded (nothing to do, unchanged, or
 updated). Exit 1 when discovery or a write failed. Exit 2 on a usage or host-guard error.
 
-A successful update does not send mail. A failure emails `$DYNAMIC_DNS_ALERT_TO`, or `$CATALOG_HEAL_ALERT_TO`
-when that is unset, if SMTP settings are saved. The systemd timer runs this with no flags.
+A successful update does not send mail. A new failure emails `$DYNAMIC_DNS_ALERT_TO`, or `$CATALOG_HEAL_ALERT_TO`
+when that is unset, if SMTP settings are saved. The same failure emails again after `$DYNAMIC_DNS_RESEND_SEC`
+(default 6 hours), and once more when a later check succeeds. The systemd timer runs this with no flags.
 
 Refuses to run anywhere but the host pinned by `scripts/setup-service --confirm-host`.
 """
@@ -20,6 +21,7 @@ from pathlib import Path
 from app.catalog_checks import parse_cloudflare_credentials
 from app.catalog_health_settings import (
     cloudflare_credentials_path,
+    dynamic_dns_alert_resend_seconds,
     enforce_host_guard,
     heal_alert_to,
     max_retries,
@@ -64,16 +66,21 @@ def main() -> int:
     except (DynamicDnsStorageError, ValueError) as exc:
         print(f"dynamic-dns: {exc}", file=sys.stderr)
         return 2
-    state = run_dynamic_dns(
-        config,
-        cf_headers=cf_headers,
-        timeout=args.timeout,
-        max_retries=args.max_retries,
-        state_path=args.state_file,
-        snapshot_dir=args.snapshot_dir,
-        dry_run=args.dry_run,
-        alert_to=args.alert_to,
-    )
+    try:
+        state = run_dynamic_dns(
+            config,
+            cf_headers=cf_headers,
+            timeout=args.timeout,
+            max_retries=args.max_retries,
+            state_path=args.state_file,
+            snapshot_dir=args.snapshot_dir,
+            dry_run=args.dry_run,
+            alert_to=args.alert_to,
+            resend_seconds=dynamic_dns_alert_resend_seconds(),
+        )
+    except ValueError as exc:
+        print(f"dynamic-dns: {exc}", file=sys.stderr)
+        return 2
     when = format_timestamp(state.checked_at) if state.checked_at else ""
     if not config.enabled:
         print(f"dynamic-dns: disabled ({when})")
@@ -84,8 +91,11 @@ def main() -> int:
     if not state.ok:
         print(f"dynamic-dns: failed ({when}): {state.error}", file=sys.stderr)
         return 1
+    planned = [item.name for item in state.names if item.a == "would-update" or item.aaaa == "would-update"]
     changed = [item.name for item in state.names if item.a == "updated" or item.aaaa == "updated"]
-    if changed:
+    if planned:
+        print(f"dynamic-dns: would update {', '.join(planned)} ({when})")
+    elif changed:
         print(f"dynamic-dns: updated {', '.join(changed)} ({when})")
     else:
         print(f"dynamic-dns: unchanged ({when})")

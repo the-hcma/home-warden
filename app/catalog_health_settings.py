@@ -101,6 +101,11 @@ def dns_sync_target() -> str | None:
     return os.environ.get("DNS_SYNC_TARGET")
 
 
+def dynamic_dns_alert_resend_seconds() -> float:
+    """How often an ongoing dynamic-DNS failure re-alerts (`DYNAMIC_DNS_RESEND_SEC`, default 6 hours)."""
+    return float(os.environ.get("DYNAMIC_DNS_RESEND_SEC", str(6 * 3600)))
+
+
 def local_pdns_port() -> int:
     """Port the local PowerDNS authoritative server listens on (#108's
     render_pdns_conf emits local-port=853) -- overridable for local dev/CI
