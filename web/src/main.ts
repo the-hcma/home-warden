@@ -295,6 +295,7 @@ type DnsViewState = {
   data: DnsRecordsResponse | null;
   dynamic: DynamicDnsStateOut | null;
   dynamicError: string | null;
+  dynamicLoading: boolean;
   error: string | null;
   loading: boolean;
   refreshing: boolean;
@@ -2445,6 +2446,7 @@ function mountDnsView(root: HTMLElement): () => void {
     data: null,
     dynamic: null,
     dynamicError: null,
+    dynamicLoading: true,
     error: null,
     loading: true,
     refreshing: false,
@@ -2465,6 +2467,7 @@ function mountDnsView(root: HTMLElement): () => void {
     const hasData = state.data !== null;
 
     requestVersion = currentRequest;
+    state.dynamicLoading = true;
     state.error = null;
     state.loading = !hasData;
     state.refreshing = hasData;
@@ -2488,8 +2491,15 @@ function mountDnsView(root: HTMLElement): () => void {
     if (disposed || currentRequest !== requestVersion) {
       return;
     }
+    state.loading = false;
+    state.refreshing = false;
+    safeRender();
+
     try {
       state.dynamic = await readDynamicDnsState();
+      if (disposed || currentRequest !== requestVersion) {
+        return;
+      }
       state.dynamicError = null;
     } catch (error: unknown) {
       if (disposed || currentRequest !== requestVersion) {
@@ -2497,11 +2507,10 @@ function mountDnsView(root: HTMLElement): () => void {
       }
       state.dynamicError = error instanceof Error ? error.message : "Failed to load the dynamic DNS check";
     }
+    state.dynamicLoading = false;
     if (disposed || currentRequest !== requestVersion) {
       return;
     }
-    state.loading = false;
-    state.refreshing = false;
     safeRender();
   }
 
@@ -2565,6 +2574,11 @@ function mountDnsView(root: HTMLElement): () => void {
     if (state.dynamicError) {
       summary.classList.add("error-banner");
       summary.textContent = state.dynamicError;
+      section.append(summary);
+      return section;
+    }
+    if (state.dynamicLoading) {
+      summary.textContent = "Loading the dynamic DNS check…";
       section.append(summary);
       return section;
     }
@@ -3026,16 +3040,25 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   ipv6Input.checked = true;
   enabledLabel.append(enabledInput, " Enabled");
   ipv6Label.append(ipv6Input, " Publish IPv6");
-  namesLabel.textContent = "Names, one per line";
   namesInput.rows = 4;
+  namesLabel.append("Names, one per line", document.createElement("br"), namesInput);
   form.noValidate = true;
   saveButton.type = "submit";
   saveButton.textContent = "Save dynamic DNS";
-  form.append(enabledLabel, document.createElement("br"), ipv6Label, document.createElement("br"));
-  form.append(namesLabel, document.createElement("br"), namesInput, document.createElement("br"));
+  form.append(enabledLabel, document.createElement("br"), ipv6Label, document.createElement("br"), namesLabel);
+  form.append(document.createElement("br"));
   const ttlInput = appendTextInput(form, "Record TTL (seconds)", "120", () => {}, "number");
   const routerInput = appendTextInput(form, "Router status URL (optional)", "", () => {});
   form.append(saveButton);
+  const fields = [enabledInput, ipv6Input, namesInput, ttlInput, routerInput];
+  let ready = false;
+  const setEditable = (on: boolean): void => {
+    saveButton.disabled = !on;
+    for (const field of fields) {
+      field.disabled = !on;
+    }
+  };
+  setEditable(false);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     void save();
@@ -3057,20 +3080,27 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
       namesInput.value = config.names.join("\n");
       ttlInput.value = String(config.ttl);
       routerInput.value = config.router_status_url;
+      ready = true;
+      setEditable(true);
       status.classList.remove("error-banner");
       status.textContent = config.enabled ? "Dynamic DNS is on." : "Dynamic DNS is off. Saving turns the timer's behavior on or off; the timer itself stays installed.";
     } catch (error: unknown) {
       if (isDisposed() || current !== request) {
         return;
       }
+      ready = false;
+      setEditable(false);
       status.classList.add("error-banner");
       status.textContent = error instanceof Error ? error.message : "Failed to load dynamic DNS settings";
     }
   }
 
   async function save(): Promise<void> {
+    if (!ready) {
+      return;
+    }
     const current = ++request;
-    saveButton.disabled = true;
+    setEditable(false);
     const ttl = Number(ttlInput.value);
     try {
       const saved = await fetchJson<DynamicDnsConfigOut>("/settings/dynamic-dns", {
@@ -3105,7 +3135,9 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
       status.classList.add("error-banner");
       status.textContent = error instanceof Error ? error.message : "Failed to save dynamic DNS settings";
     } finally {
-      saveButton.disabled = false;
+      if (!isDisposed() && current === request) {
+        setEditable(ready);
+      }
     }
   }
 }

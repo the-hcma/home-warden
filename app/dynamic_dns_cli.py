@@ -61,9 +61,13 @@ def main() -> int:
     try:
         config = load_dynamic_dns_config_strict()
         cf_headers = None
+        credentials_error = None
         if config.enabled and config.names:
-            cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
-    except (DynamicDnsStorageError, ValueError) as exc:
+            try:
+                cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
+            except ValueError as exc:
+                credentials_error = str(exc)
+    except DynamicDnsStorageError as exc:
         print(f"dynamic-dns: {exc}", file=sys.stderr)
         return 2
     try:
@@ -76,6 +80,7 @@ def main() -> int:
             snapshot_dir=args.snapshot_dir,
             dry_run=args.dry_run,
             alert_to=args.alert_to,
+            credentials_error=credentials_error,
             resend_seconds=dynamic_dns_alert_resend_seconds(),
         )
     except ValueError as exc:

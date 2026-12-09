@@ -20,12 +20,14 @@ from app.dynamic_dns import (
     DynamicDnsConfig,
     DynamicDnsNameResult,
     DynamicDnsState,
+    DynamicDnsStorageError,
     DynamicDnsUpdate,
     _alert,
     conflicting_owned_names,
     discover_addresses,
     discover_ipv4,
     load_dynamic_dns_config,
+    load_dynamic_dns_config_strict,
     owned_names,
     run_dynamic_dns,
     save_dynamic_dns_config,
@@ -603,6 +605,39 @@ def test_cli_refuses_an_undesignated_host_and_a_bad_timeout(monkeypatch: pytest.
     assert "timeout" in capsys.readouterr().err
 
 
+def test_a_mistyped_setting_is_refused_instead_of_looking_disabled(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('[dynamic_dns]\nenabled = "true"\nnames = ["apex.example.com"]\nttl = 120\n')
+    with pytest.raises(DynamicDnsStorageError, match="enabled"):
+        load_dynamic_dns_config_strict(path)
+    path.write_text('[dynamic_dns]\nenabled = true\nnames = ["not a name"]\nttl = 120\n')
+    with pytest.raises(DynamicDnsStorageError, match="DNS name"):
+        owned_names(path)
+
+
+def test_cli_a_bad_credentials_file_is_a_failed_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    creds = tmp_path / "cloudflare.ini"
+    creds.write_text("nothing = here\n")
+    state_file = tmp_path / "state.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dynamic-dns", "--timeout", "1", "--cloudflare-credentials", str(creds), "--state-file", str(state_file)],
+    )
+    monkeypatch.setattr("app.dynamic_dns_cli.enforce_host_guard", lambda _caller: True)
+    monkeypatch.setattr("app.dynamic_dns_cli.load_dynamic_dns_config_strict", lambda: _config(ipv6=False))
+
+    def refuse_sync(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("sync")
+
+    monkeypatch.setattr("app.dynamic_dns._fetch_text", lambda _url, _timeout: f"{IPV4}\n")
+    monkeypatch.setattr("app.dynamic_dns.sync_dns_address_set", refuse_sync)
+    assert dynamic_dns_main() == 1
+    assert "usable Cloudflare credentials" in capsys.readouterr().err
+    saved = json.loads(state_file.read_text())
+    assert saved["ok"] is False and "credentials" in saved["error"]
+
+
 def test_cli_a_discovery_failure_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     creds = tmp_path / "cloudflare.ini"
     creds.write_text("dns_cloudflare_api_token = supersecret\n")
@@ -806,6 +841,13 @@ def test_settings_routes_report_a_bad_value_and_an_unreadable_file(tmp_path: Pat
             assert unreadable.status_code == 409
         finally:
             config_file.chmod(0o600)
+
+
+def test_setup_refuses_to_install_the_timer_without_uv() -> None:
+    text = (Path(__file__).resolve().parents[2] / "scripts" / "setup-service").read_text()
+    start = text.index('if [[ ! -x "${repo_dir}/scripts/dynamic-dns" ]]; then')
+    block = text[start : text.index("if ((catalog_heal_enabled)); then", start)]
+    assert "uv not found" in block and "dynamic-dns unit" in block and "missing=1" in block
 
 
 def test_the_timer_can_read_the_catalog_heal_recipient() -> None:

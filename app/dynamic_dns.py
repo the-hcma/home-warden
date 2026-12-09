@@ -32,7 +32,7 @@ from app.smtp_config import (
     _read_toml_dict,
     _read_toml_dict_strict,
     _str,
-    _write_toml_dict,
+    _update_config,
     load_smtp_config,
     smtp_send_ready,
 )
@@ -184,15 +184,20 @@ def load_dynamic_dns_config(path: Path | None = None) -> DynamicDnsConfig:
 
 
 def load_dynamic_dns_config_strict(path: Path | None = None) -> DynamicDnsConfig:
-    """Like `load_dynamic_dns_config`, but an unreadable config.toml raises DynamicDnsStorageError."""
+    """Like `load_dynamic_dns_config`, but an unreadable file or a mistyped setting raises DynamicDnsStorageError."""
     try:
         data = _read_toml_dict_strict(config_path(path), "so whether dynamic DNS settings are saved is unknown")
     except SmtpConfigStorageError as exc:
         raise DynamicDnsStorageError(str(exc)) from exc
+    if DYNAMIC_DNS_TABLE not in data:
+        return DynamicDnsConfig()
     table = data.get(DYNAMIC_DNS_TABLE)
     if not isinstance(table, dict):
-        return DynamicDnsConfig()
-    return _config_from(table)
+        raise DynamicDnsStorageError("[dynamic_dns] must be a table")
+    try:
+        return _config_from_strict(table)
+    except ValueError as exc:
+        raise DynamicDnsStorageError(str(exc)) from exc
 
 
 def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
@@ -237,7 +242,8 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
 def owned_names(path: Path | None = None) -> frozenset[str]:
     """Lowercased names the enabled job keeps current. Empty when the job is off or the table is missing.
 
-    An unreadable file raises DynamicDnsStorageError, so a declared sync cannot assume nothing is owned.
+    An unreadable file or a mistyped setting raises DynamicDnsStorageError, so a declared sync cannot assume
+    nothing is owned.
     """
     config = load_dynamic_dns_config_strict(path)
     if not config.enabled:
@@ -268,6 +274,7 @@ def run_dynamic_dns(
     fetch: Callable[[str, float], str | None] | None = None,
     proc_if_inet6: Path | None = None,
     alert_to: str | None = None,
+    credentials_error: str | None = None,
     alerter: Callable[[str], bool] | None = None,
     now: float | None = None,
     resend_seconds: float = 6 * 3600,
@@ -344,7 +351,7 @@ def run_dynamic_dns(
             ipv6=found.ipv6 or "",
             ipv6_note=found.ipv6_note,
             names=(),
-            error="no Cloudflare credentials configured",
+            error=credentials_error or "no Cloudflare credentials configured",
             ok=False,
             snapshot_key=None,
         )
@@ -388,20 +395,19 @@ def save_dynamic_dns_config(update: DynamicDnsUpdate, path: Path | None = None) 
         router_status_url=_normalize_router_url(update.router_status_url),
         ttl=_normalize_ttl(update.ttl),
     )
-    resolved = config_path(path)
+
+    def upsert(data: dict[str, object]) -> bool:
+        data[DYNAMIC_DNS_TABLE] = {
+            "enabled": config.enabled,
+            "ipv6": config.ipv6,
+            "names": list(config.names),
+            "router_status_url": config.router_status_url,
+            "ttl": config.ttl,
+        }
+        return True
+
     try:
-        data = _read_toml_dict_strict(resolved, "refusing to overwrite it")
-    except SmtpConfigStorageError as exc:
-        raise DynamicDnsStorageError(str(exc)) from exc
-    data[DYNAMIC_DNS_TABLE] = {
-        "enabled": config.enabled,
-        "ipv6": config.ipv6,
-        "names": list(config.names),
-        "router_status_url": config.router_status_url,
-        "ttl": config.ttl,
-    }
-    try:
-        _write_toml_dict(resolved, data)
+        _update_config(config_path(path), upsert)
     except SmtpConfigStorageError as exc:
         raise DynamicDnsStorageError(str(exc)) from exc
     return config
@@ -504,6 +510,17 @@ def _can_skip(previous: DynamicDnsState | None, found: DiscoveredAddresses, conf
     if tuple(item.name for item in previous.names) != config.names:
         return False
     return not any(item.a == "failed" or item.aaaa == "failed" for item in previous.names)
+
+
+def _config_from_strict(table: dict[str, object]) -> DynamicDnsConfig:
+    """Settings for a present `[dynamic_dns]` table. A wrong type or a bad name raises ValueError."""
+    return DynamicDnsConfig(
+        enabled=_strict_bool(table, "enabled", False),
+        ipv6=_strict_bool(table, "ipv6", True),
+        names=_strict_names(table),
+        router_status_url=_strict_router(table),
+        ttl=_strict_ttl(table),
+    )
 
 
 def _config_from(table: dict[str, object]) -> DynamicDnsConfig:
@@ -768,6 +785,44 @@ def _state(
 def _store(state: DynamicDnsState, path: Path, dry_run: bool) -> None:
     if not dry_run:
         _write_state(path, state)
+
+
+def _strict_bool(table: dict[str, object], key: str, default: bool) -> bool:
+    if key not in table:
+        return default
+    value = table[key]
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"[dynamic_dns].{key} must be true or false")
+
+
+def _strict_names(table: dict[str, object]) -> tuple[str, ...]:
+    if "names" not in table:
+        return ()
+    value = table["names"]
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError("[dynamic_dns].names must be a list of names")
+    return _normalize_names(tuple(value))
+
+
+def _strict_router(table: dict[str, object]) -> str:
+    if "router_status_url" not in table:
+        return ""
+    value = table["router_status_url"]
+    if not isinstance(value, str):
+        raise ValueError("[dynamic_dns].router_status_url must be a string")
+    return _normalize_router_url(value)
+
+
+def _strict_ttl(table: dict[str, object]) -> int:
+    if "ttl" not in table:
+        return DEFAULT_TTL
+    value = table["ttl"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("ttl must be a whole number of seconds from 1 to 86400")
+    return _normalize_ttl(value)
 
 
 def _sync_name(

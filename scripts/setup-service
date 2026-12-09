@@ -690,6 +690,12 @@ check_prerequisites() {
     echo "ERROR: scripts/dynamic-dns missing or not executable" >&2
     missing=1
   fi
+  # The timer is installed unconditionally and its service runs scripts/dynamic-dns through uv.
+  if [[ ! -x "${HOME}/.local/bin/uv" ]] && ! PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" command -v uv >/dev/null 2>&1; then
+    echo "ERROR: uv not found in ${HOME}/.local/bin or the system PATH; the dynamic-dns unit runs scripts/dynamic-dns through uv" \
+      "(install it: https://docs.astral.sh/uv/)" >&2
+    missing=1
+  fi
   if ((catalog_heal_enabled)); then
     if [[ ! -f "${services_json}" ]]; then
       echo "ERROR: SERVICES_JSON_PATH not found: ${services_json}" >&2
