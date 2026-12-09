@@ -1228,7 +1228,7 @@ def pull_head(cfg, *args):
     stderr (GIT_TRACE, a warning) must never be mistaken for, or compared as, a commit id."""
     status, out = pull_git(cfg, *args, merge_stderr=False)
     first = out.splitlines()[0] if status == 0 and out else ""
-    return first if re.fullmatch(r"[0-9a-f]{7,64}", first) else "?"
+    return first if re.fullmatch(r"[0-9a-f]{4,64}", first) else "?"
 
 
 def pull_age(cfg, name):
@@ -1389,7 +1389,10 @@ def pull(cfg):
         if not os.path.isdir(cfg["git_dir"]):
             return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_GIT_DIR", "%s is not a directory" % cfg["git_dir"])
         pull_stale_locks(cfg)
-        before = pull_head(cfg, "rev-parse", "--short", "HEAD")
+        # The decisions below compare full ids ("?" when unreadable); the short form is only for messages, because
+        # core.abbrev can make it as short as 4 characters and two unreadable short ids would compare equal.
+        before_full = pull_head(cfg, "rev-parse", "HEAD")
+        before = before_full[:7]
         status, out = pull_git(cfg, "fetch", "--prune", "origin", timeout=cfg["git_timeout"])
         if status != 0:
             return pull_fail(
@@ -1397,7 +1400,9 @@ def pull(cfg):
             )
         status, out = pull_git(cfg, "merge", "--ff-only", "@{upstream}", timeout=cfg["git_timeout"])
         if status != 0:
-            counted, text = pull_git(cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+            counted, text = pull_git(
+                cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}", merge_stderr=False
+            )
             counts = text.replace("\t", "/") if counted == 0 and text else "?"
             return pull_fail(
                 cfg,
@@ -1416,18 +1421,24 @@ def pull(cfg):
                 "head=%s cannot tell whether HEAD is upstream after the merge" % before,
             )
         if full_head != full_upstream:
-            counted, text = pull_git(cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+            counted, text = pull_git(
+                cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}", merge_stderr=False
+            )
             counts = text.replace("\t", "/") if counted == 0 and text else "?"
             return pull_fail(
                 cfg,
                 "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
                 "head=%s ahead/behind=%s HEAD is not upstream after the merge" % (before, counts),
             )
-        after = pull_head(cfg, "rev-parse", "--short", "HEAD")
+        after = full_head[:7]
         write_state(cfg, "last-sync", str(int(time.time())))
         drop_state(cfg, "first-failure", "alerted", "last-error")
-        if before != after:
-            listed, text = pull_git(cfg, "diff", "--name-only", before, after)
+        if before_full != full_head:
+            listed, text = (
+                pull_git(cfg, "diff", "--name-only", before_full, full_head, merge_stderr=False)
+                if before_full != "?"
+                else (1, "")
+            )
             note(
                 "HOME_WARDENETTE_PULL_UPDATED",
                 **{"from": before, "to": after, "files": len(text.splitlines()) if listed == 0 else "?"},

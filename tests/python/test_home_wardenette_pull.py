@@ -486,6 +486,24 @@ class Pull(unittest.TestCase):
         self.assertNotIn("NOT_FAST_FORWARD", result.stdout + result.stderr)
         self.assertTrue(os.path.exists(os.path.join(self.state, "last-sync")))
 
+    def test_git_trace_output_does_not_inflate_the_updated_file_count(self):
+        self.run_pull()
+        self.push_upstream("b.txt", "two")
+        result = self.run_pull(GIT_TRACE="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("files=1", result.stdout)  # one changed file, not one per trace line
+
+    def test_a_short_abbreviation_setting_does_not_hide_an_update(self):
+        git(self.checkout, "config", "core.abbrev", "4")  # git allows as few as 4 characters
+        self.run_pull()
+        self.push_upstream("b.txt", "two")
+        result = self.run_pull()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("HOME_WARDENETTE_PULL_UPDATED", result.stdout)
+        self.assertNotIn("HOME_WARDENETTE_PULL_UNCHANGED", result.stdout)
+        unchanged = self.run_pull()
+        self.assertIn("HOME_WARDENETTE_PULL_UNCHANGED", unchanged.stdout)
+
     def test_a_head_that_cannot_be_read_after_the_merge_is_not_recorded_as_a_sync(self):
         import importlib.machinery
         import importlib.util
