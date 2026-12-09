@@ -1014,9 +1014,34 @@ def test_cli_records_a_config_failure_only_when_the_job_was_already_enabled(
     saved = json.loads(state_path.read_text())
     assert saved["ok"] is False and saved["error"] == "bad toml" and saved["names"] == []
     assert alerts and "bad toml" in alerts[0]
+
+    before = state_path.read_text()
     monkeypatch.setattr(
         "sys.argv",
-        ["dynamic-dns", "--state-file", str(tmp_path / "never-ran.json"), "--dry-run"],
+        ["dynamic-dns", "--state-file", str(state_path), "--alert-to", "ops@example.com", "--dry-run"],
+    )
+    with (
+        patch("app.dynamic_dns_cli.enforce_host_guard", return_value=True),
+        patch("app.dynamic_dns_cli.load_dynamic_dns_config_strict", side_effect=DynamicDnsStorageError("bad toml")),
+    ):
+        assert dynamic_dns_main() == 1
+    assert state_path.read_text() == before
+
+    disabled = tmp_path / "disabled.json"
+    disabled.write_text(json.dumps({"enabled": False, "ok": True, "names": [], "ttl": 120}))
+    monkeypatch.setattr("sys.argv", ["dynamic-dns", "--state-file", str(disabled)])
+    with (
+        patch("app.dynamic_dns_cli.enforce_host_guard", return_value=True),
+        patch("app.dynamic_dns_cli.load_dynamic_dns_config_strict", side_effect=DynamicDnsStorageError("bad toml")),
+        patch("app.dynamic_dns.record_config_failure") as record,
+    ):
+        assert dynamic_dns_main() == 2
+    record.assert_not_called()
+    assert json.loads(disabled.read_text())["ok"] is True
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["dynamic-dns", "--state-file", str(tmp_path / "never-ran.json")],
     )
     with (
         patch("app.dynamic_dns_cli.enforce_host_guard", return_value=True),

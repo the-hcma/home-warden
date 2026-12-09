@@ -242,12 +242,16 @@ def heal_alert_to() -> str | None:
 
 
 def _env_file_value(path: Path, key: str) -> str | None:
-    """The value of `key` in a systemd-style EnvironmentFile, or None when absent/unreadable."""
+    """The value of `key` in a systemd-style EnvironmentFile, or None when absent/unreadable.
+
+    Later assignments win, matching systemd's EnvironmentFile parsing.
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return None
     prefix = f"{key}="
+    found: str | None = None
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -256,8 +260,8 @@ def _env_file_value(path: Path, key: str) -> str | None:
             value = stripped[len(prefix) :].strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
-            return value or None
-    return None
+            found = value or None
+    return found
 
 
 def home_repo_dir() -> Path:
