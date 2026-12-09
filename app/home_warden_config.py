@@ -16,6 +16,9 @@ WEB_UI_SERVICE_NAME = "home-warden"
 
 @dataclass(frozen=True)
 class HomeWardenConfig:
+    # The only accounts that may use the web UI, and only after they have cleared PAM. Empty (the default, and what an
+    # unreadable or malformed value becomes) means nobody: the UI fails closed until an operator names who may use it.
+    admin_users: tuple[str, ...] = ()
     fqdn: str = ""
 
 
@@ -79,4 +82,17 @@ def load_config(path: Path | None = None) -> HomeWardenConfig:
     fqdn = data.get("fqdn", "")
     if not isinstance(fqdn, str):
         return HomeWardenConfig()
-    return HomeWardenConfig(fqdn=fqdn.strip())
+    return HomeWardenConfig(admin_users=_admin_users(data.get("admin_users")), fqdn=fqdn.strip())
+
+
+def _admin_users(value: object) -> tuple[str, ...]:
+    """The configured `admin_users`: a list of non-empty account names. Anything else (a string, a number, a list with
+    an empty or non-string entry) is a mistake that must not widen access, so it yields no users."""
+    if not isinstance(value, list) or not value:
+        return ()
+    names: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            return ()
+        names.append(item)
+    return tuple(dict.fromkeys(names))

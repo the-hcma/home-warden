@@ -97,3 +97,32 @@ def test_load_config_treats_empty_fqdn_as_disabled(tmp_path: Path) -> None:
     config_file = tmp_path / "config.toml"
     config_file.write_text('fqdn = "   "\n')
     assert load_config(config_file) == HomeWardenConfig()
+
+
+@pytest.mark.parametrize(
+    ("toml", "expected"),
+    [
+        ('admin_users = ["operator"]\n', ("operator",)),
+        ('admin_users = ["operator", "second", "operator"]\n', ("operator", "second")),
+        ("", ()),
+        ("admin_users = []\n", ()),
+        ('admin_users = "operator"\n', ()),
+        ("admin_users = [1]\n", ()),
+        ('admin_users = ["operator", ""]\n', ()),
+        ('admin_users = ["operator", " second"]\n', ()),
+        ('admin_users = ["operator", 5]\n', ()),
+    ],
+)
+def test_admin_users_is_a_list_of_account_names_and_anything_else_means_nobody(
+    tmp_path: Path, toml: str, expected: tuple[str, ...]
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(toml)
+    assert load_config(path).admin_users == expected
+
+
+def test_admin_users_is_empty_when_the_configuration_is_missing_or_unreadable(tmp_path: Path) -> None:
+    assert load_config(tmp_path / "missing.toml").admin_users == ()
+    broken = tmp_path / "broken.toml"
+    broken.write_text('admin_users = ["operator"\n')
+    assert load_config(broken).admin_users == ()

@@ -576,3 +576,41 @@ def _web_tree(repo: Path) -> Path:
     bundle.write_text("bundle\n")
     os.utime(bundle, (2_000_000, 2_000_000))
     return bundle
+
+
+def _admin_users_set(tmp_path: Path, text: str | None) -> bool:
+    config = tmp_path / "config.toml"
+    if text is not None:
+        config.write_text(text)
+    script = f'{_bash_function("hw_web_ui_admin_users_set")}\nhw_web_ui_admin_users_set "{config}"\n'
+    bash = shutil.which("bash")
+    assert bash
+    env = {"PATH": f"{_python3_dir(tmp_path)}{os.pathsep}/usr/bin:/bin", "HOME": str(tmp_path)}
+    result = subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=20, env=env, check=False)
+    return result.returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('admin_users = ["example-operator"]\n', True),
+        ('fqdn = "warden.example.com"\nadmin_users = ["a", "b"]\n', True),
+        ("admin_users = []\n", False),
+        ('admin_users = "example-operator"\n', False),
+        ('admin_users = ["example-operator", ""]\n', False),
+        ('admin_users = ["example-operator", " other"]\n', False),
+        ("admin_users = [1]\n", False),
+        ("fqdn = 1\nadmin_users = [\n", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_setup_service_warns_unless_the_config_names_admin_users_as_the_backend_reads_them(
+    tmp_path: Path, text: str | None, expected: bool
+) -> None:
+    assert _admin_users_set(tmp_path, text) is expected
+
+
+def test_setup_service_runs_the_admin_users_check_when_the_web_ui_is_on() -> None:
+    script = SETUP.read_text()
+    assert "hw_web_ui_admin_users_set" in script and "names no admin_users" in script

@@ -88,10 +88,22 @@ def _read_session_secret(resolved_path: Path) -> str:
 
 
 def get_session_username(request: Request) -> str | None:
+    """The logged-in account, or None. A session counts only while its account is still in `admin_users`, so removing
+    someone from the configuration ends their session on the next request. The session is a signed cookie, not a record
+    on the server, and use does not extend it: it is good for SESSION_TTL_SECONDS from the login that issued it. So
+    adding the account back to `admin_users` before then lets the same cookie in again, however long the account was
+    absent; to end sessions for good, change the signing secret and restart the web UI service (the secret is read once,
+    when the app is created, so a running backend keeps accepting cookies signed with the old one)."""
     username = request.session.get("username")
-    if isinstance(username, str) and username:
+    if isinstance(username, str) and username and is_admin_user(request, username):
         return username
     return None
+
+
+def is_admin_user(request: Request, username: str) -> bool:
+    """Whether `username` is one of the configured `admin_users`. Clearing PAM is necessary but not sufficient: the list
+    is read from the configuration on each call, so an edit takes effect without a restart."""
+    return username in request.app.state.admin_users()
 
 
 def require_session(request: Request) -> str:

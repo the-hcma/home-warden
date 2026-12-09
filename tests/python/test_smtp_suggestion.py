@@ -472,7 +472,11 @@ class _FakeSocket:
 
 def _client() -> TestClient:
     client = TestClient(
-        create_app(authenticate_user=lambda username, password: True, session_secret="test-session-secret"),
+        create_app(
+            admin_users=lambda: ("tester",),
+            authenticate_user=lambda username, password: True,
+            session_secret="test-session-secret",
+        ),
         base_url="https://testserver",
     )
     assert client.post("/auth/login", json={"username": "tester", "password": "x"}).status_code == 200

@@ -13,6 +13,7 @@ from __future__ import annotations
 import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -28,8 +29,9 @@ from app.home_warden_auth import (
 )
 
 
-def _request_with_session(session: dict) -> Request:
-    request = Request({"type": "http", "headers": []})
+def _request_with_session(session: dict, *, admin_users: tuple[str, ...] = ("alice",)) -> Request:
+    app = SimpleNamespace(state=SimpleNamespace(admin_users=lambda: admin_users))
+    request = Request({"type": "http", "headers": [], "app": app})
     request.scope["session"] = session
     return request
 
@@ -167,3 +169,13 @@ def test_get_session_username_returns_none_for_non_string() -> None:
 def test_get_session_username_returns_the_username() -> None:
     request = _request_with_session({"username": "alice"})
     assert get_session_username(request) == "alice"
+
+
+def test_get_session_username_returns_none_for_an_account_that_is_not_an_admin_user() -> None:
+    request = _request_with_session({"username": "alice"}, admin_users=("operator",))
+    assert get_session_username(request) is None
+
+
+def test_get_session_username_returns_none_when_no_admin_user_is_configured() -> None:
+    request = _request_with_session({"username": "alice"}, admin_users=())
+    assert get_session_username(request) is None
