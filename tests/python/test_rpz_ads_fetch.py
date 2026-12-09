@@ -19,23 +19,32 @@ ads.example.test CNAME .
 """
 
 
-def _config(tmp_path: Path, **overrides: object) -> FetchConfig:
+def _config(
+    tmp_path: Path,
+    *,
+    url: str = "https://example.test/rpz/multi.txt",
+    timeout_sec: float = 5.0,
+    connect_timeout_sec: float = 2.0,
+    retries: int = 1,
+    min_ratio: float = 0.5,
+    reload_cmd: tuple[str, ...] = (),
+    mail_cmd: tuple[str, ...] = ("sendmail", "-t"),
+    alert_to: str = "root@example.test",
+) -> FetchConfig:
     path = tmp_path / "rpz" / "ads.rpz"
     path.parent.mkdir(parents=True, exist_ok=True)
-    base = dict(
-        url="https://example.test/rpz/multi.txt",
+    return FetchConfig(
+        url=url,
         path=path,
-        timeout_sec=5.0,
-        connect_timeout_sec=2.0,
-        retries=1,
-        min_ratio=0.5,
-        reload_cmd=(),
-        mail_cmd=("sendmail", "-t"),
-        alert_to="root@example.test",
+        timeout_sec=timeout_sec,
+        connect_timeout_sec=connect_timeout_sec,
+        retries=retries,
+        min_ratio=min_ratio,
+        reload_cmd=reload_cmd,
+        mail_cmd=mail_cmd,
+        alert_to=alert_to,
         state_file=tmp_path / "state.json",
     )
-    base.update(overrides)
-    return FetchConfig(**base)  # type: ignore[arg-type]
 
 
 def test_validate_accepts_a_minimal_hagezi_shaped_zone() -> None:
