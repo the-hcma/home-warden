@@ -558,6 +558,30 @@ def test_start_reloading_unit_is_left_alone() -> None:
     assert "start" not in run.call_args.args[0]
 
 
+def test_start_reports_a_started_unit_when_another_fails() -> None:
+    def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "show" in command:
+            return _show("inactive")
+        if command[-1] == "b.service":
+            return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    entry = {
+        "managed_by": {
+            "host": "box.example",
+            "units": [
+                {"scope": "system", "unit": "a.service"},
+                {"scope": "system", "unit": "b.service"},
+            ],
+        }
+    }
+    with patch("app.catalog_runtime.subprocess.run", side_effect=run_command):
+        action, detail = start_down_units("svc", entry, hostname="box.example", timeout=5)
+
+    assert action == "failed"
+    assert detail == "started a.service; b.service: systemctl start failed: Access denied"
+
+
 def test_start_timeout_says_timed_out() -> None:
     def run_command(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if "show" in command:

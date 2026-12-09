@@ -745,6 +745,53 @@ def test_failed_runtime_start_counts_as_an_attempt(tmp_path: Path) -> None:
     mock_send.assert_called()
 
 
+def test_runtime_partial_start_counts_as_one_attempt(tmp_path: Path) -> None:
+    catalog = {
+        "services": [
+            {
+                "name": "svc",
+                "managed_by": {
+                    "host": "box.example",
+                    "units": [
+                        {"scope": "system", "unit": "a.service"},
+                        {"scope": "system", "unit": "b.service"},
+                    ],
+                },
+            }
+        ]
+    }
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "show" in command:
+            return subprocess.CompletedProcess(command, 0, "ActiveState=inactive\nLoadState=loaded\n", "")
+        if command[-1] == "b.service":
+            return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    state_path = tmp_path / "state.json"
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=run),
+    ):
+        results = _heal(
+            [CheckResult("svc", "runtime", "fail", "b.service is inactive")],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=catalog,
+            state_path=state_path,
+        )
+    assert results == [
+        HealStepResult(
+            "svc",
+            "runtime",
+            "failed",
+            "started a.service; b.service: systemctl start failed: Access denied",
+        )
+    ]
+    assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
+
+
 def test_runtime_start_timeout_says_timed_out(tmp_path: Path) -> None:
     check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
     commands: list[list[str]] = []
