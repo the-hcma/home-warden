@@ -100,6 +100,12 @@ def test_validate_rejects_duplicate_cname_owners() -> None:
     assert "duplicate" in (validate_ads_rpz(body, previous_size=0, min_ratio=0.5) or "")
 
 
+def test_validate_rejects_soa_with_extra_rdata_fields() -> None:
+    header = b"@ SOA localhost. root.localhost. 1 2 3 4 5 garbage\n@ NS localhost.\n"
+    problem = validate_ads_rpz(header + b"tracker.example.test CNAME .\n", previous_size=0, min_ratio=0.5)
+    assert problem is not None and "SOA" in problem and "exactly" in problem
+
+
 def test_validate_rejects_malformed_directives_and_dotdot_cname() -> None:
     bad_ttl = b"$TTL not-a-number\n" + GOOD_ZONE
     assert "malformed $TTL" in (validate_ads_rpz(bad_ttl, previous_size=0, min_ratio=0.5) or "")

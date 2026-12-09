@@ -294,10 +294,10 @@ def validate_ads_rpz(body: bytes, *, previous_size: int, min_ratio: float) -> st
 
 
 def _soa_rdata_problem(rdata: str) -> str | None:
-    """SOA needs mname, rname, and five unsigned integers (serial refresh retry expire minimum)."""
+    """SOA needs exactly mname, rname, and five unsigned integers (serial refresh retry expire minimum)."""
     parts = rdata.split()
-    if len(parts) < 7:
-        return f"SOA RDATA needs mname rname and five timers, got {rdata}"
+    if len(parts) != 7:
+        return f"SOA RDATA needs exactly mname rname and five timers, got {rdata}"
     mname, rname = parts[0], parts[1]
     if not _HOSTNAME_OK.match(mname) or not _HOSTNAME_OK.match(rname):
         return f"SOA mname/rname must be hostnames, got {rdata}"

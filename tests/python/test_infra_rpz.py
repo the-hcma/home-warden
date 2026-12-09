@@ -174,6 +174,22 @@ lan.example.test. CNAME rpz-passthru
     assert "rpz-passthru" in detail
 
 
+def test_soa_with_extra_rdata_fields_fails_shape(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "dns/rpz-block.zone",
+        """\
+$ORIGIN .
+$TTL 60
+@ IN SOA localhost. root.localhost. 1 3600 600 86400 60 garbage
+@ IN NS localhost.
+""",
+    )
+    status, detail = _by_check(home)[CHECK_RPZ_SHAPE]
+    assert status == "fail" and "SOA" in detail and "exactly" in detail
+
+
 def test_invalid_utf8_is_a_shape_failure_not_a_crash(tmp_path: Path) -> None:
     home = _home(tmp_path)
     path = home / "dns" / "rpz-block.zone"
