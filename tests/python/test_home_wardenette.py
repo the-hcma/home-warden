@@ -432,14 +432,15 @@ class Check(GateCase):
         self.assertEqual(code, 0, out)
         self.assertIn("HOME_WARDENETTE_HELD", out)
 
-    def test_a_missing_pyyaml_does_not_stop_a_commit_that_touches_nothing_validated(self):
+    def test_a_missing_pyyaml_is_reported_even_when_the_commit_touches_nothing_validated(self):
+        # The live DNS check runs on every evaluation and imports PyYAML as well, so an evaluated run needs it either way.
         module = self.load_module()
         self.gate()
         self.commit({"README.md": "not in any area\n"})
         self.sync()
         code, out = self.run_in_process(module, self._broken_yaml_probe(module))
-        self.assertEqual(code, 0, out)
-        self.assertIn("HOME_WARDENETTE_NOTHING_RELEVANT", out)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATOR_ENV", out)
 
     def test_a_missing_pyyaml_is_reported_when_a_validator_has_to_run(self):
         module = self.load_module()

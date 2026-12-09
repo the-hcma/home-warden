@@ -523,9 +523,9 @@ class Pull(unittest.TestCase):
         real_pull_git = module.pull_git
 
         def failing_rev_parse(cfg, *args, **kwargs):
-            # The two full-revision reads after the merge fail (a timeout, say). pull_head turns a failure into "?", and
-            # "?" equals "?": the check that HEAD is upstream must not read that as agreement.
-            if args[:1] == ("rev-parse",) and "--short" not in args and args[-1] in ("HEAD", "@{upstream}"):
+            # Every full-revision read fails (a timeout, say), the starting HEAD included. pull_head turns a failure into
+            # "?", and "?" equals "?": the check that HEAD is upstream must not read that as agreement.
+            if args[:1] == ("rev-parse",) and args[-1] in ("HEAD", "@{upstream}"):
                 return 1, "fatal: simulated failure"
             return real_pull_git(cfg, *args, **kwargs)
 

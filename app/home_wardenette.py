@@ -1068,10 +1068,9 @@ def evaluate(cfg, head, areas, waited, snap):
             "tracked symlink(s) lead out of the verified files: %s" % ", ".join(unsafe[:3]),
         )
 
-    if (
-        areas
-    ):  # a held, busy, unchanged or nothing-to-validate run never needs the validators' interpreter to be complete
-        check_validator_environment()
+    # Every evaluated run needs the interpreter to be complete: the validators import PyYAML, and so does the live DNS check
+    # that runs even when no area changed. A held, busy or unchanged run never gets here, and so never needs it.
+    check_validator_environment()
     validators = {"dns": validate_dns, "dhcp": validate_dhcp, "postfix": validate_postfix}
     failed = []
     for area in areas:
