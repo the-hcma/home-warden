@@ -127,6 +127,39 @@ def test_discover_addresses_skips_ipv6_when_disabled(tmp_path: Path) -> None:
     assert found.ipv6 is None
 
 
+def test_discover_addresses_keeps_ipv6_when_ipv4_fails(tmp_path: Path) -> None:
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(STABLE, 0x00))
+    found = discover_addresses(_config(), timeout=1, fetch=lambda _url, _timeout: None, proc_if_inet6=proc)
+    assert found.ipv4 == ""
+    assert "no IPv4" in found.ipv4_error
+    assert found.ipv6 == STABLE
+
+
+def test_multicast_ipv4_is_rejected() -> None:
+    from app.dynamic_dns import _normalize_ttl, _plain_ipv4
+
+    assert _plain_ipv4("224.0.0.1") is None
+    assert _plain_ipv4(IPV4) == IPV4
+    with pytest.raises(ValueError, match="60"):
+        _normalize_ttl(30)
+    assert _normalize_ttl(1) == 1
+    assert _normalize_ttl(60) == 60
+
+
+def test_an_unreadable_state_file_is_an_error_not_a_missing_check(tmp_path: Path) -> None:
+    from app.dynamic_dns import load_dynamic_dns_state
+
+    path = tmp_path / "state.json"
+    path.write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(DynamicDnsStorageError, match="could not read"):
+        load_dynamic_dns_state(path)
+    path.write_text("not-json\n")
+    with pytest.raises(DynamicDnsStorageError, match="not valid JSON"):
+        load_dynamic_dns_state(path)
+    assert load_dynamic_dns_state(tmp_path / "missing.json") is None
+
+
 def test_discover_addresses_leaves_aaaa_alone_when_only_temporary_ipv6_exists(tmp_path: Path) -> None:
     proc = tmp_path / "if_inet6"
     proc.write_text(_proc(TEMPORARY, 0x01))
@@ -857,17 +890,24 @@ def test_setup_refuses_to_install_the_timer_without_uv() -> None:
     assert "uv not found" in block and "dynamic-dns unit" in block and "missing=1" in block
 
 
-def test_the_timer_can_read_the_catalog_heal_recipient() -> None:
+def test_the_timer_can_read_the_catalog_heal_recipient(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = (Path(__file__).resolve().parents[2] / "etc" / "systemd" / "home-warden-dynamic-dns.service").read_text()
     certbot = service.index("EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env")
-    catalog = service.index("EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-catalog-heal.env")
     own = service.index("EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns.env")
     scratch = service.index('Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"')
-    assert certbot < catalog < own < scratch
+    assert "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-catalog-heal.env" not in service
+    assert scratch < certbot < own
     assert "Group=@@OWNER@@" not in service
     assert 'ExecStart="@@REPO_DIR@@/scripts/dynamic-dns"' in service
     example = (Path(__file__).resolve().parents[2] / "etc" / "home-warden-dynamic-dns.env.example").read_text()
     assert "DYNAMIC_DNS_ALERT_TO" in example
+    from app.catalog_health_settings import heal_alert_to
+
+    env_file = tmp_path / "home-warden-catalog-heal.env"
+    env_file.write_text("CATALOG_HEAL_ALERT_TO=ops@example.com\nSCRATCH_DIR=/tmp/wrong\n")
+    monkeypatch.delenv("CATALOG_HEAL_ALERT_TO", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert heal_alert_to() == "ops@example.com"
 
 
 def test_dynamic_dns_routes_require_a_session() -> None:

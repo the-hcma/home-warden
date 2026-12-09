@@ -226,8 +226,37 @@ def heal_alert_to() -> str | None:
     default (unlike SMTP host/from, which come from the operator-saved
     [smtp] config.toml table), since a wrong guess here would silently
     alert nobody or the wrong person.
+
+    When the env var is unset, also reads `CATALOG_HEAL_ALERT_TO` from
+    `$XDG_CONFIG_HOME/home-warden-catalog-heal.env` (else `~/.config/...`) so
+    units that must not EnvironmentFile that file (dynamic DNS: a SCRATCH_DIR
+    there would override the setup-generated state path) still share the
+    recipient.
     """
-    return os.environ.get("CATALOG_HEAL_ALERT_TO") or None
+    value = os.environ.get("CATALOG_HEAL_ALERT_TO")
+    if value:
+        return value
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return _env_file_value(config_home / "home-warden-catalog-heal.env", "CATALOG_HEAL_ALERT_TO")
+
+
+def _env_file_value(path: Path, key: str) -> str | None:
+    """The value of `key` in a systemd-style EnvironmentFile, or None when absent/unreadable."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    prefix = f"{key}="
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith(prefix):
+            value = stripped[len(prefix) :].strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            return value or None
+    return None
 
 
 def home_repo_dir() -> Path:

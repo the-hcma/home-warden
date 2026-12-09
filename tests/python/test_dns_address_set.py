@@ -121,6 +121,23 @@ def test_a_name_already_holding_the_set_is_a_noop_and_writes_nothing(cloudflare)
     assert fake.writes() == []
 
 
+def test_noop_with_verify_noop_fails_when_the_nameserver_is_stale(cloudflare) -> None:
+    fake = cloudflare(
+        [{"type": "A", "content": "192.0.2.30"}, {"type": "A", "content": "192.0.2.9"}],
+        dig=["192.0.2.1"],
+    )
+    result = _sync(["192.0.2.9", "192.0.2.30"], verify_noop=True)
+    assert result.status == "failed" and "API already has" in result.detail
+    assert fake.writes() == []
+
+
+def test_noop_with_verify_noop_stays_noop_when_dig_is_unavailable(cloudflare) -> None:
+    fake = cloudflare([{"type": "A", "content": "192.0.2.30"}, {"type": "A", "content": "192.0.2.9"}], dig=None)
+    result = _sync(["192.0.2.9", "192.0.2.30"], verify_noop=True)
+    assert result.status == "noop"
+    assert fake.writes() == []
+
+
 def test_a_read_back_missing_an_address_is_a_failure(cloudflare, monkeypatch) -> None:
     fake = cloudflare([{"type": "A", "content": "192.0.2.10"}])
     original = fake.__call__

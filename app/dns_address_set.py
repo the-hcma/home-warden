@@ -58,12 +58,15 @@ def sync_dns_address_set(
     ttl: int | None = None,
     allow_extra: bool = False,
     allow_other_family: bool = False,
+    verify_noop: bool = False,
 ) -> SyncResult:
     """Reconcile the A/AAAA records of `service["server_name"]` to exactly `targets` (see the module doc).
 
     Statuses are the ones `sync_dns_record` uses, plus "manual" when `allow_extra` left unwanted records.
     `allow_other_family` lets the name also hold records of the other address family (a name with both an A and an
-    AAAA, declared as two sets): they are neither touched nor counted as unwanted. A CNAME still conflicts."""
+    AAAA, declared as two sets): they are neither touched nor counted as unwanted. A CNAME still conflicts.
+    `verify_noop` asks the authoritative nameserver even when the API already matches (dynamic DNS after a failed
+    nameserver check); other callers keep the fast noop path."""
     domain = service.get("server_name")
     if not domain:
         return SyncResult(name, "skip", "no server_name on this catalog entry")
@@ -176,10 +179,10 @@ def sync_dns_address_set(
             return SyncResult(
                 name, "manual", f"{record_type}={', '.join(wanted)} present for {domain}{left_note}: delete by hand"
             )
-        # API already matches. Still ask the nameserver when verification is on: a prior failed check can leave
-        # the zone correct in Cloudflare while the authoritative answer is still stale, and mapping that to
-        # "unchanged" would let later runs skip forever.
-        if dry_run or not verify_resolution or proxied or not nameservers:
+        # API already matches. Dynamic DNS optionally still asks the nameserver (`verify_noop`): a prior failed
+        # check can leave Cloudflare correct while the authoritative answer is stale, and mapping that to
+        # "unchanged" would let later runs skip forever. Other callers keep the fast path.
+        if dry_run or not verify_noop or not verify_resolution or proxied or not nameservers:
             return SyncResult(name, "noop", f"{record_type}={', '.join(wanted)} already correct in zone {zone_name}")
 
         def _unexpected_noop(answers: list[str]) -> list[str]:

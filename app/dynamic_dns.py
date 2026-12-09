@@ -227,11 +227,11 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
         raw = resolved.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise DynamicDnsStorageError(f"could not read dynamic DNS state at {resolved}: {exc}") from exc
     try:
         data = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except json.JSONDecodeError as exc:
         raise DynamicDnsStorageError(f"dynamic DNS state at {resolved} is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise DynamicDnsStorageError(f"dynamic DNS state at {resolved} must be a JSON object")
@@ -938,6 +938,7 @@ def _sync_name(
             proxied=False,
             dry_run=dry_run,
             verify_resolution=not dry_run,
+            verify_noop=not dry_run,
             ttl=config.ttl,
             allow_other_family=True,
         )
@@ -972,6 +973,7 @@ def _sync_name(
         proxied=False,
         dry_run=dry_run,
         verify_resolution=not dry_run,
+        verify_noop=not dry_run,
         ttl=config.ttl,
         allow_other_family=True,
     )
