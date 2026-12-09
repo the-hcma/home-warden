@@ -358,7 +358,7 @@ def test_start_already_active_unit_is_left_alone() -> None:
             timeout=5,
         )
 
-    assert (action, detail) == ("healed", "already active")
+    assert (action, detail) == ("ok", "already active")
     assert run.call_count == 1
     assert "show" in run.call_args.args[0]
     assert "start" not in run.call_args.args[0]
@@ -554,7 +554,7 @@ def test_start_reloading_unit_is_left_alone() -> None:
             timeout=5,
         )
 
-    assert (action, detail) == ("healed", "already active")
+    assert (action, detail) == ("ok", "already active")
     assert "start" not in run.call_args.args[0]
 
 

@@ -160,11 +160,12 @@ def runtime_restart_refusal(name: str, entry: dict, *, hostname: str) -> str | N
 def start_down_units(name: str, entry: dict, *, hostname: str, timeout: float) -> tuple[str, str]:
     """Start each declared unit on this host that is not active. One start each.
 
-    Returns `healed`, `failed`, or `alert-only`, plus the detail. A refusal is
-    `alert-only` and does not call systemctl. A unit that is `active` or
-    `reloading` and `loaded` is left alone. Every other unit gets one
-    `systemctl start`, including when `systemctl show` itself failed. There is
-    no second start in this call.
+    Returns `healed`, `failed`, `ok`, or `alert-only`, plus the detail. A refusal
+    is `alert-only` and does not call systemctl. A unit that is `active` or
+    `reloading` and `loaded` is left alone. When every unit is already in that
+    state the result is `ok`: nothing was started, so the caller must not count
+    an attempt. Every other unit gets one `systemctl start`, including when
+    `systemctl show` itself failed. There is no second start in this call.
     """
     refusal = runtime_restart_refusal(name, entry, hostname=hostname)
     if refusal is not None:
@@ -192,7 +193,7 @@ def start_down_units(name: str, entry: dict, *, hostname: str, timeout: float) -
         return "failed", "; ".join(parts)
     if started:
         return "healed", "; ".join(f"started {unit}" for unit in started)
-    return "healed", "already active"
+    return "ok", "already active"
 
 
 _PASSING_STATES = frozenset({"active", "reloading"})

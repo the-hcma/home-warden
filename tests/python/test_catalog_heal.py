@@ -751,8 +751,24 @@ def test_runtime_already_active_does_not_call_start(tmp_path: Path) -> None:
             catalog=_runtime_service(),
             state_path=state_path,
         )
-    assert results == [HealStepResult("svc", "runtime", "healed", "already active")]
+    assert results == [HealStepResult("svc", "runtime", "ok", "already active")]
     assert [command for command in commands if "start" in command] == []
+    assert "svc:runtime" not in _load_state(state_path)
+
+    later: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(later)),
+    ):
+        started = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+        )
+    assert started == [HealStepResult("svc", "runtime", "healed", "started example.service")]
     assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
 
 

@@ -291,7 +291,8 @@ def _heal_one(
             return HealStepResult(check.service, "runtime", "alert-only", refusal)
 
     key = f"{check.service}:{check.dimension}"
-    entry = state.setdefault(key, {})
+    stored = state.get(key)
+    entry = stored if isinstance(stored, dict) else {}
     window_start = entry.get("window_start_epoch", 0.0)
     attempts = entry.get("attempts", 0)
     last_attempt = entry.get("last_attempt_epoch", 0.0)
@@ -312,6 +313,17 @@ def _heal_one(
             f"heal attempt cap reached ({attempts}/{max_attempts_per_window} in this window)",
         )
 
+    runtime_result: HealStepResult | None = None
+    if check.dimension == "runtime":
+        # Before the attempt counter. A unit that is already up was not started, so it
+        # must not open the cooldown or spend one of the attempts.
+        runtime_result = _heal_runtime(check, service, hostname=hostname, timeout=timeout)
+        if runtime_result.action not in {"failed", "healed"}:
+            return runtime_result
+
+    if not isinstance(stored, dict):
+        entry = {}
+        state[key] = entry
     entry["window_start_epoch"] = window_start
     entry["attempts"] = attempts + 1
     entry["last_attempt_epoch"] = now
@@ -320,7 +332,9 @@ def _heal_one(
         return _heal_cert(check, service, cloudflare_credentials, certbot_domains_file, cert_renewer, cert_timeout)
     if check.dimension == "dns":
         return _heal_dns(check, service, dns_target, cf_headers, timeout, max_retries, proxied)
-    return _heal_runtime(check, service, hostname=hostname, timeout=timeout)
+    if runtime_result is not None:
+        return runtime_result
+    return HealStepResult(check.service, check.dimension, "failed", "no heal for this dimension")
 
 
 def _heal_runtime(check: CheckResult, service: dict, *, hostname: str, timeout: float) -> HealStepResult:
