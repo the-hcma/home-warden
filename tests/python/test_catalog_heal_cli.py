@@ -170,6 +170,8 @@ def test_cli_wires_apply_flags_and_target_into_heal_catalog(monkeypatch, tmp_pat
         ],
     )
     monkeypatch.setattr("app.catalog_heal_cli.enforce_host_guard", lambda caller: True)
+    conf = tmp_path / "nginx.conf"
+    monkeypatch.setattr("app.catalog_heal_cli.served_nginx_conf", lambda: conf)
     captured: dict = {}
 
     def _capture(catalog, **kw):
@@ -182,6 +184,62 @@ def test_cli_wires_apply_flags_and_target_into_heal_catalog(monkeypatch, tmp_pat
     assert captured["kwargs"]["apply_dns"] is True
     assert captured["kwargs"]["proxied"] is True
     assert captured["kwargs"]["dns_target"] == "203.0.113.10"
+    assert captured["kwargs"]["nginx_conf"] == conf
+    assert captured["kwargs"]["coverage_error"] is None
+
+
+def test_cli_missing_nginx_conf_is_a_coverage_error_not_a_crash(monkeypatch, tmp_path: Path, capsys) -> None:
+    catalog_path = _write_catalog(tmp_path)
+    creds = _write_credentials(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["catalog-heal", "--services-json", str(catalog_path), "--cloudflare-credentials", str(creds), "--apply-cert"],
+    )
+    monkeypatch.setattr("app.catalog_heal_cli.enforce_host_guard", lambda caller: True)
+
+    def _missing() -> None:
+        raise FileNotFoundError("HOME_NGINX_CONF does not exist: /missing.conf")
+
+    monkeypatch.setattr("app.catalog_heal_cli.served_nginx_conf", _missing)
+    captured: dict = {}
+
+    def _capture(catalog, **kw):
+        captured["kwargs"] = kw
+        return [HealStepResult("nginx", "coverage", "alert-only", kw["coverage_error"])]
+
+    monkeypatch.setattr("app.catalog_heal_cli.heal_catalog", _capture)
+    assert main() == 1
+    assert "Traceback" not in capsys.readouterr().err
+    assert captured["kwargs"]["nginx_conf"] is None
+    assert captured["kwargs"]["coverage_error"] == "HOME_NGINX_CONF does not exist: /missing.conf"
+
+
+def test_cli_unreadable_nginx_conf_is_a_coverage_error_not_a_crash(monkeypatch, tmp_path: Path, capsys) -> None:
+    catalog_path = _write_catalog(tmp_path)
+    creds = _write_credentials(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["catalog-heal", "--services-json", str(catalog_path), "--cloudflare-credentials", str(creds), "--apply-cert"],
+    )
+    monkeypatch.setattr("app.catalog_heal_cli.enforce_host_guard", lambda caller: True)
+
+    def _unreadable() -> None:
+        raise ValueError("cannot read /blocked/nginx.conf: [Errno 13] Permission denied")
+
+    monkeypatch.setattr("app.catalog_heal_cli.served_nginx_conf", _unreadable)
+    captured: dict = {}
+
+    def _capture(catalog, **kw):
+        captured["kwargs"] = kw
+        return [HealStepResult("nginx", "coverage", "alert-only", kw["coverage_error"])]
+
+    monkeypatch.setattr("app.catalog_heal_cli.heal_catalog", _capture)
+    assert main() == 1
+    assert "Traceback" not in capsys.readouterr().err
+    assert captured["kwargs"]["nginx_conf"] is None
+    assert captured["kwargs"]["coverage_error"] == "cannot read /blocked/nginx.conf: [Errno 13] Permission denied"
 
 
 def test_cli_apply_cert_without_apply_dns_wires_independently(monkeypatch, tmp_path: Path) -> None:

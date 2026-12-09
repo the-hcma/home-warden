@@ -16,6 +16,9 @@ Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"
 Environment="CONF_DIR=@@CONF_DIR@@"
 Environment="CERTBOT_CONFIG_DIR=@@CONF_DIR@@/certs"
 Environment="SERVICES_JSON_PATH=@@WEB_SERVICES_JSON_PATH@@"
+# The config nginx was installed with. Coverage compares that file; without this a custom
+# HOME_NGINX_CONF is served but the dashboard still looks at ~/home/nginx/conf.
+Environment="HOME_NGINX_CONF=@@HOME_NGINX_CONF@@"
 Environment="PDNS_ZONES_YAML=@@WEB_PDNS_ZONES_YAML@@"
 Environment="HOME_WARDEN_PKI_STORE=@@CLIENT_PKI_STORE@@"
 Environment=HOME_WARDEN_LISTEN_HOST=127.0.0.1

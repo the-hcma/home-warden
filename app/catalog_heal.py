@@ -7,7 +7,10 @@ trigger, then repairs what home-warden can actually fix on its own --
           scripts/cert-renewer unchanged).
   dns  -- sync_dns_record (#109's Cloudflare write path, reused as-is).
 
-local_dns, upstream and client_cert are alert-only, not healed here: #108
+coverage, local_dns, upstream and client_cert are alert-only, not healed here.
+A coverage failure (#335) means nginx serves a name the catalog does not list, so
+there is nothing to renew or restart until a person adds the entry. local_dns,
+upstream and client_cert stay alert-only for the reasons below: #108
 never grew a live "add a record to zones.yml" primitive (only converter +
 verify + reload-on-edit), upstream health is a sibling service's own
 lifecycle home-warden doesn't own (see AGENTS.md's Service Registration
@@ -44,12 +47,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
+from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
 from app.catalog_register import ensure_cert
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
 # CheckResult.dimension values app.catalog_heal can actually repair --
-# "client_cert", "local_dns" and "upstream" are deliberately excluded, see
+# "client_cert", "coverage", "local_dns" and "upstream" are deliberately excluded, see
 # module docstring.
 _ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns"})
 
@@ -58,10 +62,17 @@ _ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns"})
 _ALERT_WORTHY_ACTIONS = frozenset({"alert-only", "failed", "cooldown"})
 
 
+class _NoCoverage:
+    """Sentinel: heal_catalog was not asked to compare the served nginx config."""
+
+
+_NO_COVERAGE = _NoCoverage()
+
+
 @dataclass
 class HealStepResult:
     service: str
-    dimension: str  # "cert" | "client_cert" | "dns" | "local_dns" | "upstream"
+    dimension: str  # "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "upstream"
     # "ok" | "skip" | "would-heal" | "healed" | "alert-only" | "cooldown" | "failed"
     action: str
     detail: str
@@ -93,7 +104,12 @@ def heal_catalog(
     resend_seconds: float,
     smtp_config: SmtpConfig | None,
     alert_to: str | None,
+    nginx_conf: Path | None | _NoCoverage = _NO_COVERAGE,
+    coverage_error: str | None = None,
 ) -> list[HealStepResult]:
+    # Coverage is compared here, not inside run_all, so a missing or unparseable
+    # served config becomes one alert-only result. Raising would exit the timer
+    # before it renewed any cert or sent that alert.
     checks = run_all(
         catalog,
         certs_live_dir=certs_live_dir,
@@ -105,6 +121,15 @@ def heal_catalog(
         timeout=timeout,
         max_retries=max_retries,
     )
+    if coverage_error is not None:
+        checks.append(CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", coverage_error))
+    elif not isinstance(nginx_conf, _NoCoverage):
+        from app.catalog_coverage import check_coverage
+
+        try:
+            checks.extend(check_coverage(catalog, nginx_conf))
+        except (OSError, ValueError) as e:
+            checks.append(CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", str(e)))
 
     real_run = apply_cert or apply_dns
     services_by_name = {s.get("name", "<unnamed>"): s for s in catalog.get("services") or []}
@@ -137,13 +162,42 @@ def heal_catalog(
     ]
 
     if real_run:
+        _fold_coverage_alert_keys(state)
+        results.extend(_recovered_coverage(results, state))
         for result in results:
+            if result.dimension == "coverage":
+                continue
             _maybe_alert(
                 result, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
             )
+        _send_coverage_alerts(
+            results, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
+        )
         _save_state(state_path, state)
 
     return results
+
+
+def _coverage_alert_key(service: str) -> str:
+    """The state key for a coverage alert. Case is not part of the identity."""
+    return f"{service.casefold()}:coverage:alert"
+
+
+def _fold_coverage_alert_keys(state: dict) -> None:
+    """One alert entry per coverage name, so `APP.example.com` and `app.example.com` are the same alert."""
+    chosen: dict[str, dict] = {}
+    remove: list[str] = []
+    for key, entry in state.items():
+        if not isinstance(entry, dict) or not key.endswith(":coverage:alert"):
+            continue
+        folded = _coverage_alert_key(key.removesuffix(":coverage:alert"))
+        if folded != key:
+            remove.append(key)
+        existing = chosen.get(folded)
+        chosen[folded] = dict(entry) if existing is None else _prefer_coverage_entry(existing, entry)
+    for key in remove:
+        del state[key]
+    state.update(chosen)
 
 
 def _heal_one(
@@ -213,6 +267,46 @@ def _heal_one(
     return _heal_dns(check, service, dns_target, cf_headers, timeout, max_retries, proxied)
 
 
+def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[HealStepResult]:
+    """Ok results for coverage names that were alerting and are no longer missing.
+
+    A name joins the catalog by disappearing from the check, not by coming back as ok,
+    so without this the recovery notice never fires and the state entry stays bad.
+    A skip, or a failure to read the config (`<nginx>` itself failing), did not compare
+    the names, so nothing is marked recovered. `<nginx>` is not a hostname: `server_name nginx`
+    is a missing name and must not be treated as that unread-config row. The comparison ignores
+    case, matching the coverage check.
+    """
+    coverage = [result for result in results if result.dimension == "coverage"]
+    compared = any(
+        result.action == "ok" or (result.action == "alert-only" and result.service != CONFIG_COVERAGE_SERVICE)
+        for result in coverage
+    )
+    if not compared:
+        return []
+    still_missing = {result.service.casefold() for result in coverage if result.action == "alert-only"}
+    recovered: list[HealStepResult] = []
+    for key, entry in state.items():
+        if not isinstance(entry, dict) or not key.endswith(":coverage:alert") or entry.get("last_status") != "bad":
+            continue
+        service = key.removesuffix(":coverage:alert")
+        if service.casefold() in still_missing:
+            continue
+        if service == CONFIG_COVERAGE_SERVICE:
+            # This key is the unreadable-config alert, not a hostname. When this run already has
+            # a config-level result, that result clears it. Otherwise say the config can be read again.
+            if any(result.service == CONFIG_COVERAGE_SERVICE for result in coverage):
+                continue
+            recovered.append(
+                HealStepResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "the served nginx config can be read again")
+            )
+            continue
+        recovered.append(
+            HealStepResult(service, "coverage", "ok", f"{service} is no longer served outside the catalog")
+        )
+    return recovered
+
+
 def _heal_cert(
     check: CheckResult,
     service: dict,
@@ -260,6 +354,9 @@ def _maybe_alert(
     smtp_config: SmtpConfig | None,
     alert_to: str | None,
 ) -> None:
+    # Coverage notices are one message for the run. `_send_coverage_alerts` owns their records.
+    if result.dimension == "coverage":
+        return
     key = f"{result.service}:{result.dimension}:alert"
     entry = state.setdefault(key, {})
     was_bad = entry.get("last_status") == "bad"
@@ -284,6 +381,28 @@ def _maybe_alert(
             smtp_config=smtp_config,
             alert_to=alert_to,
         )
+
+
+def _prefer_coverage_entry(current: dict, incoming: dict) -> dict:
+    """The entry to keep when two spellings of one coverage name both have state.
+
+    A bad alert wins over a good one. When they agree, the later notice wins, so a resend is not sent early.
+    """
+    current_bad = current.get("last_status") == "bad"
+    incoming_bad = incoming.get("last_status") == "bad"
+    if incoming_bad and not current_bad:
+        return incoming
+    if current_bad and not incoming_bad:
+        return current
+    current_epoch = current.get("last_alert_epoch")
+    incoming_epoch = incoming.get("last_alert_epoch")
+    if not isinstance(current_epoch, int | float):
+        current_epoch = 0.0
+    if not isinstance(incoming_epoch, int | float):
+        incoming_epoch = 0.0
+    if incoming_epoch > current_epoch:
+        return incoming
+    return current
 
 
 def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None) -> None:
@@ -311,6 +430,59 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
     except Exception as e:
         friendly = smtp_friendly_error(e, host=params.host)
         print(f"catalog-heal: ALERT SEND FAILED ({friendly}): {subject}\n{body}", file=sys.stderr)
+
+
+def _send_coverage_alerts(
+    results: list[HealStepResult],
+    state: dict,
+    *,
+    now: float,
+    resend_seconds: float,
+    smtp_config: SmtpConfig | None,
+    alert_to: str | None,
+) -> None:
+    """One notice for the coverage failures due this run, and one for the recoveries.
+
+    Each name keeps its own alert record, so a listen range does not send once per port.
+    A skip did not compare the config, so it leaves that record as it is.
+    """
+    failing: list[HealStepResult] = []
+    recovering: list[HealStepResult] = []
+    for result in results:
+        if result.dimension != "coverage" or result.action == "skip":
+            continue
+        key = _coverage_alert_key(result.service)
+        entry = state.setdefault(key, {})
+        was_bad = entry.get("last_status") == "bad"
+        is_bad = result.action in _ALERT_WORTHY_ACTIONS
+        entry["last_status"] = "bad" if is_bad else "good"
+        if is_bad:
+            last_alert = entry.get("last_alert_epoch", 0.0)
+            if not isinstance(last_alert, int | float):
+                last_alert = 0.0
+            if was_bad and now - last_alert < resend_seconds:
+                continue
+            failing.append(result)
+        elif was_bad:
+            recovering.append(result)
+    if failing:
+        lines = [f"{result.service}: action={result.action}\n{result.detail}" for result in failing]
+        _send_alert(
+            subject="home-warden catalog-heal: coverage needs attention",
+            body="\n".join(lines),
+            smtp_config=smtp_config,
+            alert_to=alert_to,
+        )
+        for result in failing:
+            state[_coverage_alert_key(result.service)]["last_alert_epoch"] = now
+    if recovering:
+        lines = [f"{result.service}: {result.detail}" for result in recovering]
+        _send_alert(
+            subject="home-warden catalog-heal: coverage recovered",
+            body="\n".join(lines),
+            smtp_config=smtp_config,
+            alert_to=alert_to,
+        )
 
 
 def _load_state(path: Path) -> dict:

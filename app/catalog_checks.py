@@ -24,6 +24,10 @@ built. Consumed by app.catalog_health_cli (one-shot/timer use),
 app.api.catalog_health_routes (on-demand HTTP, for the future web UI), and
 app.catalog_register (#110's registration orchestration, which reuses
 check_local_dns and check_upstream as fail-fast preconditions).
+
+`coverage` (#335) is not a sixth per-service dimension. When a caller passes
+`nginx_conf`, `run_all` appends `app.catalog_coverage.check_coverage`: every
+name the served nginx config fronts must already be in this catalog.
 """
 
 from __future__ import annotations
@@ -64,7 +68,7 @@ _PEM_CRL_RE = re.compile(rb"-----BEGIN X509 CRL-----.+?-----END X509 CRL-----", 
 @dataclass
 class CheckResult:
     service: str
-    dimension: str  # "cert" | "client_cert" | "dns" | "local_dns" | "upstream"
+    dimension: str  # "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "upstream"
     status: str  # "ok" | "fail" | "skip"
     detail: str
     # The certificate's expiry as UTC ISO-8601 (cert dimension), so a consumer
@@ -925,6 +929,17 @@ def list_cloudflare_records(
     return None
 
 
+class _NginxConfUnset:
+    """Sentinel: the caller did not ask `run_all` to compare a served nginx config.
+
+    `None` means the caller asked and there is no config (a skip). Omitting the
+    argument keeps the previous result list, so existing callers stay unchanged.
+    """
+
+
+_NGINX_CONF_UNSET = _NginxConfUnset()
+
+
 def run_all(
     catalog: dict,
     *,
@@ -941,6 +956,7 @@ def run_all(
     skip_dns: bool = False,
     skip_local_dns: bool = False,
     skip_upstream: bool = False,
+    nginx_conf: Path | None | _NginxConfUnset = _NGINX_CONF_UNSET,
 ) -> list[CheckResult]:
     """Run the requested dimensions for every service (and stream) in the catalog.
 
@@ -996,6 +1012,11 @@ def run_all(
             )
         if not skip_upstream:
             results.append(check_stream_upstream(name, stream, timeout))
+    if not isinstance(nginx_conf, _NginxConfUnset):
+        # Lazy: catalog_coverage imports CheckResult from this module.
+        from app.catalog_coverage import check_coverage
+
+        results.extend(check_coverage(catalog, nginx_conf))
     return results
 
 

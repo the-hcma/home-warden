@@ -363,6 +363,7 @@ def test_the_unit_and_setup_service_pass_the_resolved_paths_to_the_backend() -> 
         'Environment="SERVICES_JSON_PATH=@@WEB_SERVICES_JSON_PATH@@"',
         'Environment="PDNS_ZONES_YAML=@@WEB_PDNS_ZONES_YAML@@"',
         'Environment="HOME_WARDEN_PKI_STORE=@@CLIENT_PKI_STORE@@"',
+        'Environment="HOME_NGINX_CONF=@@HOME_NGINX_CONF@@"',
     ):
         assert line in unit
     setup = SETUP.read_text()

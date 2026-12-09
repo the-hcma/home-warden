@@ -52,6 +52,7 @@ from app.catalog_health_settings import (
     heal_state_path,
     local_pdns_port,
     max_retries,
+    served_nginx_conf,
     services_json_path,
     timeout_seconds,
 )
@@ -127,6 +128,13 @@ def main() -> int:
         print(f"catalog-heal: {e}", file=sys.stderr)
         return 2
 
+    coverage_error: str | None = None
+    try:
+        nginx_conf = served_nginx_conf()
+    except (OSError, ValueError) as e:
+        nginx_conf = None
+        coverage_error = str(e)
+
     results = heal_catalog(
         catalog,
         certs_live_dir=args.certs_live_dir,
@@ -152,6 +160,8 @@ def main() -> int:
         resend_seconds=args.resend_sec,
         smtp_config=load_smtp_config(),
         alert_to=args.alert_to,
+        nginx_conf=nginx_conf,
+        coverage_error=coverage_error,
     )
 
     if args.verbose:

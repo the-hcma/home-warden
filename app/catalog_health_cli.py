@@ -30,6 +30,7 @@ from app.catalog_health_settings import (
     enforce_host_guard,
     local_pdns_port,
     max_retries,
+    served_nginx_conf,
     services_json_path,
     timeout_seconds,
 )
@@ -38,7 +39,8 @@ from app.catalog_health_settings import (
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Validate a home-warden service catalog's cert/DNS/local-DNS/internal-upstream/client-cert health."
+            "Validate a home-warden service catalog's cert/DNS/local-DNS/internal-upstream/client-cert health, "
+            "and that every name the served nginx config fronts is in the catalog."
         )
     )
     parser.add_argument("--services-json", type=Path, default=services_json_path())
@@ -96,6 +98,7 @@ def main() -> int:
             skip_dns=args.skip_dns,
             skip_local_dns=args.skip_local_dns,
             skip_upstream=args.skip_upstream,
+            nginx_conf=served_nginx_conf(),
         )
     except (FileNotFoundError, ValueError) as e:
         print(f"catalog-health-check: {e}", file=sys.stderr)

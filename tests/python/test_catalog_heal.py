@@ -7,10 +7,12 @@ live infrastructure or credentials").
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 from app.catalog_checks import CheckResult, SyncResult
+from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
 from app.catalog_heal import HealStepResult, _load_state, _save_state, heal_catalog
 from app.catalog_register import RegisterStepResult
 from app.smtp_config import SmtpConfig
@@ -67,6 +69,32 @@ def _heal(
         )
 
 
+def _heal_nginx(state_path: Path, conf: Path) -> list[HealStepResult]:
+    return heal_catalog(
+        CATALOG,
+        certs_live_dir=Path("/tmp/certs"),
+        alert_days=10,
+        cf_headers={"X-Auth-Email": "x"},
+        dns_target="203.0.113.10",
+        local_dns_port=853,
+        timeout=5,
+        max_retries=3,
+        apply_cert=True,
+        apply_dns=False,
+        cloudflare_credentials=Path("/tmp/cloudflare.ini"),
+        certbot_domains_file=Path("/tmp/certbot-domains"),
+        cert_renewer=Path("/tmp/cert-renewer"),
+        state_path=state_path,
+        cooldown_seconds=3600,
+        max_attempts_per_window=3,
+        attempt_window_seconds=86400,
+        resend_seconds=21600,
+        smtp_config=SMTP_READY,
+        alert_to="ops@example.com",
+        nginx_conf=conf,
+    )
+
+
 # --- pass-through / alert-only dimensions ------------------------------------
 
 
@@ -87,6 +115,375 @@ def test_client_cert_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
 def test_local_dns_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
     results = _heal([LOCAL_DNS_FAIL], apply_cert=True, apply_dns=True, state_path=tmp_path / "state.json")
     assert results == [HealStepResult("svc", "local_dns", "alert-only", "no local record")]
+
+
+def test_coverage_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
+    check = CheckResult("forgotten.example.com", "coverage", "fail", "not in the catalog")
+    results = _heal([check], apply_cert=True, apply_dns=True, state_path=tmp_path / "state.json")
+    assert results == [HealStepResult("forgotten.example.com", "coverage", "alert-only", "not in the catalog")]
+
+
+def test_coverage_failures_in_one_run_share_one_notice(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    missing = [
+        CheckResult("a.example.com", "coverage", "fail", "not in the catalog"),
+        CheckResult("b.example.com", "coverage", "fail", "not in the catalog"),
+    ]
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(missing, apply_cert=True, apply_dns=False, state_path=state_path, smtp_config=SMTP_READY)
+    mock_send.assert_called_once()
+    body = mock_send.call_args.args[1].get_content()
+    assert "a.example.com" in body
+    assert "b.example.com" in body
+    assert [result.service for result in results] == ["a.example.com", "b.example.com"]
+    state = _load_state(state_path)
+    assert state["a.example.com:coverage:alert"]["last_status"] == "bad"
+    assert state["b.example.com:coverage:alert"]["last_status"] == "bad"
+
+
+def test_nginx_conf_is_compared_without_aborting_run_all(tmp_path: Path) -> None:
+    conf = tmp_path / "nginx.conf"
+    conf.write_text("events {}\n")
+    with (
+        patch("app.catalog_heal.run_all", return_value=[CERT_FAIL]) as mock_run_all,
+        patch("app.catalog_coverage.check_coverage", return_value=[]) as mock_coverage,
+    ):
+        results = heal_catalog(
+            CATALOG,
+            certs_live_dir=Path("/tmp/certs"),
+            alert_days=10,
+            cf_headers={"X-Auth-Email": "x"},
+            dns_target="203.0.113.10",
+            local_dns_port=853,
+            timeout=5,
+            max_retries=3,
+            apply_cert=False,
+            apply_dns=False,
+            cloudflare_credentials=Path("/tmp/cloudflare.ini"),
+            certbot_domains_file=Path("/tmp/certbot-domains"),
+            cert_renewer=Path("/tmp/cert-renewer"),
+            state_path=tmp_path / "state.json",
+            cooldown_seconds=3600,
+            max_attempts_per_window=3,
+            attempt_window_seconds=86400,
+            resend_seconds=21600,
+            smtp_config=None,
+            alert_to=None,
+            nginx_conf=conf,
+        )
+    assert "nginx_conf" not in mock_run_all.call_args.kwargs
+    assert mock_coverage.call_args.args == (CATALOG, conf)
+    assert results == [HealStepResult("svc", "cert", "would-heal", "expires soon")]
+
+
+def test_coverage_permission_error_does_not_drop_cert_healing(tmp_path: Path) -> None:
+    conf = tmp_path / "secret.conf"
+    with (
+        patch("app.catalog_heal.run_all", return_value=[CERT_FAIL]),
+        patch("app.catalog_coverage.check_coverage", side_effect=PermissionError("Permission denied")),
+        patch(
+            "app.catalog_heal.ensure_cert", return_value=RegisterStepResult("cert", "applied", "renewed")
+        ) as mock_cert,
+    ):
+        results = heal_catalog(
+            CATALOG,
+            certs_live_dir=Path("/tmp/certs"),
+            alert_days=10,
+            cf_headers={"X-Auth-Email": "x"},
+            dns_target="203.0.113.10",
+            local_dns_port=853,
+            timeout=5,
+            max_retries=3,
+            apply_cert=True,
+            apply_dns=False,
+            cloudflare_credentials=Path("/tmp/cloudflare.ini"),
+            certbot_domains_file=Path("/tmp/certbot-domains"),
+            cert_renewer=Path("/tmp/cert-renewer"),
+            state_path=tmp_path / "state.json",
+            cooldown_seconds=3600,
+            max_attempts_per_window=3,
+            attempt_window_seconds=86400,
+            resend_seconds=21600,
+            smtp_config=None,
+            alert_to=None,
+            nginx_conf=conf,
+        )
+    mock_cert.assert_called_once()
+    assert results == [
+        HealStepResult("svc", "cert", "healed", "renewed"),
+        HealStepResult(CONFIG_COVERAGE_SERVICE, "coverage", "alert-only", "Permission denied"),
+    ]
+
+
+def test_coverage_parse_error_does_not_drop_cert_healing(tmp_path: Path) -> None:
+    conf = tmp_path / "broken.conf"
+    with (
+        patch("app.catalog_heal.run_all", return_value=[CERT_FAIL]),
+        patch("app.catalog_coverage.check_coverage", side_effect=ValueError("cannot parse nginx.conf")),
+        patch(
+            "app.catalog_heal.ensure_cert", return_value=RegisterStepResult("cert", "applied", "renewed")
+        ) as mock_cert,
+    ):
+        results = heal_catalog(
+            CATALOG,
+            certs_live_dir=Path("/tmp/certs"),
+            alert_days=10,
+            cf_headers={"X-Auth-Email": "x"},
+            dns_target="203.0.113.10",
+            local_dns_port=853,
+            timeout=5,
+            max_retries=3,
+            apply_cert=True,
+            apply_dns=False,
+            cloudflare_credentials=Path("/tmp/cloudflare.ini"),
+            certbot_domains_file=Path("/tmp/certbot-domains"),
+            cert_renewer=Path("/tmp/cert-renewer"),
+            state_path=tmp_path / "state.json",
+            cooldown_seconds=3600,
+            max_attempts_per_window=3,
+            attempt_window_seconds=86400,
+            resend_seconds=21600,
+            smtp_config=None,
+            alert_to=None,
+            nginx_conf=conf,
+        )
+    mock_cert.assert_called_once()
+    assert results == [
+        HealStepResult("svc", "cert", "healed", "renewed"),
+        HealStepResult(CONFIG_COVERAGE_SERVICE, "coverage", "alert-only", "cannot parse nginx.conf"),
+    ]
+
+
+def test_coverage_recovery_when_the_name_joins_the_catalog(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    missing = CheckResult("forgotten.example.com", "coverage", "fail", "not in the catalog")
+    with patch("app.catalog_heal.send_email"):
+        _heal([missing], apply_cert=True, apply_dns=False, state_path=state_path, smtp_config=SMTP_READY)
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(
+            [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    assert results[-1] == HealStepResult(
+        "forgotten.example.com",
+        "coverage",
+        "ok",
+        "forgotten.example.com is no longer served outside the catalog",
+    )
+    message = mock_send.call_args.args[1]
+    assert "recovered" in message["Subject"]
+    with patch("app.catalog_heal.send_email") as mock_send:
+        _heal(
+            [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+
+
+def test_parse_error_then_ok_recovers_once_without_a_second_nginx_row(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    conf = tmp_path / "nginx.conf"
+    ok = CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")
+    with (
+        patch("app.catalog_heal.run_all", return_value=[]),
+        patch("app.catalog_coverage.check_coverage", side_effect=ValueError("cannot parse nginx.conf")),
+        patch("app.catalog_heal.send_email"),
+    ):
+        _heal_nginx(state_path, conf)
+    with (
+        patch("app.catalog_heal.run_all", return_value=[]),
+        patch("app.catalog_coverage.check_coverage", return_value=[ok]),
+        patch("app.catalog_heal.send_email") as mock_send,
+    ):
+        results = _heal_nginx(state_path, conf)
+    assert results == [
+        HealStepResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")
+    ]
+    assert "recovered" in mock_send.call_args.args[1]["Subject"]
+
+
+def test_a_readable_config_that_still_omits_a_name_recovers_the_nginx_read(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    conf = tmp_path / "nginx.conf"
+    missing = CheckResult("forgotten.example.com", "coverage", "fail", "not in the catalog")
+    with (
+        patch("app.catalog_heal.run_all", return_value=[]),
+        patch("app.catalog_coverage.check_coverage", side_effect=ValueError("cannot parse nginx.conf")),
+        patch("app.catalog_heal.send_email"),
+    ):
+        _heal_nginx(state_path, conf)
+    with (
+        patch("app.catalog_heal.run_all", return_value=[]),
+        patch("app.catalog_coverage.check_coverage", return_value=[missing]),
+        patch("app.catalog_heal.send_email") as mock_send,
+    ):
+        results = _heal_nginx(state_path, conf)
+    assert results == [
+        HealStepResult("forgotten.example.com", "coverage", "alert-only", "not in the catalog"),
+        HealStepResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "the served nginx config can be read again"),
+    ]
+    assert "recovered" in mock_send.call_args.args[1]["Subject"]
+
+
+def test_a_missing_hostname_nginx_does_not_block_another_names_recovery(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    both = [
+        CheckResult("a.example.com", "coverage", "fail", "not in the catalog"),
+        CheckResult("nginx", "coverage", "fail", "not in the catalog"),
+    ]
+    with patch("app.catalog_heal.send_email"):
+        _heal(both, apply_cert=True, apply_dns=False, state_path=state_path, smtp_config=SMTP_READY)
+    with patch("app.catalog_heal.send_email"):
+        results = _heal(
+            [CheckResult("nginx", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    assert (
+        HealStepResult(
+            "a.example.com",
+            "coverage",
+            "ok",
+            "a.example.com is no longer served outside the catalog",
+        )
+        in results
+    )
+    assert any(result.service == "nginx" and result.action == "alert-only" for result in results)
+
+
+def test_a_coverage_skip_does_not_clear_the_nginx_alert(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    unreadable = CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", "cannot read nginx.conf")
+    with patch("app.catalog_heal.send_email"):
+        _heal([unreadable], apply_cert=True, apply_dns=False, state_path=state_path, smtp_config=SMTP_READY)
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(
+            [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert [result.action for result in results] == ["skip"]
+    assert _load_state(state_path)[f"{CONFIG_COVERAGE_SERVICE}:coverage:alert"]["last_status"] == "bad"
+
+
+def test_a_case_change_keeps_the_same_coverage_alert(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    with patch("app.catalog_heal.send_email"):
+        _heal(
+            [CheckResult("APP.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(
+            [CheckResult("app.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert not any(result.action == "ok" for result in results)
+    state = _load_state(state_path)
+    assert [key for key in state if key.endswith(":coverage:alert")] == ["app.example.com:coverage:alert"]
+    assert state["app.example.com:coverage:alert"]["last_status"] == "bad"
+
+
+def test_an_old_mixed_case_coverage_key_folds_into_the_same_alert(tmp_path: Path) -> None:
+    # A state file written before alerts were stored casefolded. The name is still missing.
+    state_path = tmp_path / "state.json"
+    noticed = time.time()
+    _save_state(
+        state_path,
+        {"APP.example.com:coverage:alert": {"last_status": "bad", "last_alert_epoch": noticed}},
+    )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(
+            [CheckResult("app.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert not any(result.action == "ok" for result in results)
+    state = _load_state(state_path)
+    assert [key for key in state if key.endswith(":coverage:alert")] == ["app.example.com:coverage:alert"]
+    assert state["app.example.com:coverage:alert"]["last_status"] == "bad"
+    assert state["app.example.com:coverage:alert"]["last_alert_epoch"] == noticed
+
+
+def test_a_bad_coverage_spelling_wins_and_the_later_notice_wins(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    noticed = time.time()
+    _save_state(
+        state_path,
+        {
+            "app.example.com:coverage:alert": {"last_status": "good", "last_alert_epoch": noticed + 10},
+            "APP.example.com:coverage:alert": {"last_status": "bad", "last_alert_epoch": noticed},
+        },
+    )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        _heal(
+            [CheckResult("app.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    state = _load_state(state_path)
+    assert state["app.example.com:coverage:alert"]["last_status"] == "bad"
+    assert state["app.example.com:coverage:alert"]["last_alert_epoch"] == noticed
+
+    # Both spellings are bad. The later notice is the old key, so keeping the new key's epoch would resend.
+    _save_state(
+        state_path,
+        {
+            "app.example.com:coverage:alert": {"last_status": "bad", "last_alert_epoch": 0},
+            "APP.example.com:coverage:alert": {"last_status": "bad", "last_alert_epoch": noticed},
+        },
+    )
+    with patch("app.catalog_heal.send_email") as mock_send:
+        _heal(
+            [CheckResult("app.example.com", "coverage", "fail", "not in the catalog")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    mock_send.assert_not_called()
+    assert _load_state(state_path)["app.example.com:coverage:alert"]["last_alert_epoch"] == noticed
+
+
+def test_coverage_skip_does_not_count_as_recovery(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    missing = CheckResult("forgotten.example.com", "coverage", "fail", "not in the catalog")
+    with patch("app.catalog_heal.send_email"):
+        _heal([missing], apply_cert=True, apply_dns=False, state_path=state_path, smtp_config=SMTP_READY)
+    with patch("app.catalog_heal.send_email") as mock_send:
+        results = _heal(
+            [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare")],
+            apply_cert=True,
+            apply_dns=False,
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    assert [result.service for result in results] == [CONFIG_COVERAGE_SERVICE]
+    mock_send.assert_not_called()
 
 
 def test_upstream_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
