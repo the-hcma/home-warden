@@ -939,7 +939,7 @@ def test_setup_refuses_to_install_the_timer_without_uv() -> None:
     start = text.index('if [[ ! -x "${repo_dir}/scripts/dynamic-dns" ]]; then')
     block = text[start : text.index("if ((catalog_heal_enabled)); then", start)]
     assert "uv not found" in block and "dynamic-dns unit" in block and "missing=1" in block
-    assert 'for ddns_label in repo_dir HOME scratch_dir conf_dir XDG_CONFIG_HOME; do' in block
+    assert "for ddns_label in repo_dir HOME scratch_dir conf_dir XDG_CONFIG_HOME; do" in block
     assert "the dynamic-dns unit cannot be installed with it" in block
 
 
