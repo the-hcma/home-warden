@@ -137,6 +137,27 @@ def test_a_listen_range_counts_each_port(tmp_path: Path) -> None:
     ]
 
 
+def test_a_nested_relative_include_counts_the_main_config_name(tmp_path: Path) -> None:
+    (tmp_path / "conf.d" / "sites").mkdir(parents=True)
+    (tmp_path / "sites").mkdir()
+    (tmp_path / "conf.d" / "nested.conf").write_text("include sites/*.conf;\n")
+    (tmp_path / "sites" / "extra.conf").write_text("server { listen 443 ssl; server_name extra.example.com; }\n")
+    (tmp_path / "conf.d" / "sites" / "decoy.conf").write_text(
+        "server { listen 443 ssl; server_name decoy.example.com; }\n"
+    )
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            include conf.d/nested.conf;
+        }
+        """,
+    )
+    results = check_coverage({"services": []}, conf)
+    assert [result.service for result in results] == ["extra.example.com"]
+
+
 def test_a_numeric_single_label_is_a_hostname(tmp_path: Path) -> None:
     conf = _write_conf(
         tmp_path,
@@ -239,6 +260,57 @@ def test_an_unreadable_config_is_an_error(monkeypatch: pytest.MonkeyPatch, tmp_p
             check_coverage({"services": []}, conf)
     finally:
         blocked.chmod(0o755)
+
+
+def test_an_unreadable_directory_next_to_an_included_file_is_not_an_error(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can read a directory mode 000")
+    beside = tmp_path / "conf.d" / "sites"
+    beside.mkdir(parents=True)
+    (tmp_path / "sites").mkdir()
+    (tmp_path / "conf.d" / "nested.conf").write_text("include sites/*.conf;\n")
+    (beside / "decoy.conf").write_text("server { listen 443 ssl; server_name decoy.example.com; }\n")
+    beside.chmod(0)
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            include conf.d/nested.conf;
+        }
+        """,
+    )
+    try:
+        assert check_coverage({"services": []}, conf) == [
+            CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")
+        ]
+    finally:
+        beside.chmod(0o755)
+
+
+def test_an_unreadable_nested_wildcard_include_is_an_error(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can read a directory mode 000")
+    included = tmp_path / "sites"
+    included.mkdir()
+    (tmp_path / "conf.d").mkdir()
+    (tmp_path / "conf.d" / "nested.conf").write_text("include sites/*.conf;\n")
+    (included / "extra.conf").write_text("server { listen 443 ssl; server_name extra.example.com; }\n")
+    included.chmod(0)
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            include conf.d/nested.conf;
+        }
+        """,
+    )
+    try:
+        with pytest.raises(ValueError, match="cannot list include"):
+            check_coverage({"services": []}, conf)
+    finally:
+        included.chmod(0o755)
 
 
 def test_an_unreadable_wildcard_include_is_an_error(tmp_path: Path) -> None:

@@ -29,7 +29,9 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
     A path that is not a file, or a config that cannot be read or parsed, is an error:
     an empty pass would hide the same omission this check exists to catch. An include that
     returns to a file already being read is that kind of error, and so is a wildcard include
-    whose directory cannot be listed. A wildcard that matches nothing is not. The catch-all
+    whose directory cannot be listed. A wildcard that matches nothing is not. A relative
+    include is resolved from the main config file, including one written inside an included
+    file. The catch-all
     `server_name _`, an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`)
     and an IP address are not catalog services. A single-label name is, including `nginx` and a
     numeric label such as `12345`, and so is an underscore inside a label. Comparison ignores case.
@@ -140,6 +142,18 @@ def _listen_ports(args: list[str]) -> set[int]:
     return _ports_in(port_text)
 
 
+def _main_config_dir(files: list[dict[str, Any]]) -> str:
+    """Directory a relative `include` is resolved from: the main config file's.
+
+    nginx resolves every relative include from that directory, including one written inside an
+    included file. An empty dirname means the main path was relative.
+    """
+    root = files[0].get("file") if files else None
+    if isinstance(root, str) and root:
+        return os.path.dirname(root)
+    return ""
+
+
 def _parsed_nginx(path: Path) -> list[dict[str, Any]]:
     """crossplane's parse of `path`, including files it pulled in via `include`.
 
@@ -208,8 +222,8 @@ def _walk_directive_list(
     names: dict[str, str],
     ports: set[int],
     active: set[int],
-    config_dir: str,
 ) -> None:
+    root_dir = _main_config_dir(files)
     for directive in directives:
         if not isinstance(directive, dict):
             continue
@@ -219,7 +233,7 @@ def _walk_directive_list(
             for arg in directive.get("args") or []:
                 if not isinstance(arg, str):
                     continue
-                pattern = arg if os.path.isabs(arg) else os.path.join(config_dir, arg)
+                pattern = arg if os.path.isabs(arg) else os.path.join(root_dir, arg)
                 _require_include_listable(pattern)
             for index in directive.get("includes") or []:
                 if not isinstance(index, int) or not 0 <= index < len(files):
@@ -228,13 +242,13 @@ def _walk_directive_list(
                 _walk_directives(included, context, files, names, ports, active, index)
             continue
         if kind == "http" and isinstance(block, list):
-            _walk_directive_list(block, "http", files, names, ports, active, config_dir)
+            _walk_directive_list(block, "http", files, names, ports, active)
         elif kind == "stream" and isinstance(block, list):
-            _walk_directive_list(block, "stream", files, names, ports, active, config_dir)
+            _walk_directive_list(block, "stream", files, names, ports, active)
         elif kind == "server" and isinstance(block, list) and context == "http":
-            _walk_directive_list(block, "http-server", files, names, ports, active, config_dir)
+            _walk_directive_list(block, "http-server", files, names, ports, active)
         elif kind == "server" and isinstance(block, list) and context == "stream":
-            _walk_directive_list(block, "stream-server", files, names, ports, active, config_dir)
+            _walk_directive_list(block, "stream-server", files, names, ports, active)
         elif kind == "server_name" and context == "http-server":
             for arg in directive.get("args") or []:
                 if not isinstance(arg, str):
@@ -265,11 +279,9 @@ def _walk_directives(
     if file_index in active:
         included = files[file_index].get("file") or file_index
         raise ValueError(f"include cycle through {included}")
-    file_path = files[file_index].get("file")
-    config_dir = os.path.dirname(file_path) if isinstance(file_path, str) and file_path else "."
     active.add(file_index)
     try:
-        _walk_directive_list(directives, context, files, names, ports, active, config_dir)
+        _walk_directive_list(directives, context, files, names, ports, active)
     finally:
         active.discard(file_index)
 
