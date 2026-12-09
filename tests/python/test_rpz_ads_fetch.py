@@ -1,0 +1,284 @@
+"""Offline tests for the ads RPZ fetcher (thehcma/home#143)."""
+
+from __future__ import annotations
+
+import email.message
+import json
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from app.rpz_ads_fetch import FetchConfig, _reject_incomplete_body, run_fetch, validate_ads_rpz
+
+GOOD_ZONE = b"""\
+; HaGeZi's Multi NORMAL
+$TTL 300
+@ SOA localhost. root.localhost. 1 43200 3600 86400 300
+@ NS localhost.
+tracker.example.test CNAME .
+ads.example.test CNAME .
+"""
+
+
+def _config(
+    tmp_path: Path,
+    *,
+    url: str = "https://example.test/rpz/multi.txt",
+    timeout_sec: float = 5.0,
+    connect_timeout_sec: float = 2.0,
+    retries: int = 1,
+    min_ratio: float = 0.5,
+    reload_cmd: tuple[str, ...] = (),
+    mail_cmd: tuple[str, ...] = ("sendmail", "-t"),
+    alert_to: str = "root@example.test",
+) -> FetchConfig:
+    path = tmp_path / "rpz" / "ads.rpz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return FetchConfig(
+        url=url,
+        path=path,
+        timeout_sec=timeout_sec,
+        connect_timeout_sec=connect_timeout_sec,
+        retries=retries,
+        min_ratio=min_ratio,
+        reload_cmd=reload_cmd,
+        mail_cmd=mail_cmd,
+        alert_to=alert_to,
+        state_file=tmp_path / "state.json",
+    )
+
+
+def test_validate_accepts_a_minimal_hagezi_shaped_zone() -> None:
+    assert validate_ads_rpz(GOOD_ZONE, previous_size=0, min_ratio=0.5) is None
+
+
+def test_validate_accepts_blank_owner_ns_continuation() -> None:
+    body = b"""\
+$TTL 300
+@ SOA localhost. root.localhost. 1 43200 3600 86400 300
+  NS localhost.
+tracker.example.test CNAME .
+"""
+    assert validate_ads_rpz(body, previous_size=0, min_ratio=0.5) is None
+
+
+def test_validate_rejects_malformed_soa_ns_and_owner() -> None:
+    assert "SOA" in (validate_ads_rpz(b"@ SOA broken\n@ NS localhost.\n", previous_size=0, min_ratio=0.5) or "")
+    assert "NS" in (
+        validate_ads_rpz(
+            b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS broken..\n",
+            previous_size=0,
+            min_ratio=0.5,
+        )
+        or ""
+    )
+    assert "invalid owner" in (
+        validate_ads_rpz(
+            b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS localhost.\nfoo..example CNAME .\n",
+            previous_size=0,
+            min_ratio=0.5,
+        )
+        or ""
+    )
+
+
+def test_validate_rejects_empty_and_truncated_and_non_nxdomain() -> None:
+    assert validate_ads_rpz(b"", previous_size=0, min_ratio=0.5) == "download is empty"
+    assert "truncated" in (validate_ads_rpz(GOOD_ZONE.rstrip(b"\n"), previous_size=0, min_ratio=0.5) or "")
+    bad = GOOD_ZONE + b"evil.example.test CNAME other.example.test.\n"
+    assert "NXDOMAIN" in (validate_ads_rpz(bad, previous_size=0, min_ratio=0.5) or "")
+
+
+def test_validate_rejects_a_far_smaller_download() -> None:
+    problem = validate_ads_rpz(GOOD_ZONE, previous_size=len(GOOD_ZONE) * 10, min_ratio=0.5)
+    assert problem is not None and "far smaller" in problem
+
+
+def test_validate_rejects_duplicate_cname_owners() -> None:
+    body = GOOD_ZONE + b"tracker.example.test CNAME .\n"
+    assert "duplicate" in (validate_ads_rpz(body, previous_size=0, min_ratio=0.5) or "")
+
+
+def test_reject_incomplete_body_when_content_length_disagrees() -> None:
+    _reject_incomplete_body(b"abc", {"Content-Length": "3"})
+    with pytest.raises(ValueError, match="incomplete download"):
+        _reject_incomplete_body(b"ab", {"Content-Length": "3"})
+    # No Content-Length → nothing to enforce.
+    _reject_incomplete_body(b"ab", {})
+
+
+def test_validate_rejects_soa_with_extra_rdata_fields() -> None:
+    header = b"@ SOA localhost. root.localhost. 1 2 3 4 5 garbage\n@ NS localhost.\n"
+    problem = validate_ads_rpz(header + b"tracker.example.test CNAME .\n", previous_size=0, min_ratio=0.5)
+    assert problem is not None and "SOA" in problem and "exactly" in problem
+
+
+def test_validate_rejects_malformed_directives_and_dotdot_cname() -> None:
+    bad_ttl = b"$TTL not-a-number\n" + GOOD_ZONE
+    assert "malformed $TTL" in (validate_ads_rpz(bad_ttl, previous_size=0, min_ratio=0.5) or "")
+    unknown = b"$TTL_BROKEN 300\n" + GOOD_ZONE
+    assert "unknown directive" in (validate_ads_rpz(unknown, previous_size=0, min_ratio=0.5) or "")
+    bad_origin = b"$ORIGIN !!!\n" + GOOD_ZONE
+    assert "malformed $ORIGIN" in (validate_ads_rpz(bad_origin, previous_size=0, min_ratio=0.5) or "")
+    # rstrip(".") would turn ".." into "" and wrongly accept it as NXDOMAIN.
+    header = b"@ SOA localhost. root.localhost. 1 2 3 4 5\n@ NS localhost.\n"
+    assert "NXDOMAIN" in (
+        validate_ads_rpz(header + b"evil.example.test CNAME ..\n", previous_size=0, min_ratio=0.5) or ""
+    )
+
+
+def test_run_fetch_installs_atomically_and_is_mode_0644(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    result = run_fetch(config, fetch=lambda url, timeout: GOOD_ZONE)
+    assert result.ok and result.code == "UPDATED"
+    assert config.path.read_bytes() == GOOD_ZONE
+    assert config.path.stat().st_mode & 0o777 == 0o644
+
+
+def test_run_fetch_keeps_the_last_good_file_on_a_bad_download(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.path.write_bytes(GOOD_ZONE)
+    mails: list[tuple[str, str]] = []
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: b"not a zone",
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+    )
+    assert not result.ok and result.code == "VALIDATE_FAILED"
+    assert config.path.read_bytes() == GOOD_ZONE
+    assert len(mails) == 1
+
+
+def test_run_fetch_mails_once_per_outage(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    mails: list[str] = []
+
+    def boom(url: str, timeout: float) -> bytes:
+        raise TimeoutError("slow")
+
+    first = run_fetch(config, fetch=boom, mail=lambda subject, body: mails.append(subject) or True)
+    second = run_fetch(config, fetch=boom, mail=lambda subject, body: mails.append(subject) or True)
+    assert not first.ok and not second.ok
+    assert len(mails) == 1
+    assert json.loads(config.state_file.read_text())["outage"] is True
+
+
+def test_run_fetch_retries_outage_mail_after_a_failed_send(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    mails: list[str] = []
+    attempts = {"n": 0}
+
+    def boom(url: str, timeout: float) -> bytes:
+        raise TimeoutError("slow")
+
+    def flaky_mail(subject: str, body: str) -> bool:
+        attempts["n"] += 1
+        mails.append(subject)
+        return attempts["n"] >= 2
+
+    first = run_fetch(config, fetch=boom, mail=flaky_mail)
+    second = run_fetch(config, fetch=boom, mail=flaky_mail)
+    third = run_fetch(config, fetch=boom, mail=flaky_mail)
+    assert not first.ok and not second.ok and not third.ok
+    assert len(mails) == 2
+    state = json.loads(config.state_file.read_text())
+    assert state["outage"] is True and state["mailed"] is True
+
+
+def test_run_fetch_dry_run_does_not_write(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    result = run_fetch(config, dry_run=True, fetch=lambda url, timeout: GOOD_ZONE)
+    assert result.ok and result.code == "DRY_RUN_OK"
+    assert not config.path.exists()
+
+
+def test_run_fetch_dry_run_does_not_touch_outage_state(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.state_file.write_text(json.dumps({"outage": True, "mailed": True}) + "\n")
+    mails: list[str] = []
+    ok = run_fetch(
+        config,
+        dry_run=True,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        mail=lambda subject, body: mails.append(subject) or True,
+    )
+    assert ok.ok and ok.code == "DRY_RUN_OK"
+    assert json.loads(config.state_file.read_text()) == {"outage": True, "mailed": True}
+    assert mails == []
+
+    bad = run_fetch(
+        config,
+        dry_run=True,
+        fetch=lambda url, timeout: b"not a zone",
+        mail=lambda subject, body: mails.append(subject) or True,
+    )
+    assert not bad.ok and bad.code == "VALIDATE_FAILED"
+    assert json.loads(config.state_file.read_text()) == {"outage": True, "mailed": True}
+    assert mails == []
+    assert not config.path.exists()
+
+
+def test_run_fetch_runs_reload_after_install(tmp_path: Path) -> None:
+    seen: list[tuple[str, ...]] = []
+    config = _config(tmp_path, reload_cmd=("rec_control", "reload-lua-config"))
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        reload=lambda cmd: seen.append(cmd),
+    )
+    assert result.ok
+    assert seen == [("rec_control", "reload-lua-config")]
+
+
+def test_run_fetch_retries_transient_then_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def flaky(url: str, timeout: float) -> bytes:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError("once")
+        return GOOD_ZONE
+
+    monkeypatch.setattr("app.rpz_ads_fetch.time.sleep", sleeps.append)
+    result = run_fetch(_config(tmp_path, retries=2), fetch=flaky)
+    assert result.ok and calls["n"] == 2
+    assert sleeps == [1]
+
+
+def test_permanent_http_error_does_not_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def bad(url: str, timeout: float) -> bytes:
+        calls["n"] += 1
+        raise urllib.error.HTTPError(url, 404, "Not Found", email.message.Message(), None)
+
+    monkeypatch.setattr("app.rpz_ads_fetch.time.sleep", sleeps.append)
+    result = run_fetch(
+        _config(tmp_path, retries=3),
+        fetch=bad,
+        mail=lambda subject, body: True,
+    )
+    assert not result.ok and result.code == "FETCH_FAILED" and calls["n"] == 1
+    assert "HTTP 404" in result.detail
+    assert sleeps == []
+
+
+def test_transient_http_408_and_429_are_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def flaky(url: str, timeout: float) -> bytes:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(url, 429, "Too Many", email.message.Message(), None)
+        if calls["n"] == 2:
+            raise urllib.error.HTTPError(url, 408, "Timeout", email.message.Message(), None)
+        return GOOD_ZONE
+
+    monkeypatch.setattr("app.rpz_ads_fetch.time.sleep", sleeps.append)
+    result = run_fetch(_config(tmp_path, retries=3), fetch=flaky)
+    assert result.ok and calls["n"] == 3
+    assert sleeps == [1, 2]

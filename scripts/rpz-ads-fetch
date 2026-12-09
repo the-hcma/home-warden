@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Fetch and install the HaGeZi ads RPZ for PowerDNS Recursor (thehcma/home#143).
+# Thin wrapper around the app.rpz_ads_fetch_cli console script.
+#
+# Usage:
+#   RPZ_ADS_PATH=/var/lib/pdns-recursor/rpz/ads.rpz ./scripts/rpz-ads-fetch
+#   RPZ_ADS_PATH=... ./scripts/rpz-ads-fetch --dry-run
+set -euo pipefail
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${repo_dir}"
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "rpz-ads-fetch: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
+  exit 1
+fi
+
+exec uv run rpz-ads-fetch "$@"

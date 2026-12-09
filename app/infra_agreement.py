@@ -116,8 +116,10 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
     results.append(_addresses_are_reserved(zones, view, reserved, unresolved, have_dhcp))
     results.append(_names_are_plain(zones, view.domains, have_dhcp))
     from app.infra_hosts import check_hosts  # here because infra_hosts imports AgreementResult from this module
+    from app.infra_rpz import check_rpz
 
     results.extend(check_hosts(home_dir))
+    results.extend(check_rpz(home_dir))
     return results
 
 
