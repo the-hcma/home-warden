@@ -202,7 +202,7 @@ type DashboardState = {
 };
 type HealthCheck = {
   detail: string;
-  dimension: "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "upstream";
+  dimension: "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "runtime" | "upstream";
   not_after: null | string;
   service: string;
   status: "fail" | "ok" | "skip";
@@ -650,6 +650,7 @@ function groupHealthChecks(checks: HealthCheck[]): HealthGroup[] {
           client_cert: null,
           dns: null,
           local_dns: null,
+          runtime: null,
           upstream: null,
         },
         service: check.service,
@@ -2026,7 +2027,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     const headerRow = document.createElement("tr");
 
     styleTable(table);
-    for (const title of ["Service", "Cert", "DNS", "Local DNS", "Upstream", "Client cert"]) {
+    for (const title of ["Service", "Cert", "DNS", "Local DNS", "Upstream", "Client cert", "Runtime"]) {
       const cell = document.createElement("th");
       cell.textContent = title;
       styleTableCell(cell, true);
@@ -2040,6 +2041,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       const dnsCell = document.createElement("td");
       const localDnsCell = document.createElement("td");
       const row = document.createElement("tr");
+      const runtimeCell = document.createElement("td");
       const serviceCell = document.createElement("td");
       const upstreamCell = document.createElement("td");
 
@@ -2047,16 +2049,18 @@ function mountHealthDashboard(root: HTMLElement): () => void {
       clientCertCell.append(renderCheckCell(group.checks.client_cert, !isStream(group.service)));
       dnsCell.append(renderCheckCell(group.checks.dns, !isStream(group.service)));
       localDnsCell.append(renderCheckCell(group.checks.local_dns));
+      runtimeCell.append(renderCheckCell(group.checks.runtime));
       serviceCell.textContent = group.service;
       upstreamCell.append(renderCheckCell(group.checks.upstream));
       styleTableCell(certCell);
       styleTableCell(clientCertCell);
       styleTableCell(dnsCell);
       styleTableCell(localDnsCell);
+      styleTableCell(runtimeCell);
       styleTableCell(serviceCell);
       styleTableCell(upstreamCell);
 
-      row.append(serviceCell, certCell, dnsCell, localDnsCell, upstreamCell, clientCertCell);
+      row.append(serviceCell, certCell, dnsCell, localDnsCell, upstreamCell, clientCertCell, runtimeCell);
       table.append(row);
     }
 

@@ -486,6 +486,19 @@ def test_coverage_skip_does_not_count_as_recovery(tmp_path: Path) -> None:
     mock_send.assert_not_called()
 
 
+def test_runtime_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    state_path = tmp_path / "state.json"
+    with patch("app.catalog_heal.send_email") as mock_send:
+        dry_run = _heal([check], apply_cert=False, apply_dns=False, state_path=state_path)
+    mock_send.assert_not_called()
+    assert dry_run == [HealStepResult("svc", "runtime", "alert-only", "example.service is inactive")]
+    assert not state_path.exists()
+
+    real_run = _heal([check], apply_cert=True, apply_dns=False, state_path=state_path)
+    assert real_run == [HealStepResult("svc", "runtime", "alert-only", "example.service is inactive")]
+
+
 def test_upstream_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
     results = _heal([UPSTREAM_FAIL], apply_cert=True, apply_dns=True, state_path=tmp_path / "state.json")
     assert results == [HealStepResult("svc", "upstream", "alert-only", "unreachable")]

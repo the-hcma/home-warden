@@ -427,6 +427,36 @@ def test_update_service_deep_merges_without_dropping_hidden_fields() -> None:
     assert service["managed_by"]["repo"] == "the-hcma/example"
 
 
+def test_validate_service_accepts_a_unit_and_a_stack() -> None:
+    validated = validate_service(
+        _proxy_service(
+            "one",
+            managed_by={
+                "host": "box.example",
+                "repo": "the-hcma/example",
+                "scope": "user",
+                "unit": "example.service",
+                "units": [{"scope": "system", "unit": "example-db.service"}],
+            },
+        )
+    )
+
+    assert validated["managed_by"]["repo"] == "the-hcma/example"
+    assert validated["managed_by"]["units"] == [{"scope": "system", "unit": "example-db.service"}]
+
+
+def test_validate_service_rejects_a_unit_name_with_a_slash() -> None:
+    with pytest.raises(CatalogValidationError, match="systemd unit name"):
+        validate_service(
+            _proxy_service("one", managed_by={"host": "box.example", "scope": "system", "unit": "a/b.service"})
+        )
+
+
+def test_validate_service_requires_scope_when_a_unit_is_set() -> None:
+    with pytest.raises(CatalogValidationError, match="scope is required"):
+        validate_service(_proxy_service("one", managed_by={"host": "box.example", "unit": "example.service"}))
+
+
 def test_update_service_preserves_omitted_optional_fields_and_clears_explicit_nulls() -> None:
     catalog = {
         "services": [

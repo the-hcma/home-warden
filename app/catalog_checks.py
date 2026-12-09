@@ -25,9 +25,12 @@ app.api.catalog_health_routes (on-demand HTTP, for the future web UI), and
 app.catalog_register (#110's registration orchestration, which reuses
 check_local_dns and check_upstream as fail-fast preconditions).
 
-`coverage` (#335) is not a sixth per-service dimension. When a caller passes
+`coverage` (#335) is not a per-service dimension. When a caller passes
 `nginx_conf`, `run_all` appends `app.catalog_coverage.check_coverage`: every
 name the served nginx config fronts must already be in this catalog.
+
+`runtime` (#342) is a per-service dimension. It reads `managed_by` and asks
+whether the declared unit is active on this host. It does not restart one.
 """
 
 from __future__ import annotations
@@ -68,7 +71,7 @@ _PEM_CRL_RE = re.compile(rb"-----BEGIN X509 CRL-----.+?-----END X509 CRL-----", 
 @dataclass
 class CheckResult:
     service: str
-    dimension: str  # "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "upstream"
+    dimension: str  # "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "runtime" | "upstream"
     status: str  # "ok" | "fail" | "skip"
     detail: str
     # The certificate's expiry as UTC ISO-8601 (cert dimension), so a consumer
@@ -985,6 +988,10 @@ def run_all(
     if not (1 <= local_dns_port <= 65535):
         raise ValueError(f"local_dns_port must be between 1 and 65535, got {local_dns_port}")
 
+    # Lazy: catalog_runtime imports CheckResult from this module.
+    from app.catalog_runtime import check_runtime
+
+    machine_name = socket.gethostname()
     results: list[CheckResult] = []
     for service in catalog.get("services") or []:
         name = service.get("name", "<unnamed>")
@@ -1002,8 +1009,9 @@ def run_all(
                     name, service, ca_alert_days=client_ca_alert_days, crl_alert_days=client_crl_alert_days
                 )
             )
+        results.append(check_runtime(name, service, hostname=machine_name, timeout=timeout))
     # Streams are TCP passthrough with no server_name, TLS or client_cert of their own,
-    # so only the upstream-facing dimensions apply (#289).
+    # so only the upstream-facing dimensions apply (#289), plus the unit check (#342).
     for stream in catalog.get("streams") or []:
         name = f"stream:{stream.get('name', '<unnamed>')}"
         if not skip_local_dns:
@@ -1012,6 +1020,7 @@ def run_all(
             )
         if not skip_upstream:
             results.append(check_stream_upstream(name, stream, timeout))
+        results.append(check_runtime(name, stream, hostname=machine_name, timeout=timeout))
     if not isinstance(nginx_conf, _NginxConfUnset):
         # Lazy: catalog_coverage imports CheckResult from this module.
         from app.catalog_coverage import check_coverage

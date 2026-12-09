@@ -393,7 +393,7 @@ def test_run_all_omits_coverage_unless_asked(tmp_path: Path) -> None:
         skip_local_dns=True,
         skip_upstream=True,
     )
-    assert bare == []
+    assert bare == [CheckResult("svc", "runtime", "skip", "no unit declared")]
     covered = run_all(
         catalog,
         certs_live_dir=tmp_path,
@@ -409,7 +409,10 @@ def test_run_all_omits_coverage_unless_asked(tmp_path: Path) -> None:
         skip_upstream=True,
         nginx_conf=None,
     )
-    assert covered == [CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare")]
+    assert covered == [
+        CheckResult("svc", "runtime", "skip", "no unit declared"),
+        CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "skip", "no served nginx config to compare"),
+    ]
 
 
 def test_served_nginx_conf_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

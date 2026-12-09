@@ -184,7 +184,7 @@ def test_run_all_includes_client_cert_by_default(tmp_path: Path) -> None:
         skip_local_dns=True,
         skip_upstream=True,
     )
-    assert [(r.dimension, r.status) for r in results] == [("client_cert", "fail")]
+    assert [(r.dimension, r.status) for r in results] == [("client_cert", "fail"), ("runtime", "skip")]
     assert "expires within 31d" in results[0].detail
 
 

@@ -40,6 +40,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Validate a home-warden service catalog's cert/DNS/local-DNS/internal-upstream/client-cert health, "
+            "that a unit it declares for this host is active, "
             "and that every name the served nginx config fronts is in the catalog."
         )
     )

@@ -7,11 +7,13 @@ trigger, then repairs what home-warden can actually fix on its own --
           scripts/cert-renewer unchanged).
   dns  -- sync_dns_record (#109's Cloudflare write path, reused as-is).
 
-coverage, local_dns, upstream and client_cert are alert-only, not healed here.
+coverage, local_dns, runtime, upstream and client_cert are alert-only, not healed here.
 A coverage failure (#335) means nginx serves a name the catalog does not list, so
-there is nothing to renew or restart until a person adds the entry. local_dns,
-upstream and client_cert stay alert-only for the reasons below: #108
-never grew a live "add a record to zones.yml" primitive (only converter +
+there is nothing to renew or restart until a person adds the entry. A runtime
+failure (#342) means a unit declared for this machine is not active; this module
+does not restart it. local_dns, upstream and client_cert stay alert-only for the
+reasons below.
+#108 never grew a live "add a record to zones.yml" primitive (only converter +
 verify + reload-on-edit), upstream health is a sibling service's own
 lifecycle home-warden doesn't own (see AGENTS.md's Service Registration
 Orchestration section and #57's own non-goals), and the client CRL has its
@@ -53,7 +55,7 @@ from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
 # CheckResult.dimension values app.catalog_heal can actually repair --
-# "client_cert", "coverage", "local_dns" and "upstream" are deliberately excluded, see
+# "client_cert", "coverage", "local_dns", "runtime" and "upstream" are deliberately excluded, see
 # module docstring.
 _ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns"})
 
@@ -72,7 +74,7 @@ _NO_COVERAGE = _NoCoverage()
 @dataclass
 class HealStepResult:
     service: str
-    dimension: str  # "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "upstream"
+    dimension: str  # "cert" | "client_cert" | "coverage" | "dns" | "local_dns" | "runtime" | "upstream"
     # "ok" | "skip" | "would-heal" | "healed" | "alert-only" | "cooldown" | "failed"
     action: str
     detail: str
