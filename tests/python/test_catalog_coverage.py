@@ -166,6 +166,39 @@ def test_a_trailing_root_dot_is_the_same_hostname(tmp_path: Path) -> None:
     assert [result.service for result in results] == ["other.example.com"]
 
 
+def test_a_wildcard_include_counts_the_included_name(tmp_path: Path) -> None:
+    included_dir = tmp_path / "conf.d"
+    included_dir.mkdir()
+    (included_dir / "extra.conf").write_text("server { listen 443 ssl; server_name extra.example.com; }\n")
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            include conf.d/*.conf;
+        }
+        """,
+    )
+    results = check_coverage({"services": []}, conf)
+    assert [result.service for result in results] == ["extra.example.com"]
+
+
+def test_a_wildcard_include_that_matches_nothing_is_ok(tmp_path: Path) -> None:
+    (tmp_path / "conf.d").mkdir()
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            include conf.d/*.conf;
+        }
+        """,
+    )
+    assert check_coverage({"services": []}, conf) == [
+        CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "ok", "every name nginx serves is in the catalog")
+    ]
+
+
 def test_an_include_cycle_is_an_error(tmp_path: Path) -> None:
     conf = tmp_path / "nginx.conf"
     conf.write_text(f"events {{}}\nhttp {{ include {conf}; }}\n")
@@ -206,6 +239,29 @@ def test_an_unreadable_config_is_an_error(monkeypatch: pytest.MonkeyPatch, tmp_p
             check_coverage({"services": []}, conf)
     finally:
         blocked.chmod(0o755)
+
+
+def test_an_unreadable_wildcard_include_is_an_error(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can read a directory mode 000")
+    included_dir = tmp_path / "conf.d"
+    included_dir.mkdir()
+    (included_dir / "extra.conf").write_text("server { listen 443 ssl; server_name extra.example.com; }\n")
+    included_dir.chmod(0)
+    conf = _write_conf(
+        tmp_path,
+        """
+        events {}
+        http {
+            include conf.d/*.conf;
+        }
+        """,
+    )
+    try:
+        with pytest.raises(ValueError, match="cannot list include"):
+            check_coverage({"services": []}, conf)
+    finally:
+        included_dir.chmod(0o755)
 
 
 def test_a_complete_catalog_is_ok(tmp_path: Path) -> None:

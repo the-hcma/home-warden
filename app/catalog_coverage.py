@@ -8,7 +8,9 @@ backend; a person adds the entry, and the existing dimensions take over from the
 
 from __future__ import annotations
 
+import glob
 import ipaddress
+import os
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,8 @@ def check_coverage(catalog: dict, nginx_conf: Path | None) -> list[CheckResult]:
     `nginx_conf is None` (no `HOME_NGINX_CONF` and neither default file exists) is a skip.
     A path that is not a file, or a config that cannot be read or parsed, is an error:
     an empty pass would hide the same omission this check exists to catch. An include that
-    returns to a file already being read is that kind of error. The catch-all
+    returns to a file already being read is that kind of error, and so is a wildcard include
+    whose directory cannot be listed. A wildcard that matches nothing is not. The catch-all
     `server_name _`, an empty name, a regex (`~…`), a wildcard (`*.example.com`, `.example.com`)
     and an IP address are not catalog services. A single-label name is, including `nginx` and a
     numeric label such as `12345`, and so is an underscore inside a label. Comparison ignores case.
@@ -169,6 +172,35 @@ def _ports_in(port_text: str) -> set[int]:
     return set(range(start, end + 1))
 
 
+def _require_include_listable(pattern: str) -> None:
+    """Raise ValueError when a wildcard include's directory cannot be listed.
+
+    A pattern that matches nothing is left alone. glob reports a directory it cannot read as no
+    matches, which would hide names nginx still serves.
+    """
+    if not glob.has_magic(pattern):
+        return
+    directory, name = os.path.split(pattern)
+    if glob.has_magic(directory):
+        _require_include_listable(directory)
+        for match in glob.glob(directory):
+            if not os.path.isdir(match):
+                continue
+            # A plain final component still has to be looked up inside each match.
+            child = os.path.join(match, name if glob.has_magic(name) else "*")
+            _require_include_listable(child)
+        return
+    target = directory or "."
+    try:
+        with os.scandir(target) as entries:
+            for _entry in entries:
+                pass
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise ValueError(f"cannot list include {pattern}: {e}") from e
+
+
 def _walk_directive_list(
     directives: list[Any],
     context: str,
@@ -176,6 +208,7 @@ def _walk_directive_list(
     names: dict[str, str],
     ports: set[int],
     active: set[int],
+    config_dir: str,
 ) -> None:
     for directive in directives:
         if not isinstance(directive, dict):
@@ -183,6 +216,11 @@ def _walk_directive_list(
         kind = directive.get("directive")
         block = directive.get("block")
         if kind == "include":
+            for arg in directive.get("args") or []:
+                if not isinstance(arg, str):
+                    continue
+                pattern = arg if os.path.isabs(arg) else os.path.join(config_dir, arg)
+                _require_include_listable(pattern)
             for index in directive.get("includes") or []:
                 if not isinstance(index, int) or not 0 <= index < len(files):
                     raise ValueError(f"include points at config entry {index}, which is not in the parse")
@@ -190,13 +228,13 @@ def _walk_directive_list(
                 _walk_directives(included, context, files, names, ports, active, index)
             continue
         if kind == "http" and isinstance(block, list):
-            _walk_directive_list(block, "http", files, names, ports, active)
+            _walk_directive_list(block, "http", files, names, ports, active, config_dir)
         elif kind == "stream" and isinstance(block, list):
-            _walk_directive_list(block, "stream", files, names, ports, active)
+            _walk_directive_list(block, "stream", files, names, ports, active, config_dir)
         elif kind == "server" and isinstance(block, list) and context == "http":
-            _walk_directive_list(block, "http-server", files, names, ports, active)
+            _walk_directive_list(block, "http-server", files, names, ports, active, config_dir)
         elif kind == "server" and isinstance(block, list) and context == "stream":
-            _walk_directive_list(block, "stream-server", files, names, ports, active)
+            _walk_directive_list(block, "stream-server", files, names, ports, active, config_dir)
         elif kind == "server_name" and context == "http-server":
             for arg in directive.get("args") or []:
                 if not isinstance(arg, str):
@@ -227,9 +265,11 @@ def _walk_directives(
     if file_index in active:
         included = files[file_index].get("file") or file_index
         raise ValueError(f"include cycle through {included}")
+    file_path = files[file_index].get("file")
+    config_dir = os.path.dirname(file_path) if isinstance(file_path, str) and file_path else "."
     active.add(file_index)
     try:
-        _walk_directive_list(directives, context, files, names, ports, active)
+        _walk_directive_list(directives, context, files, names, ports, active, config_dir)
     finally:
         active.discard(file_index)
 
