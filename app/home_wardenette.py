@@ -478,8 +478,8 @@ def validate_postfix(cfg):
         shutil.rmtree(stage, ignore_errors=True)
 
 
-# Runs a script as `python script args` would, except that an uncaught exception ends the process with status 2 ("could not
-# run") and not Python's own 1. check-live-dns uses 1 for "the answers differ", so a broken interpreter or a missing module
+# Runs a script as `python script args` would, except that an uncaught exception, and a sys.exit("message") (Python prints
+# the message and exits 1), end the process with status 2 ("could not run") and not Python's own 1; numeric exit codes pass. check-live-dns uses 1 for "the answers differ", so a broken interpreter or a missing module
 # must not look like DNS that is behind: the gate would reload it and purge its cache over and over.
 _LAUNCHER = (
     "import runpy, sys, traceback\n"
@@ -487,8 +487,11 @@ _LAUNCHER = (
     "sys.argv = sys.argv[1:]\n"
     "try:\n"
     "    runpy.run_path(path, run_name='__main__')\n"
-    "except SystemExit:\n"
-    "    raise\n"
+    "except SystemExit as exc:\n"
+    "    if exc.code is None or isinstance(exc.code, int):\n"
+    "        raise\n"
+    "    print(exc.code, file=sys.stderr)\n"
+    "    sys.exit(2)\n"
     "except BaseException:\n"
     "    traceback.print_exc()\n"
     "    sys.exit(2)\n"

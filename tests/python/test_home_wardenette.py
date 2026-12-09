@@ -893,6 +893,33 @@ class Apply(GateCase):
         self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
         self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
 
+    def test_a_live_check_that_exits_with_a_message_is_not_taken_for_dns_that_is_behind(self):
+        # sys.exit("text") ends the process with status 1 after printing the text: the same status as "answers differ".
+        self.change(
+            {
+                "dns/zones.yml": "ok 2\nMARK=%s\n" % self.live,
+                "dns/scripts/check-live-dns": "import sys\nsys.exit('fatal: the resolver is not reachable')\n",
+            }
+        )
+        code, out = self.apply(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(self.calls(), [], out)  # nothing was reloaded
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
+        self.assertIn("the resolver is not reachable", out)  # the message is kept, for whoever reads the alert
+        self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
+
+    def test_a_live_check_keeps_its_numeric_exit_codes(self):
+        # 0, 1 and 2 are the check's own answers (clean, differs, could not run): the launcher must not change them.
+        for code, expect in ((0, "HOME_WARDENETTE_CONFIRMED"), (2, "HOME_WARDENETTE_LIVE_CHECK_FAILED")):
+            self.change(
+                {
+                    "dns/zones.yml": "ok %d\nMARK=%s\n" % (code + 10, self.live),
+                    "dns/scripts/check-live-dns": "import sys\nsys.exit(%d)\n" % code,
+                }
+            )
+            _, out = self.apply(HOME_WARDENETTE_LIVE_GRACE="0")
+            self.assertIn(expect, out, (code, out))
+
     def test_a_dns_change_reloads_rediscovers_purges_and_mails_once(self):
         self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
         self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
