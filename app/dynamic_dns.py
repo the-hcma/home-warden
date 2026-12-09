@@ -13,7 +13,7 @@ import ipaddress
 import json
 import os
 import re
-import smtplib
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -35,7 +35,7 @@ from app.smtp_config import (
     load_smtp_config,
     smtp_send_ready,
 )
-from app.smtp_service import SmtpConnectionParams, build_message, send_email
+from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 from app.timefmt import format_timestamp, to_utc_iso
 
 DEFAULT_TTL = 120
@@ -45,6 +45,7 @@ IPV4_FALLBACK_URL = "https://checkip.amazonaws.com"
 _DADFAILED = 0x08
 _DEPRECATED = 0x20
 _HOSTNAME = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+_MAX_FETCH_BYTES = 1_048_576
 _MAX_NAMES = 32
 _PROC_IF_INET6 = Path("/proc/net/if_inet6")
 _TEMPORARY = 0x01
@@ -232,9 +233,9 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
 
 
 def owned_names(path: Path | None = None) -> frozenset[str]:
-    """Lowercased names the enabled job keeps current. Empty when the job is off or the file cannot be read.
+    """Lowercased names the enabled job keeps current. Empty when the job is off or the table is missing.
 
-    A missing table is empty. An unreadable file raises, so a declared sync cannot assume nothing is owned.
+    An unreadable file raises DynamicDnsStorageError, so a declared sync cannot assume nothing is owned.
     """
     config = load_dynamic_dns_config_strict(path)
     if not config.enabled:
@@ -254,7 +255,7 @@ def run_dynamic_dns(
     fetch: Callable[[str, float], str | None] | None = None,
     proc_if_inet6: Path | None = None,
     alert_to: str | None = None,
-    alerter: Callable[[str], None] | None = None,
+    alerter: Callable[[str], bool] | None = None,
     now: float | None = None,
     resend_seconds: float = 6 * 3600,
 ) -> DynamicDnsState:
@@ -412,19 +413,23 @@ def _aaaa_skip(config: DynamicDnsConfig, found: DiscoveredAddresses) -> str:
     return "unchanged"
 
 
-def _alert(message: str, alert_to: str | None) -> None:
-    """Email `message` when an alert recipient and working SMTP settings exist. Never raises.
+def _alert(message: str, alert_to: str | None) -> bool:
+    """Deliver `message`. True when it was mailed or, with nothing to mail through, written to stderr.
 
-    `message` of `recovered` is the one notice that a failing check has started succeeding.
+    False when sending was attempted and failed: the caller must not treat that notice as delivered.
+    `message` of `recovered` is the one notice that a failing check has started succeeding. Never raises.
     """
-    if not alert_to:
-        return
-    smtp = load_smtp_config()
-    if not smtp_send_ready(smtp) or smtp is None:
-        return
     recovered = message == "recovered"
     subject = "home-warden dynamic DNS recovered" if recovered else "home-warden dynamic DNS check failed"
     text = "The dynamic DNS check is succeeding again." if recovered else message
+    body = f"{text}\n\nChecked at {format_timestamp(to_utc_iso(datetime.datetime.now(datetime.timezone.utc)))}.\n"
+    if not alert_to:
+        print(f"dynamic-dns: ALERT (no DYNAMIC_DNS_ALERT_TO configured): {subject}\n{body}", file=sys.stderr)
+        return True
+    smtp = load_smtp_config()
+    if not smtp_send_ready(smtp) or smtp is None:
+        print(f"dynamic-dns: ALERT (SMTP not configured): {subject}\n{body}", file=sys.stderr)
+        return True
     params = SmtpConnectionParams(
         from_address=smtp.from_address,
         host=smtp.host,
@@ -433,14 +438,18 @@ def _alert(message: str, alert_to: str | None) -> None:
         port=smtp.port,
         username=smtp.username,
     )
-    body = f"{text}\n\nChecked at {format_timestamp(to_utc_iso(datetime.datetime.now(datetime.timezone.utc)))}.\n"
     try:
         send_email(
             params,
             build_message(from_address=smtp.from_address, subject=subject, body=body, to_address=alert_to),
         )
-    except (OSError, TimeoutError, smtplib.SMTPException):
-        return
+    except Exception as exc:
+        print(
+            f"dynamic-dns: ALERT SEND FAILED ({smtp_friendly_error(exc, host=params.host)}): {subject}\n{body}",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def _alert_plan(
@@ -450,10 +459,16 @@ def _alert_plan(
     error: str,
     now: float,
     resend_seconds: float,
+    monitoring: bool,
 ) -> tuple[bool, float, str | None]:
-    """(alerting, alert_epoch, message to send or None). A continuing failure stays quiet until the resend interval."""
+    """(alerting, alert_epoch, message to send or None). A continuing failure stays quiet until the resend interval.
+
+    Turning the job off is not a recovery: the failure flag is cleared and no mail is sent.
+    """
     was = previous is not None and previous.alerting
     epoch = previous.alert_epoch if previous is not None else 0.0
+    if not monitoring:
+        return False, 0.0, None
     if ok:
         return (False, 0.0, "recovered") if was else (False, 0.0, None)
     if was and now - epoch < resend_seconds:
@@ -504,9 +519,12 @@ def _fetch_text(url: str, timeout: float) -> str | None:
     request = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read(4096).decode("utf-8", errors="replace")
+            payload = response.read(_MAX_FETCH_BYTES + 1)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return None
+    if len(payload) > _MAX_FETCH_BYTES:
+        raise DiscoveryError(f"response from {url} is larger than {_MAX_FETCH_BYTES} bytes")
+    return payload.decode("utf-8", errors="replace")
 
 
 def _finish(
@@ -515,7 +533,7 @@ def _finish(
     previous: DynamicDnsState | None,
     resolved_state: Path,
     dry_run: bool,
-    notify: Callable[[str], None],
+    notify: Callable[[str], bool],
     now: float,
     resend_seconds: float,
     ipv4: str,
@@ -526,7 +544,14 @@ def _finish(
     ok: bool,
     snapshot_key: str | None,
 ) -> DynamicDnsState:
-    alerting, epoch, message = _alert_plan(previous, ok=ok, error=error, now=now, resend_seconds=resend_seconds)
+    monitoring = config.enabled and bool(config.names)
+    alerting, epoch, message = _alert_plan(
+        previous, ok=ok, error=error, now=now, resend_seconds=resend_seconds, monitoring=monitoring
+    )
+    if message is not None and not dry_run and not notify(message):
+        # The notice was not delivered, so the next run tries it again instead of waiting out the resend interval.
+        alerting = previous is not None and previous.alerting
+        epoch = previous.alert_epoch if previous is not None else 0.0
     kept_key = snapshot_key if snapshot_key is not None else (previous.snapshot_key if previous is not None else "")
     state = _state(
         config,
@@ -541,8 +566,6 @@ def _finish(
         snapshot_key=kept_key,
     )
     _store(state, resolved_state, dry_run)
-    if message is not None and not dry_run:
-        notify(message)
     return state
 
 

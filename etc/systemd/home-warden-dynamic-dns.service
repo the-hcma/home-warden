@@ -3,8 +3,9 @@
 #
 # No [Install] — activated only by home-warden-dynamic-dns.timer (or a manual start).
 # The job no-ops until [dynamic_dns] is enabled in the admin UI. It never deletes a record.
-# Mail goes out only when a check fails, and only when DYNAMIC_DNS_ALERT_TO (or
-# CATALOG_HEAL_ALERT_TO) is set and SMTP settings are saved.
+# Mail goes out when a check starts failing, again after the resend interval, and once when it
+# recovers. That needs DYNAMIC_DNS_ALERT_TO (or CATALOG_HEAL_ALERT_TO) and saved SMTP settings;
+# without them the same notice is written to this unit's log.
 
 [Unit]
 Description=home-warden dynamic DNS (oneshot)

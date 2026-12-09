@@ -14,10 +14,12 @@ from fastapi.testclient import TestClient
 from app.api.app import create_app
 from app.catalog_checks import SyncResult
 from app.dynamic_dns import (
+    DiscoveryError,
     DynamicDnsConfig,
     DynamicDnsNameResult,
     DynamicDnsState,
     DynamicDnsUpdate,
+    _alert,
     conflicting_owned_names,
     discover_addresses,
     discover_ipv4,
@@ -52,6 +54,14 @@ def _config(**overrides: object) -> DynamicDnsConfig:
     }
     values.update(overrides)
     return DynamicDnsConfig(**values)  # type: ignore[arg-type]
+
+
+def _heard(alerts: list[str]):
+    def hear(message: str) -> bool:
+        alerts.append(message)
+        return True
+
+    return hear
 
 
 def _state(**overrides: object) -> DynamicDnsState:
@@ -142,7 +152,7 @@ def test_an_unchanged_address_does_not_call_cloudflare(tmp_path: Path) -> None:
             state_path=state_path,
             fetch=_agree,
             proc_if_inet6=proc,
-            alerter=alerts.append,
+            alerter=_heard(alerts),
         )
     assert state.ok
     assert state.names[0].a == "unchanged"
@@ -175,7 +185,7 @@ def test_a_changed_address_updates_one_family_and_does_not_alert(tmp_path: Path)
             state_path=tmp_path / "state.json",
             fetch=_agree,
             proc_if_inet6=proc,
-            alerter=alerts.append,
+            alerter=_heard(alerts),
         )
     assert state.ok
     assert state.names[0].a == "unchanged"
@@ -205,7 +215,7 @@ def test_a_failed_write_alerts(tmp_path: Path) -> None:
             state_path=tmp_path / "state.json",
             fetch=_agree,
             proc_if_inet6=proc,
-            alerter=alerts.append,
+            alerter=_heard(alerts),
         )
     assert not state.ok
     assert state.names[0].a == "failed"
@@ -333,7 +343,7 @@ def test_a_discovery_failure_alerts_once_until_the_resend_interval_then_on_recov
             fetch=fetch,
             now=now,
             resend_seconds=100,
-            alerter=alerts.append,
+            alerter=_heard(alerts),
         )
 
     first = run(1_000, lambda _url, _timeout: None)
@@ -363,7 +373,7 @@ def test_missing_credentials_alert_once_per_resend_interval(tmp_path: Path) -> N
             fetch=_agree,
             now=now,
             resend_seconds=100,
-            alerter=alerts.append,
+            alerter=_heard(alerts),
         )
         assert state.error == "no Cloudflare credentials configured"
 
@@ -442,7 +452,7 @@ def test_a_failed_write_is_retried_without_a_new_snapshot_until_the_address_chan
             fetch=_agree,
             now=0,
             resend_seconds=100,
-            alerter=alerts.append,
+            alerter=_heard(alerts),
         )
         run_dynamic_dns(
             _config(ipv6=False),
@@ -453,7 +463,7 @@ def test_a_failed_write_is_retried_without_a_new_snapshot_until_the_address_chan
             fetch=_agree,
             now=10,
             resend_seconds=100,
-            alerter=alerts.append,
+            alerter=_heard(alerts),
         )
         assert snaps == ["snap"]
         assert alerts == ["apex.example.com: Cloudflare write failed"]
@@ -471,7 +481,7 @@ def test_a_failed_write_is_retried_without_a_new_snapshot_until_the_address_chan
             fetch=other,
             now=20,
             resend_seconds=100,
-            alerter=alerts.append,
+            alerter=_heard(alerts),
         )
     assert snaps == ["snap", "snap"]
     assert len(alerts) == 1
@@ -555,6 +565,158 @@ def test_cli_a_discovery_failure_exits_1(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr("app.dynamic_dns._fetch_text", lambda _url, _timeout: None)
     assert dynamic_dns_main() == 1
     assert "failed" in capsys.readouterr().err
+
+
+def test_a_notice_that_was_not_delivered_is_tried_on_the_next_run(tmp_path: Path) -> None:
+    alerts: list[str] = []
+
+    def missed(message: str) -> bool:
+        alerts.append(message)
+        return False
+
+    path = tmp_path / "state.json"
+    with patch("app.dynamic_dns.sync_dns_address_set", _noop), patch("app.dynamic_dns._snapshot"):
+        for moment in (0, 10):
+            run_dynamic_dns(
+                _config(ipv6=False),
+                cf_headers=None,
+                timeout=1,
+                max_retries=1,
+                state_path=path,
+                fetch=_agree,
+                now=moment,
+                resend_seconds=100,
+                alerter=missed,
+            )
+    assert alerts == ["no Cloudflare credentials configured", "no Cloudflare credentials configured"]
+
+
+def test_turning_the_job_off_does_not_mail_that_it_recovered(tmp_path: Path) -> None:
+    alerts: list[str] = []
+    path = tmp_path / "state.json"
+    with patch("app.dynamic_dns.sync_dns_address_set", _noop), patch("app.dynamic_dns._snapshot"):
+        run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers=None,
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+            now=0,
+            resend_seconds=100,
+            alerter=_heard(alerts),
+        )
+        run_dynamic_dns(
+            _config(enabled=False),
+            cf_headers=None,
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+            now=10,
+            alerter=_heard(alerts),
+        )
+    assert alerts == ["no Cloudflare credentials configured"]
+
+
+def test_alert_is_logged_when_there_is_no_recipient(capsys: pytest.CaptureFixture[str]) -> None:
+    assert _alert("the check failed", None) is True
+    assert "no DYNAMIC_DNS_ALERT_TO configured" in capsys.readouterr().err
+
+
+def test_the_router_address_is_used_when_the_fallback_does_not_answer() -> None:
+    def router_only(url: str, timeout: float) -> str | None:
+        assert timeout > 0
+        if url.endswith("/status"):
+            return json.dumps({"wan": {"localIpAddress": IPV4}})
+        return None
+
+    assert discover_ipv4("http://router.example/status", timeout=1, fetch=router_only) == IPV4
+
+
+def test_a_discovery_response_over_the_read_limit_is_not_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Body:
+        def read(self, n: int) -> bytes:
+            return b"{" * n
+
+        def __enter__(self) -> Body:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    monkeypatch.setattr("app.dynamic_dns.urllib.request.urlopen", lambda *_a, **_k: Body())
+    with pytest.raises(DiscoveryError, match="larger than"):
+        discover_ipv4("http://router.example/status", timeout=1)
+
+
+def test_a_failed_snapshot_refuses_to_write(tmp_path: Path) -> None:
+    writes: list[str] = []
+
+    def sync(name: str, _service: dict, _targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        writes.append(name)
+        return SyncResult(name, "noop", "")
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    with patch("app.dynamic_dns.sync_dns_address_set", sync), patch("app.dynamic_dns._snapshot", boom):
+        state = run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=tmp_path / "state.json",
+            fetch=_agree,
+            alerter=_heard([]),
+        )
+    assert state is not None and not state.ok
+    assert "snapshot" in state.error
+    assert writes == []
+
+
+def test_ipv6_turning_on_or_off_or_losing_the_stable_address_is_published(tmp_path: Path) -> None:
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(STABLE, 0x80))
+    calls: list[list[str]] = []
+
+    def sync(name: str, _service: dict, targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        calls.append(targets)
+        return SyncResult(name, "noop", "")
+
+    path = tmp_path / "state.json"
+    with patch("app.dynamic_dns.sync_dns_address_set", sync), patch("app.dynamic_dns._snapshot"):
+
+        def run(config: DynamicDnsConfig) -> object:
+            return run_dynamic_dns(
+                config,
+                cf_headers={"Authorization": "Bearer t"},
+                timeout=1,
+                max_retries=1,
+                state_path=path,
+                fetch=_agree,
+                proc_if_inet6=proc,
+            )
+
+        run(_config(ipv6=False))
+        assert calls == [[IPV4]]
+        calls.clear()
+        run(_config())
+        assert calls == [[IPV4], [STABLE]]
+        calls.clear()
+        run(_config())
+        assert calls == []
+        run(_config(ipv6=False))
+        assert calls == [[IPV4]]
+        calls.clear()
+        run(_config())
+        calls.clear()
+        proc.write_text(_proc(TEMPORARY, 0x01))
+        lost = run(_config())
+    assert calls == [[IPV4]]
+    assert isinstance(lost, DynamicDnsState)
+    assert lost.names[0].aaaa == "skipped"
+    assert lost.ipv6 == ""
 
 
 def test_dynamic_dns_routes_require_a_session() -> None:
