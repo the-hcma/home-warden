@@ -916,6 +916,12 @@ def test_resolve_via_authoritative_ns_dig_missing_returns_none() -> None:
     assert answers is None
 
 
+def test_resolve_via_authoritative_ns_dig_not_executable_returns_none() -> None:
+    with patch("subprocess.run", side_effect=PermissionError("[Errno 13] Permission denied")):
+        answers = _resolve_via_authoritative_ns("app.example.com", "A", "ns1.example.net", timeout=5)
+    assert answers is None
+
+
 def test_resolve_via_authoritative_ns_timeout_returns_none() -> None:
     with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="dig", timeout=5)):
         answers = _resolve_via_authoritative_ns("app.example.com", "A", "ns1.example.net", timeout=5)

@@ -500,7 +500,9 @@ def _resolve_via_authoritative_ns(
             timeout=timeout,
             check=False,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
+        # FileNotFoundError and PermissionError (dig present but not executable) are both OSError:
+        # treat either as "couldn't verify", same as a timeout, so callers can still finish the run.
         return None
     if proc.returncode != 0:
         return None

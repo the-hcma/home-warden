@@ -105,6 +105,7 @@ class DynamicDnsState:
     ttl: int
     alert_epoch: float = 0.0
     alerting: bool = False
+    pending_recovery: bool = False
     snapshot_key: str = ""
 
 
@@ -167,18 +168,27 @@ def discover_ipv4(
     """The WAN IPv4. Raises DiscoveryError when nothing answers or the sources disagree."""
     getter = fetch or _fetch_text
     sources: dict[str, str] = {}
+    size_error = ""
+
+    def take(name: str, url: str, parse: Callable[[str], str | None]) -> None:
+        nonlocal size_error
+        try:
+            body = getter(url, timeout)
+        except DiscoveryError as exc:
+            # An oversized response fails only that source; the other source can still supply an address.
+            size_error = str(exc)
+            return
+        if not body:
+            return
+        address = parse(body)
+        if address:
+            sources[name] = address
+
     if router_status_url:
-        body = getter(router_status_url, timeout)
-        address = _parse_router_ipv4(body) if body else None
-        if address:
-            sources["router"] = address
-    body = getter(IPV4_FALLBACK_URL, timeout)
-    if body:
-        address = _plain_ipv4(body)
-        if address:
-            sources[IPV4_FALLBACK_URL] = address
+        take("router", router_status_url, _parse_router_ipv4)
+    take(IPV4_FALLBACK_URL, IPV4_FALLBACK_URL, _plain_ipv4)
     if not sources:
-        raise DiscoveryError("no IPv4 discovery source returned an address")
+        raise DiscoveryError(size_error or "no IPv4 discovery source returned an address")
     unique = set(sources.values())
     if len(unique) != 1:
         detail = ", ".join(f"{name}={address}" for name, address in sorted(sources.items()))
@@ -260,6 +270,7 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
         ipv6_note=_json_str(data, "ipv6_note"),
         names=tuple(names),
         ok=bool(data.get("ok")),
+        pending_recovery=data.get("pending_recovery") is True,
         snapshot_key=_json_str(data, "snapshot_key"),
         ttl=_json_int(data, "ttl"),
     )
@@ -353,7 +364,9 @@ def run_dynamic_dns(
         )
 
     if not config.enabled or not config.names:
-        return finish(ipv4="", ipv6="", ipv6_note="", names=(), error="", ok=True, snapshot_key=None)
+        # Drop the snapshot key when the job releases ownership so a later re-add cannot skip
+        # snapshotting an intervening change. Retries that still own names pass None to keep it.
+        return finish(ipv4="", ipv6="", ipv6_note="", names=(), error="", ok=True, snapshot_key="")
     found = discover_addresses(config, timeout=timeout, fetch=fetch, proc_if_inet6=proc_if_inet6)
     discovery_errors = [text for text in (found.ipv4_error, found.ipv6_error if config.ipv6 else "") if text]
     usable = bool(found.ipv4) or (config.ipv6 and bool(found.ipv6))
@@ -559,20 +572,25 @@ def _alert_plan(
     now: float,
     resend_seconds: float,
     monitoring: bool,
-) -> tuple[bool, float, str | None]:
-    """(alerting, alert_epoch, message to send or None). A continuing failure stays quiet until the resend interval.
+) -> tuple[bool, float, bool, str | None]:
+    """(alerting, alert_epoch, pending_recovery, message to send or None).
 
+    A continuing failure stays quiet until the resend interval. A pending recovery notice is tracked
+    separately from an active failure so a failed recovery email cannot suppress a later outage.
     Turning the job off is not a recovery: the failure flag is cleared and no mail is sent.
     """
     was = previous is not None and previous.alerting
+    pending = previous is not None and previous.pending_recovery
     epoch = previous.alert_epoch if previous is not None else 0.0
     if not monitoring:
-        return False, 0.0, None
+        return False, 0.0, False, None
     if ok:
-        return (False, 0.0, "recovered") if was else (False, 0.0, None)
-    if was and now - epoch < resend_seconds:
-        return True, epoch, None
-    return True, now, error
+        if was or pending:
+            return False, 0.0, True, "recovered"
+        return False, 0.0, False, None
+    if was and not pending and now - epoch < resend_seconds:
+        return True, epoch, False, None
+    return True, now, False, error
 
 
 def _bool(table: dict[str, object], key: str, default: bool) -> bool:
@@ -662,13 +680,22 @@ def _finish(
     snapshot_key: str | None,
 ) -> DynamicDnsState:
     monitoring = config.enabled and bool(config.names)
-    alerting, epoch, message = _alert_plan(
+    alerting, epoch, pending_recovery, message = _alert_plan(
         previous, ok=ok, error=error, now=now, resend_seconds=resend_seconds, monitoring=monitoring
     )
     if message is not None and not dry_run and not notify(message):
         # The notice was not delivered, so the next run tries it again instead of waiting out the resend interval.
-        alerting = previous is not None and previous.alerting
-        epoch = previous.alert_epoch if previous is not None else 0.0
+        if ok:
+            # Outage is closed (alerting=False) but recovery mail stays pending; a later failure alerts at once.
+            alerting = False
+            epoch = 0.0
+            pending_recovery = True
+        else:
+            alerting = previous is not None and previous.alerting
+            epoch = previous.alert_epoch if previous is not None else 0.0
+            pending_recovery = False
+    elif message == "recovered":
+        pending_recovery = False
     kept_key = snapshot_key if snapshot_key is not None else (previous.snapshot_key if previous is not None else "")
     state = _state(
         config,
@@ -680,6 +707,7 @@ def _finish(
         names=names,
         error=error,
         ok=ok,
+        pending_recovery=pending_recovery,
         snapshot_key=kept_key,
     )
     _store(state, resolved_state, dry_run)
@@ -854,6 +882,7 @@ def _state(
     names: tuple[DynamicDnsNameResult, ...],
     error: str,
     ok: bool,
+    pending_recovery: bool,
     snapshot_key: str,
 ) -> DynamicDnsState:
     return DynamicDnsState(
@@ -867,6 +896,7 @@ def _state(
         ipv6_note=ipv6_note,
         names=names,
         ok=ok,
+        pending_recovery=pending_recovery,
         snapshot_key=snapshot_key,
         ttl=config.ttl,
     )
@@ -1009,6 +1039,7 @@ def _write_state(path: Path, state: DynamicDnsState) -> None:
         "ipv6_note": state.ipv6_note,
         "names": [{"a": item.a, "aaaa": item.aaaa, "detail": item.detail, "name": item.name} for item in state.names],
         "ok": state.ok,
+        "pending_recovery": state.pending_recovery,
         "snapshot_key": state.snapshot_key,
         "ttl": state.ttl,
     }

@@ -244,23 +244,27 @@ def heal_alert_to() -> str | None:
 def _env_file_value(path: Path, key: str) -> str | None:
     """The value of `key` in a systemd-style EnvironmentFile, or None when absent/unreadable.
 
-    Later assignments win, matching systemd's EnvironmentFile parsing.
+    Later assignments win, matching systemd's EnvironmentFile parsing. Whitespace around `=` is
+    allowed (`KEY = value`), as in systemd's env-file parser.
     """
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # An unreadable or non-UTF-8 file is the same as missing: the caller falls back to no
+        # recipient rather than aborting the job that only needs the address optionally.
         return None
-    prefix = f"{key}="
     found: str | None = None
     for line in text.splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
-        if stripped.startswith(prefix):
-            value = stripped[len(prefix) :].strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            found = value or None
+        name, _, raw_value = stripped.partition("=")
+        if name.strip() != key:
+            continue
+        value = raw_value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        found = value or None
     return found
 
 

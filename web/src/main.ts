@@ -609,6 +609,8 @@ function cloneJson<T extends JsonValue>(value: T): T {
 // refresh controls are released and the error shown instead of hanging.
 const CERTIFICATES_TIMEOUT_MS = 30_000;
 const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+// Settings and last-check reads are local; a stall longer than this releases the card instead of hanging.
+const DYNAMIC_DNS_TIMEOUT_MS = 15_000;
 // The server probes the services concurrently, so with nothing answering (the case this page exists to show) it takes
 // about the longest service's addresses x CATALOG_HEALTH_TIMEOUT_SEC (5 s by default). nginx cuts a proxied request
 // off at 60 s unless proxy_read_timeout says otherwise, so this stays just under it: the browser then reports a timeout
@@ -2597,13 +2599,15 @@ function mountDnsView(root: HTMLElement): () => void {
       return section;
     }
     summary.classList.add(check.ok ? "message" : "error-banner");
+    const checkedAt = formatTimestamp(check.checked_at);
+    const addresses = [check.ipv4, check.ipv6].filter((address) => address !== "");
+    const addressSummary = addresses.length > 0 ? ` Addresses: ${addresses.join(", ")}.` : "";
     if (!check.enabled) {
-      summary.textContent = `Dynamic DNS is off. Last looked at ${check.checked_at_display}.`;
+      summary.textContent = `Dynamic DNS is off. Last looked at ${checkedAt}.${addressSummary}`;
     } else if (!check.ok) {
-      summary.textContent = `Check failed at ${check.checked_at_display}: ${check.error}`;
+      summary.textContent = `Check failed at ${checkedAt}: ${check.error}${addressSummary}`;
     } else {
-      const addresses = [check.ipv4, check.ipv6].filter((address) => address !== "");
-      summary.textContent = `Last check ${check.checked_at_display}. Addresses: ${addresses.join(", ") || "(none)"}.`;
+      summary.textContent = `Last check ${checkedAt}. Addresses: ${addresses.join(", ") || "(none)"}.`;
     }
     section.append(summary);
     if (check.ipv6_note) {
@@ -3124,6 +3128,7 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
         }),
         headers: { "Content-Type": "application/json" },
         method: "PUT",
+        signal: AbortSignal.timeout(DYNAMIC_DNS_TIMEOUT_MS),
       });
       if (isDisposed() || current !== request) {
         return;
@@ -3584,11 +3589,17 @@ async function readInfrastructureAgreement(): Promise<AgreementResponse> {
 }
 
 async function readDynamicDnsConfig(): Promise<DynamicDnsConfigOut> {
-  return fetchJson<DynamicDnsConfigOut>("/settings/dynamic-dns", { method: "GET" });
+  return fetchJson<DynamicDnsConfigOut>("/settings/dynamic-dns", {
+    method: "GET",
+    signal: AbortSignal.timeout(DYNAMIC_DNS_TIMEOUT_MS),
+  });
 }
 
 async function readDynamicDnsState(): Promise<DynamicDnsStateOut | null> {
-  return fetchJson<DynamicDnsStateOut | null>("/settings/dynamic-dns/state", { method: "GET" });
+  return fetchJson<DynamicDnsStateOut | null>("/settings/dynamic-dns/state", {
+    method: "GET",
+    signal: AbortSignal.timeout(DYNAMIC_DNS_TIMEOUT_MS),
+  });
 }
 
 async function readDnsRecords(): Promise<DnsRecordsResponse> {

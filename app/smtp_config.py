@@ -155,15 +155,15 @@ def _dump_toml(data: dict[str, object]) -> str:
     tables = {key: value for key, value in data.items() if isinstance(value, dict)}
 
     for key, value in scalars.items():
-        lines.append(f"{key} = {_toml_scalar(value)}")
+        lines.append(f"{_toml_key(key)} = {_toml_scalar(value)}")
 
     for table_name, table in tables.items():
         if not table:
             continue
         lines.append("")
-        lines.append(f"[{table_name}]")
+        lines.append(f"[{_toml_key(table_name)}]")
         for key, value in table.items():
-            lines.append(f"{key} = {_toml_scalar(value)}")
+            lines.append(f"{_toml_key(key)} = {_toml_scalar(value)}")
 
     lines.append("")
     return "\n".join(lines)
@@ -219,11 +219,13 @@ def _read_toml_dict(path: Path) -> dict[str, object]:
 
 
 def _read_toml_dict_strict(path: Path, consequence: str) -> dict[str, object]:
-    if not path.is_file():
-        return {}
+    # Only a genuinely missing file is "nothing saved". A directory (or any other unreadable path) must
+    # raise so ownership checks cannot treat job-owned names as free.
     try:
         with path.open("rb") as config_file:
             data = tomllib.load(config_file)
+    except FileNotFoundError:
+        return {}
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise SmtpConfigStorageError(f"{path} exists but could not be read as TOML -- {consequence}: {exc}") from exc
     if not isinstance(data, dict):
@@ -248,6 +250,13 @@ def _smtp_config_from(data: dict[str, object]) -> SmtpConfig | None:
 def _str(table: dict[str, object], key: str) -> str:
     value = table.get(key, "")
     return value if isinstance(value, str) else ""
+
+
+def _toml_key(key: str) -> str:
+    """A TOML key: bare when it is letters, digits, `_` or `-`; otherwise a basic string."""
+    if key and all(char.isalnum() or char in "_-" for char in key):
+        return key
+    return _toml_string(key)
 
 
 def _toml_scalar(value: object) -> str:

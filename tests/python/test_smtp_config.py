@@ -191,6 +191,24 @@ def test_load_smtp_config_strict_treats_a_missing_file_and_a_missing_table_as_no
     assert load_smtp_config_strict(path) is None
 
 
+def test_load_smtp_config_strict_refuses_a_directory_at_the_config_path(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.mkdir()
+    with pytest.raises(SmtpConfigStorageError, match="could not be read"):
+        load_smtp_config_strict(path)
+
+
+def test_a_key_with_spaces_survives_a_save(tmp_path: Path) -> None:
+    from app.smtp_config import _parse_for_write
+
+    path = tmp_path / "config.toml"
+    path.write_text('"relay note" = "local relay"\n')
+    save_smtp_config(_update(), path)
+    data = _parse_for_write(path, path.read_bytes())
+    assert data.get("relay note") == "local relay"
+    assert '"relay note" = "local relay"' in path.read_text()
+
+
 def test_load_smtp_config_strict_agrees_with_the_lenient_loader_on_a_good_file(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     save_smtp_config(_update(), path)

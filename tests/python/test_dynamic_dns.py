@@ -500,8 +500,66 @@ def test_a_discovery_failure_alerts_once_until_the_resend_interval_then_on_recov
     with patch("app.dynamic_dns.sync_dns_address_set", _noop), patch("app.dynamic_dns._snapshot"):
         recovered = run(1_200, _agree)
         quiet = run(1_300, _agree)
-    assert recovered.ok and not recovered.alerting
+    assert recovered.ok and not recovered.alerting and not recovered.pending_recovery
     assert quiet.ok and alerts == [first.error, first.error, "recovered"]
+
+
+def test_a_failed_recovery_mail_does_not_suppress_a_later_outage(tmp_path: Path) -> None:
+    alerts: list[str] = []
+    path = tmp_path / "state.json"
+    deliver = True
+
+    def alerter(message: str) -> bool:
+        alerts.append(message)
+        return deliver
+
+    def run(now: float, fetch):
+        return run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=fetch,
+            now=now,
+            resend_seconds=100,
+            alerter=alerter,
+        )
+
+    first = run(1_000, lambda _url, _timeout: None)
+    assert first.alerting and alerts == [first.error]
+    deliver = False
+    with patch("app.dynamic_dns.sync_dns_address_set", _noop), patch("app.dynamic_dns._snapshot"):
+        recovered = run(1_010, _agree)
+    assert recovered.ok and not recovered.alerting and recovered.pending_recovery
+    assert alerts == [first.error, "recovered"]
+    deliver = True
+    later = run(1_020, lambda _url, _timeout: None)
+    assert later.alerting and not later.pending_recovery
+    assert alerts == [first.error, "recovered", later.error]
+
+
+def test_releasing_all_names_clears_the_publish_snapshot(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    with patch("app.dynamic_dns.sync_dns_address_set", _noop), patch("app.dynamic_dns._snapshot"):
+        first = run_dynamic_dns(
+            _config(ipv6=False),
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=path,
+            fetch=_agree,
+        )
+    assert first.snapshot_key
+    cleared = run_dynamic_dns(
+        _config(ipv6=False, names=()),
+        cf_headers={"Authorization": "Bearer t"},
+        timeout=1,
+        max_retries=1,
+        state_path=path,
+        fetch=_agree,
+    )
+    assert cleared.ok and cleared.snapshot_key == ""
 
 
 def test_missing_credentials_alert_once_per_resend_interval(tmp_path: Path) -> None:
@@ -828,6 +886,16 @@ def test_a_discovery_response_over_the_read_limit_is_not_parsed(monkeypatch: pyt
         discover_ipv4("http://router.example/status", timeout=1)
 
 
+def test_an_oversized_router_response_does_not_block_the_fallback() -> None:
+    def oversized_router(url: str, timeout: float) -> str:
+        assert timeout > 0
+        if url.endswith("/status"):
+            raise DiscoveryError(f"response from {url} is larger than 1 bytes")
+        return f"{IPV4}\n"
+
+    assert discover_ipv4("http://router.example/status", timeout=1, fetch=oversized_router) == IPV4
+
+
 def test_a_failed_snapshot_refuses_to_write(tmp_path: Path) -> None:
     writes: list[str] = []
 
@@ -976,6 +1044,12 @@ def test_the_timer_can_read_the_catalog_heal_recipient(tmp_path: Path, monkeypat
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "other-xdg"))
     assert heal_alert_to() == "ops@example.com"
+    (config_dir / "home-warden-catalog-heal.env").write_text(
+        "CATALOG_HEAL_ALERT_TO=old@example.com\nCATALOG_HEAL_ALERT_TO = new@example.com\n"
+    )
+    assert heal_alert_to() == "new@example.com"
+    (config_dir / "home-warden-catalog-heal.env").write_bytes(b"CATALOG_HEAL_ALERT_TO=\xff\xff\n")
+    assert heal_alert_to() is None
 
 
 def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> None:
