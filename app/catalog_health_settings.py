@@ -228,10 +228,11 @@ def heal_alert_to() -> str | None:
     alert nobody or the wrong person.
 
     When the env var is unset, also reads `CATALOG_HEAL_ALERT_TO` from
-    `$XDG_CONFIG_HOME/home-warden-catalog-heal.env` (else `~/.config/...`) so
-    units that must not EnvironmentFile that file (dynamic DNS: a SCRATCH_DIR
-    there would override the setup-generated state path) still share the
-    recipient.
+    `~/.config/home-warden-catalog-heal.env` (via `$HOME/.config`, matching the
+    unit templates' `EnvironmentFile=-@@HOME_DIR@@/.config/...`, not
+    `$XDG_CONFIG_HOME`, which can differ) so units that must not EnvironmentFile
+    that file (dynamic DNS: a SCRATCH_DIR there would override the setup-generated
+    state path) still share the recipient.
     """
     value = os.environ.get("CATALOG_HEAL_ALERT_TO")
     if value:

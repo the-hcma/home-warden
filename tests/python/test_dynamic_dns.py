@@ -931,6 +931,50 @@ def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> 
     assert alerts and "injected config error" in alerts[0]
 
 
+def test_cli_records_a_config_failure_only_when_the_job_was_already_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({"enabled": True, "ok": True, "names": [], "ttl": 120}))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["dynamic-dns", "--state-file", str(state_path), "--alert-to", "ops@example.com"],
+    )
+    alerts: list[str] = []
+    with (
+        patch("app.dynamic_dns_cli.enforce_host_guard", return_value=True),
+        patch("app.dynamic_dns_cli.load_dynamic_dns_config_strict", side_effect=DynamicDnsStorageError("bad toml")),
+        patch("app.dynamic_dns._alert", side_effect=lambda message, _to: alerts.append(message) or True),
+    ):
+        assert dynamic_dns_main() == 1
+    saved = json.loads(state_path.read_text())
+    assert saved["ok"] is False and saved["error"] == "bad toml" and saved["names"] == []
+    assert alerts and "bad toml" in alerts[0]
+    monkeypatch.setattr(
+        "sys.argv",
+        ["dynamic-dns", "--state-file", str(tmp_path / "never-ran.json"), "--dry-run"],
+    )
+    with (
+        patch("app.dynamic_dns_cli.enforce_host_guard", return_value=True),
+        patch("app.dynamic_dns_cli.load_dynamic_dns_config_strict", side_effect=DynamicDnsStorageError("bad toml")),
+    ):
+        assert dynamic_dns_main() == 2
+    assert not (tmp_path / "never-ran.json").exists()
+
+
+def test_state_route_reports_a_corrupt_state_file(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    state_file.write_text("not-json\n")
+    client = _client()
+    with (
+        patch("app.api.dynamic_dns_routes.enforce_host_guard", return_value=True),
+        patch("app.dynamic_dns.dynamic_dns_state_path", return_value=state_file),
+    ):
+        response = client.get("/settings/dynamic-dns/state")
+    assert response.status_code == 500
+    assert "not valid JSON" in response.json()["detail"]
+
+
 def test_dynamic_dns_routes_require_a_session() -> None:
     client = TestClient(create_app(session_secret="test-session-secret"), base_url="https://testserver")
     assert client.get("/settings/dynamic-dns").status_code == 401

@@ -34,6 +34,7 @@ from app.dynamic_dns import (
     DynamicDnsStorageError,
     dynamic_dns_state_path,
     load_dynamic_dns_config_strict,
+    load_dynamic_dns_state,
     record_config_failure,
     run_dynamic_dns,
 )
@@ -71,9 +72,15 @@ def main() -> int:
             except ValueError as exc:
                 credentials_error = str(exc)
     except DynamicDnsStorageError as exc:
-        # An unreadable/invalid config for a scheduled run is a failed check, not a disabled job: record it and
-        # alert so the DNS page and mail path show the problem, and a later valid check can report recovery.
+        # Only an already-enabled job's broken config is a failed check. The timer is installed everywhere; a host
+        # that never turned dynamic DNS on should not alert every two minutes for a malformed config.toml.
         print(f"dynamic-dns: {exc}", file=sys.stderr)
+        try:
+            previous = load_dynamic_dns_state(args.state_file)
+        except DynamicDnsStorageError:
+            previous = None
+        if previous is None or not previous.enabled:
+            return 2
         if not args.dry_run:
             try:
                 record_config_failure(
