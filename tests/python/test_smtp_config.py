@@ -73,14 +73,57 @@ def test_save_smtp_config_preserves_other_top_level_keys(tmp_path: Path) -> None
     assert load_config(path) == HomeWardenConfig(fqdn="warden.example.com")
 
 
-def test_save_smtp_config_none_password_keeps_existing(tmp_path: Path) -> None:
+def test_save_smtp_config_none_password_keeps_existing_for_the_same_relay(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     save_smtp_config(_update(password="original"), path)
 
-    resaved = save_smtp_config(_update(password=None, host="smtp2.example.com"), path)
+    resaved = save_smtp_config(_update(password=None, from_address="other@example.com"), path)
 
     assert resaved.password == "original"
-    assert resaved.host == "smtp2.example.com"
+    assert resaved.from_address == "other@example.com"
+
+
+@pytest.mark.parametrize(
+    "different",
+    [{"host": "smtp2.example.com"}, {"port": 465}, {"username": "someone-else"}, {"host": " smtp2.example.com "}],
+)
+def test_save_smtp_config_none_password_is_cleared_when_the_relay_changes(tmp_path: Path, different: dict) -> None:
+    path = tmp_path / "config.toml"
+    save_smtp_config(_update(password="original"), path)
+
+    resaved = save_smtp_config(_update(password=None, **different), path)
+
+    assert resaved.password == ""  # a secret issued for one relay is never carried over to another
+
+
+def test_a_save_that_races_an_edit_to_another_relay_does_not_carry_that_relays_password(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import app.smtp_config as smtp_config
+
+    path = tmp_path / "config.toml"
+    save_smtp_config(_update(host="relay-a.example.com", password="password-a"), path)
+    real_write_temp = smtp_config._write_temp
+    edits = []
+
+    def switch_to_relay_b_after_the_read(target: Path, text: str) -> str:
+        if not edits:  # an edit lands between this save's read (relay A) and its replace
+            edits.append(True)
+            # Written directly: save_smtp_config would wait for the lock this save is holding.
+            target.write_text(
+                '[smtp]\nfrom_address = "alerts@example.com"\nhost = "relay-b.example.com"\n'
+                'mail_domain = "example.com"\npassword = "password-b"\nport = 587\nusername = "alerts"\n'
+            )
+        return real_write_temp(target, text)
+
+    monkeypatch.setattr(smtp_config, "_write_temp", switch_to_relay_b_after_the_read)
+
+    saved = save_smtp_config(_update(host="relay-a.example.com", password=None), path)
+
+    assert saved.host == "relay-a.example.com"
+    assert saved.password == ""  # not relay B's password, which the retry now finds on disk
+    stored = load_smtp_config(path)
+    assert stored is not None and stored.host == "relay-a.example.com" and stored.password == ""
 
 
 def test_save_smtp_config_empty_string_password_clears_it(tmp_path: Path) -> None:
@@ -388,3 +431,23 @@ def test_a_dangling_symlinked_config_is_created_at_its_target(tmp_path: Path) ->
 
     assert link.is_symlink()
     assert (managed / "config.toml").is_file() and load_smtp_config(link) is not None
+
+
+def test_a_save_gives_up_with_an_error_when_the_lock_is_never_released(tmp_path: Path, monkeypatch) -> None:
+    import fcntl
+
+    import app.smtp_config as smtp_config
+
+    path = tmp_path / "config.toml"
+    holder = os.open(f"{path}.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    monkeypatch.setattr(smtp_config, "_LOCK_WAIT_SECONDS", 0.2)
+    try:
+        with pytest.raises(SmtpConfigStorageError, match="being updated by another process"):
+            save_smtp_config(_update(), path)
+    finally:
+        os.close(holder)
+
+    assert not path.exists()  # nothing was written
+    save_smtp_config(_update(), path)  # and once the lock is free the save goes through
+    assert load_smtp_config(path) is not None
