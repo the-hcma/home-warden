@@ -1005,6 +1005,24 @@ class Apply(GateCase):
         self.assertIn("systemctl restart isc-dhcp-server", "\n".join(self.calls()))
         self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
 
+    def test_apply_seeds_apply_enabled_even_when_head_is_unchanged(self):
+        # Hosts that applied under the old copy have confirmed but no apply-enabled. The first --apply after the switch
+        # must stamp the marker even when HEAD is already confirmed, so a later --check cannot advance the baseline.
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        before = self.head_full()
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)
+        with open(os.path.join(self.state, "apply-enabled")) as handle:
+            self.assertEqual(handle.read().strip(), "1")
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+
     def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
         # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
         # interpreter or a missing module must not make the gate reload DNS (and purge its cache) over and over.

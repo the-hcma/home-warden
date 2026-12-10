@@ -1001,6 +1001,11 @@ def check(cfg, force=False):
             "HEAD %s is not the upstream %s; the gate only trusts what the puller fast-forwarded"
             % (head[:7], upstream[:7]),
         )
+    # Any --apply run marks this host as apply-enabled, including an unchanged HEAD and a baseline. That closes the
+    # window after a pipx switch from the old copy (confirmed without the marker): the next apply timer stamps it before
+    # a report-only run can advance the baseline.
+    if cfg.get("apply"):
+        write_state(cfg, "apply-enabled", "1")
     recorded_dir = read_state(cfg, "postfix-dir")
     if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
         # What was confirmed and applied was for another Postfix directory: it says nothing about this one, so evaluate
