@@ -926,6 +926,22 @@ class Check(GateCase):
         self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
 
 
+    def test_live_dns_grace_does_not_inherit_a_prior_validation_wait(self):
+        # Same clock split as the mirror test: an aged first-seen for this HEAD (from an earlier unfinished evaluation)
+        # must not make the first live-DNS mismatch look already past HOME_WARDENETTE_LIVE_GRACE.
+        import time
+
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        self.sync()
+        self.write(os.path.join(self.state, "first-seen"), "%s %d" % (self.head_full(), int(time.time()) - 10_000))
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE="3600")
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_PENDING", out)
+        self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
+
+
 # One stub for the chroot helper, systemctl and postfix (the gate runs them with a minimal environment, so the stub reads its paths
 # from stub.conf next to it): it logs its command line, fails when STATE.fail.<name> exists, and a pdns
 # `purge` makes the live DNS catch up unless STATE.stuck exists. `systemctl is-active` prints "active".
