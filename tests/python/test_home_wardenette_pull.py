@@ -541,7 +541,7 @@ class Pull(unittest.TestCase):
 
         out = io.StringIO()
         with (
-            mock.patch.dict(os.environ, env),
+            mock.patch.dict(os.environ, env, clear=True),  # only what run_pull() would pass, nothing inherited
             mock.patch.object(module, "pull_git", failing_rev_parse_after_the_merge),
             contextlib.redirect_stdout(out),
         ):

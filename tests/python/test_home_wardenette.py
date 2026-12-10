@@ -407,7 +407,7 @@ class Check(GateCase):
 
         seen: list = []
         with mock.patch.object(module, "run", lambda cmd, timeout, **_: (seen.append(cmd), (0, ""))[1]):
-            module.check_validator_environment()
+            module.check_validator_environment({"tree": "/x/tree"})
         self.assertIn(
             "-B", seen[0]
         )  # -I ignores PYTHONDONTWRITEBYTECODE; a root-owned .pyc in a user's pipx env is a trap
@@ -432,12 +432,12 @@ class Check(GateCase):
             module, "run", lambda cmd, timeout, **_: (1, "ModuleNotFoundError: No module named 'yaml'")
         ):
             with self.assertRaises(module.Gate) as caught:
-                module.check_validator_environment()
+                module.check_validator_environment({"tree": "/x/tree"})
         self.assertEqual(caught.exception.code, "HOME_WARDENETTE_VALIDATOR_ENV")
         self.assertEqual(caught.exception.status, 2)
         self.assertIn("cannot import yaml", str(caught.exception))
         with mock.patch.object(module, "run", lambda cmd, timeout, **_: (0, "")):
-            module.check_validator_environment()  # an interpreter that has it is silent
+            module.check_validator_environment({"tree": "/x/tree"})  # an interpreter that has it is silent
 
     def _broken_yaml_probe(self, module: Any) -> Any:
         from unittest import mock

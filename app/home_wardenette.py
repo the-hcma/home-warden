@@ -505,11 +505,14 @@ _LAUNCHER = (
 )
 
 
-def check_validator_environment() -> None:
+def check_validator_environment(cfg: dict) -> None:
     """The validators run with this program's own interpreter (`sys.executable -I`) and some of them import PyYAML. An
     interpreter without it (a bare venv, a different Python than the one that installed this program) would make every
     validation fail with an import error that reads like a bad commit, so say what is wrong, once, before anything runs."""
-    status, out = run([sys.executable, "-I", "-B", "-c", "import yaml"], 30)
+    status, out = run(
+        [sys.executable, "-I", "-B", "-X", "pycache_prefix=" + os.path.join(cfg["tree"], ".pyc"), "-c", "import yaml"],
+        30,
+    )
     if status != 0:
         raise Gate(
             "HOME_WARDENETTE_VALIDATOR_ENV",
@@ -1078,7 +1081,7 @@ def evaluate(cfg, head, areas, waited, snap):
     # Every evaluated run needs the interpreter to be complete: the validators import PyYAML, and so does the live DNS check
     # that runs even when no area changed. A held, busy or unchanged run never gets here, and so never needs it.
     try:
-        check_validator_environment()
+        check_validator_environment(cfg)
     except Gate as exc:  # through problem(), so the operator is mailed once per commit and --status shows it
         problem(cfg, head, exc.code, str(exc))
         return exc.status
