@@ -877,6 +877,30 @@ class Check(GateCase):
         self.assertEqual(code, 0)
         self.assertIn("HOME_WARDENETTE_BUSY", out)
 
+    def test_concurrent_write_state_does_not_share_a_tmp_name(self):
+        import threading
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        cfg = {"state": self.state}
+        errors = []
+
+        def writer(n):
+            try:
+                for i in range(40):
+                    module.write_state(cfg, "apply-enabled", "1-%d-%d" % (n, i))
+            except Exception as exc:  # collect any race failure for the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [], errors)
+        with open(os.path.join(self.state, "apply-enabled")) as handle:
+            self.assertTrue(handle.read().strip().startswith("1-"))
+
     def test_a_lock_error_other_than_contention_is_a_failure(self):
         import errno
         from unittest import mock

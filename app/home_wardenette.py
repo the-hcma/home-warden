@@ -285,10 +285,20 @@ def read_state(cfg, name):
 
 
 def write_state(cfg, name, text):
+    """Atomic replace via a unique temp name so two writers (e.g. a busy --apply stamping apply-enabled before the lock,
+    and the holder writing under the lock) cannot share one name.tmp and lose the file between write and replace."""
     path = os.path.join(cfg["state"], name)
-    with open(path + ".tmp", "w") as handle:
-        handle.write(text + "\n")
-    os.replace(path + ".tmp", path)
+    fd, tmp = tempfile.mkstemp(prefix="%s." % name, suffix=".tmp", dir=cfg["state"])
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def drop_state(cfg, *names):
