@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from app.catalog_checks import CheckResult, SyncResult
 from app.catalog_crud import CatalogNotFoundError, CatalogValidationError, GixyResult, NginxTestResult, PreviewResult
-from app.catalog_register import RegisterStepResult, append_domain, read_domains, register_service
+from app.catalog_register import RegisterStepResult, append_domain, ensure_cert, read_domains, register_service
 from app.dynamic_dns import DynamicDnsStorageError
 
 CATALOG = {"services": [{"name": "svc", "kind": "proxy", "server_name": "app.example.com"}]}
@@ -367,6 +367,22 @@ def test_append_domain_creates_parent_and_appends(tmp_path: Path) -> None:
     append_domain(path, "app.example.com")
     append_domain(path, "other.example.com")
     assert path.read_text() == "app.example.com\nother.example.com\n"
+
+
+def test_ensure_cert_reports_an_unwritable_domains_file(tmp_path: Path) -> None:
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory")
+    domains = blocked / "certbot-domains"
+    result = ensure_cert(
+        {"server_name": "app.example.com"},
+        domains,
+        Path("/tmp/cert-renewer"),
+        cloudflare_credentials=Path("/tmp/cloudflare.ini"),
+        apply=True,
+        cert_timeout=1,
+    )
+    assert result.status == "failed"
+    assert "could not update" in result.detail
 
 
 def test_append_domain_inserts_missing_leading_newline(tmp_path: Path) -> None:

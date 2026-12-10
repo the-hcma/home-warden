@@ -152,48 +152,60 @@ def heal_catalog(
         state = _load_state(state_path) if real_run else {}
         now = time.time()
         hostname = socket.gethostname()
+        # One start per unit for this whole pass, even when two entries declare it.
+        unit_outcomes: dict[tuple[str, str], str] = {}
 
-        results = [
-            _heal_one(
-                check,
-                entries.get(check.service) or {},
-                state=state,
-                dns_target=dns_target,
-                cf_headers=cf_headers,
-                timeout=timeout,
-                max_retries=max_retries,
-                real_run=real_run,
-                apply_cert=apply_cert,
-                apply_dns=apply_dns,
-                apply_runtime=apply_runtime,
-                hostname=hostname,
-                proxied=proxied,
-                cloudflare_credentials=cloudflare_credentials,
-                certbot_domains_file=certbot_domains_file,
-                cert_renewer=cert_renewer,
-                cert_timeout=cert_timeout,
-                cooldown_seconds=cooldown_seconds,
-                max_attempts_per_window=max_attempts_per_window,
-                attempt_window_seconds=attempt_window_seconds,
-            )
-            for check in checks
-        ]
-
-        if real_run:
-            _fold_coverage_alert_keys(state)
-            results.extend(_recovered_coverage(results, state))
-            for result in results:
-                if result.dimension == "coverage":
-                    continue
-                _maybe_alert(
-                    result, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
+        try:
+            results = [
+                _heal_one(
+                    check,
+                    entries.get(check.service) or {},
+                    state=state,
+                    dns_target=dns_target,
+                    cf_headers=cf_headers,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    real_run=real_run,
+                    apply_cert=apply_cert,
+                    apply_dns=apply_dns,
+                    apply_runtime=apply_runtime,
+                    hostname=hostname,
+                    proxied=proxied,
+                    cloudflare_credentials=cloudflare_credentials,
+                    certbot_domains_file=certbot_domains_file,
+                    cert_renewer=cert_renewer,
+                    cert_timeout=cert_timeout,
+                    cooldown_seconds=cooldown_seconds,
+                    max_attempts_per_window=max_attempts_per_window,
+                    attempt_window_seconds=attempt_window_seconds,
+                    unit_outcomes=unit_outcomes,
                 )
-            _send_coverage_alerts(
-                results, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
-            )
-            _save_state(state_path, state)
+                for check in checks
+            ]
 
-        return results
+            if real_run:
+                _fold_coverage_alert_keys(state)
+                results.extend(_recovered_coverage(results, state))
+                for result in results:
+                    if result.dimension == "coverage":
+                        continue
+                    _maybe_alert(
+                        result,
+                        state,
+                        now=now,
+                        resend_seconds=resend_seconds,
+                        smtp_config=smtp_config,
+                        alert_to=alert_to,
+                    )
+                _send_coverage_alerts(
+                    results, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
+                )
+            return results
+        finally:
+            # After a start is counted, a later step must not be able to drop that
+            # record by raising. The next pass would start the unit again.
+            if real_run:
+                _save_state(state_path, state)
 
 
 def _catalog_entries(catalog: dict) -> dict[str, dict]:
@@ -256,6 +268,7 @@ def _heal_one(
     cooldown_seconds: float,
     max_attempts_per_window: int,
     attempt_window_seconds: float,
+    unit_outcomes: dict[tuple[str, str], str],
 ) -> HealStepResult:
     if check.status in ("ok", "skip"):
         return HealStepResult(check.service, check.dimension, check.status, check.detail)
@@ -326,7 +339,7 @@ def _heal_one(
     if check.dimension == "runtime":
         # Before the attempt counter. A unit that is already up was not started, so it
         # must not open the cooldown or spend one of the attempts.
-        runtime_result = _heal_runtime(check, service, hostname=hostname, timeout=timeout)
+        runtime_result = _heal_runtime(check, service, hostname=hostname, timeout=timeout, unit_outcomes=unit_outcomes)
         if runtime_result.action not in {"failed", "healed"}:
             return runtime_result
 
@@ -346,8 +359,17 @@ def _heal_one(
     return HealStepResult(check.service, check.dimension, "failed", "no heal for this dimension")
 
 
-def _heal_runtime(check: CheckResult, service: dict, *, hostname: str, timeout: float) -> HealStepResult:
-    action, detail = start_down_units(check.service, service, hostname=hostname, timeout=timeout)
+def _heal_runtime(
+    check: CheckResult,
+    service: dict,
+    *,
+    hostname: str,
+    timeout: float,
+    unit_outcomes: dict[tuple[str, str], str],
+) -> HealStepResult:
+    action, detail = start_down_units(
+        check.service, service, hostname=hostname, timeout=timeout, outcomes=unit_outcomes
+    )
     return HealStepResult(check.service, "runtime", action, detail)
 
 
@@ -612,10 +634,25 @@ def _load_state(path: Path) -> dict:
 
 def _save_state(path: Path, state: dict) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = json.dumps(state, indent=2).encode("utf-8")
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, json.dumps(state, indent=2).encode("utf-8"))
+        _write_all(fd, payload)
     finally:
         os.close(fd)
     tmp.replace(path)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    """Write every byte. ``os.write`` may return after only some of them.
+
+    Replacing the state file with a short write leaves JSON that the next load
+    treats as empty, which drops the runtime cooldown.
+    """
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(f"writing state stopped after {len(payload) - len(view)} of {len(payload)} bytes")
+        view = view[written:]

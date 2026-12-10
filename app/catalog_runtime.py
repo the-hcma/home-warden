@@ -157,7 +157,14 @@ def runtime_restart_refusal(name: str, entry: dict, *, hostname: str) -> str | N
     return None
 
 
-def start_down_units(name: str, entry: dict, *, hostname: str, timeout: float) -> tuple[str, str]:
+def start_down_units(
+    name: str,
+    entry: dict,
+    *,
+    hostname: str,
+    timeout: float,
+    outcomes: dict[tuple[str, str], str] | None = None,
+) -> tuple[str, str]:
     """Start each declared unit on this host that is not active. One start each.
 
     Returns `healed`, `failed`, `ok`, or `alert-only`, plus the detail. A refusal
@@ -166,26 +173,45 @@ def start_down_units(name: str, entry: dict, *, hostname: str, timeout: float) -
     state the result is `ok`: nothing was started, so the caller must not count
     an attempt. Every other unit gets one `systemctl start`, including when
     `systemctl show` itself failed. There is no second start in this call.
+
+    `outcomes` is the whole pass, keyed by scope and unit. A unit already recorded
+    there is not started again: a later catalog entry that declares it gets the
+    first outcome, including a failure. One start per unit per pass.
     """
     refusal = runtime_restart_refusal(name, entry, hostname=hostname)
     if refusal is not None:
         return "alert-only", refusal
 
+    if outcomes is None:
+        outcomes = {}
     declared = parse_managed_by(entry.get("managed_by"))
     started: list[str] = []
     failed: list[str] = []
     for unit, scope in declared.units:
         if scope != "system" and scope != "user":
             return "alert-only", f"{unit} has no scope"
+        key = (scope, unit)
+        prior = outcomes.get(key)
+        if prior == "active":
+            continue
+        if prior == "started":
+            started.append(unit)
+            continue
+        if prior is not None:
+            failed.append(f"{unit}: {prior}")
+            continue
         state = _query_unit(unit, scope, timeout)[1]
         if state is not None:
             active, load = state
             if active in _PASSING_STATES and load == "loaded":
+                outcomes[key] = "active"
                 continue
         error = _start_unit(unit, scope, timeout)
         if error is None:
+            outcomes[key] = "started"
             started.append(unit)
         else:
+            outcomes[key] = error
             failed.append(f"{unit}: {error}")
     if failed:
         parts = [f"started {unit}" for unit in started]

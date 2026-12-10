@@ -151,14 +151,22 @@ def ensure_cert(
     if not domain:
         return RegisterStepResult("cert", "skip", "no server_name on this catalog entry")
 
-    already_listed = domain in read_domains(certbot_domains_file)
+    try:
+        already_listed = domain in read_domains(certbot_domains_file)
+    except OSError as error:
+        return RegisterStepResult("cert", "failed", f"could not read {certbot_domains_file}: {error}")
 
     if not apply:
         verb = "already listed" if already_listed else "would add"
         return RegisterStepResult("cert", "would-apply", f"{verb} {domain} in {certbot_domains_file}")
 
     if not already_listed:
-        append_domain(certbot_domains_file, domain)
+        try:
+            append_domain(certbot_domains_file, domain)
+        except OSError as error:
+            # A file error here used to escape the heal pass, so a unit start
+            # earlier in that pass never reached the state file.
+            return RegisterStepResult("cert", "failed", f"could not update {certbot_domains_file}: {error}")
 
     try:
         proc = subprocess.run(
@@ -195,7 +203,11 @@ def ensure_cert(
     # to the primary clone's copy whenever it finds a regular file at
     # that path, discarding the append above. A 0 exit code alone doesn't
     # prove *this* domain reached certbot; verify it survived.
-    if domain not in read_domains(certbot_domains_file):
+    try:
+        still_listed = domain in read_domains(certbot_domains_file)
+    except OSError as error:
+        return RegisterStepResult("cert", "failed", f"could not read {certbot_domains_file}: {error}")
+    if not still_listed:
         return RegisterStepResult(
             "cert",
             "failed",
