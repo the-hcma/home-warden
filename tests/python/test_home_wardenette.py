@@ -900,6 +900,15 @@ class Check(GateCase):
         self.assertEqual(errors, [], errors)
         with open(os.path.join(self.state, "apply-enabled")) as handle:
             self.assertTrue(handle.read().strip().startswith("1-"))
+        leftovers = [name for name in os.listdir(self.state) if name.endswith(".tmp")]
+        self.assertEqual(leftovers, [], leftovers)
+
+    def test_write_state_keeps_status_readable_mode(self):
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        module.write_state({"state": self.state}, "confirmed", "abc")
+        mode = os.stat(os.path.join(self.state, "confirmed")).st_mode & 0o777
+        self.assertEqual(mode, 0o644)
 
     def test_a_lock_error_other_than_contention_is_a_failure(self):
         import errno

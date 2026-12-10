@@ -286,10 +286,12 @@ def read_state(cfg, name):
 
 def write_state(cfg, name, text):
     """Atomic replace via a unique temp name so two writers (e.g. a busy --apply stamping apply-enabled before the lock,
-    and the holder writing under the lock) cannot share one name.tmp and lose the file between write and replace."""
+    and the holder writing under the lock) cannot share one name.tmp and lose the file between write and replace.
+    Mode is 0644 (not mkstemp's 0600) so a non-root --status can still read root-owned state."""
     path = os.path.join(cfg["state"], name)
     fd, tmp = tempfile.mkstemp(prefix="%s." % name, suffix=".tmp", dir=cfg["state"])
     try:
+        os.fchmod(fd, 0o644)
         with os.fdopen(fd, "w") as handle:
             handle.write(text + "\n")
         os.replace(tmp, path)

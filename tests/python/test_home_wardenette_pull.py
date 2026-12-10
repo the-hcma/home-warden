@@ -655,16 +655,12 @@ class Pull(unittest.TestCase):
         self.fail("the child outlived the timeout")
 
     def test_an_outage_clock_that_cannot_be_recorded_is_reported_and_not_invented(self) -> None:
-        # write_state uses a unique temp name; blocking name.tmp is not enough. Keep the lock openable (existing file)
-        # and refuse new files in the state directory so the first-failure stamp cannot be created.
+        # write_state uses a unique temp then os.replace onto the final path: a directory there fails even as root
+        # (chmod 0555 on the state dir would not, because root ignores directory write bits).
         os.makedirs(self.state, exist_ok=True)
-        open(os.path.join(self.state, "lock"), "w").close()
-        os.chmod(self.state, 0o555)
-        try:
-            shutil.rmtree(self.origin)
-            proc = self.run_pull(HOME_WARDENETTE_PULL_STALE_AFTER="0")
-        finally:
-            os.chmod(self.state, 0o755)
+        os.makedirs(os.path.join(self.state, "first-failure"))
+        shutil.rmtree(self.origin)
+        proc = self.run_pull(HOME_WARDENETTE_PULL_STALE_AFTER="0")
         self.assertEqual(proc.returncode, 1, proc.stdout)
         self.assertIn("HOME_WARDENETTE_PULL_FETCH_FAILED", proc.stdout)  # the failure itself is still said
         self.assertIn("HOME_WARDENETTE_PULL_STATE_UNWRITABLE", proc.stdout)
@@ -672,15 +668,11 @@ class Pull(unittest.TestCase):
 
     def test_an_unwritable_last_error_does_not_restart_the_outage_clock(self) -> None:
         os.makedirs(self.state, exist_ok=True)
-        open(os.path.join(self.state, "lock"), "w").close()
         with open(os.path.join(self.state, "first-failure"), "w") as handle:
             handle.write("1000")  # an outage that started long ago
-        os.chmod(self.state, 0o555)  # last-error cannot be rewritten; first-failure already exists
-        try:
-            shutil.rmtree(self.origin)
-            proc = self.run_pull()
-        finally:
-            os.chmod(self.state, 0o755)
+        os.makedirs(os.path.join(self.state, "last-error"))  # only last-error's replace fails
+        shutil.rmtree(self.origin)
+        proc = self.run_pull()
         self.assertEqual(proc.returncode, 1, proc.stdout)
         self.assertIn("HOME_WARDENETTE_PULL_ALERT_SENT", proc.stdout)
 
