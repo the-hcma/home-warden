@@ -445,6 +445,23 @@ def test_validate_service_accepts_a_unit_and_a_stack() -> None:
     assert validated["managed_by"]["units"] == [{"scope": "system", "unit": "example-db.service"}]
 
 
+def test_example_catalog_documents_a_multi_unit_user_stack() -> None:
+    # services.json.example's example-scm entry is the documented shape for a
+    # rootless multi-unit stack (the-hcma/home-warden#349).
+    catalog = json.loads((Path(__file__).resolve().parent.parent.parent / "services.json.example").read_text())
+    scm = next(service for service in catalog["services"] if service["name"] == "example-scm")
+
+    validated = validate_service(scm)
+
+    assert validated["upstream"]["host"] == "127.0.0.1"
+    assert validated["upstream"]["port"] == 7990
+    assert validated["managed_by"]["host"] == "box"
+    assert validated["managed_by"]["units"] == [
+        {"scope": "user", "unit": "example-scm-db.service"},
+        {"scope": "user", "unit": "example-scm-app.service"},
+    ]
+
+
 def test_validate_service_rejects_a_unit_name_with_a_slash() -> None:
     with pytest.raises(CatalogValidationError, match="systemd unit name"):
         validate_service(
