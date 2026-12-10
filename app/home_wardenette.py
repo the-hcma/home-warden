@@ -1062,7 +1062,7 @@ def check(cfg, force=False):
     ]  # started by an earlier run (this or an older commit), not confirmed
     cfg = dict(
         cfg,
-        own=sorted(AREA_NAMES) if force else changed_areas(cfg, confirmed, head, inputs=False),
+        own=sorted(AREA_NAMES) if force and cfg.get("apply") else changed_areas(cfg, confirmed, head, inputs=False),
         owed=owed,
         forced=force,
         base=confirmed,

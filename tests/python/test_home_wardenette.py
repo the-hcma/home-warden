@@ -1020,6 +1020,15 @@ class Apply(GateCase):
         self.assertIn("systemctl restart isc-dhcp-server", "\n".join(self.calls()))
         self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
 
+    def test_check_force_on_a_confirmed_head_still_confirms_after_apply(self):
+        # --check --force re-validates every area, but must not treat that as service work owed: own is every area only for
+        # --apply --force. Otherwise an apply host leaves first-seen and APPLY_OWED forever until the next --apply.
+        code, out = self.gate("--check", "--force", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.assertNotIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "first-seen")))
+
     def test_apply_seeds_apply_enabled_even_when_head_is_unchanged(self):
         # Hosts that applied under the old copy have confirmed but no apply-enabled. The first --apply after the switch
         # must stamp the marker even when HEAD is already confirmed, so a later --check cannot advance the baseline.
