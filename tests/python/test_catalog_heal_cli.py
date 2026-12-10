@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from app.catalog_heal import HealStepResult
 from app.catalog_heal_cli import main
 
@@ -23,6 +25,12 @@ def _write_catalog(tmp_path: Path) -> Path:
     return path
 
 
+def test_catalog_heal_unit_passes_only_apply_cert() -> None:
+    unit = Path(__file__).resolve().parents[2] / "etc" / "systemd" / "home-warden-catalog-heal.service"
+    exec_starts = [line.strip() for line in unit.read_text().splitlines() if line.startswith("ExecStart=")]
+    assert exec_starts == ["ExecStart=@@REPO_DIR@@/scripts/catalog-heal --apply-cert"]
+
+
 def test_cli_help_exits_cleanly() -> None:
     proc = subprocess.run(
         [sys.executable, "-m", "app.catalog_heal_cli", "--help"], capture_output=True, text=True, timeout=10
@@ -30,6 +38,7 @@ def test_cli_help_exits_cleanly() -> None:
     assert proc.returncode == 0
     assert "--apply-cert" in proc.stdout
     assert "--apply-dns" in proc.stdout
+    assert "--apply-runtime" in proc.stdout
 
 
 def test_cli_non_positive_timeout_exits_2(monkeypatch, capsys) -> None:
@@ -182,6 +191,7 @@ def test_cli_wires_apply_flags_and_target_into_heal_catalog(monkeypatch, tmp_pat
     main()
     assert captured["kwargs"]["apply_cert"] is True
     assert captured["kwargs"]["apply_dns"] is True
+    assert captured["kwargs"]["apply_runtime"] is False
     assert captured["kwargs"]["proxied"] is True
     assert captured["kwargs"]["dns_target"] == "203.0.113.10"
     assert captured["kwargs"]["nginx_conf"] == conf
@@ -270,6 +280,36 @@ def test_cli_apply_cert_without_apply_dns_wires_independently(monkeypatch, tmp_p
     main()
     assert captured["kwargs"]["apply_cert"] is True
     assert captured["kwargs"]["apply_dns"] is False
+    assert captured["kwargs"]["apply_runtime"] is False
+
+
+def test_cli_apply_runtime_alone_does_not_apply_cert_or_dns(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    catalog_path = _write_catalog(tmp_path)
+    creds = _write_credentials(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "catalog-heal",
+            "--services-json",
+            str(catalog_path),
+            "--cloudflare-credentials",
+            str(creds),
+            "--apply-runtime",
+        ],
+    )
+    monkeypatch.setattr("app.catalog_heal_cli.enforce_host_guard", lambda caller: True)
+    captured: dict = {}
+
+    def _capture(catalog: object, **kw: object) -> list[HealStepResult]:
+        captured["kwargs"] = kw
+        return [HealStepResult("svc", "runtime", "would-heal", "example.service is inactive")]
+
+    monkeypatch.setattr("app.catalog_heal_cli.heal_catalog", _capture)
+    main()
+    assert captured["kwargs"]["apply_cert"] is False
+    assert captured["kwargs"]["apply_dns"] is False
+    assert captured["kwargs"]["apply_runtime"] is True
 
 
 if __name__ == "__main__":

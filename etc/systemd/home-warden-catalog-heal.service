@@ -11,8 +11,11 @@
 # unconditionally; set DNS_SYNC_TARGET there to let a *repair* actually
 # apply once an operator runs `catalog-heal --apply-cert --apply-dns` by
 # hand after reading the alert (this unit itself never passes
-# --apply-dns), and CATALOG_HEAL_ALERT_TO (plus the operator-saved SMTP
-# settings) to receive mail instead of log-only alerts.
+# --apply-dns). Starting a down unit is the same posture: an operator
+# passes --apply-runtime by hand, and this unit never does, because
+# starting the wrong unit is worse than an alert. Set
+# CATALOG_HEAL_ALERT_TO (plus the operator-saved SMTP settings) to
+# receive mail instead of log-only alerts.
 
 [Unit]
 Description=home-warden catalog auto-heal (oneshot)

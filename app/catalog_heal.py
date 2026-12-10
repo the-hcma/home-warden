@@ -7,12 +7,13 @@ trigger, then repairs what home-warden can actually fix on its own --
           scripts/cert-renewer unchanged).
   dns  -- sync_dns_record (#109's Cloudflare write path, reused as-is).
 
-coverage, local_dns, runtime, upstream and client_cert are alert-only, not healed here.
+coverage, local_dns, upstream and client_cert are alert-only, not healed here.
 A coverage failure (#335) means nginx serves a name the catalog does not list, so
 there is nothing to renew or restart until a person adds the entry. A runtime
-failure (#342) means a unit declared for this machine is not active; this module
-does not restart it. local_dns, upstream and client_cert stay alert-only for the
-reasons below.
+failure (#342) means a unit declared for this machine is not active. This module
+starts that unit only when apply_runtime is set (#343): one `systemctl start`
+per down unit, never `restart`, and never a unit on another host. local_dns,
+upstream and client_cert stay alert-only for the reasons below.
 #108 never grew a live "add a record to zones.yml" primitive (only converter +
 verify + reload-on-edit), upstream health is a sibling service's own
 lifecycle home-warden doesn't own (see AGENTS.md's Service Registration
@@ -20,45 +21,52 @@ Orchestration section and #57's own non-goals), and the client CRL has its
 own refresh timer (#160), so a client_cert failure means that timer or the
 CA needs a human -- surfacing loudly is the honest "fix" for all three.
 
-Confirm-first, but *per dimension*: `apply_cert`/`apply_dns` gate cert and
-DNS independently rather than sharing one flag. Neither set (the CLI
-default) previews every dimension without changing anything or sending
-any alert -- a dry run is a manual look, not a scheduled pass, so it
-neither mutates flap-protection state nor counts against the
-alert-resend window. Cert healing is safe to run unattended (matches
-`scripts/cert-renewer`'s existing daily timer, and a bad cert-renewal
-attempt just fails, it doesn't point anything anywhere) so the systemd
-timer always passes `--apply-cert`. External-DNS healing can silently
-repoint a live domain if the drift-detection logic itself has a bug, so
-the timer never passes `--apply-dns` -- a real DNS repair only happens
-when an operator runs `catalog-heal --apply-dns` by hand after reading
-the alert. A real run (either apply flag set) touches `heal_state_path()` and sends
-mail; a dimension whose own apply flag is unset in a real run still
-reports `alert-only`, not `would-heal` -- "would-heal" means "this is a
-dry-run preview, nothing acted", while "alert-only" means "this run was
-real, but this dimension wasn't authorized to write".
+Confirm-first, but *per dimension*: `apply_cert`/`apply_dns`/`apply_runtime`
+gate cert, DNS, and unit start independently rather than sharing one flag.
+None set (the CLI default) previews every dimension without changing
+anything or sending any alert -- a dry run is a manual look, not a
+scheduled pass, so it neither mutates flap-protection state nor counts
+against the alert-resend window. A down unit previews as `would-heal`.
+Cert healing is safe to run unattended (matches `scripts/cert-renewer`'s
+existing daily timer, and a bad cert-renewal attempt just fails, it
+doesn't point anything anywhere) so the systemd timer always passes
+`--apply-cert`. External-DNS healing can silently repoint a live domain
+if the drift-detection logic itself has a bug, so the timer never passes
+`--apply-dns` -- a real DNS repair only happens when an operator runs
+`catalog-heal --apply-dns` by hand after reading the alert. Starting the
+wrong unit is worse than an alert, so the timer never passes
+`--apply-runtime` either. A real run (any apply flag set) touches
+`heal_state_path()` and sends mail; a dimension whose own apply flag is
+unset in a real run still reports `alert-only`, not `would-heal` --
+"would-heal" means "this is a dry-run preview, nothing acted", while
+"alert-only" means "this run was real, but this dimension wasn't
+authorized to write".
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import socket
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.catalog_checks import CheckResult, run_all, sync_dns_record
 from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
 from app.catalog_register import ensure_cert
+from app.catalog_runtime import runtime_restart_refusal, start_down_units
 from app.dynamic_dns import DynamicDnsStorageError, refused_owned_name
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
-# CheckResult.dimension values app.catalog_heal can actually repair --
-# "client_cert", "coverage", "local_dns", "runtime" and "upstream" are deliberately excluded, see
-# module docstring.
-_ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns"})
+# CheckResult.dimension values app.catalog_heal can actually repair.
+# "client_cert", "coverage", "local_dns" and "upstream" stay alert-only.
+_ACTIONABLE_DIMENSIONS = frozenset({"cert", "dns", "runtime"})
 
 # HealStepResult.action values that mean "this needs a human's attention" --
 # drives both alert-worthiness and the "did this fail" exit-code check.
@@ -95,6 +103,7 @@ def heal_catalog(
     max_retries: int,
     apply_cert: bool,
     apply_dns: bool,
+    apply_runtime: bool = False,
     proxied: bool = False,
     cloudflare_credentials: Path,
     certbot_domains_file: Path,
@@ -134,51 +143,85 @@ def heal_catalog(
         except (OSError, ValueError) as e:
             checks.append(CheckResult(CONFIG_COVERAGE_SERVICE, "coverage", "fail", str(e)))
 
-    real_run = apply_cert or apply_dns
-    services_by_name = {s.get("name", "<unnamed>"): s for s in catalog.get("services") or []}
-    state = _load_state(state_path) if real_run else {}
-    now = time.time()
+    real_run = apply_cert or apply_dns or apply_runtime
+    entries = _catalog_entries(catalog)
+    # Held across load, heal, and save. The timer and a manual --apply-runtime share this
+    # file, and the save replaces it, so the two passes must not interleave.
+    lock = _lock_state(state_path) if real_run else nullcontext()
+    with lock:
+        state = _load_state(state_path) if real_run else {}
+        now = time.time()
+        hostname = socket.gethostname()
+        # One start per unit for this whole pass, even when two entries declare it.
+        unit_outcomes: dict[tuple[str, str], str] = {}
 
-    results = [
-        _heal_one(
-            check,
-            services_by_name.get(check.service) or {},
-            state=state,
-            now=now,
-            dns_target=dns_target,
-            cf_headers=cf_headers,
-            timeout=timeout,
-            max_retries=max_retries,
-            real_run=real_run,
-            apply_cert=apply_cert,
-            apply_dns=apply_dns,
-            proxied=proxied,
-            cloudflare_credentials=cloudflare_credentials,
-            certbot_domains_file=certbot_domains_file,
-            cert_renewer=cert_renewer,
-            cert_timeout=cert_timeout,
-            cooldown_seconds=cooldown_seconds,
-            max_attempts_per_window=max_attempts_per_window,
-            attempt_window_seconds=attempt_window_seconds,
-        )
-        for check in checks
-    ]
+        try:
+            results = [
+                _heal_one(
+                    check,
+                    entries.get(check.service) or {},
+                    state=state,
+                    dns_target=dns_target,
+                    cf_headers=cf_headers,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    real_run=real_run,
+                    apply_cert=apply_cert,
+                    apply_dns=apply_dns,
+                    apply_runtime=apply_runtime,
+                    hostname=hostname,
+                    proxied=proxied,
+                    cloudflare_credentials=cloudflare_credentials,
+                    certbot_domains_file=certbot_domains_file,
+                    cert_renewer=cert_renewer,
+                    cert_timeout=cert_timeout,
+                    cooldown_seconds=cooldown_seconds,
+                    max_attempts_per_window=max_attempts_per_window,
+                    attempt_window_seconds=attempt_window_seconds,
+                    unit_outcomes=unit_outcomes,
+                )
+                for check in checks
+            ]
 
-    if real_run:
-        _fold_coverage_alert_keys(state)
-        results.extend(_recovered_coverage(results, state))
-        for result in results:
-            if result.dimension == "coverage":
-                continue
-            _maybe_alert(
-                result, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
-            )
-        _send_coverage_alerts(
-            results, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
-        )
-        _save_state(state_path, state)
+            if real_run:
+                _fold_coverage_alert_keys(state)
+                results.extend(_recovered_coverage(results, state))
+                for result in results:
+                    if result.dimension == "coverage":
+                        continue
+                    _maybe_alert(
+                        result,
+                        state,
+                        now=now,
+                        resend_seconds=resend_seconds,
+                        smtp_config=smtp_config,
+                        alert_to=alert_to,
+                    )
+                _send_coverage_alerts(
+                    results, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
+                )
+            return results
+        finally:
+            # After a start is counted, a later step must not be able to drop that
+            # record by raising. The next pass would start the unit again.
+            if real_run:
+                _save_state(state_path, state)
 
-    return results
+
+def _catalog_entries(catalog: dict) -> dict[str, dict]:
+    """Services by name, plus each stream as `stream:<name>`.
+
+    A runtime check for a stream is named that way. Looking up only `services`
+    would refuse the start as "no unit declared" and never see the stream's unit.
+    """
+    entries: dict[str, dict] = {}
+    for service in catalog.get("services") or []:
+        entries[service.get("name", "<unnamed>")] = service
+    for stream in catalog.get("streams") or []:
+        name = stream.get("name")
+        if isinstance(name, str) and name:
+            entries[f"stream:{name}"] = stream
+    return entries
 
 
 def _coverage_alert_key(service: str) -> str:
@@ -208,7 +251,6 @@ def _heal_one(
     service: dict,
     *,
     state: dict,
-    now: float,
     dns_target: str | None,
     cf_headers: dict[str, str] | None,
     timeout: float,
@@ -216,6 +258,8 @@ def _heal_one(
     real_run: bool,
     apply_cert: bool,
     apply_dns: bool,
+    apply_runtime: bool,
+    hostname: str,
     proxied: bool,
     cloudflare_credentials: Path,
     certbot_domains_file: Path,
@@ -224,6 +268,7 @@ def _heal_one(
     cooldown_seconds: float,
     max_attempts_per_window: int,
     attempt_window_seconds: float,
+    unit_outcomes: dict[tuple[str, str], str],
 ) -> HealStepResult:
     if check.status in ("ok", "skip"):
         return HealStepResult(check.service, check.dimension, check.status, check.detail)
@@ -232,10 +277,23 @@ def _heal_one(
     if check.dimension not in _ACTIONABLE_DIMENSIONS:
         return HealStepResult(check.service, check.dimension, "alert-only", check.detail)
 
+    if check.dimension == "runtime":
+        # Before the dry-run preview and the attempt counter. A declaration that cannot
+        # be started is not something --apply-runtime would do, so the preview must not
+        # say would-heal, and a later run must still say what is wrong.
+        refusal = runtime_restart_refusal(check.service, service, hostname=hostname)
+        if refusal is not None:
+            return HealStepResult(check.service, "runtime", "alert-only", refusal)
+
     if not real_run:
         return HealStepResult(check.service, check.dimension, "would-heal", check.detail)
 
-    dimension_apply = apply_cert if check.dimension == "cert" else apply_dns
+    if check.dimension == "cert":
+        dimension_apply = apply_cert
+    elif check.dimension == "dns":
+        dimension_apply = apply_dns
+    else:
+        dimension_apply = apply_runtime
     if not dimension_apply:
         return HealStepResult(check.service, check.dimension, "alert-only", check.detail)
 
@@ -252,16 +310,20 @@ def _heal_one(
             return HealStepResult(check.service, "dns", "alert-only", refusal)
 
     key = f"{check.service}:{check.dimension}"
-    entry = state.setdefault(key, {})
+    stored = state.get(key)
+    entry = stored if isinstance(stored, dict) else {}
     window_start = entry.get("window_start_epoch", 0.0)
     attempts = entry.get("attempts", 0)
     last_attempt = entry.get("last_attempt_epoch", 0.0)
+    # Sampled here, not at the start of the pass. A certificate renewal earlier in
+    # this pass can take minutes, and the cooldown has to be measured from this attempt.
+    decided_at = time.time()
 
-    if now - window_start > attempt_window_seconds:
-        window_start, attempts = now, 0
+    if decided_at - window_start > attempt_window_seconds:
+        window_start, attempts = decided_at, 0
 
-    if last_attempt and now - last_attempt < cooldown_seconds:
-        remaining = int(cooldown_seconds - (now - last_attempt))
+    if last_attempt and decided_at - last_attempt < cooldown_seconds:
+        remaining = int(cooldown_seconds - (decided_at - last_attempt))
         return HealStepResult(
             check.service, check.dimension, "cooldown", f"heal cooldown active, retry in {remaining}s"
         )
@@ -273,13 +335,42 @@ def _heal_one(
             f"heal attempt cap reached ({attempts}/{max_attempts_per_window} in this window)",
         )
 
+    runtime_result: HealStepResult | None = None
+    if check.dimension == "runtime":
+        # Before the attempt counter. A unit that is already up was not started, so it
+        # must not open the cooldown or spend one of the attempts.
+        runtime_result = _heal_runtime(check, service, hostname=hostname, timeout=timeout, unit_outcomes=unit_outcomes)
+        if runtime_result.action not in {"failed", "healed"}:
+            return runtime_result
+
+    if not isinstance(stored, dict):
+        entry = {}
+        state[key] = entry
     entry["window_start_epoch"] = window_start
     entry["attempts"] = attempts + 1
-    entry["last_attempt_epoch"] = now
+    entry["last_attempt_epoch"] = time.time() if check.dimension == "runtime" else decided_at
 
     if check.dimension == "cert":
         return _heal_cert(check, service, cloudflare_credentials, certbot_domains_file, cert_renewer, cert_timeout)
-    return _heal_dns(check, service, dns_target, cf_headers, timeout, max_retries, proxied)
+    if check.dimension == "dns":
+        return _heal_dns(check, service, dns_target, cf_headers, timeout, max_retries, proxied)
+    if runtime_result is not None:
+        return runtime_result
+    return HealStepResult(check.service, check.dimension, "failed", "no heal for this dimension")
+
+
+def _heal_runtime(
+    check: CheckResult,
+    service: dict,
+    *,
+    hostname: str,
+    timeout: float,
+    unit_outcomes: dict[tuple[str, str], str],
+) -> HealStepResult:
+    action, detail = start_down_units(
+        check.service, service, hostname=hostname, timeout=timeout, outcomes=unit_outcomes
+    )
+    return HealStepResult(check.service, "runtime", action, detail)
 
 
 def _recovered_coverage(results: list[HealStepResult], state: dict) -> list[HealStepResult]:
@@ -511,6 +602,24 @@ def _send_coverage_alerts(
         )
 
 
+@contextmanager
+def _lock_state(path: Path) -> Iterator[None]:
+    """Exclusive lock for one real run's load, heal, and save.
+
+    The timer and a manual ``--apply-runtime`` share the state file. ``_save_state``
+    replaces that file, so the lock lives on a sibling that is never replaced.
+    """
+    lock_path = path.with_name(f"{path.name}.lock")
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def _load_state(path: Path) -> dict:
     if not path.is_file():
         return {}
@@ -525,10 +634,25 @@ def _load_state(path: Path) -> dict:
 
 def _save_state(path: Path, state: dict) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = json.dumps(state, indent=2).encode("utf-8")
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, json.dumps(state, indent=2).encode("utf-8"))
+        _write_all(fd, payload)
     finally:
         os.close(fd)
     tmp.replace(path)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    """Write every byte. ``os.write`` may return after only some of them.
+
+    Replacing the state file with a short write leaves JSON that the next load
+    treats as empty, which drops the runtime cooldown.
+    """
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(f"writing state stopped after {len(payload) - len(view)} of {len(payload)} bytes")
+        view = view[written:]

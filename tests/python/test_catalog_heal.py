@@ -6,7 +6,11 @@ live infrastructure or credentials").
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import subprocess
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -37,6 +41,8 @@ def _heal(
     apply_cert: bool,
     apply_dns: bool,
     state_path: Path,
+    apply_runtime: bool = False,
+    catalog: dict | None = None,
     dns_target: str | None = "203.0.113.10",
     cooldown_seconds: float = 3600,
     max_attempts_per_window: int = 3,
@@ -44,10 +50,11 @@ def _heal(
     resend_seconds: float = 21600,
     smtp_config: SmtpConfig | None = None,
     alert_to: str | None = "ops@example.com",
+    certbot_domains_file: Path = Path("/tmp/certbot-domains"),
 ) -> list[HealStepResult]:
     with patch("app.catalog_heal.run_all", return_value=checks):
         return heal_catalog(
-            CATALOG,
+            CATALOG if catalog is None else catalog,
             certs_live_dir=Path("/tmp/certs"),
             alert_days=10,
             cf_headers={"X-Auth-Email": "x"},
@@ -57,8 +64,9 @@ def _heal(
             max_retries=3,
             apply_cert=apply_cert,
             apply_dns=apply_dns,
+            apply_runtime=apply_runtime,
             cloudflare_credentials=Path("/tmp/cloudflare.ini"),
-            certbot_domains_file=Path("/tmp/certbot-domains"),
+            certbot_domains_file=certbot_domains_file,
             cert_renewer=Path("/tmp/cert-renewer"),
             state_path=state_path,
             cooldown_seconds=cooldown_seconds,
@@ -94,6 +102,70 @@ def _heal_nginx(state_path: Path, conf: Path) -> list[HealStepResult]:
         alert_to="ops@example.com",
         nginx_conf=conf,
     )
+
+
+def _hold_state_lock(lock_path: str, ready_path: str, release_path: str) -> None:
+    """Hold the heal state lock until the test asks for it back."""
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        Path(ready_path).write_text("ready")
+        while not Path(release_path).exists():
+            time.sleep(0.02)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _runtime_service(
+    *,
+    host: str = "box.example",
+    scope: str | None = "system",
+    unit: str = "example.service",
+) -> dict:
+    managed: dict[str, object] = {"host": host, "unit": unit}
+    if scope is not None:
+        managed["scope"] = scope
+    return {
+        "services": [
+            {
+                "name": "svc",
+                "kind": "proxy",
+                "server_name": "app.example.com",
+                "managed_by": managed,
+            }
+        ]
+    }
+
+
+def _systemctl_script(
+    commands: list[list[str]],
+    *,
+    active: str = "inactive",
+    show_code: int = 0,
+    show_stderr: str = "",
+    start_code: int = 0,
+    start_stderr: str = "",
+    start_timeout: bool = False,
+):
+    started: set[str] = set()
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(list(command))
+        if "start" in command:
+            if start_timeout:
+                timeout = kwargs.get("timeout", 5)
+                if not isinstance(timeout, int | float):
+                    timeout = 5
+                raise subprocess.TimeoutExpired(command, timeout)
+            if start_code == 0:
+                started.add(command[-1])
+            return subprocess.CompletedProcess(command, start_code, "", start_stderr)
+        shown = "active" if command[-1] in started else active
+        stdout = f"ActiveState={shown}\nLoadState=loaded\n"
+        return subprocess.CompletedProcess(command, show_code, stdout, show_stderr)
+
+    return run
 
 
 # --- pass-through / alert-only dimensions ------------------------------------
@@ -487,17 +559,528 @@ def test_coverage_skip_does_not_count_as_recovery(tmp_path: Path) -> None:
     mock_send.assert_not_called()
 
 
-def test_runtime_failure_is_alert_only_never_heals(tmp_path: Path) -> None:
+def test_runtime_without_apply_runtime_does_not_start(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("app.catalog_heal.socket.gethostname", lambda: "box.example")
     check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
     state_path = tmp_path / "state.json"
-    with patch("app.catalog_heal.send_email") as mock_send:
-        dry_run = _heal([check], apply_cert=False, apply_dns=False, state_path=state_path)
+    with (
+        patch("app.catalog_heal.send_email") as mock_send,
+        patch("app.catalog_runtime.subprocess.run") as run,
+    ):
+        dry_run = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            catalog=_runtime_service(),
+            state_path=state_path,
+        )
     mock_send.assert_not_called()
-    assert dry_run == [HealStepResult("svc", "runtime", "alert-only", "example.service is inactive")]
+    run.assert_not_called()
+    assert dry_run == [HealStepResult("svc", "runtime", "would-heal", "example.service is inactive")]
     assert not state_path.exists()
 
-    real_run = _heal([check], apply_cert=True, apply_dns=False, state_path=state_path)
-    assert real_run == [HealStepResult("svc", "runtime", "alert-only", "example.service is inactive")]
+    with patch("app.catalog_runtime.subprocess.run") as run:
+        cert_run = _heal(
+            [check],
+            apply_cert=True,
+            apply_dns=False,
+            catalog=_runtime_service(),
+            state_path=state_path,
+        )
+    run.assert_not_called()
+    assert cert_run == [HealStepResult("svc", "runtime", "alert-only", "example.service is inactive")]
+
+    with patch("app.catalog_runtime.subprocess.run") as run:
+        dns_run = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=True,
+            catalog=_runtime_service(),
+            state_path=tmp_path / "dns.json",
+        )
+    run.assert_not_called()
+    assert dns_run == [HealStepResult("svc", "runtime", "alert-only", "example.service is inactive")]
+
+
+def test_runtime_dry_run_of_a_bad_declaration_is_alert_only(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    cases = [
+        (_runtime_service(scope=None), "example.service has no scope"),
+        (
+            {"services": [{"name": "svc", "managed_by": {"scope": "system", "unit": "example.service"}}]},
+            "declaration does not name a host",
+        ),
+        ({"services": [{"name": "svc", "managed_by": "nope"}]}, "managed_by must be an object"),
+    ]
+    for index, (catalog, detail) in enumerate(cases):
+        state_path = tmp_path / f"state-{index}.json"
+        with (
+            patch("app.catalog_heal.send_email") as mock_send,
+            patch("app.catalog_runtime.subprocess.run") as run,
+        ):
+            results = _heal(
+                [check],
+                apply_cert=False,
+                apply_dns=False,
+                catalog=catalog,
+                state_path=state_path,
+            )
+        mock_send.assert_not_called()
+        run.assert_not_called()
+        assert results == [HealStepResult("svc", "runtime", "alert-only", detail)]
+        assert not state_path.exists()
+
+
+def test_apply_runtime_does_not_renew_a_cert_or_write_dns(tmp_path: Path) -> None:
+    runtime = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    commands: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(commands)),
+        patch("app.catalog_heal.ensure_cert") as mock_cert,
+        patch("app.catalog_heal.sync_dns_record") as mock_dns,
+    ):
+        results = _heal(
+            [CERT_FAIL, DNS_FAIL, runtime],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=tmp_path / "state.json",
+        )
+    mock_cert.assert_not_called()
+    mock_dns.assert_not_called()
+    assert results == [
+        HealStepResult("svc", "cert", "alert-only", "expires soon"),
+        HealStepResult("svc", "dns", "alert-only", "missing record"),
+        HealStepResult("svc", "runtime", "healed", "started example.service"),
+    ]
+    assert [command for command in commands if "start" in command] == [
+        ["systemctl", "start", "--no-ask-password", "--no-pager", "--", "example.service"]
+    ]
+
+
+def test_apply_runtime_starts_a_down_unit_then_the_cooldown_blocks(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    state_path = tmp_path / "state.json"
+    commands: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(commands)),
+        patch("app.catalog_heal.send_email") as mock_send,
+    ):
+        first = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+        second = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    starts = [command for command in commands if "start" in command]
+    assert starts == [["systemctl", "start", "--no-ask-password", "--no-pager", "--", "example.service"]]
+    assert "restart" not in starts[0]
+    assert first == [HealStepResult("svc", "runtime", "healed", "started example.service")]
+    assert second[0].action == "cooldown"
+    assert "cooldown" in second[0].detail
+    assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
+    mock_send.assert_called_once()
+
+
+def test_apply_runtime_attempt_cap_blocks_a_second_start(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    state_path = tmp_path / "state.json"
+    commands: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(commands)),
+    ):
+        _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            cooldown_seconds=0,
+            max_attempts_per_window=1,
+        )
+        second = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            cooldown_seconds=0,
+            max_attempts_per_window=1,
+        )
+    assert len([command for command in commands if "start" in command]) == 1
+    assert second[0].action == "cooldown"
+    assert "attempt cap" in second[0].detail
+
+
+def test_failed_runtime_start_counts_as_an_attempt(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    state_path = tmp_path / "state.json"
+    commands: list[list[str]] = []
+    script = _systemctl_script(commands, start_code=1, start_stderr="Access denied\n")
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=script),
+        patch("app.catalog_heal.send_email") as mock_send,
+    ):
+        first = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+        second = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            smtp_config=SMTP_READY,
+        )
+    assert first == [
+        HealStepResult("svc", "runtime", "failed", "example.service: systemctl start failed: Access denied")
+    ]
+    assert second[0].action == "cooldown"
+    assert len([command for command in commands if "start" in command]) == 1
+    assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
+    mock_send.assert_called()
+
+
+def test_runtime_partial_start_counts_as_one_attempt(tmp_path: Path) -> None:
+    catalog = {
+        "services": [
+            {
+                "name": "svc",
+                "managed_by": {
+                    "host": "box.example",
+                    "units": [
+                        {"scope": "system", "unit": "a.service"},
+                        {"scope": "system", "unit": "b.service"},
+                    ],
+                },
+            }
+        ]
+    }
+
+    started: set[str] = set()
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "start" in command:
+            if command[-1] == "b.service":
+                return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
+            started.add(command[-1])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        shown = "active" if command[-1] in started else "inactive"
+        return subprocess.CompletedProcess(command, 0, f"ActiveState={shown}\nLoadState=loaded\n", "")
+
+    state_path = tmp_path / "state.json"
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=run),
+    ):
+        results = _heal(
+            [CheckResult("svc", "runtime", "fail", "b.service is inactive")],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=catalog,
+            state_path=state_path,
+        )
+    assert results == [
+        HealStepResult(
+            "svc",
+            "runtime",
+            "failed",
+            "started a.service; b.service: systemctl start failed: Access denied",
+        )
+    ]
+    assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
+
+
+def test_two_entries_start_a_shared_unit_once(tmp_path: Path) -> None:
+    catalog = {
+        "services": [
+            {
+                "name": "one",
+                "kind": "proxy",
+                "server_name": "one.example.com",
+                "managed_by": {"host": "box.example", "scope": "system", "unit": "shared.service"},
+            },
+            {
+                "name": "two",
+                "kind": "proxy",
+                "server_name": "two.example.com",
+                "managed_by": {"host": "box.example", "scope": "system", "unit": "shared.service"},
+            },
+            {
+                "name": "three",
+                "kind": "proxy",
+                "server_name": "three.example.com",
+                "managed_by": {"host": "box.example", "scope": "system", "unit": "other.service"},
+            },
+        ]
+    }
+    commands: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch(
+            "app.catalog_runtime.subprocess.run",
+            side_effect=_systemctl_script(commands, start_code=1, start_stderr="Access denied\n"),
+        ),
+    ):
+        results = _heal(
+            [
+                CheckResult("one", "runtime", "fail", "shared.service is inactive"),
+                CheckResult("two", "runtime", "fail", "shared.service is inactive"),
+                CheckResult("three", "runtime", "fail", "other.service is inactive"),
+            ],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=catalog,
+            state_path=tmp_path / "state.json",
+        )
+    starts = [command for command in commands if "start" in command]
+    assert [command[-1] for command in starts] == ["shared.service", "other.service"]
+    assert results[0].action == "failed"
+    assert results[1] == HealStepResult("two", "runtime", "failed", results[0].detail)
+    assert results[2].detail == "other.service: systemctl start failed: Access denied"
+
+
+def test_a_cert_file_error_keeps_an_earlier_runtime_attempt(tmp_path: Path) -> None:
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory")
+    state_path = tmp_path / "state.json"
+    commands: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(commands)),
+    ):
+        results = _heal(
+            [
+                CheckResult("svc", "runtime", "fail", "example.service is inactive"),
+                CheckResult("svc", "cert", "fail", "expires soon"),
+            ],
+            apply_cert=True,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            certbot_domains_file=blocked / "certbot-domains",
+        )
+    assert results[0].action == "healed"
+    assert results[1].action == "failed"
+    assert "could not update" in results[1].detail
+    assert len([command for command in commands if "start" in command]) == 1
+    assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
+
+
+def test_a_later_step_that_raises_keeps_the_runtime_attempt(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    raised = False
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script([])),
+        patch("app.catalog_heal.ensure_cert", side_effect=OSError("domains file")),
+    ):
+        try:
+            _heal(
+                [
+                    CheckResult("svc", "runtime", "fail", "example.service is inactive"),
+                    CheckResult("svc", "cert", "fail", "expires soon"),
+                ],
+                apply_cert=True,
+                apply_dns=False,
+                apply_runtime=True,
+                catalog=_runtime_service(),
+                state_path=state_path,
+            )
+        except OSError as error:
+            raised = True
+            assert str(error) == "domains file"
+    assert raised
+    assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
+
+
+def test_runtime_start_timeout_says_timed_out(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    commands: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(commands, start_timeout=True)),
+    ):
+        results = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=tmp_path / "state.json",
+        )
+    assert results[0].action == "failed"
+    assert "timed out" in results[0].detail
+    assert len([command for command in commands if "start" in command]) == 1
+
+
+def test_runtime_already_active_does_not_call_start(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    state_path = tmp_path / "state.json"
+    commands: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(commands, active="active")),
+    ):
+        results = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+        )
+    assert results == [HealStepResult("svc", "runtime", "ok", "already active")]
+    assert [command for command in commands if "start" in command] == []
+    assert "svc:runtime" not in _load_state(state_path)
+
+    later: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(later)),
+    ):
+        started = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+        )
+    assert started == [HealStepResult("svc", "runtime", "healed", "started example.service")]
+    assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
+
+
+def test_runtime_attempt_is_timed_after_an_earlier_cert(tmp_path: Path, monkeypatch) -> None:
+    clock = {"t": 1_000.0}
+    monkeypatch.setattr("app.catalog_heal.time.time", lambda: clock["t"])
+    state_path = tmp_path / "state.json"
+    runtime = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    starts: list[tuple[object, ...]] = []
+
+    def slow_cert(*_args: object, **_kwargs: object) -> RegisterStepResult:
+        clock["t"] = 1_120.0
+        return RegisterStepResult("cert", "applied", "renewed")
+
+    def start(*args: object, **_kwargs: object) -> tuple[str, str]:
+        clock["t"] = 1_121.0
+        starts.append(args)
+        return "healed", "started example.service"
+
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_heal.ensure_cert", side_effect=slow_cert),
+        patch("app.catalog_heal.start_down_units", side_effect=start),
+    ):
+        first = _heal(
+            [CERT_FAIL, runtime],
+            apply_cert=True,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            cooldown_seconds=60,
+        )
+        second = _heal(
+            [CERT_FAIL, runtime],
+            apply_cert=True,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            cooldown_seconds=60,
+        )
+    assert first[1] == HealStepResult("svc", "runtime", "healed", "started example.service")
+    assert _load_state(state_path)["svc:runtime"]["last_attempt_epoch"] == 1_121.0
+    assert second[1].action == "cooldown"
+    assert len(starts) == 1
+
+
+def test_runtime_declaration_problems_do_not_start_or_count_an_attempt(tmp_path: Path) -> None:
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    cases = [
+        (_runtime_service(scope=None), "example.service has no scope"),
+        (_runtime_service(host="other.example"), "units run on other.example, not this machine"),
+        ({"services": [{"name": "svc"}]}, "no unit declared"),
+        ({"services": [{"name": "svc", "managed_by": "nope"}]}, "managed_by must be an object"),
+    ]
+    for index, (catalog, detail) in enumerate(cases):
+        commands: list[list[str]] = []
+        state_path = tmp_path / f"state-{index}.json"
+        with (
+            patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+            patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(commands)),
+        ):
+            results = _heal(
+                [check],
+                apply_cert=False,
+                apply_dns=False,
+                apply_runtime=True,
+                catalog=catalog,
+                state_path=state_path,
+            )
+        assert commands == []
+        assert results == [HealStepResult("svc", "runtime", "alert-only", detail)]
+        assert "svc:runtime" not in _load_state(state_path)
+
+
+def test_runtime_stream_on_this_host_is_started(tmp_path: Path) -> None:
+    catalog = {
+        "services": [],
+        "streams": [
+            {
+                "name": "mqtt",
+                "managed_by": {"host": "box.example", "scope": "user", "unit": "mqtt.service"},
+            }
+        ],
+    }
+    check = CheckResult("stream:mqtt", "runtime", "fail", "mqtt.service is inactive")
+    commands: list[list[str]] = []
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script(commands)),
+    ):
+        results = _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=catalog,
+            state_path=tmp_path / "state.json",
+        )
+    assert results == [HealStepResult("stream:mqtt", "runtime", "healed", "started mqtt.service")]
+    assert [command for command in commands if "start" in command] == [
+        ["systemctl", "--user", "start", "--no-ask-password", "--no-pager", "--", "mqtt.service"]
+    ]
 
 
 def test_runtime_ok_after_a_failure_sends_recovery(tmp_path: Path) -> None:
@@ -912,6 +1495,18 @@ def test_load_state_corrupt_file_is_empty(tmp_path: Path) -> None:
     assert _load_state(path) == {}
 
 
+def test_save_state_finishes_a_short_write(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "state.json"
+    original = os.write
+
+    def one_byte(fd: int, data: bytes) -> int:
+        return original(fd, bytes(data[:1]))
+
+    monkeypatch.setattr(os, "write", one_byte)
+    _save_state(path, {"svc:runtime": {"attempts": 1}})
+    assert json.loads(path.read_text()) == {"svc:runtime": {"attempts": 1}}
+
+
 def test_heal_dns_does_not_write_a_name_dynamic_dns_owns() -> None:
     refusal = "app.example.com is kept current by dynamic DNS; this command will not write it"
     with (
@@ -938,6 +1533,54 @@ def test_a_refused_dns_heal_does_not_spend_the_attempt_budget(tmp_path: Path) ->
     assert first == [HealStepResult("svc", "dns", "alert-only", refusal)]
     assert second == first
     assert json.loads(state.read_text()).get("svc:dns", {}).get("attempts", 0) == 0
+
+
+def test_a_second_real_run_waits_for_the_state_lock(tmp_path: Path) -> None:
+    # flock is per process, so the holder has to be one. A thread in this process would not block.
+    import multiprocessing
+
+    state_path = tmp_path / "state.json"
+    lock_path = state_path.with_name(f"{state_path.name}.lock")
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    holder = multiprocessing.Process(target=_hold_state_lock, args=(str(lock_path), str(ready), str(release)))
+    holder.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+        def let_go() -> None:
+            time.sleep(0.4)
+            release.write_text("go")
+
+        threading.Thread(target=let_go, daemon=True).start()
+        check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+        started = time.monotonic()
+        with (
+            patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+            patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script([])),
+        ):
+            _heal(
+                [check],
+                apply_cert=False,
+                apply_dns=False,
+                apply_runtime=True,
+                catalog=_runtime_service(),
+                state_path=state_path,
+            )
+        assert time.monotonic() - started >= 0.3
+        holder.join(timeout=5)
+        assert holder.exitcode == 0
+        assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
+    finally:
+        if holder.is_alive():
+            release.write_text("go")
+            holder.join(timeout=2)
+            if holder.is_alive():
+                holder.terminate()
+                holder.join(timeout=2)
 
 
 def test_heal_dns_fails_when_the_dynamic_dns_config_cannot_be_read() -> None:

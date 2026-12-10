@@ -5,17 +5,21 @@ Usage:
   catalog-heal --target 203.0.113.10
   catalog-heal --target 203.0.113.10 --apply-cert
   catalog-heal --target 203.0.113.10 --apply-cert --apply-dns
+  catalog-heal --apply-runtime
 
-Confirm-first, per dimension: with neither --apply-cert nor --apply-dns,
-every dimension previews what it would do without changing anything,
-sending mail, or touching flap-protection state (matches
-app.catalog_register's own contract). --apply-cert lets cert renewal
-actually run (safe unattended, same as the existing cert-renewer daily
-timer); --apply-dns lets external-DNS repair actually run (can silently
-repoint a live domain if the drift check itself is wrong, so it's
-withheld from the timer -- an operator passes it by hand after reading
-the alert). The systemd timer (see AGENTS.md's Catalog Auto-Healing
-section) always passes --apply-cert and never --apply-dns.
+Confirm-first, per dimension: with no --apply-cert, --apply-dns, or
+--apply-runtime, every dimension previews what it would do without
+changing anything, sending mail, or touching flap-protection state
+(matches app.catalog_register's own contract). A down unit previews as
+would-heal. --apply-cert lets cert renewal actually run (safe unattended,
+same as the existing cert-renewer daily timer); --apply-dns lets
+external-DNS repair actually run (can silently repoint a live domain if
+the drift check itself is wrong, so it's withheld from the timer -- an
+operator passes it by hand after reading the alert); --apply-runtime
+starts a declared local unit that is down (starting the wrong unit is
+worse than an alert, so the timer never passes it either). The systemd
+timer (see AGENTS.md's Catalog Auto-Healing section) always passes
+--apply-cert and never --apply-dns or --apply-runtime.
 
 Exit: 0 nothing needs attention, 1 something failed/alert-only/cooling
 down, 2 usage/config error.
@@ -63,7 +67,11 @@ _NEEDS_ATTENTION = frozenset({"alert-only", "cooldown", "failed"})
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Detect and heal cert/external-DNS drift across the catalog; alert on local-DNS/upstream drift."
+        description=(
+            "Detect and heal cert/external-DNS drift across the catalog; "
+            "start a declared local unit only with --apply-runtime; "
+            "alert on local-DNS/upstream drift."
+        )
     )
     parser.add_argument("--services-json", type=Path, default=services_json_path())
     parser.add_argument("--certs-live-dir", type=Path, default=certs_live_dir())
@@ -91,6 +99,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--alert-to", default=heal_alert_to())
     parser.add_argument("--apply-cert", action="store_true", help="Actually renew certs (default: preview only)")
     parser.add_argument("--apply-dns", action="store_true", help="Actually repair external DNS (default: preview only)")
+    parser.add_argument(
+        "--apply-runtime",
+        action="store_true",
+        help="Actually start declared local units that are down (default: preview only; the timer never passes this)",
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
     return parser
 
@@ -148,6 +161,7 @@ def main() -> int:
         max_retries=args.max_retries,
         apply_cert=args.apply_cert,
         apply_dns=args.apply_dns,
+        apply_runtime=args.apply_runtime,
         proxied=args.proxied,
         cloudflare_credentials=args.cloudflare_credentials,
         certbot_domains_file=args.certbot_domains_file,
