@@ -27,9 +27,10 @@ Per run, under one lock, every external command with a timeout:
   2. Work out which areas changed since the last confirmed commit: dns/, dhcp/ and this host's Postfix directory (postfix/<host>/).
   3. Snapshot: every file of those areas is read from the mirror, hashed against the blob id in the git tree of HEAD, and the
      bytes that were hashed are written to a root-private temporary directory. A file that is missing, differs or is
-     reached through a symlink is retried next cycle and becomes a problem only after a grace period. Steps 4 and 5 run
-     from the snapshot only (python -I -B with a fresh bytecode cache), so what the rsync leaves behind or swaps in
-     later cannot reach a validator.
+     reached through a symlink is retried next cycle and becomes a problem only after a grace period (timed from when that
+     mirror mismatch began, not from an earlier unrelated failure of the same HEAD). Steps 4 and 5 run from the snapshot
+     only (python -I -B with a fresh bytecode cache), so what the rsync leaves behind or swaps in later cannot reach a
+     validator.
   4. Validate the snapshot: validate-zones (DNS), validate-dhcp (DHCP, which also reads dns/zones.yml), `postconf -n`
      (read-only: `postfix check` can create directories) on a copy of /etc/postfix with the verified Postfix files laid over it.
   5. DNS only: check-live-dns against the running authoritative server. A mismatch means the reload has not happened
@@ -51,7 +52,7 @@ Settings come from the environment. The ones marked (required) have no default, 
 fact of the host:
   HOME_WARDENETTE_GIT_DIR      (required)  the puller's git directory; the gate only reads it
   HOME_WARDENETTE_MIRROR       (required)  the mirror of the work tree that the services read
-  HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, first-seen, alerted, last-run, HOLD)
+  HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
@@ -82,6 +83,7 @@ Output: one `NOTE: CODE key=value ...` or `ERROR: CODE message` line per outcome
 
 import argparse
 import email.message
+import errno
 import fcntl
 import hashlib
 import html
@@ -95,6 +97,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+# flock(LOCK_NB) reports these when another holder has the lock. Anything else (ENOLCK, …) is a real failure.
+LOCK_HELD = (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK)
 
 AREA_NAMES = ("dhcp", "dns", "postfix")
 
@@ -261,6 +266,12 @@ def git_raw(cfg, *args):
     return proc.stdout
 
 
+def decode_git_paths(data: bytes) -> list[str]:
+    """Split a NUL-delimited git path list with the filesystem encoding. A path that is not valid UTF-8 must not abort the
+    gate when it is outside the service areas: UTF-8 decoding of the whole list would raise before those paths are filtered."""
+    return [os.fsdecode(part) for part in data.split(b"\0") if part]
+
+
 def blob_id(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
@@ -288,13 +299,24 @@ def drop_state(cfg, *names):
             pass
 
 
+def grace_waited(cfg, head, name):
+    """Seconds since this HEAD first hit the named grace condition. A prior wait on a different condition (or a validation
+    failure) does not count: each grace clock starts when its own pending path is entered."""
+    seen = read_state(cfg, name).split()
+    now = int(time.time())
+    if len(seen) != 2 or seen[0] != head or not seen[1].isdigit():
+        write_state(cfg, name, "%s %d" % (head, now))
+        return 0
+    return now - int(seen[1])
+
+
 def changed_areas(cfg, base, head, inputs=True):
     """Areas with a changed file; with inputs=True also those whose validator reads a changed file outside the area. Only a
     change inside an area itself is applied: dns/zones.yml is an input of the DHCP validation, and DHCP needs no restart for it."""
     if not base:
         return sorted(AREA_NAMES)
     try:
-        names = git_raw(cfg, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head).decode().split("\0")
+        names = decode_git_paths(git_raw(cfg, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head))
     except Gate:
         return sorted(AREA_NAMES)  # the last confirmed commit is gone from the clone: check everything
     return sorted(
@@ -309,7 +331,7 @@ def restart_hints(cfg, base, head):
     if not base:
         return []
     try:
-        names = git_raw(cfg, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head).decode().split("\0")
+        names = decode_git_paths(git_raw(cfg, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head))
     except Gate:
         return []
     by_hand = {"dns/pdns.conf": cfg["pdns_unit"], "dns/recursor.yml": cfg["recursor_unit"]}
@@ -319,9 +341,9 @@ def restart_hints(cfg, base, head):
 def tree_entries(cfg, head, areas):
     """(mode, blob id, path) of every file HEAD's tree has under the given areas and their inputs."""
     prefixes = [p for area in areas for p in area_prefixes(cfg)[area] + INPUTS.get(area, ())]
-    listing = git_raw(cfg, "ls-tree", "-r", "-z", head, "--", *prefixes).decode()
+    listing = decode_git_paths(git_raw(cfg, "ls-tree", "-r", "-z", head, "--", *prefixes))
     entries = []
-    for entry in filter(None, listing.split("\0")):
+    for entry in listing:
         meta, path = entry.split("\t", 1)
         mode, kind, sha = meta.split()
         if kind == "blob":
@@ -983,7 +1005,16 @@ def check(cfg, force=False):
     if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
         # What was confirmed and applied was for another Postfix directory: it says nothing about this one, so evaluate
         # everything again (and, on --apply, only record where the services stand, as on a first run).
-        drop_state(cfg, "confirmed", "applied-areas", "owed-areas", "first-seen", "attempts")
+        drop_state(
+            cfg,
+            "confirmed",
+            "applied-areas",
+            "owed-areas",
+            "first-seen",
+            "grace-mirror",
+            "grace-live",
+            "attempts",
+        )
         note("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", was=recorded_dir or "unrecorded", now=cfg["postfix_dir"])
     write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     confirmed = read_state(cfg, "confirmed")
@@ -1034,17 +1065,17 @@ def check(cfg, force=False):
     )
     areas = sorted(set(areas) | set(owed))
 
+    # first-seen marks that this HEAD was evaluated and not finished (so a later run re-evaluates). Grace clocks for the
+    # mirror and live-DNS waits are separate: a validation failure must not make the first mirror mismatch look hours old.
     if len(seen) != 2 or seen[0] != head or not seen[1].isdigit():
-        seen = [head, str(int(time.time()))]
-        write_state(cfg, "first-seen", " ".join(seen))
-    waited = int(time.time()) - int(seen[1])
+        write_state(cfg, "first-seen", "%s %d" % (head, int(time.time())))
 
     try:
         snap = tempfile.mkdtemp(prefix="home-wardenette-tree-")  # 0700, root-private
     except OSError as exc:
         raise Gate("HOME_WARDENETTE_SNAPSHOT_FAILED", "cannot create a temporary directory: %s" % exc)
     try:
-        code = evaluate(cfg, head, areas, waited, snap)
+        code = evaluate(cfg, head, areas, snap)
     finally:
         shutil.rmtree(snap, ignore_errors=True)
     if baseline and code == 0 and read_state(cfg, "confirmed") == head:
@@ -1052,7 +1083,7 @@ def check(cfg, force=False):
     return code
 
 
-def evaluate(cfg, head, areas, waited, snap):
+def evaluate(cfg, head, areas, snap):
     """The mirror is verified for every area even when only some changed: a reverted change leaves nothing to validate, but
     the mirror must still be what HEAD says before HEAD is confirmed."""
     cfg = dict(cfg, tree=snap)
@@ -1062,6 +1093,7 @@ def evaluate(cfg, head, areas, waited, snap):
         write_state(cfg, "owed-areas", ",".join(sorted(set(cfg["own"]) | set(cfg["owed"]))))
     differing, unsafe = snapshot(cfg, head, sorted(AREA_NAMES), snap)
     if differing:
+        waited = grace_waited(cfg, head, "grace-mirror")
         detail = "%d file(s) in %s differ from HEAD, first %s, for %ds" % (
             len(differing),
             cfg["mirror"],
@@ -1078,6 +1110,7 @@ def evaluate(cfg, head, areas, waited, snap):
             )
             return 0
         return problem(cfg, head, "HOME_WARDENETTE_MIRROR_STALE", detail)
+    drop_state(cfg, "grace-mirror")
     if unsafe:
         return problem(
             cfg,
@@ -1121,17 +1154,22 @@ def evaluate(cfg, head, areas, waited, snap):
             write_state(cfg, "applied-areas", "%s %s" % (head, ",".join(done)))
         else:
             drop_state(cfg, "applied-areas")
+        drop_state(cfg, "grace-live")
     elif status == 1 and cfg.get("baseline"):
         # The first run only records where things stand: a server that is behind is reported, never a reason to stay
         # unconfirmed. A check that could not run (any other status) says nothing about the server: it takes the grace path.
         note("HOME_WARDENETTE_BASELINE_LIVE_DNS_NOT_CLEAN", head=head[:7], exit=status)
+        drop_state(cfg, "grace-live")
     elif status != 0:
         # 1 = answers differ (the reload has not happened yet); anything else = the check itself could not run.
         code = "HOME_WARDENETTE_LIVE_DNS_BEHIND" if status == 1 else "HOME_WARDENETTE_LIVE_CHECK_FAILED"
+        waited = grace_waited(cfg, head, "grace-live")
         if waited < cfg["live_grace"]:
             note("HOME_WARDENETTE_LIVE_DNS_PENDING", head=head[:7], exit=status, waited="%ds" % waited)
             return 0
         return problem(cfg, head, code, "check-live-dns exit %d after %ds: %s" % (status, waited, out))
+    else:
+        drop_state(cfg, "grace-live")
 
     if cfg.get("apply"):
         if (
@@ -1157,10 +1195,29 @@ def evaluate(cfg, head, areas, waited, snap):
     ):  # an --apply run started on this commit and has not finished: only --apply may confirm it
         note("HOME_WARDENETTE_APPLY_OWED", head=head[:7], state=",".join(owed))
         return 0
+    # Once a host has applied, report-only must not advance that baseline: after A is applied, --check on B with a
+    # service change that validates would otherwise record B as confirmed and the next --apply would exit unchanged
+    # without restarting. A check-only host (never --apply) still confirms so validation can move the baseline alone.
+    if not cfg.get("apply") and not cfg.get("baseline") and to_apply and read_state(cfg, "apply-enabled"):
+        note("HOME_WARDENETTE_APPLY_OWED", head=head[:7], areas=",".join(to_apply))
+        return 0
     write_state(cfg, "confirmed", head)
-    drop_state(cfg, "first-seen", "alerted", "last-error", "attempts", "applied-areas", "apply-error", "owed-areas")
+    if cfg.get("apply") or cfg.get("baseline"):
+        write_state(cfg, "apply-enabled", "1")
+    drop_state(
+        cfg,
+        "first-seen",
+        "grace-mirror",
+        "grace-live",
+        "alerted",
+        "last-error",
+        "attempts",
+        "applied-areas",
+        "apply-error",
+        "owed-areas",
+    )
     if areas:
-        note("HOME_WARDENETTE_CONFIRMED", head=head[:7], areas=",".join(areas), after="%ds" % waited)
+        note("HOME_WARDENETTE_CONFIRMED", head=head[:7], areas=",".join(areas))
     else:
         note("HOME_WARDENETTE_NOTHING_RELEVANT", head=head[:7])
     return 0
@@ -1449,9 +1506,17 @@ def pull(cfg):
     with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            note("HOME_WARDENETTE_PULL_BUSY", lock=os.path.join(cfg["state"], "lock"))
-            return 0
+        except OSError as exc:
+            if exc.errno in LOCK_HELD:
+                note("HOME_WARDENETTE_PULL_BUSY", lock=os.path.join(cfg["state"], "lock"))
+                return 0
+            # ENOLCK and friends: nothing ran, and inventing a busy skip would clear neither the outage clock nor the unit.
+            print(
+                "ERROR: HOME_WARDENETTE_PULL_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), exc),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
         # From here on every failure goes through pull_fail, so it counts toward the staleness alarm.
         if not os.path.isdir(cfg["checkout"]):
             return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_CHECKOUT", "%s is not a directory" % cfg["checkout"])
@@ -1545,9 +1610,16 @@ def main(argv=None):
         with open(os.path.join(cfg["state"], "lock"), "w") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                note("HOME_WARDENETTE_BUSY", lock=os.path.join(cfg["state"], "lock"))
-                return 0
+            except OSError as exc:
+                if exc.errno in LOCK_HELD:
+                    note("HOME_WARDENETTE_BUSY", lock=os.path.join(cfg["state"], "lock"))
+                    return 0
+                print(
+                    "ERROR: HOME_WARDENETTE_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), exc),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 2
             code = check(cfg, args.force)
             write_state(cfg, "last-run", "%d %d" % (time.time(), code))
             return code

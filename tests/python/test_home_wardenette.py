@@ -36,7 +36,13 @@ STUB_ZONES = (
     "import sys\ntry:\n    import shadow  # a planted module next to the script: isolated mode must not import it\n    sys.exit(7)\n"
     "except ImportError:\n    pass\nsys.exit(1 if 'BAD' in open(sys.argv[sys.argv.index('--zones') + 1]).read() else 0)\n"
 )
-STUB_DHCP = "import sys\nsys.exit(1 if 'BAD' in open(sys.argv[sys.argv.index('--conf') + 1]).read() else 0)\n"
+# DHCP reads dns/zones.yml too (INPUTS): fail on BAD in dhcpd.conf, or on DHCP-REFUSE in zones (a marker the zones stub ignores).
+STUB_DHCP = (
+    "import sys\n"
+    "conf = open(sys.argv[sys.argv.index('--conf') + 1]).read()\n"
+    "zones = open(sys.argv[sys.argv.index('--dns-zones') + 1]).read()\n"
+    "sys.exit(1 if 'BAD' in conf or 'DHCP-REFUSE' in zones else 0)\n"
+)
 # The live stub takes the directory of its marker files from a MARK= line in zones.yml, because it runs from a snapshot.
 STUB_LIVE = (
     "import os, re, sys\nzones = open(sys.argv[sys.argv.index('--zones') + 1]).read()\nm = re.search(r'^MARK=(.*)$', zones, re.M)\n"
@@ -212,7 +218,7 @@ class Check(GateCase):
         self.sync()
         code, out = self.gate()
         self.assertEqual(code, 0, out)
-        self.assertIn("areas=dhcp ", out + " ")
+        self.assertRegex(out, r"areas=dhcp(?:\s|$)")
 
     def test_a_torn_mirror_waits_then_becomes_a_problem_with_one_mail(self):
         self.gate()
@@ -322,15 +328,15 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
 
     def test_a_dns_change_also_runs_the_dhcp_validator_which_reads_zones_yml(self):
+        # Start from a confirmed revision so the only change is dns/zones.yml. If changed_areas ignored INPUTS, DHCP
+        # would not run and this content (no BAD) would confirm — the DHCP-REFUSE marker is only checked by the DHCP stub.
         self.gate()
-        self.commit({"dns/zones.yml": "ok 2\n", "dhcp/dhcpd.conf": "BAD but unchanged in the next commit\n"})
-        self.sync()
-        self.gate()  # records the BAD dhcp state as a problem
-        self.commit({"dns/zones.yml": "ok 3\n"})
+        self.commit({"dns/zones.yml": "ok 2\nDHCP-REFUSE\n"})
         self.sync()
         code, out = self.gate()
         self.assertEqual(code, 1, out)
         self.assertIn("dhcp: exit 1", out)
+        self.assertNotIn("dns: exit 1", out)
 
     def test_a_dhcp_only_change_hashes_zones_yml_which_its_validator_reads(self):
         self.gate()
@@ -871,6 +877,54 @@ class Check(GateCase):
         self.assertEqual(code, 0)
         self.assertIn("HOME_WARDENETTE_BUSY", out)
 
+    def test_a_lock_error_other_than_contention_is_a_failure(self):
+        import errno
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+
+        def enolck(_fd, _op):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        code, err = self.run_in_process(module, mock.patch("fcntl.flock", enolck))
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
+    def test_changed_areas_tolerates_a_non_utf8_path_outside_the_areas(self):
+        # A path that is not valid UTF-8 must be ignored when it is outside dns/dhcp/postfix: decoding the whole list as
+        # UTF-8 would raise before those paths are filtered.
+        from unittest import mock
+
+        module = self.load_module()
+        cfg = {
+            "git_dir": os.path.join(self.clone, ".git"),
+            "postfix_dir": "postfix/gatehost",
+            "pdns_unit": "pdns",
+            "recursor_unit": "pdns-recursor",
+        }
+        payload = b"README.md\0docs/caf\xe9.txt\0"  # latin-1 é: not valid UTF-8
+        with mock.patch.object(module, "git_raw", return_value=payload):
+            areas = module.changed_areas(cfg, "a" * 40, "b" * 40)
+        self.assertEqual(areas, [])  # neither path is under a service area
+
+    def test_mirror_grace_does_not_inherit_a_prior_validation_wait(self):
+        # first-seen used to start at the first failed evaluation of HEAD. A validation failure that lasted past the
+        # mirror grace would make the first mirror mismatch look already stale.
+        import time
+
+        self.gate()
+        self.commit({"dns/zones.yml": "BAD\n"})
+        self.sync()
+        self.gate()  # validation failed: leaves first-seen for this HEAD
+        self.write(os.path.join(self.state, "first-seen"), "%s %d" % (self.head_full(), int(time.time()) - 10_000))
+        os.unlink(os.path.join(self.mirror, "dns", "zones.yml"))  # mirror now differs; grace-mirror must start fresh
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="3600")
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
+
 
 # One stub for the chroot helper, systemctl and postfix (the gate runs them with a minimal environment, so the stub reads its paths
 # from stub.conf next to it): it logs its command line, fails when STATE.fail.<name> exists, and a pdns
@@ -934,6 +988,22 @@ class Apply(GateCase):
         code, out = self.gate("--check", **self.apply_env)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.calls(), [])
+
+    def test_check_does_not_confirm_a_service_change_after_apply(self):
+        # After A is applied, a validating --check on B must not record B as confirmed: the next --apply would otherwise
+        # exit unchanged and leave DHCP running A.
+        before = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("systemctl restart isc-dhcp-server", "\n".join(self.calls()))
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
 
     def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
         # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
