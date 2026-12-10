@@ -11,7 +11,7 @@
     "forward_client_ip: true adds proxy_set_header X-Forwarded-For $remote_addr and X-Forwarded-Proto $scheme (overwriting, not appending to, any client-supplied X-Forwarded-For, so a request can't spoof its own forwarded address) — needed only when the backend does its own per-source-IP logic (e.g. home-warden's own web UI login rate limiter, the-hcma/home-warden#82) and must trust it explicitly from nginx's loopback peer address; omit for backends that don't key on client IP.",
     "gzip defaults to on if omitted; set false only when the backend already sets its own strong ETag/caching headers that gzip re-encoding would invalidate (see the admin-console example below, modeled on proxying Cockpit).",
     "allow_cidrs is a source-IP allowlist; deny all() is implicit for everything not listed — this is network-level access control, separate from client_cert (identity-level, via mTLS).",
-    "managed_by is optional. The renderer does not read it (catalog-only bookkeeping — see the-hcma/home-warden#45). The runtime health check (the-hcma/home-warden#342) does: unit and scope ('user' or 'system') for one unit, or units as a list of {unit, scope} when a stack has more than one unit that must be up, plus host for the machine those units run on. host matches this machine's hostname or that hostname's first label, case-insensitively, with no DNS lookup; any other host is skipped. A named unit needs scope. repo stays informational. For a third-party service with no unit, omit unit and units and use note.",
+    "managed_by is optional. The renderer does not read it (catalog-only bookkeeping — see the-hcma/home-warden#45). The runtime health check (the-hcma/home-warden#342) and catalog-heal --apply-runtime (the-hcma/home-warden#343) do: unit and scope ('user' or 'system') for one unit, or units as a list of {unit, scope} when a stack has more than one unit that must be up (see example-scm), plus host for the machine those units run on. host must equal this machine's hostname string or that hostname's first label, case-insensitively, with no DNS lookup — if the host reports 'box', declare 'box', not 'box.example.com'. Any other host is skipped. A named unit needs scope. repo stays informational. For a third-party service with no unit, omit unit and units and use note.",
     "client_cert.mode: 'off' (default if omitted), 'optional', or 'required'. NEVER 'optional_no_ca' — that value is deliberately not offered by this schema because it skips chain/expiry/revocation checks entirely. See the-hcma/home-warden#49 for how ca_bundle/crl get produced (this catalog only references their paths, it doesn't issue or revoke certs).",
     "client_cert belongs at the per-service (per-vhost) level, not nested under a location or extra_location_blocks — ssl_verify_client/ssl_client_certificate are only valid in nginx's http/server context, never location.",
     "extra_location_blocks is an escape hatch (raw nginx location-block snippets) for one-off directives that don't fit the schema yet — use sparingly; a repeatedly-needed extra_location_blocks entry is a signal the schema should grow a real field instead.",
@@ -69,6 +69,29 @@
         "listing_path": "/listing/"
       },
       "allow_cidrs": ["10.0.0.0/24", "192.168.1.0/24"]
+    },
+    {
+      "name": "example-scm",
+      "server_name": "scm.example.com",
+      "kind": "proxy",
+      "upstream": {
+        "scheme": "http",
+        "host": "127.0.0.1",
+        "port": 7990,
+        "path": "/"
+      },
+      "websocket": false,
+      "forward_host_header": false,
+      "allow_cidrs": ["10.0.0.0/24", "192.168.1.0/24", "2001:db8:1::/64"],
+      "managed_by": {
+        "repo": "the-hcma/example-scm",
+        "host": "box",
+        "units": [
+          {"unit": "example-scm-db.service", "scope": "user"},
+          {"unit": "example-scm-app.service", "scope": "user"}
+        ],
+        "note": "multi-unit user-scope stack (e.g. rootless Podman quadlets); both units must be active"
+      }
     },
     {
       "name": "example-admin-console",
