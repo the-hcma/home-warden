@@ -608,9 +608,9 @@ class Pull(unittest.TestCase):
             child = int(handle.read())
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
+            # Not kill(pid, 0): it also succeeds for a zombie, which an init that does not reap can keep around.
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True, timeout=10)
+            if state.stdout.strip()[:1] in ("", "Z"):
                 return
             time.sleep(0.05)
         os.kill(child, signal.SIGKILL)  # do not leave it behind
