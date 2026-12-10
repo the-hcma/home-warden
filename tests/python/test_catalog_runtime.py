@@ -388,6 +388,82 @@ def test_start_bare_name_and_service_suffix_share_one_attempt() -> None:
     assert starts == [["systemctl", "start", "--no-ask-password", "--no-pager", "--", "example"]]
 
 
+def test_start_confirm_show_failure_is_not_healed() -> None:
+    shown = 0
+
+    def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal shown
+        if "show" in command:
+            shown += 1
+            if shown == 1:
+                return _show("inactive")
+            return _show("", "", returncode=1, stderr="Failed to connect to bus: No such file or directory\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
+        action, detail = start_down_units(
+            "svc",
+            {"managed_by": {"host": "box.example", "scope": "system", "unit": "example.service"}},
+            hostname="box.example",
+            timeout=5,
+        )
+
+    assert action == "failed"
+    assert detail == "example.service: system bus is not reachable"
+    starts = [call.args[0] for call in run.call_args_list if "start" in call.args[0]]
+    assert len(starts) == 1
+
+
+def test_start_confirm_show_timeout_is_not_healed() -> None:
+    shown = 0
+
+    def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal shown
+        if "show" in command:
+            shown += 1
+            if shown == 1:
+                return _show("inactive")
+            raise subprocess.TimeoutExpired(command, 5)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
+        action, detail = start_down_units(
+            "svc",
+            {"managed_by": {"host": "box.example", "scope": "system", "unit": "example.service"}},
+            hostname="box.example",
+            timeout=5,
+        )
+
+    assert action == "failed"
+    assert "timed out" in detail
+    starts = [call.args[0] for call in run.call_args_list if "start" in call.args[0]]
+    assert len(starts) == 1
+
+
+def test_start_dotted_name_without_a_unit_type_shares_one_attempt() -> None:
+    outcomes: dict[tuple[str, str], str] = {}
+
+    def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "show" in command:
+            return _show("inactive")
+        return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
+
+    plain = {"managed_by": {"host": "box.example", "scope": "system", "unit": "my.app"}}
+    suffixed = {"managed_by": {"host": "box.example", "scope": "system", "unit": "my.app.service"}}
+    with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
+        first_action, first_detail = start_down_units(
+            "one", plain, hostname="box.example", timeout=5, outcomes=outcomes
+        )
+        second_action, second_detail = start_down_units(
+            "two", suffixed, hostname="box.example", timeout=5, outcomes=outcomes
+        )
+
+    assert (first_action, first_detail) == ("failed", "my.app: systemctl start failed: Access denied")
+    assert (second_action, second_detail) == ("failed", "my.app.service: systemctl start failed: Access denied")
+    starts = [call.args[0] for call in run.call_args_list if "start" in call.args[0]]
+    assert starts == [["systemctl", "start", "--no-ask-password", "--no-pager", "--", "my.app"]]
+
+
 def test_start_down_system_unit_once() -> None:
     shown = 0
 
@@ -656,6 +732,50 @@ def test_start_that_stays_inactive_is_not_healed() -> None:
     assert detail == "example.service: still inactive after start"
     starts = [call.args[0] for call in run.call_args_list if "start" in call.args[0]]
     assert len(starts) == 1
+
+
+def test_start_that_stays_unloaded_is_not_healed() -> None:
+    shown = 0
+
+    def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal shown
+        if "show" in command:
+            shown += 1
+            if shown == 1:
+                return _show("inactive")
+            return _show("active", "not-found")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
+        action, detail = start_down_units(
+            "svc",
+            {"managed_by": {"host": "box.example", "scope": "system", "unit": "example.service"}},
+            hostname="box.example",
+            timeout=5,
+        )
+
+    assert action == "failed"
+    assert detail == "example.service: still not-found after start"
+    starts = [call.args[0] for call in run.call_args_list if "start" in call.args[0]]
+    assert len(starts) == 1
+
+
+def test_start_timer_suffix_is_a_different_unit() -> None:
+    outcomes: dict[tuple[str, str], str] = {}
+
+    def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "show" in command:
+            return _show("inactive")
+        return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
+
+    timer = {"managed_by": {"host": "box.example", "scope": "system", "unit": "app.timer"}}
+    service = {"managed_by": {"host": "box.example", "scope": "system", "unit": "app.timer.service"}}
+    with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
+        start_down_units("one", timer, hostname="box.example", timeout=5, outcomes=outcomes)
+        start_down_units("two", service, hostname="box.example", timeout=5, outcomes=outcomes)
+
+    starts = [call.args[0][-1] for call in run.call_args_list if "start" in call.args[0]]
+    assert starts == ["app.timer", "app.timer.service"]
 
 
 def test_start_timeout_says_timed_out() -> None:

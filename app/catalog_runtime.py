@@ -175,8 +175,9 @@ def start_down_units(
     `systemctl show` itself failed. There is no second start in this call.
 
     `outcomes` is the whole pass, keyed by scope and the unit name systemd
-    starts. A name with no type suffix is that name plus `.service`, so
-    `example` and `example.service` share one outcome. A unit already recorded
+    starts.     A name whose suffix is not a unit type is that name plus `.service`, so
+    `example` and `my.app` share an outcome with `example.service` and
+    `my.app.service`. A unit already recorded
     there is not started again: a later catalog entry that declares it gets the
     first outcome, including a failure. One start per unit per pass.
 
@@ -235,6 +236,22 @@ _SCOPES = frozenset({"system", "user"})
 # Escaped systemd names use `\xHH` and may start with `-` (`-.mount` is `/`).
 # A slash or whitespace is still rejected. The name is passed after `--`.
 _UNIT_NAME = re.compile(r"[A-Za-z0-9:@_.\\-]{1,255}\Z")
+# systemd appends .service unless the suffix is one of these.
+_UNIT_TYPES = frozenset(
+    {
+        "automount",
+        "device",
+        "mount",
+        "path",
+        "scope",
+        "service",
+        "slice",
+        "socket",
+        "swap",
+        "target",
+        "timer",
+    }
+)
 
 
 def _bus_unreachable(stderr: str) -> bool:
@@ -338,12 +355,14 @@ def _query_unit(unit: str, scope: str, timeout: float) -> tuple[str | None, tupl
 
 
 def _service_unit_name(unit: str) -> str:
-    """The name systemd starts when the catalog omits a unit type.
+    """The name systemd starts.
 
-    `systemctl start example` is `example.service`. A name that already has a
-    suffix, such as `example.timer`, stays as written.
+    A suffix that is a real unit type (`example.timer`, `example.service`) stays
+    as written. Any other name gets `.service`, so `example` and `my.app` are
+    `example.service` and `my.app.service`.
     """
-    if "." in unit:
+    suffix = unit.rpartition(".")[2]
+    if "." in unit and suffix in _UNIT_TYPES:
         return unit
     return f"{unit}.service"
 
