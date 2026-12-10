@@ -655,20 +655,32 @@ class Pull(unittest.TestCase):
         self.fail("the child outlived the timeout")
 
     def test_an_outage_clock_that_cannot_be_recorded_is_reported_and_not_invented(self) -> None:
-        os.makedirs(os.path.join(self.state, "first-failure.tmp"))  # the clock cannot be written
-        shutil.rmtree(self.origin)
-        proc = self.run_pull(HOME_WARDENETTE_PULL_STALE_AFTER="0")
+        # write_state uses a unique temp name; blocking name.tmp is not enough. Keep the lock openable (existing file)
+        # and refuse new files in the state directory so the first-failure stamp cannot be created.
+        os.makedirs(self.state, exist_ok=True)
+        open(os.path.join(self.state, "lock"), "w").close()
+        os.chmod(self.state, 0o555)
+        try:
+            shutil.rmtree(self.origin)
+            proc = self.run_pull(HOME_WARDENETTE_PULL_STALE_AFTER="0")
+        finally:
+            os.chmod(self.state, 0o755)
         self.assertEqual(proc.returncode, 1, proc.stdout)
         self.assertIn("HOME_WARDENETTE_PULL_FETCH_FAILED", proc.stdout)  # the failure itself is still said
         self.assertIn("HOME_WARDENETTE_PULL_STATE_UNWRITABLE", proc.stdout)
         self.assertEqual(self.mails(), 0, proc.stdout)  # no threshold against a made-up start time
 
     def test_an_unwritable_last_error_does_not_restart_the_outage_clock(self) -> None:
-        os.makedirs(os.path.join(self.state, "last-error.tmp"))
+        os.makedirs(self.state, exist_ok=True)
+        open(os.path.join(self.state, "lock"), "w").close()
         with open(os.path.join(self.state, "first-failure"), "w") as handle:
             handle.write("1000")  # an outage that started long ago
-        shutil.rmtree(self.origin)
-        proc = self.run_pull()
+        os.chmod(self.state, 0o555)  # last-error cannot be rewritten; first-failure already exists
+        try:
+            shutil.rmtree(self.origin)
+            proc = self.run_pull()
+        finally:
+            os.chmod(self.state, 0o755)
         self.assertEqual(proc.returncode, 1, proc.stdout)
         self.assertIn("HOME_WARDENETTE_PULL_ALERT_SENT", proc.stdout)
 
