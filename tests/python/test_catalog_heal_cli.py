@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from app.catalog_heal import HealStepResult
 from app.catalog_heal_cli import main
 
@@ -281,7 +283,7 @@ def test_cli_apply_cert_without_apply_dns_wires_independently(monkeypatch, tmp_p
     assert captured["kwargs"]["apply_runtime"] is False
 
 
-def test_cli_apply_runtime_alone_does_not_apply_cert_or_dns(monkeypatch, tmp_path: Path) -> None:
+def test_cli_apply_runtime_alone_does_not_apply_cert_or_dns(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     catalog_path = _write_catalog(tmp_path)
     creds = _write_credentials(tmp_path)
     monkeypatch.setattr(
@@ -299,7 +301,7 @@ def test_cli_apply_runtime_alone_does_not_apply_cert_or_dns(monkeypatch, tmp_pat
     monkeypatch.setattr("app.catalog_heal_cli.enforce_host_guard", lambda caller: True)
     captured: dict = {}
 
-    def _capture(catalog, **kw):
+    def _capture(catalog: object, **kw: object) -> list[HealStepResult]:
         captured["kwargs"] = kw
         return [HealStepResult("svc", "runtime", "would-heal", "example.service is inactive")]
 

@@ -116,9 +116,15 @@ def load_catalog(path: Path) -> dict:
     services = data.get("services")
     if not isinstance(services, list):
         raise ValueError(f"{path}: missing or non-list top-level 'services' key")
+    seen_names: set[str] = set()
     for i, entry in enumerate(services):
         if not isinstance(entry, dict):
             raise ValueError(f"{path}: services[{i}] must be an object, got {type(entry).__name__}")
+        service_name = entry.get("name")
+        if isinstance(service_name, str):
+            if service_name in seen_names:
+                raise ValueError(f"{path}: services[{i}].name {service_name!r} is used by an earlier service")
+            seen_names.add(service_name)
         upstream = entry.get("upstream")
         if upstream is not None and not isinstance(upstream, dict):
             raise ValueError(f"{path}: services[{i}].upstream must be an object, got {type(upstream).__name__}")

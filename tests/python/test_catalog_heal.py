@@ -148,6 +148,8 @@ def _systemctl_script(
     start_stderr: str = "",
     start_timeout: bool = False,
 ):
+    started: set[str] = set()
+
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(list(command))
         if "start" in command:
@@ -156,8 +158,11 @@ def _systemctl_script(
                 if not isinstance(timeout, int | float):
                     timeout = 5
                 raise subprocess.TimeoutExpired(command, timeout)
+            if start_code == 0:
+                started.add(command[-1])
             return subprocess.CompletedProcess(command, start_code, "", start_stderr)
-        stdout = f"ActiveState={active}\nLoadState=loaded\n"
+        shown = "active" if command[-1] in started else active
+        stdout = f"ActiveState={shown}\nLoadState=loaded\n"
         return subprocess.CompletedProcess(command, show_code, stdout, show_stderr)
 
     return run
@@ -778,12 +783,16 @@ def test_runtime_partial_start_counts_as_one_attempt(tmp_path: Path) -> None:
         ]
     }
 
+    started: set[str] = set()
+
     def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        if "show" in command:
-            return subprocess.CompletedProcess(command, 0, "ActiveState=inactive\nLoadState=loaded\n", "")
-        if command[-1] == "b.service":
-            return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
-        return subprocess.CompletedProcess(command, 0, "", "")
+        if "start" in command:
+            if command[-1] == "b.service":
+                return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
+            started.add(command[-1])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        shown = "active" if command[-1] in started else "inactive"
+        return subprocess.CompletedProcess(command, 0, f"ActiveState={shown}\nLoadState=loaded\n", "")
 
     state_path = tmp_path / "state.json"
     with (

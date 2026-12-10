@@ -364,10 +364,38 @@ def test_start_already_active_unit_is_left_alone() -> None:
     assert "start" not in run.call_args.args[0]
 
 
-def test_start_down_system_unit_once() -> None:
-    def run_command(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+def test_start_bare_name_and_service_suffix_share_one_attempt() -> None:
+    outcomes: dict[tuple[str, str], str] = {}
+
+    def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         if "show" in command:
             return _show("inactive")
+        return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
+
+    entry = {"managed_by": {"host": "box.example", "scope": "system", "unit": "example"}}
+    suffixed = {"managed_by": {"host": "box.example", "scope": "system", "unit": "example.service"}}
+    with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
+        first_action, first_detail = start_down_units(
+            "one", entry, hostname="box.example", timeout=5, outcomes=outcomes
+        )
+        second_action, second_detail = start_down_units(
+            "two", suffixed, hostname="box.example", timeout=5, outcomes=outcomes
+        )
+
+    assert (first_action, first_detail) == ("failed", "example: systemctl start failed: Access denied")
+    assert (second_action, second_detail) == ("failed", "example.service: systemctl start failed: Access denied")
+    starts = [call.args[0] for call in run.call_args_list if "start" in call.args[0]]
+    assert starts == [["systemctl", "start", "--no-ask-password", "--no-pager", "--", "example"]]
+
+
+def test_start_down_system_unit_once() -> None:
+    shown = 0
+
+    def run_command(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal shown
+        if "show" in command:
+            shown += 1
+            return _show("active" if shown > 1 else "inactive")
         completed = subprocess.CompletedProcess(command, 0, "", "")
         completed_timeout = kwargs.get("timeout")
         assert completed_timeout == 2.5
@@ -393,9 +421,13 @@ def test_start_down_system_unit_once() -> None:
 
 
 def test_start_down_user_unit_uses_the_user_manager() -> None:
+    shown = 0
+
     def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal shown
         if "show" in command:
-            return _show("failed")
+            shown += 1
+            return _show("active" if shown > 1 else "failed")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
@@ -407,9 +439,11 @@ def test_start_down_user_unit_uses_the_user_manager() -> None:
         )
 
     assert (action, detail) == ("healed", "started example.service")
-    start = run.call_args.args[0]
-    assert start == ["systemctl", "--user", "start", "--no-ask-password", "--no-pager", "--", "example.service"]
-    env = run.call_args.kwargs["env"]
+    start_calls = [call for call in run.call_args_list if "start" in call.args[0]]
+    assert [call.args[0] for call in start_calls] == [
+        ["systemctl", "--user", "start", "--no-ask-password", "--no-pager", "--", "example.service"]
+    ]
+    env = start_calls[0].kwargs["env"]
     assert env["XDG_RUNTIME_DIR"] == f"/run/user/{os.getuid()}"
     assert set(env) == {"PATH", "XDG_RUNTIME_DIR"}
     assert "DBUS_SESSION_BUS_ADDRESS" not in env
@@ -434,10 +468,15 @@ def test_start_failure_reports_systemctl_stderr() -> None:
 
 
 def test_start_leaves_an_active_sibling_alone() -> None:
+    started: set[str] = set()
+
     def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        if "show" in command:
-            return _show("active" if command[-1] == "up.service" else "inactive")
-        return subprocess.CompletedProcess(command, 0, "", "")
+        if "start" in command:
+            started.add(command[-1])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[-1] in started or command[-1] == "up.service":
+            return _show("active")
+        return _show("inactive")
 
     entry = {
         "managed_by": {
@@ -508,9 +547,15 @@ def test_start_of_another_host_does_not_call_systemctl() -> None:
 
 
 def test_start_on_show_failure_still_tries_once() -> None:
+    shown = 0
+
     def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal shown
         if "show" in command:
-            return _show("", "", returncode=1, stderr="Failed to connect to bus: No such file or directory\n")
+            shown += 1
+            if shown == 1:
+                return _show("", "", returncode=1, stderr="Failed to connect to bus: No such file or directory\n")
+            return _show("active")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
@@ -527,9 +572,15 @@ def test_start_on_show_failure_still_tries_once() -> None:
 
 
 def test_start_on_show_timeout_still_tries_once() -> None:
+    shown = 0
+
     def run_command(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal shown
         if "show" in command:
-            raise subprocess.TimeoutExpired(command, 5)
+            shown += 1
+            if shown == 1:
+                raise subprocess.TimeoutExpired(command, 5)
+            return _show("active")
         assert kwargs["timeout"] == 5
         return subprocess.CompletedProcess(command, 0, "", "")
 
@@ -542,7 +593,7 @@ def test_start_on_show_timeout_still_tries_once() -> None:
         )
 
     assert (action, detail) == ("healed", "started example.service")
-    assert run.call_count == 2
+    assert run.call_count == 3
 
 
 def test_start_reloading_unit_is_left_alone() -> None:
@@ -559,12 +610,17 @@ def test_start_reloading_unit_is_left_alone() -> None:
 
 
 def test_start_reports_a_started_unit_when_another_fails() -> None:
+    started: set[str] = set()
+
     def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        if "show" in command:
-            return _show("inactive")
-        if command[-1] == "b.service":
-            return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
-        return subprocess.CompletedProcess(command, 0, "", "")
+        if "start" in command:
+            if command[-1] == "b.service":
+                return subprocess.CompletedProcess(command, 1, "", "Access denied\n")
+            started.add(command[-1])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[-1] in started:
+            return _show("active")
+        return _show("inactive")
 
     entry = {
         "managed_by": {
@@ -580,6 +636,26 @@ def test_start_reports_a_started_unit_when_another_fails() -> None:
 
     assert action == "failed"
     assert detail == "started a.service; b.service: systemctl start failed: Access denied"
+
+
+def test_start_that_stays_inactive_is_not_healed() -> None:
+    def run_command(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "show" in command:
+            return _show("inactive")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with patch("app.catalog_runtime.subprocess.run", side_effect=run_command) as run:
+        action, detail = start_down_units(
+            "svc",
+            {"managed_by": {"host": "box.example", "scope": "system", "unit": "example.service"}},
+            hostname="box.example",
+            timeout=5,
+        )
+
+    assert action == "failed"
+    assert detail == "example.service: still inactive after start"
+    starts = [call.args[0] for call in run.call_args_list if "start" in call.args[0]]
+    assert len(starts) == 1
 
 
 def test_start_timeout_says_timed_out() -> None:

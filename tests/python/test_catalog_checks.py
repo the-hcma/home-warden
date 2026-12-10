@@ -160,6 +160,13 @@ def test_load_catalog_flattened_upstream_string(tmp_path: Path) -> None:
         load_catalog(path)
 
 
+def test_load_catalog_rejects_a_duplicate_service_name(tmp_path: Path) -> None:
+    path = tmp_path / "services.json"
+    path.write_text('{"services": [{"name": "svc"}, {"name": "svc", "kind": "static"}]}')
+    with pytest.raises(ValueError, match="used by an earlier service"):
+        load_catalog(path)
+
+
 @pytest.mark.parametrize(
     ("streams", "message"),
     [

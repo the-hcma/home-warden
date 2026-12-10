@@ -174,9 +174,15 @@ def start_down_units(
     an attempt. Every other unit gets one `systemctl start`, including when
     `systemctl show` itself failed. There is no second start in this call.
 
-    `outcomes` is the whole pass, keyed by scope and unit. A unit already recorded
+    `outcomes` is the whole pass, keyed by scope and the unit name systemd
+    starts. A name with no type suffix is that name plus `.service`, so
+    `example` and `example.service` share one outcome. A unit already recorded
     there is not started again: a later catalog entry that declares it gets the
     first outcome, including a failure. One start per unit per pass.
+
+    A start that exits 0 is checked again. A unit that is not `active` or
+    `reloading` and `loaded` afterwards is a failed start, not a heal: systemd
+    exits 0 when a `Condition*=` check skips the unit and leaves it inactive.
     """
     refusal = runtime_restart_refusal(name, entry, hostname=hostname)
     if refusal is not None:
@@ -190,7 +196,7 @@ def start_down_units(
     for unit, scope in declared.units:
         if scope != "system" and scope != "user":
             return "alert-only", f"{unit} has no scope"
-        key = (scope, unit)
+        key = (scope, _service_unit_name(unit))
         prior = outcomes.get(key)
         if prior == "active":
             continue
@@ -207,6 +213,8 @@ def start_down_units(
                 outcomes[key] = "active"
                 continue
         error = _start_unit(unit, scope, timeout)
+        if error is None:
+            error = _confirm_started(unit, scope, timeout)
         if error is None:
             outcomes[key] = "started"
             started.append(unit)
@@ -250,6 +258,25 @@ def _command(unit: str, scope: str) -> list[str]:
         ]
     )
     return command
+
+
+def _confirm_started(unit: str, scope: str, timeout: float) -> str | None:
+    """None when the unit is up after `systemctl start` exited 0.
+
+    A condition that is not met still exits 0 and leaves the unit inactive.
+    Reporting that as healed would send a recovery for a unit that is down.
+    """
+    error, state = _query_unit(unit, scope, timeout)
+    if error is not None:
+        return error
+    if state is None:
+        return "systemctl show failed: no state after start"
+    active, load = state
+    if active in _PASSING_STATES and load == "loaded":
+        return None
+    if active not in _PASSING_STATES:
+        return f"still {active} after start"
+    return f"still {load} after start"
 
 
 def _host_is_this_machine(host: str, hostname: str) -> bool:
@@ -308,6 +335,17 @@ def _query_unit(unit: str, scope: str, timeout: float) -> tuple[str | None, tupl
     detail = completed.stderr.strip().splitlines()
     reason = detail[0] if detail else f"exit {completed.returncode}"
     return f"systemctl show failed: {reason}", None
+
+
+def _service_unit_name(unit: str) -> str:
+    """The name systemd starts when the catalog omits a unit type.
+
+    `systemctl start example` is `example.service`. A name that already has a
+    suffix, such as `example.timer`, stays as written.
+    """
+    if "." in unit:
+        return unit
+    return f"{unit}.service"
 
 
 def _start_command(unit: str, scope: str) -> list[str]:
