@@ -485,9 +485,11 @@ def validate_postfix(cfg):
         shutil.rmtree(stage, ignore_errors=True)
 
 
-# Runs a script as `python script args` would, except that an uncaught exception, and a sys.exit("message") (Python prints
-# the message and exits 1), end the process with status 2 ("could not run") and not Python's own 1; numeric exit codes pass. check-live-dns uses 1 for "the answers differ", so a broken interpreter or a missing module
-# must not look like DNS that is behind: the gate would reload it and purge its cache over and over.
+# check-live-dns answers 1 for "the server's answers differ", and --apply then reloads DNS and purges its cache. Python also
+# exits 1 for failures of its own (an import that breaks before the checker runs, an uncaught exception), so the launcher
+# reports the checker's own 1 as a status nothing else uses, and live_dns() reads any other 1 as "could not run" (2).
+_MISMATCH = 97
+# Runs a script as `python script args` would. An uncaught exception and a sys.exit("message") end with status 2.
 _LAUNCHER = (
     "import runpy, sys, traceback\n"
     "path = sys.argv[1]\n"
@@ -495,14 +497,16 @@ _LAUNCHER = (
     "try:\n"
     "    runpy.run_path(path, run_name='__main__')\n"
     "except SystemExit as exc:\n"
-    "    if exc.code is None or isinstance(exc.code, int):\n"
+    "    if exc.code is None:\n"
     "        raise\n"
+    "    if isinstance(exc.code, int):\n"
+    "        sys.exit(%d if exc.code == 1 else 2 if exc.code == %d else exc.code)\n"
     "    print(exc.code, file=sys.stderr)\n"
     "    sys.exit(2)\n"
     "except BaseException:\n"
     "    traceback.print_exc()\n"
     "    sys.exit(2)\n"
-)
+) % (_MISMATCH, _MISMATCH)
 
 
 def check_validator_environment(cfg: dict) -> None:
@@ -521,7 +525,7 @@ def check_validator_environment(cfg: dict) -> None:
 
 
 def live_dns(cfg):
-    return run(
+    status, out = run(
         [
             sys.executable,
             "-I",
@@ -536,6 +540,9 @@ def live_dns(cfg):
         ],
         cfg["step_timeout"] + 60,
     )
+    if status == _MISMATCH:
+        return 1, out
+    return (2 if status == 1 else status), out
 
 
 def send_mail(cfg, subject, body, rich=None):
@@ -618,7 +625,7 @@ def problem(cfg, head, code, detail):
                 head,
                 applied
                 if cfg.get("apply")
-                else "This run only recorded a baseline: nothing was applied."
+                else "The baseline was not confirmed; nothing was applied."
                 if cfg.get("baseline")
                 else "The gate is in report-only mode: nothing was applied.",
             )

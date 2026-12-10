@@ -401,6 +401,24 @@ class Check(GateCase):
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
 
+    def test_only_the_checkers_own_mismatch_reads_as_dns_behind(self) -> None:
+        # Python itself exits 1 when it fails before the checker runs (a broken launcher import, a startup error), and 1 is
+        # the checker's "answers differ", which makes --apply reload DNS and purge its cache.
+        module = self.load_module()
+        from unittest import mock
+
+        checker = os.path.join(self.tmp, "dns", "scripts", "check-live-dns")
+        os.makedirs(os.path.dirname(checker), exist_ok=True)
+        cfg = {"tree": self.tmp, "step_timeout": 20}
+        with mock.patch.object(module, "script", lambda cfg, *parts: os.path.join(cfg["tree"], *parts)):
+            for body, expected in (("sys.exit(0)", 0), ("sys.exit(1)", 1), ("sys.exit(2)", 2)):
+                self.write(checker, "import sys\n%s\n" % body)
+                self.assertEqual(module.live_dns(cfg)[0], expected, body)
+            with mock.patch.object(module, "_LAUNCHER", "raise ImportError('broken before the checker')"):
+                status, out = module.live_dns(cfg)
+        self.assertEqual(status, 2, out)
+        self.assertIn("broken before the checker", out)
+
     def test_the_yaml_probe_does_not_write_bytecode_into_the_interpreter_environment(self) -> None:
         module = self.load_module()
         from unittest import mock
@@ -1197,6 +1215,10 @@ class Apply(GateCase):
         self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
         self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
         self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+        with open(self.mails) as handle:
+            mail = handle.read()
+        self.assertIn("The baseline was not confirmed", mail)
+        self.assertNotIn("only recorded a baseline", mail)
 
     def test_live_dns_that_is_behind_does_not_keep_the_baseline_from_being_recorded(self):
         shutil.rmtree(self.state)  # a host that never confirmed anything
