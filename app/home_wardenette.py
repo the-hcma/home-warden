@@ -299,7 +299,7 @@ def drop_state(cfg, *names):
             pass
 
 
-def grace_waited(cfg, head, name):
+def grace_waited(cfg: dict, head: str, name: str) -> int:
     """Seconds since this HEAD first hit the named grace condition. A prior wait on a different condition (or a validation
     failure) does not count: each grace clock starts when its own pending path is entered."""
     seen = read_state(cfg, name).split()
@@ -1612,6 +1612,10 @@ def main(argv=None):
         if args.status:
             return status(cfg)
         os.makedirs(cfg["state"], exist_ok=True)
+        # Stamp before the lock: a busy --apply must still mark this host, or a later --check can confirm service
+        # changes that were never applied (upgrade window after the old copy left confirmed without the marker).
+        if args.apply:
+            write_state(cfg, "apply-enabled", "1")
         with open(os.path.join(cfg["state"], "lock"), "w") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

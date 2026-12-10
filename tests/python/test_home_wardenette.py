@@ -1047,6 +1047,27 @@ class Apply(GateCase):
         with open(os.path.join(self.state, "confirmed")) as handle:
             self.assertEqual(handle.read().strip(), before)
 
+    def test_a_busy_apply_still_stamps_apply_enabled(self):
+        # A contended lock must not leave an upgraded apply host unmarked: otherwise --check can confirm a service change
+        # that the next --apply then skips.
+        import fcntl
+
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        with open(os.path.join(self.state, "lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_BUSY", out)
+        with open(os.path.join(self.state, "apply-enabled")) as handle:
+            self.assertEqual(handle.read().strip(), "1")
+        before = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+
     def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
         # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
         # interpreter or a missing module must not make the gate reload DNS (and purge its cache) over and over.
