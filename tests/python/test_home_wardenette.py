@@ -377,10 +377,135 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
         self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
 
+    def test_a_number_too_long_for_int_is_an_environment_error_not_a_traceback(self) -> None:
+        for name in ("HOME_WARDENETTE_LIVE_GRACE", "HOME_WARDENETTE_STEP_TIMEOUT"):
+            code, out = self.gate(**{name: "9" * 5000})  # ASCII digits, but past Python's int conversion limit
+            self.assertEqual(code, 2, (name, out[:300]))
+            self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+            self.assertNotIn("Traceback", out)
+
+    def test_a_number_that_fits_int_but_not_a_timeout_is_an_environment_error(self) -> None:
+        # subprocess raises OverflowError when it turns such a value into a deadline.
+        for name in ("HOME_WARDENETTE_STEP_TIMEOUT", "HOME_WARDENETTE_LIVE_GRACE", "HOME_WARDENETTE_SETTLE"):
+            code, out = self.gate(**{name: "9" * 400})
+            self.assertEqual(code, 2, (name, out[:300]))
+            self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+            self.assertNotIn("Traceback", out)
+
+    def test_the_largest_accepted_timeout_still_runs_and_one_more_is_refused(self) -> None:
+        code, out = self.gate(HOME_WARDENETTE_STEP_TIMEOUT="2000000", HOME_WARDENETTE_LIVE_GRACE="2000000")
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertEqual(code, 0, out)
+        code, out = self.gate(HOME_WARDENETTE_STEP_TIMEOUT="2000001")
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+
+    def test_only_the_checkers_own_mismatch_reads_as_dns_behind(self) -> None:
+        # Python itself exits 1 when it fails before the checker runs (a broken launcher import, a startup error), and 1 is
+        # the checker's "answers differ", which makes --apply reload DNS and purge its cache.
+        module = self.load_module()
+        from unittest import mock
+
+        checker = os.path.join(self.tmp, "dns", "scripts", "check-live-dns")
+        os.makedirs(os.path.dirname(checker), exist_ok=True)
+        cfg = {"tree": self.tmp, "step_timeout": 20}
+        with mock.patch.object(module, "script", lambda cfg, *parts: os.path.join(cfg["tree"], *parts)):
+            # An exit status is one byte: unmapped, 353 would arrive as the reserved mismatch status and 256 as success.
+            wraps = (("sys.exit(%d)" % (256 + module._MISMATCH), 2), ("sys.exit(256)", 2), ("sys.exit(-1)", 2))
+            for body, expected in (("sys.exit(0)", 0), ("sys.exit(1)", 1), ("sys.exit(2)", 2), *wraps):
+                self.write(checker, "import sys\n%s\n" % body)
+                self.assertEqual(module.live_dns(cfg)[0], expected, body)
+            with mock.patch.object(module, "_LAUNCHER", "raise ImportError('broken before the checker')"):
+                status, out = module.live_dns(cfg)
+        self.assertEqual(status, 2, out)
+        self.assertIn("broken before the checker", out)
+
+    def test_the_yaml_probe_does_not_write_bytecode_into_the_interpreter_environment(self) -> None:
+        module = self.load_module()
+        from unittest import mock
+
+        seen: list = []
+        with mock.patch.object(module, "run", lambda cmd, timeout, **_: (seen.append(cmd), (0, ""))[1]):
+            module.check_validator_environment({"tree": "/x/tree"})
+        self.assertIn(
+            "-B", seen[0]
+        )  # -I ignores PYTHONDONTWRITEBYTECODE; a root-owned .pyc in a user's pipx env is a trap
+        # The same empty cache prefix the validators use: a damaged cached yaml must not fail what they would import.
+        self.assertIn("pycache_prefix=" + os.path.join("/x/tree", ".pyc"), seen[0])
+
+    def test_a_setting_that_looks_like_a_digit_but_is_not_a_number_is_an_environment_error(self) -> None:
+        for value in ("\u00b2", "\u2460", "1\u00b2", "", "-1", "1.5", " 3"):
+            code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE=value)
+            self.assertEqual(code, 2, (value, out))
+            self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+            self.assertNotIn("Traceback", out)
+
     def test_a_non_numeric_setting_is_an_environment_error_not_a_crash(self):
         code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE="soon")
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+
+    def test_an_interpreter_that_cannot_import_yaml_is_reported_before_anything_runs(self) -> None:
+        module = self.load_module()
+        from unittest import mock
+
+        with mock.patch.object(
+            module, "run", lambda cmd, timeout, **_: (1, "ModuleNotFoundError: No module named 'yaml'")
+        ):
+            with self.assertRaises(module.Gate) as caught:
+                module.check_validator_environment({"tree": "/x/tree"})
+        self.assertEqual(caught.exception.code, "HOME_WARDENETTE_VALIDATOR_ENV")
+        self.assertEqual(caught.exception.status, 2)
+        self.assertIn("cannot import yaml", str(caught.exception))
+        with mock.patch.object(module, "run", lambda cmd, timeout, **_: (0, "")):
+            module.check_validator_environment({"tree": "/x/tree"})  # an interpreter that has it is silent
+
+    def _broken_yaml_probe(self, module: Any) -> Any:
+        from unittest import mock
+
+        return mock.patch.object(
+            module, "check_validator_environment", side_effect=module.Gate("HOME_WARDENETTE_VALIDATOR_ENV", "no yaml")
+        )
+
+    def test_a_missing_pyyaml_does_not_stop_a_held_or_unchanged_gate(self) -> None:
+        module = self.load_module()
+        self.gate()  # confirms the starting commit
+        code, out = self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)  # nothing to validate: PyYAML is not needed
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        os.makedirs(self.state, exist_ok=True)
+        self.write(os.path.join(self.state, "HOLD"), "")
+        code, out = self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_HELD", out)
+
+    def test_a_missing_pyyaml_is_reported_even_when_the_commit_touches_nothing_validated(self) -> None:
+        # The live DNS check runs on every evaluation and imports PyYAML as well, so an evaluated run needs it either way.
+        module = self.load_module()
+        self.gate()
+        self.commit({"README.md": "not in any area\n"})
+        self.sync()
+        code, out = self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATOR_ENV", out)
+
+    def test_a_missing_pyyaml_is_reported_when_a_validator_has_to_run(self) -> None:
+        module = self.load_module()
+        self.gate()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        before = self.mail_count()
+        code, out = self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATOR_ENV", out)
+        self.assertEqual(self.mail_count(), before + 1, out)  # the operator is told, not only stderr
+        with open(os.path.join(self.state, "last-error")) as handle:
+            self.assertIn("HOME_WARDENETTE_VALIDATOR_ENV", handle.read())  # and --status shows it
+        self.run_in_process(module, self._broken_yaml_probe(module))
+        self.assertEqual(self.mail_count(), before + 1)  # once per commit
 
     def test_where_the_repository_lives_has_no_default(self):
         for name in ("HOME_WARDENETTE_GIT_DIR", "HOME_WARDENETTE_MIRROR"):
@@ -810,6 +935,48 @@ class Apply(GateCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.calls(), [])
 
+    def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
+        # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
+        # interpreter or a missing module must not make the gate reload DNS (and purge its cache) over and over.
+        self.change(
+            {
+                "dns/zones.yml": "ok 2\nMARK=%s\n" % self.live,
+                "dns/scripts/check-live-dns": "import a_module_that_is_not_installed_anywhere\n",
+            }
+        )
+        code, out = self.apply(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(self.calls(), [], out)  # nothing was reloaded
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
+
+    def test_a_live_check_that_exits_with_a_message_is_not_taken_for_dns_that_is_behind(self) -> None:
+        # sys.exit("text") ends the process with status 1 after printing the text: the same status as "answers differ".
+        self.change(
+            {
+                "dns/zones.yml": "ok 2\nMARK=%s\n" % self.live,
+                "dns/scripts/check-live-dns": "import sys\nsys.exit('fatal: the resolver is not reachable')\n",
+            }
+        )
+        code, out = self.apply(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(self.calls(), [], out)  # nothing was reloaded
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
+        self.assertIn("the resolver is not reachable", out)  # the message is kept, for whoever reads the alert
+        self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
+
+    def test_a_live_check_keeps_its_numeric_exit_codes(self) -> None:
+        # 0, 1 and 2 are the check's own answers (clean, differs, could not run): the launcher must not change them.
+        for code, expect in ((0, "HOME_WARDENETTE_CONFIRMED"), (2, "HOME_WARDENETTE_LIVE_CHECK_FAILED")):
+            self.change(
+                {
+                    "dns/zones.yml": "ok %d\nMARK=%s\n" % (code + 10, self.live),
+                    "dns/scripts/check-live-dns": "import sys\nsys.exit(%d)\n" % code,
+                }
+            )
+            _, out = self.apply(HOME_WARDENETTE_LIVE_GRACE="0")
+            self.assertIn(expect, out, (code, out))
+
     def test_a_dns_change_reloads_rediscovers_purges_and_mails_once(self):
         self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
         self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
@@ -1035,6 +1202,25 @@ class Apply(GateCase):
         code, out = self.gate("--apply", "--force", **self.apply_env)
         self.assertEqual(code, 0, out)
         self.assertEqual(len([c for c in self.calls() if "purge" in c]), before + 1)
+
+    def test_a_live_check_that_cannot_run_does_not_confirm_the_baseline(self) -> None:
+        shutil.rmtree(self.state)  # a host that never confirmed anything
+        self.commit(
+            {
+                "dns/zones.yml": "ok 1\nMARK=%s\n" % self.live,
+                "dns/scripts/check-live-dns": "import sys\nsys.exit(2)\n",
+            }
+        )
+        self.sync()
+        code, out = self.apply(HOME_WARDENETTE_LIVE_GRACE="0")
+        self.assertEqual(code, 1, out)  # reported through the grace path, as on any other run
+        self.assertIn("HOME_WARDENETTE_LIVE_CHECK_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+        with open(self.mails) as handle:
+            mail = handle.read()
+        self.assertIn("The baseline was not confirmed", mail)
+        self.assertNotIn("only recorded a baseline", mail)
 
     def test_live_dns_that_is_behind_does_not_keep_the_baseline_from_being_recorded(self):
         shutil.rmtree(self.state)  # a host that never confirmed anything

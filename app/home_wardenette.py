@@ -114,11 +114,24 @@ class Gate(Exception):
         self.code, self.status = code, status
 
 
+# About 23 days: poll() takes milliseconds in a C int (24.8 days), and a timeout gets 60 seconds added.
+MAX_SECONDS = 2_000_000
+
+
 def number(name: str, default: str) -> int:
     value = os.environ.get(name, default)
-    if not value.isdigit():
-        raise Gate("HOME_WARDENETTE_BAD_SETTING", "%s must be a number of seconds, not %r" % (name, value))
-    return int(value)
+    # isdigit() is true for characters such as "²" that int() rejects: accept only the ASCII digits 0-9.
+    try:
+        if not (value.isascii() and value.isdecimal()):
+            raise ValueError(value)
+        result = int(value)
+        if result > MAX_SECONDS:  # subprocess raises OverflowError when it turns a huge timeout into a deadline
+            raise ValueError(value)
+        return result
+    except ValueError:  # also a run of digits longer than Python's int conversion limit
+        raise Gate(
+            "HOME_WARDENETTE_BAD_SETTING", "%s must be a number of seconds, not %r" % (name, value[:40])
+        ) from None
 
 
 def required(name):
@@ -472,20 +485,65 @@ def validate_postfix(cfg):
         shutil.rmtree(stage, ignore_errors=True)
 
 
+# check-live-dns answers 1 for "the server's answers differ", and --apply then reloads DNS and purges its cache. Python also
+# exits 1 for failures of its own (an import that breaks before the checker runs, an uncaught exception), so the launcher
+# reports the checker's own 1 as a status nothing else uses, and live_dns() reads any other 1 as "could not run" (2).
+_MISMATCH = 97
+# Runs a script as `python script args` would. An uncaught exception and a sys.exit("message") end with status 2.
+_LAUNCHER = (
+    "import runpy, sys, traceback\n"
+    "path = sys.argv[1]\n"
+    "sys.argv = sys.argv[1:]\n"
+    "try:\n"
+    "    runpy.run_path(path, run_name='__main__')\n"
+    "except SystemExit as exc:\n"
+    "    if exc.code is None:\n"
+    "        raise\n"
+    "    if isinstance(exc.code, int):\n"
+    "        code = exc.code if 0 <= exc.code <= 255 else 2\n"  # a status is one byte: 256 would arrive as 0
+    "        sys.exit(%d if code == 1 else 2 if code == %d else code)\n"
+    "    print(exc.code, file=sys.stderr)\n"
+    "    sys.exit(2)\n"
+    "except BaseException:\n"
+    "    traceback.print_exc()\n"
+    "    sys.exit(2)\n"
+) % (_MISMATCH, _MISMATCH)
+
+
+def check_validator_environment(cfg: dict) -> None:
+    """The validators run with this program's own interpreter (`sys.executable -I`) and some of them import PyYAML. An
+    interpreter without it (a bare venv, a different Python than the one that installed this program) would make every
+    validation fail with an import error that reads like a bad commit, so say what is wrong, once, before anything runs."""
+    status, out = run(
+        [sys.executable, "-I", "-B", "-X", "pycache_prefix=" + os.path.join(cfg["tree"], ".pyc"), "-c", "import yaml"],
+        30,
+    )
+    if status != 0:
+        raise Gate(
+            "HOME_WARDENETTE_VALIDATOR_ENV",
+            "the validators run with %s, which cannot import yaml (PyYAML): %s" % (sys.executable, out.strip()[-200:]),
+        )
+
+
 def live_dns(cfg):
-    return run(
+    status, out = run(
         [
             sys.executable,
             "-I",
             "-B",
             "-X",
             "pycache_prefix=" + os.path.join(cfg["tree"], ".pyc"),
+            "-c",
+            _LAUNCHER,
             script(cfg, "dns", "scripts", "check-live-dns"),
             "--zones",
             script(cfg, "dns", "zones.yml"),
         ],
         cfg["step_timeout"] + 60,
     )
+    if status == _MISMATCH:
+        return 1, out
+    return (2 if status == 1 else status), out
 
 
 def send_mail(cfg, subject, body, rich=None):
@@ -568,7 +626,7 @@ def problem(cfg, head, code, detail):
                 head,
                 applied
                 if cfg.get("apply")
-                else "This run only recorded a baseline: nothing was applied."
+                else "The baseline was not confirmed; nothing was applied."
                 if cfg.get("baseline")
                 else "The gate is in report-only mode: nothing was applied.",
             )
@@ -1028,6 +1086,13 @@ def evaluate(cfg, head, areas, waited, snap):
             "tracked symlink(s) lead out of the verified files: %s" % ", ".join(unsafe[:3]),
         )
 
+    # Every evaluated run needs the interpreter to be complete: the validators import PyYAML, and so does the live DNS check
+    # that runs even when no area changed. A held, busy or unchanged run never gets here, and so never needs it.
+    try:
+        check_validator_environment(cfg)
+    except Gate as exc:  # through problem(), so the operator is mailed once per commit and --status shows it
+        problem(cfg, head, exc.code, str(exc))
+        return exc.status
     validators = {"dns": validate_dns, "dhcp": validate_dhcp, "postfix": validate_postfix}
     failed = []
     for area in areas:
@@ -1056,8 +1121,9 @@ def evaluate(cfg, head, areas, waited, snap):
             write_state(cfg, "applied-areas", "%s %s" % (head, ",".join(done)))
         else:
             drop_state(cfg, "applied-areas")
-    elif status != 0 and cfg.get("baseline"):
-        # The first run only records where things stand: a server that is behind is reported, never a reason to stay unconfirmed.
+    elif status == 1 and cfg.get("baseline"):
+        # The first run only records where things stand: a server that is behind is reported, never a reason to stay
+        # unconfirmed. A check that could not run (any other status) says nothing about the server: it takes the grace path.
         note("HOME_WARDENETTE_BASELINE_LIVE_DNS_NOT_CLEAN", head=head[:7], exit=status)
     elif status != 0:
         # 1 = answers differ (the reload has not happened yet); anything else = the check itself could not run.
@@ -1138,7 +1204,7 @@ def pull_settings():
 
 
 def pull_git(
-    cfg, *args, timeout=None
+    cfg, *args, timeout=None, merge_stderr=True
 ):  # timeout=None: the same bound as the network steps, so a hung checkout cannot stall any call
     """(exit status, output). The only way --pull runs git: explicit git directory and work tree, no hooks, no fsmonitor, never a
     prompt. The caller's environment is kept (the deploy key and the SSH alias come from the puller's home). A timeout ends the whole
@@ -1157,7 +1223,7 @@ def pull_git(
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
             text=True,
             env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
             cwd="/",
@@ -1183,8 +1249,11 @@ def pull_git(
 
 
 def pull_head(cfg, *args):
-    status, out = pull_git(cfg, *args)
-    return out.splitlines()[0] if status == 0 and out else "?"
+    """One revision id from `git rev-parse`, read from stdout alone and checked to be hexadecimal, or "?": diagnostics on
+    stderr (GIT_TRACE, a warning) must never be mistaken for, or compared as, a commit id."""
+    status, out = pull_git(cfg, *args, merge_stderr=False)
+    first = out.splitlines()[0] if status == 0 and out else ""
+    return first if re.fullmatch(r"[0-9a-f]{4,64}", first) else "?"
 
 
 def pull_age(cfg, name):
@@ -1345,7 +1414,10 @@ def pull(cfg):
         if not os.path.isdir(cfg["git_dir"]):
             return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_GIT_DIR", "%s is not a directory" % cfg["git_dir"])
         pull_stale_locks(cfg)
-        before = pull_head(cfg, "rev-parse", "--short", "HEAD")
+        # The decisions below compare full ids ("?" when unreadable); the short form is only for messages, because
+        # core.abbrev can make it as short as 4 characters and two unreadable short ids would compare equal.
+        before_full = pull_head(cfg, "rev-parse", "HEAD")
+        before = before_full[:7]
         status, out = pull_git(cfg, "fetch", "--prune", "origin", timeout=cfg["git_timeout"])
         if status != 0:
             return pull_fail(
@@ -1353,18 +1425,45 @@ def pull(cfg):
             )
         status, out = pull_git(cfg, "merge", "--ff-only", "@{upstream}", timeout=cfg["git_timeout"])
         if status != 0:
-            counted, text = pull_git(cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+            counted, text = pull_git(
+                cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}", merge_stderr=False
+            )
             counts = text.replace("\t", "/") if counted == 0 and text else "?"
             return pull_fail(
                 cfg,
                 "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
                 "head=%s ahead/behind=%s %s" % (before, counts, (out.splitlines() or [""])[0][:160]),
             )
-        after = pull_head(cfg, "rev-parse", "--short", "HEAD")
+        # `merge --ff-only` also succeeds, changing nothing, when HEAD is ahead of upstream. The gate refuses such a checkout
+        # (HEAD must equal its upstream), so a pull that left one must not count as a sync: it would clear the outage state and
+        # keep the staleness alarm quiet while nothing merged can be applied.
+        full_head = pull_head(cfg, "rev-parse", "HEAD")
+        full_upstream = pull_head(cfg, "rev-parse", "@{upstream}")
+        if "?" in (full_head, full_upstream):  # pull_head's "no answer": two of them are not agreement
+            return pull_fail(
+                cfg,
+                "HOME_WARDENETTE_PULL_HEAD_UNREADABLE",
+                "head=%s cannot tell whether HEAD is upstream after the merge" % before,
+            )
+        if full_head != full_upstream:
+            counted, text = pull_git(
+                cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}", merge_stderr=False
+            )
+            counts = text.replace("\t", "/") if counted == 0 and text else "?"
+            return pull_fail(
+                cfg,
+                "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
+                "head=%s ahead/behind=%s HEAD is not upstream after the merge" % (before, counts),
+            )
+        after = full_head[:7]
         write_state(cfg, "last-sync", str(int(time.time())))
         drop_state(cfg, "first-failure", "alerted", "last-error")
-        if before != after:
-            listed, text = pull_git(cfg, "diff", "--name-only", before, after)
+        if before_full != full_head:
+            listed, text = (
+                pull_git(cfg, "diff", "--name-only", before_full, full_head, merge_stderr=False)
+                if before_full != "?"
+                else (1, "")
+            )
             note(
                 "HOME_WARDENETTE_PULL_UPDATED",
                 **{"from": before, "to": after, "files": len(text.splitlines()) if listed == 0 else "?"},
