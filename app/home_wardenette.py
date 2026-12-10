@@ -1203,12 +1203,50 @@ def pull_settings():
     }
 
 
+# Git variables that move the repository, index or object store elsewhere. --git-dir and --work-tree do not override all of
+# them, so a pull must not inherit them. The ones the deploy key needs (HOME, GIT_SSH_COMMAND, SSH_AUTH_SOCK) and the
+# configuration variables stay.
+GIT_LOCATION_VARIABLES = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+)
+
+
+def end_process_group(proc: subprocess.Popen, grace: float = 5.0) -> None:
+    """SIGTERM the group, then SIGKILL whatever of it is left. The output pipes are no guide: a child that ignores SIGTERM
+    and has closed them would let communicate() return while it keeps running."""
+    deadline = time.monotonic() + grace
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        while time.monotonic() < deadline:
+            proc.poll()  # reap the leader, which would otherwise keep the group alive as a zombie
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass  # the group is gone
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def pull_git(
     cfg, *args, timeout=None, merge_stderr=True
 ):  # timeout=None: the same bound as the network steps, so a hung checkout cannot stall any call
     """(exit status, output). The only way --pull runs git: explicit git directory and work tree, no hooks, no fsmonitor, never a
-    prompt. The caller's environment is kept (the deploy key and the SSH alias come from the puller's home). A timeout ends the whole
-    process group, so an ssh child cannot outlive it."""
+    prompt. The caller's environment is kept (the deploy key and the SSH alias come from the puller's home), except the variables
+    in GIT_LOCATION_VARIABLES. A timeout ends the whole process group, so an ssh child cannot outlive it."""
     cmd = [
         "git",
         "--git-dir=" + cfg["git_dir"],
@@ -1225,7 +1263,10 @@ def pull_git(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
             text=True,
-            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+            env=dict(
+                {name: value for name, value in os.environ.items() if name not in GIT_LOCATION_VARIABLES},
+                GIT_TERMINAL_PROMPT="0",
+            ),
             cwd="/",
             start_new_session=True,
         )
@@ -1234,16 +1275,7 @@ def pull_git(
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(proc.pid, sig)
-            except OSError:
-                pass
-            try:
-                proc.communicate(timeout=5)
-                break
-            except subprocess.TimeoutExpired:
-                continue
+        end_process_group(proc)
         return 124, "timed out after %ds" % timeout
     return proc.returncode, out.strip()
 
@@ -1291,13 +1323,25 @@ def pull_fail(cfg, code, message):
     now = int(time.time())
     try:
         write_state(cfg, "last-error", message)
-        first = read_state(cfg, "first-failure")
-        if not first.isdigit():  # missing, empty or truncated (full disk, crash mid-write): the outage starts now
-            first = str(now)
-            write_state(cfg, "first-failure", first)
     except OSError:
-        first = str(now)  # nothing can be recorded: no clock, so no mail either
+        pass  # only for --status: it must not decide when the outage started
+    first = read_state(cfg, "first-failure")
+    unrecorded = None
+    if not first.isdigit():  # missing, empty or truncated (full disk, crash mid-write): the outage starts now
+        first = str(now)
+        try:
+            write_state(cfg, "first-failure", first)
+        except OSError as exc:
+            unrecorded = exc
     print("ERROR: %s %s" % (code, message), flush=True)
+    if unrecorded:
+        # A start time nobody can read back would be "now" on every run, so the alert would never come due. Say so instead.
+        print(
+            "ERROR: HOME_WARDENETTE_PULL_STATE_UNWRITABLE cannot record when this outage started, so no alert mail "
+            "will be sent: %s" % unrecorded,
+            flush=True,
+        )
+        return 1
     if now - int(first) >= cfg["stale_after"] and not os.path.exists(os.path.join(cfg["state"], "alerted")):
         host = os.uname().nodename
         body = (
