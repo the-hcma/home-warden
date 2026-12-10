@@ -411,6 +411,8 @@ class Check(GateCase):
         self.assertIn(
             "-B", seen[0]
         )  # -I ignores PYTHONDONTWRITEBYTECODE; a root-owned .pyc in a user's pipx env is a trap
+        # The same empty cache prefix the validators use: a damaged cached yaml must not fail what they would import.
+        self.assertIn("pycache_prefix=" + os.path.join("/x/tree", ".pyc"), seen[0])
 
     def test_a_setting_that_looks_like_a_digit_but_is_not_a_number_is_an_environment_error(self) -> None:
         for value in ("\u00b2", "\u2460", "1\u00b2", "", "-1", "1.5", " 3"):
