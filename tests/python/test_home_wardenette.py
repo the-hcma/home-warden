@@ -411,7 +411,9 @@ class Check(GateCase):
         os.makedirs(os.path.dirname(checker), exist_ok=True)
         cfg = {"tree": self.tmp, "step_timeout": 20}
         with mock.patch.object(module, "script", lambda cfg, *parts: os.path.join(cfg["tree"], *parts)):
-            for body, expected in (("sys.exit(0)", 0), ("sys.exit(1)", 1), ("sys.exit(2)", 2)):
+            # An exit status is one byte: unmapped, 353 would arrive as the reserved mismatch status and 256 as success.
+            wraps = (("sys.exit(%d)" % (256 + module._MISMATCH), 2), ("sys.exit(256)", 2), ("sys.exit(-1)", 2))
+            for body, expected in (("sys.exit(0)", 0), ("sys.exit(1)", 1), ("sys.exit(2)", 2), *wraps):
                 self.write(checker, "import sys\n%s\n" % body)
                 self.assertEqual(module.live_dns(cfg)[0], expected, body)
             with mock.patch.object(module, "_LAUNCHER", "raise ImportError('broken before the checker')"):

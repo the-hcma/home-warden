@@ -500,7 +500,8 @@ _LAUNCHER = (
     "    if exc.code is None:\n"
     "        raise\n"
     "    if isinstance(exc.code, int):\n"
-    "        sys.exit(%d if exc.code == 1 else 2 if exc.code == %d else exc.code)\n"
+    "        code = exc.code if 0 <= exc.code <= 255 else 2\n"  # a status is one byte: 256 would arrive as 0
+    "        sys.exit(%d if code == 1 else 2 if code == %d else code)\n"
     "    print(exc.code, file=sys.stderr)\n"
     "    sys.exit(2)\n"
     "except BaseException:\n"
