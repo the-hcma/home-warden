@@ -45,11 +45,14 @@ authorized to write".
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import socket
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -142,52 +145,55 @@ def heal_catalog(
 
     real_run = apply_cert or apply_dns or apply_runtime
     entries = _catalog_entries(catalog)
-    state = _load_state(state_path) if real_run else {}
-    now = time.time()
-    hostname = socket.gethostname()
+    # Held across load, heal, and save. The timer and a manual --apply-runtime share this
+    # file, and the save replaces it, so the two passes must not interleave.
+    lock = _lock_state(state_path) if real_run else nullcontext()
+    with lock:
+        state = _load_state(state_path) if real_run else {}
+        now = time.time()
+        hostname = socket.gethostname()
 
-    results = [
-        _heal_one(
-            check,
-            entries.get(check.service) or {},
-            state=state,
-            now=now,
-            dns_target=dns_target,
-            cf_headers=cf_headers,
-            timeout=timeout,
-            max_retries=max_retries,
-            real_run=real_run,
-            apply_cert=apply_cert,
-            apply_dns=apply_dns,
-            apply_runtime=apply_runtime,
-            hostname=hostname,
-            proxied=proxied,
-            cloudflare_credentials=cloudflare_credentials,
-            certbot_domains_file=certbot_domains_file,
-            cert_renewer=cert_renewer,
-            cert_timeout=cert_timeout,
-            cooldown_seconds=cooldown_seconds,
-            max_attempts_per_window=max_attempts_per_window,
-            attempt_window_seconds=attempt_window_seconds,
-        )
-        for check in checks
-    ]
-
-    if real_run:
-        _fold_coverage_alert_keys(state)
-        results.extend(_recovered_coverage(results, state))
-        for result in results:
-            if result.dimension == "coverage":
-                continue
-            _maybe_alert(
-                result, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
+        results = [
+            _heal_one(
+                check,
+                entries.get(check.service) or {},
+                state=state,
+                dns_target=dns_target,
+                cf_headers=cf_headers,
+                timeout=timeout,
+                max_retries=max_retries,
+                real_run=real_run,
+                apply_cert=apply_cert,
+                apply_dns=apply_dns,
+                apply_runtime=apply_runtime,
+                hostname=hostname,
+                proxied=proxied,
+                cloudflare_credentials=cloudflare_credentials,
+                certbot_domains_file=certbot_domains_file,
+                cert_renewer=cert_renewer,
+                cert_timeout=cert_timeout,
+                cooldown_seconds=cooldown_seconds,
+                max_attempts_per_window=max_attempts_per_window,
+                attempt_window_seconds=attempt_window_seconds,
             )
-        _send_coverage_alerts(
-            results, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
-        )
-        _save_state(state_path, state)
+            for check in checks
+        ]
 
-    return results
+        if real_run:
+            _fold_coverage_alert_keys(state)
+            results.extend(_recovered_coverage(results, state))
+            for result in results:
+                if result.dimension == "coverage":
+                    continue
+                _maybe_alert(
+                    result, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
+                )
+            _send_coverage_alerts(
+                results, state, now=now, resend_seconds=resend_seconds, smtp_config=smtp_config, alert_to=alert_to
+            )
+            _save_state(state_path, state)
+
+        return results
 
 
 def _catalog_entries(catalog: dict) -> dict[str, dict]:
@@ -233,7 +239,6 @@ def _heal_one(
     service: dict,
     *,
     state: dict,
-    now: float,
     dns_target: str | None,
     cf_headers: dict[str, str] | None,
     timeout: float,
@@ -297,12 +302,15 @@ def _heal_one(
     window_start = entry.get("window_start_epoch", 0.0)
     attempts = entry.get("attempts", 0)
     last_attempt = entry.get("last_attempt_epoch", 0.0)
+    # Sampled here, not at the start of the pass. A certificate renewal earlier in
+    # this pass can take minutes, and the cooldown has to be measured from this attempt.
+    decided_at = time.time()
 
-    if now - window_start > attempt_window_seconds:
-        window_start, attempts = now, 0
+    if decided_at - window_start > attempt_window_seconds:
+        window_start, attempts = decided_at, 0
 
-    if last_attempt and now - last_attempt < cooldown_seconds:
-        remaining = int(cooldown_seconds - (now - last_attempt))
+    if last_attempt and decided_at - last_attempt < cooldown_seconds:
+        remaining = int(cooldown_seconds - (decided_at - last_attempt))
         return HealStepResult(
             check.service, check.dimension, "cooldown", f"heal cooldown active, retry in {remaining}s"
         )
@@ -327,7 +335,7 @@ def _heal_one(
         state[key] = entry
     entry["window_start_epoch"] = window_start
     entry["attempts"] = attempts + 1
-    entry["last_attempt_epoch"] = now
+    entry["last_attempt_epoch"] = time.time() if check.dimension == "runtime" else decided_at
 
     if check.dimension == "cert":
         return _heal_cert(check, service, cloudflare_credentials, certbot_domains_file, cert_renewer, cert_timeout)
@@ -570,6 +578,24 @@ def _send_coverage_alerts(
             smtp_config=smtp_config,
             alert_to=alert_to,
         )
+
+
+@contextmanager
+def _lock_state(path: Path) -> Iterator[None]:
+    """Exclusive lock for one real run's load, heal, and save.
+
+    The timer and a manual ``--apply-runtime`` share the state file. ``_save_state``
+    replaces that file, so the lock lives on a sibling that is never replaced.
+    """
+    lock_path = path.with_name(f"{path.name}.lock")
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _load_state(path: Path) -> dict:

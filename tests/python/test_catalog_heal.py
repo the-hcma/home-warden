@@ -6,8 +6,11 @@ live infrastructure or credentials").
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -98,6 +101,19 @@ def _heal_nginx(state_path: Path, conf: Path) -> list[HealStepResult]:
         alert_to="ops@example.com",
         nginx_conf=conf,
     )
+
+
+def _hold_state_lock(lock_path: str, ready_path: str, release_path: str) -> None:
+    """Hold the heal state lock until the test asks for it back."""
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        Path(ready_path).write_text("ready")
+        while not Path(release_path).exists():
+            time.sleep(0.02)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _runtime_service(
@@ -849,6 +865,51 @@ def test_runtime_already_active_does_not_call_start(tmp_path: Path) -> None:
     assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
 
 
+def test_runtime_attempt_is_timed_after_an_earlier_cert(tmp_path: Path, monkeypatch) -> None:
+    clock = {"t": 1_000.0}
+    monkeypatch.setattr("app.catalog_heal.time.time", lambda: clock["t"])
+    state_path = tmp_path / "state.json"
+    runtime = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    starts: list[tuple[object, ...]] = []
+
+    def slow_cert(*_args: object, **_kwargs: object) -> RegisterStepResult:
+        clock["t"] = 1_120.0
+        return RegisterStepResult("cert", "applied", "renewed")
+
+    def start(*args: object, **_kwargs: object) -> tuple[str, str]:
+        clock["t"] = 1_121.0
+        starts.append(args)
+        return "healed", "started example.service"
+
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_heal.ensure_cert", side_effect=slow_cert),
+        patch("app.catalog_heal.start_down_units", side_effect=start),
+    ):
+        first = _heal(
+            [CERT_FAIL, runtime],
+            apply_cert=True,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            cooldown_seconds=60,
+        )
+        second = _heal(
+            [CERT_FAIL, runtime],
+            apply_cert=True,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+            cooldown_seconds=60,
+        )
+    assert first[1] == HealStepResult("svc", "runtime", "healed", "started example.service")
+    assert _load_state(state_path)["svc:runtime"]["last_attempt_epoch"] == 1_121.0
+    assert second[1].action == "cooldown"
+    assert len(starts) == 1
+
+
 def test_runtime_declaration_problems_do_not_start_or_count_an_attempt(tmp_path: Path) -> None:
     check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
     cases = [
@@ -1345,6 +1406,46 @@ def test_a_refused_dns_heal_does_not_spend_the_attempt_budget(tmp_path: Path) ->
     assert first == [HealStepResult("svc", "dns", "alert-only", refusal)]
     assert second == first
     assert json.loads(state.read_text()).get("svc:dns", {}).get("attempts", 0) == 0
+
+
+def test_a_second_real_run_waits_for_the_state_lock(tmp_path: Path) -> None:
+    # flock is per process, so the holder has to be one. A thread in this process would not block.
+    import multiprocessing
+
+    state_path = tmp_path / "state.json"
+    lock_path = state_path.with_name(f"{state_path.name}.lock")
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    holder = multiprocessing.Process(target=_hold_state_lock, args=(str(lock_path), str(ready), str(release)))
+    holder.start()
+    deadline = time.monotonic() + 5
+    while not ready.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+    def let_go() -> None:
+        time.sleep(0.4)
+        release.write_text("go")
+
+    threading.Thread(target=let_go, daemon=True).start()
+    check = CheckResult("svc", "runtime", "fail", "example.service is inactive")
+    started = time.monotonic()
+    with (
+        patch("app.catalog_heal.socket.gethostname", return_value="box.example"),
+        patch("app.catalog_runtime.subprocess.run", side_effect=_systemctl_script([])),
+    ):
+        _heal(
+            [check],
+            apply_cert=False,
+            apply_dns=False,
+            apply_runtime=True,
+            catalog=_runtime_service(),
+            state_path=state_path,
+        )
+    assert time.monotonic() - started >= 0.3
+    holder.join(timeout=5)
+    assert holder.exitcode == 0
+    assert _load_state(state_path)["svc:runtime"]["attempts"] == 1
 
 
 def test_heal_dns_fails_when_the_dynamic_dns_config_cannot_be_read() -> None:
