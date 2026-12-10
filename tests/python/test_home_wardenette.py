@@ -925,7 +925,6 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
         self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
 
-
     def test_live_dns_grace_does_not_inherit_a_prior_validation_wait(self):
         # Same clock split as the mirror test: an aged first-seen for this HEAD (from an earlier unfinished evaluation)
         # must not make the first live-DNS mismatch look already past HOME_WARDENETTE_LIVE_GRACE.
