@@ -555,6 +555,85 @@ class Pull(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.state, "last-sync")))
         self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
 
+    def test_the_callers_repository_variables_do_not_redirect_the_pull(self) -> None:
+        # --git-dir and --work-tree do not override these: the fast-forward would update some other index (or object
+        # store) and leave the checkout's own index at the old commit.
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(os.path.join(elsewhere, "objects"))
+        self.push_upstream("b.txt", "two")
+        proc = self.run_pull(
+            GIT_INDEX_FILE=os.path.join(elsewhere, "index"),
+            GIT_OBJECT_DIRECTORY=os.path.join(elsewhere, "objects"),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("HOME_WARDENETTE_PULL_UPDATED", proc.stdout)
+        self.assertFalse(os.path.exists(os.path.join(elsewhere, "index")))
+        status = subprocess.run(
+            ["git", "-C", self.checkout, "status", "--porcelain"],
+            env=GIT_ENV,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual((status.returncode, status.stdout), (0, ""), status.stderr)
+
+    def test_a_timeout_kills_a_child_that_ignores_sigterm_and_holds_no_pipe(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import signal
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_group_under_test", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_group_under_test", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        tools = os.path.join(self.tmp, "tools")
+        os.makedirs(tools)
+        pid_file = os.path.join(tools, "child.pid")
+        # A stand-in git: it dies on SIGTERM, its child ignores it and has closed the output pipes.
+        with open(os.path.join(tools, "git"), "w") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                "( trap '' TERM; exec >/dev/null 2>&1; exec sleep 60 ) &\n"
+                'echo $! > "%s"\n'
+                "exec sleep 60\n" % pid_file
+            )
+        os.chmod(os.path.join(tools, "git"), 0o755)
+        cfg = {"git_dir": "/nonexistent", "checkout": "/nonexistent", "git_timeout": 1}
+        with mock.patch.dict(os.environ, {"PATH": tools + os.pathsep + PATH}):
+            status, out = module.pull_git(cfg, "fetch")
+        self.assertEqual(status, 124, out)
+        with open(pid_file) as handle:
+            child = int(handle.read())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            # Not kill(pid, 0): it also succeeds for a zombie, which an init that does not reap can keep around.
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True, timeout=10)
+            if state.stdout.strip()[:1] in ("", "Z"):
+                return
+            time.sleep(0.05)
+        os.kill(child, signal.SIGKILL)  # do not leave it behind
+        self.fail("the child outlived the timeout")
+
+    def test_an_outage_clock_that_cannot_be_recorded_is_reported_and_not_invented(self) -> None:
+        os.makedirs(os.path.join(self.state, "first-failure.tmp"))  # the clock cannot be written
+        shutil.rmtree(self.origin)
+        proc = self.run_pull(HOME_WARDENETTE_PULL_STALE_AFTER="0")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("HOME_WARDENETTE_PULL_FETCH_FAILED", proc.stdout)  # the failure itself is still said
+        self.assertIn("HOME_WARDENETTE_PULL_STATE_UNWRITABLE", proc.stdout)
+        self.assertEqual(self.mails(), 0, proc.stdout)  # no threshold against a made-up start time
+
+    def test_an_unwritable_last_error_does_not_restart_the_outage_clock(self) -> None:
+        os.makedirs(os.path.join(self.state, "last-error.tmp"))
+        with open(os.path.join(self.state, "first-failure"), "w") as handle:
+            handle.write("1000")  # an outage that started long ago
+        shutil.rmtree(self.origin)
+        proc = self.run_pull()
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("HOME_WARDENETTE_PULL_ALERT_SENT", proc.stdout)
+
     def test_an_unknown_argument_is_a_usage_error(self):
         result = self.run_pull("--bogus")
         self.assertEqual(result.returncode, 2)
