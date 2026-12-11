@@ -333,6 +333,45 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
+    def test_a_busy_state_lock_on_a_missing_git_directory_is_busy(self):
+        # Contention must stay exit 0; falling through to GIT_FAILED would fail the unit while another run holds state.
+        import fcntl
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "lock"), "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_BUSY", out)
+        self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
+
+    def test_a_pending_mail_drop_failure_is_reported_with_a_missing_git_directory(self):
+        # flush_mail raises after MAIL_SENT when pending-mail cannot be removed; surface that with GIT_FAILED.
+        import errno
+        import json
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        real_drop = module.drop_state
+
+        def boom(cfg, *names):
+            if "pending-mail" in names:
+                raise OSError(errno.EACCES, "denied", os.path.join(cfg["state"], "pending-mail"))
+            return real_drop(cfg, *names)
+
+        code, out = self.run_in_process(
+            module,
+            mock.patch.object(module, "drop_state", side_effect=boom),
+            extra_env={"HOME_WARDENETTE_GIT_DIR": os.path.join(self.tmp, "nope.git")},
+        )
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_STATE_UNWRITABLE", out)
+        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", out)
+
     def test_status_reports_without_changing_anything(self):
         self.gate()
         code, out = self.gate("--status")
@@ -623,6 +662,8 @@ class Check(GateCase):
             "HOME_WARDENETTE_GIT_DIR": ".git",
             "HOME_WARDENETTE_MIRROR": "mirror",
             "HOME_WARDENETTE_PULL_CHECKOUT": ".",
+            # Direct settings()/pull_settings() calls skip GateCase helpers; clear a developer override.
+            "HOME_WARDENETTE_REPO_LOCK": "",
         }
         with mock.patch.dict(os.environ, env):
             cfg = module.settings()
@@ -931,6 +972,14 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
         self.assertIn("state directory", out)
 
+    def test_repo_lock_must_not_live_under_the_git_directory(self):
+        # A fast-forward can replace refs/objects under a held flock; keep the reserved default by leaving REPO_LOCK unset.
+        bad = os.path.join(self.clone, ".git", "refs", "heads", "main")
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=bad)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("git directory", out)
+
     def test_repo_lock_must_not_live_under_pull_state(self):
         # Cross-mode: the gate refuses a path under HOME_WARDENETTE_PULL_STATE when that env is visible to it.
         pull_state = os.path.join(self.tmp, "pull-state")
@@ -1032,7 +1081,7 @@ class Check(GateCase):
         self.assertEqual(cfg["repo_lock"], os.path.join(git_dir, "home-wardenette-repo"))
 
     def test_open_lock_file_creates_world_writable_and_refuses_a_symlink(self):
-        # Mode 0666 so root and the puller can both open; a symlink must not be followed (or chmod'd) as root.
+        # Create mode 0666 so root and the puller can both open; reopen preserves an existing mode; no symlink follow.
         import errno
 
         module = self.load_module()
@@ -1040,11 +1089,11 @@ class Check(GateCase):
         with module.open_lock_file(path) as handle:
             mode = os.fstat(handle.fileno()).st_mode & 0o777
         self.assertEqual(mode, 0o666)
-        # Re-open repairs a mode other cannot use (create-time fchmod may have failed under a tight umask).
+        # An existing file keeps its permissions (an override may name a private file that was never a lock).
         os.chmod(path, 0o600)
         with module.open_lock_file(path) as handle:
             mode = os.fstat(handle.fileno()).st_mode & 0o777
-        self.assertEqual(mode, 0o666)
+        self.assertEqual(mode, 0o600)
         target = os.path.join(self.tmp, "repo-lock-target")
         with open(target, "w") as handle:
             handle.write("x")
@@ -1056,8 +1105,8 @@ class Check(GateCase):
         self.assertIn(raised.exception.errno, (errno.ELOOP, errno.EPERM))
         self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
 
-    def test_open_lock_file_does_not_repair_mode_through_a_hard_link(self):
-        # Reopen repair must not fchmod a hard-linked target (O_NOFOLLOW does not stop hard links).
+    def test_open_lock_file_does_not_widen_mode_through_a_hard_link(self):
+        # Reopen must not fchmod an existing file (hard link or otherwise).
         module = self.load_module()
         target = os.path.join(self.tmp, "repo-lock-hard-target")
         with open(target, "w") as handle:
@@ -1202,6 +1251,33 @@ class Check(GateCase):
         self.assertEqual(code, 2, err)
         self.assertIn("HOME_WARDENETTE_REPO_LOCK_FAILED", err)
         self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
+    def test_a_repo_lock_error_still_retries_pending_mail(self):
+        # Before the shared repo lock, the gate flushed mail under the state lock; keep that on repo-lock failures.
+        import errno
+        import fcntl
+        import json
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        real_flock = fcntl.flock
+        calls = {"n": 0}
+
+        def enolck_once(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.ENOLCK, "No locks available")
+            return real_flock(fd, op)
+
+        code, err = self.run_in_process(module, mock.patch("fcntl.flock", enolck_once))
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_REPO_LOCK_FAILED", err)
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", err)
+        self.assertEqual(self.mail_count(), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
     def test_changed_areas_tolerates_a_non_utf8_path_outside_the_areas(self):
         # A path that is not valid UTF-8 must be ignored when it is outside dns/dhcp/postfix: decoding the whole list as

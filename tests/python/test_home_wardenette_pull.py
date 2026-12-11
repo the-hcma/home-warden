@@ -368,6 +368,22 @@ class Pull(unittest.TestCase):
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
         self.assertIn("state directory", out)
 
+    def test_repo_lock_must_not_live_under_the_checkout(self):
+        bad = os.path.join(self.checkout, "README.md")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("pull checkout", out)
+
+    def test_repo_lock_must_not_live_under_the_git_directory(self):
+        bad = os.path.join(self.checkout, ".git", "refs", "heads", "main")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("git directory", out)
+
     def test_repo_lock_must_not_live_under_gate_state(self):
         # Cross-mode: --pull refuses a path under HOME_WARDENETTE_STATE when that env is visible to it.
         gate_state = os.path.join(self.tmp, "gate-state")
@@ -740,6 +756,23 @@ class Pull(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("ERROR: HOME_WARDENETTE_PULL_NO_GIT_DIR", result.stdout)
+        self.assertEqual(self.mails(), 1)
+
+    def test_a_missing_git_directory_with_a_held_external_lock_still_records_an_outage(self):
+        # An absolute override outside git_dir can open while git_dir is missing; do not treat that as BUSY.
+        import fcntl
+
+        repo_lock = os.path.join(self.tmp, "external-repo-lock")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_pull(
+                HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "no-such.git"),
+                HOME_WARDENETTE_REPO_LOCK=repo_lock,
+                HOME_WARDENETTE_PULL_STALE_AFTER="0",
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ERROR: HOME_WARDENETTE_PULL_NO_GIT_DIR", result.stdout)
+        self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", result.stdout)
         self.assertEqual(self.mails(), 1)
 
     def test_an_unopenable_lock_file_is_a_failure_not_a_busy_run(self):
