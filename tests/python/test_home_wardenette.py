@@ -1013,6 +1013,24 @@ class Check(GateCase):
             module.open_lock_file(missing)
         self.assertFalse(os.path.isdir(os.path.join(self.tmp, "no-such.git")))
 
+    def test_default_repo_lock_is_allowed_when_git_dir_is_under_state(self):
+        # The under-state ban applies to HOME_WARDENETTE_REPO_LOCK overrides only — not the default under git_dir.
+        from unittest import mock
+
+        module = self.load_module()
+        git_dir = os.path.join(self.state, "nested.git")
+        os.makedirs(git_dir, exist_ok=True)
+        env = {
+            "HOME_WARDENETTE_GIT_DIR": git_dir,
+            "HOME_WARDENETTE_MIRROR": self.mirror,
+            "HOME_WARDENETTE_POSTFIX_DIR": "postfix/gatehost",
+            "HOME_WARDENETTE_STATE": self.state,
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("HOME_WARDENETTE_REPO_LOCK", None)
+            cfg = module.settings()
+        self.assertEqual(cfg["repo_lock"], os.path.join(git_dir, "home-wardenette-repo"))
+
     def test_open_lock_file_creates_world_writable_and_refuses_a_symlink(self):
         # Mode 0666 so root and the puller can both open; a symlink must not be followed (or chmod'd) as root.
         import errno

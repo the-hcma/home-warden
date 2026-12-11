@@ -195,17 +195,20 @@ def repo_lock_setting(git_dir: str, state: str) -> str:
             "HOME_WARDENETTE_BAD_SETTING",
             "HOME_WARDENETTE_REPO_LOCK must not be the mode state lock (%s)" % os.path.realpath(state_lock),
         )
-    # State files (apply-enabled, …) are replaced under the mode lock; a flock on one of those paths would not exclude.
-    state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
-    gate_state = os.environ.get("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette")
-    pull_state = os.environ.get("HOME_WARDENETTE_PULL_STATE", os.path.join(state_home, "home-wardenette-pull"))
-    for root in (state, gate_state, pull_state):
-        if _path_under(path, root):
-            raise Gate(
-                "HOME_WARDENETTE_BAD_SETTING",
-                "HOME_WARDENETTE_REPO_LOCK must not live under a mode state directory (%s): %s"
-                % (os.path.realpath(root), path),
-            )
+    # Explicit overrides only: the default lives under git_dir, and blaming REPO_LOCK when the operator never set it
+    # (e.g. git_dir under /var/lib/home-wardenette) is wrong. State files (apply-enabled, …) are replaced under the mode
+    # lock; a flock on one of those paths would not exclude.
+    if raw:
+        state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        gate_state = os.environ.get("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette")
+        pull_state = os.environ.get("HOME_WARDENETTE_PULL_STATE", os.path.join(state_home, "home-wardenette-pull"))
+        for root in (state, gate_state, pull_state):
+            if _path_under(path, root):
+                raise Gate(
+                    "HOME_WARDENETTE_BAD_SETTING",
+                    "HOME_WARDENETTE_REPO_LOCK must not live under a mode state directory (%s): %s"
+                    % (os.path.realpath(root), path),
+                )
     return path
 
 
