@@ -452,11 +452,12 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
             "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(module.fcntl, "flock", enolck),
             redirect_stdout(out),
             redirect_stderr(err),
@@ -500,11 +501,12 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
             "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(module.fcntl, "flock", eacces),
             redirect_stdout(out),
             redirect_stderr(err),
@@ -545,11 +547,12 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
             "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(module.fcntl, "flock", enolck),
             redirect_stdout(out),
             redirect_stderr(err),
@@ -573,6 +576,103 @@ class Pull(unittest.TestCase):
         self.assertIn("HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", out)
         self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
         self.assertTrue(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_a_repo_lock_failure_superseded_by_a_newer_sync_is_not_recorded(self):
+        # Another pull can sync and clear the outage before this run takes the state lock.
+        import errno
+        import importlib.machinery
+        import importlib.util
+        import io
+        import time
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_repo_lock_superseded", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_repo_lock_superseded", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        os.makedirs(self.state, exist_ok=True)
+        now = int(time.time())
+        with open(os.path.join(self.state, "last-sync"), "w") as handle:
+            handle.write("%d\n" % now)
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(module.time, "time", return_value=now),
+            mock.patch.object(module, "open_lock_file", side_effect=OSError(errno.EACCES, "Permission denied")),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 0, text)
+        self.assertIn("HOME_WARDENETTE_PULL_REPO_LOCK_SUPERSEDED", text)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_a_git_dir_that_returns_while_waiting_retries_the_repo_lock_path(self):
+        # missing_git must not record PULL_NO_GIT_DIR when the directory is back under the state lock.
+        import importlib.machinery
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_git_dir_returned", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_git_dir_returned", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        git_dir = os.path.join(self.checkout, ".git")
+        seen = {"n": 0}
+        real_isdir = module.os.path.isdir
+
+        def isdir(path):
+            if module.os.path.abspath(path) == module.os.path.abspath(git_dir):
+                seen["n"] += 1
+                # First check: missing. Under the state lock (second check from missing_git): present.
+                return seen["n"] > 1
+            return real_isdir(path)
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": git_dir,
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(module.os.path, "isdir", isdir),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("HOME_WARDENETTE_PULL_NO_GIT_DIR", text)
+        self.assertTrue(
+            "HOME_WARDENETTE_PULL_UNCHANGED" in text or "HOME_WARDENETTE_PULL_UPDATED" in text,
+            text,
+        )
 
     def test_a_busy_state_lock_after_repo_lock_failure_is_busy_not_an_outage(self):
         import errno
@@ -606,13 +706,14 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
             "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
         with open(os.path.join(self.state, "lock"), "w") as holder:
             fcntl.flock(holder, fcntl.LOCK_EX)
             with (
-                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.dict(os.environ, env, clear=True),
                 mock.patch.object(module.fcntl, "flock", repo_enolck_then_real),
                 redirect_stdout(out),
                 redirect_stderr(err),
@@ -648,11 +749,12 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
             "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(module.fcntl, "flock", enolck),
             redirect_stdout(out),
             redirect_stderr(err),

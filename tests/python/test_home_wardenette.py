@@ -1279,6 +1279,32 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
+    def test_a_busy_repo_lock_still_retries_pending_mail(self):
+        # Contention on the shared repo lock must still flush under the free state lock (no Git).
+        import fcntl
+        import json
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock-busy-mail")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=repo_lock)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_BUSY", out)
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", out)
+        self.assertEqual(self.mail_count(), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
+    def test_a_missing_git_directory_reports_an_unopenable_state_lock(self):
+        # A directory at state/lock must not hide behind GIT_FAILED alone.
+        os.makedirs(os.path.join(self.state, "lock"))
+        code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_STATE_UNWRITABLE", out)
+        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+
     def test_changed_areas_tolerates_a_non_utf8_path_outside_the_areas(self):
         # A path that is not valid UTF-8 must be ignored when it is outside dns/dhcp/postfix: decoding the whole list as
         # UTF-8 would raise before those paths are filtered.

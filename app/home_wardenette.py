@@ -99,7 +99,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import IO, Any
 
 # flock(LOCK_NB) reports these when another holder has the lock. Anything else (ENOLCK, …) is a real failure.
 LOCK_HELD = (errno.EAGAIN, errno.EWOULDBLOCK)  # EACCES is a permission denial, not contention
@@ -148,13 +148,6 @@ def required(name):
     if not value:
         raise Gate("HOME_WARDENETTE_BAD_SETTING", "%s is not set" % name)
     return os.path.abspath(value)  # git runs from another directory: a relative path would mean something else there
-
-
-def _path_under(path: str, root: str) -> bool:
-    """True when path is root or a descendant, after realpath (so a symlink out of state is not treated as inside it)."""
-    real_path = os.path.realpath(path)
-    real_root = os.path.realpath(root)
-    return real_path == real_root or real_path.startswith(real_root + os.sep)
 
 
 def repo_lock_setting(git_dir: str, state: str) -> str:
@@ -244,7 +237,7 @@ def postfix_dir():
     return "/".join(parts)
 
 
-def settings(*, require_repo_lock: bool = True):
+def settings(*, require_repo_lock: bool = True) -> dict[str, Any]:
     env = os.environ.get
     git_dir = required("HOME_WARDENETTE_GIT_DIR")
     state = env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette")
@@ -279,19 +272,20 @@ def note(event, /, **fields):
     print("NOTE: %s%s" % (event, "".join(" %s=%s" % kv for kv in fields.items())), flush=True)
 
 
-def open_lock_file(path: str):
+def open_lock_file(path: str) -> IO[str]:
     """Create or open a lock file for flock. On exclusive create, mode 0666 so root (the gate) and the puller can both open
-    the shared repo lock (umask is overridden with fchmod; failure unlinks the new file so a later reopen cannot leave an
-    unopenable inode). An existing file keeps its permissions: an absolute override can name a private file that was never
-    provisioned as a lock, and widening it to 0666 would be wrong — the operator must create the dedicated lock with a
-    shared mode. O_NOFOLLOW refuses symlinks. Does not create parent directories: the default repo lock lives under
-    git_dir, and mkdir of a missing git_dir would hide HOME_WARDENETTE_PULL_NO_GIT_DIR."""
-    created = False
+    the shared repo lock (umask is overridden with fchmod). An existing file keeps its permissions: an absolute override can
+    name a private file that was never provisioned as a lock, and widening it to 0666 would be wrong — the operator must
+    create the dedicated lock with a shared mode. O_NOFOLLOW refuses symlinks. Does not create parent directories: the
+    default repo lock lives under git_dir, and mkdir of a missing git_dir would hide HOME_WARDENETTE_PULL_NO_GIT_DIR.
+    After the name is published, a setup failure closes the descriptor but does not unlink: another process may already
+    hold a flock on that inode, and removing the name would let a later create lock a different inode beside it."""
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
         created = True
     except FileExistsError:
         fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        created = False
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -307,11 +301,6 @@ def open_lock_file(path: str):
     except Exception:
         if fd >= 0:
             os.close(fd)
-        if created:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
         raise
 
 
@@ -778,33 +767,39 @@ def flush_mail(cfg):
 
 def flush_mail_under_state_lock(cfg: dict[str, Any]) -> int | None:
     """Retry queued gate mail without the repo lock (missing git_dir / unopenable repo lock). Returns 0 when the state
-    lock is held elsewhere (busy skip), 2 on a non-contention flock failure, and None after a flush attempt or when the
-    lock file itself cannot be opened. Never runs Git."""
+    lock is held elsewhere (busy skip), 2 on a non-contention flock failure or when the lock file itself cannot be
+    opened, and None after a flush attempt. Never runs Git."""
     lock_path = os.path.join(cfg["state"], "lock")
     try:
-        with open(lock_path, "w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno in LOCK_HELD:
-                    note("HOME_WARDENETTE_BUSY", lock=lock_path)
-                    return 0
-                print(
-                    "ERROR: HOME_WARDENETTE_LOCK_FAILED %s: %s" % (lock_path, exc),
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return 2
-            try:
-                flush_mail(cfg)
-            except OSError as mail_exc:
-                print(
-                    "ERROR: HOME_WARDENETTE_STATE_UNWRITABLE %s" % mail_exc,
-                    file=sys.stderr,
-                    flush=True,
-                )
-    except OSError:
-        pass
+        lock = open(lock_path, "w")
+    except OSError as exc:
+        print(
+            "ERROR: HOME_WARDENETTE_STATE_UNWRITABLE cannot open %s: %s" % (lock_path, exc),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in LOCK_HELD:
+                note("HOME_WARDENETTE_BUSY", lock=lock_path)
+                return 0
+            print(
+                "ERROR: HOME_WARDENETTE_LOCK_FAILED %s: %s" % (lock_path, exc),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        try:
+            flush_mail(cfg)
+        except OSError as mail_exc:
+            print(
+                "ERROR: HOME_WARDENETTE_STATE_UNWRITABLE %s" % mail_exc,
+                file=sys.stderr,
+                flush=True,
+            )
     return None
 
 
@@ -1643,7 +1638,7 @@ def status(cfg):
 # ---- --pull: keep the checkout current (runs as the puller's user, the only user with the repository credential) ----
 
 
-def pull_settings(*, require_repo_lock: bool = True):
+def pull_settings(*, require_repo_lock: bool = True) -> dict[str, Any]:
     env = os.environ.get
     state_home = env("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     git_dir = required("HOME_WARDENETTE_GIT_DIR")
@@ -1777,7 +1772,7 @@ def pull_status(cfg):
     return 0
 
 
-def pull_fail(cfg, code, message):
+def pull_fail(cfg: dict[str, Any], code: str, message: str) -> int:
     """Record the failure, mail once per outage when it has lasted long enough, return 1."""
     now = int(time.time())
     try:
@@ -1923,10 +1918,12 @@ def pull_with_state_lock(cfg: dict[str, Any], then: Callable[[dict[str, Any]], i
         return then(cfg)
 
 
-def pull_record_repo_lock_failure(cfg, code, message):
+def pull_record_repo_lock_failure(cfg: dict[str, Any], code: str, message: str) -> int:
     """Skip Git after a persistent repo-lock failure. When the pull state lock is free, record an outage so --pull --status
     and the staleness mail can see it; normal lock contention is still a busy skip, not an outage. Without the state lock,
-    print the repo-lock error and exit 2 without inventing outage state (#328 finding 7)."""
+    print the repo-lock error and exit 2 without inventing outage state (#328 finding 7). If a concurrent pull already
+    wrote last-sync at or after this failure was observed, skip recording so a superseded error cannot revive the outage."""
+    failed_at = int(time.time())
     try:
         lock = open(os.path.join(cfg["state"], "lock"), "w")
     except OSError as exc:
@@ -1949,10 +1946,19 @@ def pull_record_repo_lock_failure(cfg, code, message):
                 flush=True,
             )
             return 2
+        last_sync = read_state(cfg, "last-sync")
+        if last_sync.isdigit() and int(last_sync) >= failed_at:
+            note(
+                "HOME_WARDENETTE_PULL_REPO_LOCK_SUPERSEDED",
+                code=code,
+                last_sync=last_sync,
+                failed_at=str(failed_at),
+            )
+            return 0
         return pull_fail(cfg, code, message)
 
 
-def pull(cfg):
+def pull(cfg: dict[str, Any]) -> int:
     try:
         os.makedirs(cfg["state"], exist_ok=True)
     except OSError as exc:
@@ -1965,23 +1971,31 @@ def pull(cfg):
     # pull's own git writes. Mode state lock still serialises two pulls' outage-state updates. The default lock lives
     # under git_dir and open_lock_file does not mkdir it: a missing git_dir must stay PULL_NO_GIT_DIR, not a created empty dir.
     # An absolute override can open before git_dir exists; route that case through the state lock first so a held
-    # external lock cannot turn a missing-directory outage into a busy skip.
+    # external lock cannot turn a missing-directory outage into a busy skip. If git_dir returns while waiting for the
+    # state lock, release it and retry the normal repo-lock path instead of recording a false outage.
     def missing_git(_cfg: dict[str, Any]) -> int:
+        if os.path.isdir(cfg["git_dir"]):
+            raise _GitDirReturned()
         if not os.path.isdir(cfg["checkout"]):
             return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_CHECKOUT", "%s is not a directory" % cfg["checkout"])
         return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_GIT_DIR", "%s is not a directory" % cfg["git_dir"])
 
-    if not os.path.isdir(cfg["git_dir"]):
-        return pull_with_state_lock(cfg, missing_git)
-    try:
-        repo = open_lock_file(cfg["repo_lock"])
-    except OSError as exc:
-        if os.path.isdir(cfg["git_dir"]):
-            return pull_record_repo_lock_failure(
-                cfg, "HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", "%s: %s" % (cfg["repo_lock"], exc)
-            )
-        # Directory disappeared between the check above and open: record the outage under the state lock only.
-        return pull_with_state_lock(cfg, missing_git)
+    while True:
+        try:
+            if not os.path.isdir(cfg["git_dir"]):
+                return pull_with_state_lock(cfg, missing_git)
+            try:
+                repo = open_lock_file(cfg["repo_lock"])
+            except OSError as exc:
+                if os.path.isdir(cfg["git_dir"]):
+                    return pull_record_repo_lock_failure(
+                        cfg, "HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", "%s: %s" % (cfg["repo_lock"], exc)
+                    )
+                # Directory disappeared between the check above and open: record the outage under the state lock only.
+                return pull_with_state_lock(cfg, missing_git)
+            break
+        except _GitDirReturned:
+            continue
     with repo:
         try:
             fcntl.flock(repo, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1993,7 +2007,7 @@ def pull(cfg):
                 cfg, "HOME_WARDENETTE_REPO_LOCK_FAILED", "%s: %s" % (cfg["repo_lock"], exc)
             )
 
-        def under_locks(_cfg):
+        def under_locks(_cfg: dict[str, Any]) -> int:
             # From here on every failure goes through pull_fail, so it counts toward the staleness alarm.
             if not os.path.isdir(cfg["checkout"]):
                 return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_CHECKOUT", "%s is not a directory" % cfg["checkout"])
@@ -2063,7 +2077,7 @@ def pull(cfg):
         return pull_with_state_lock(cfg, under_locks)
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -2098,8 +2112,8 @@ def main(argv=None):
         # state lock only: do not run Git without the repo lock.
         if not os.path.isdir(cfg["git_dir"]):
             mail_status = flush_mail_under_state_lock(cfg)
-            if mail_status is not None:
-                return mail_status
+            if mail_status == 0:
+                return 0
             print(
                 "ERROR: HOME_WARDENETTE_GIT_FAILED %s is not a directory" % cfg["git_dir"],
                 file=sys.stderr,
@@ -2121,6 +2135,7 @@ def main(argv=None):
                 fcntl.flock(repo, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 if exc.errno in LOCK_HELD:
+                    flush_mail_under_state_lock(cfg)
                     note("HOME_WARDENETTE_BUSY", lock=cfg["repo_lock"])
                     return 0
                 flush_mail_under_state_lock(cfg)
@@ -2152,6 +2167,17 @@ def main(argv=None):
     except OSError as exc:
         print("ERROR: HOME_WARDENETTE_STATE_UNWRITABLE %s" % exc, file=sys.stderr, flush=True)
         return 2
+
+
+class _GitDirReturned(Exception):
+    """git_dir appeared while waiting for the pull state lock; retry the normal repo-lock path."""
+
+
+def _path_under(path: str, root: str) -> bool:
+    """True when path is root or a descendant, after realpath (so a symlink out of state is not treated as inside it)."""
+    real_path = os.path.realpath(path)
+    real_root = os.path.realpath(root)
+    return real_path == real_root or real_path.startswith(real_root + os.sep)
 
 
 if __name__ == "__main__":
