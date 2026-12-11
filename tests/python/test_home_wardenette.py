@@ -931,6 +931,16 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
         self.assertIn("state directory", out)
 
+    def test_repo_lock_must_not_live_under_pull_state(self):
+        # Cross-mode: the gate refuses a path under HOME_WARDENETTE_PULL_STATE when that env is visible to it.
+        pull_state = os.path.join(self.tmp, "pull-state")
+        os.makedirs(pull_state, exist_ok=True)
+        bad = os.path.join(pull_state, "last-error")
+        code, out = self.gate(HOME_WARDENETTE_PULL_STATE=pull_state, HOME_WARDENETTE_REPO_LOCK=bad)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state directory", out)
+
     def test_repo_lock_must_not_alias_the_state_lock(self):
         # A second LOCK_EX on the same inode is always BUSY, so every run would no-op successfully.
         alias = os.path.join(self.state, "lock")

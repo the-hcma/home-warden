@@ -55,7 +55,7 @@ fact of the host:
   HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, applied-postfix-dir, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
-  HOME_WARDENETTE_REPO_LOCK    $GIT_DIR/home-wardenette-repo   shared flock for --pull and --check/--apply (taken before each mode's state lock; --status skips it and does not validate this setting). Default lives under the git directory (so a work-tree status stays clean) but is not created by mkdir of a missing git_dir. An override must be an absolute path, must not end in .lock (pull_stale_locks would treat that as a killed git's lock), and must not live under either mode's state directory (those files are replaced and would not exclude). Mode 0666 so root and the puller can both open it.
+  HOME_WARDENETTE_REPO_LOCK    $GIT_DIR/home-wardenette-repo   shared flock for --pull and --check/--apply (taken before each mode's state lock; --status skips it and does not validate this setting). Default lives under the git directory (so a work-tree status stays clean) but is not created by mkdir of a missing git_dir. An override must be an absolute path, must not end in .lock (pull_stale_locks would treat that as a killed git's lock), and must not live under this process's view of either mode's state directory (HOME_WARDENETTE_STATE / HOME_WARDENETTE_PULL_STATE or their defaults for this user — a root gate does not see the puller's ~ unless PULL_STATE is exported). Mode 0666 so root and the puller can both open it.
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
   HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
   HOME_WARDENETTE_POSTFIX_ETC  /etc/postfix
@@ -158,9 +158,11 @@ def _path_under(path: str, root: str) -> bool:
 def repo_lock_setting(git_dir: str, state: str) -> str:
     """Shared flock path for --pull and --check/--apply. An override must be absolute (pull and gate from different cwd
     would otherwise resolve different files). Must not end in .lock (pull_stale_locks would unlink it), must not live under
-    either mode's state directory (those files are replaced, e.g. apply-enabled before the repo lock), and must not be the
-    mode's state/lock inode (a second flock on the same inode is always BUSY). Comparison uses realpath (and inode when both
-    exist) so a symlinked state directory or a hard link cannot bypass the alias check."""
+    this process's view of either mode's state directory (HOME_WARDENETTE_STATE / HOME_WARDENETTE_PULL_STATE or their
+    defaults for this user — those files are replaced, e.g. apply-enabled before the repo lock; a root gate does not see
+    the puller's home unless PULL_STATE is exported), and must not be the mode's state/lock inode (a second flock on the
+    same inode is always BUSY). Comparison uses realpath (and inode when both exist) so a symlinked state directory or a
+    hard link cannot bypass the alias check."""
     raw = os.environ.get("HOME_WARDENETTE_REPO_LOCK", "")
     if raw and not os.path.isabs(raw):
         raise Gate(
