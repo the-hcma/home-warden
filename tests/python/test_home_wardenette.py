@@ -1297,6 +1297,88 @@ class Apply(GateCase):
         with open(os.path.join(self.state, "confirmed")) as handle:
             self.assertEqual(handle.read().strip(), before)
 
+    def test_postfix_rebind_persists_diff_base_across_mirror_wait(self):
+        # A DHCP-only rebind that returns for a torn mirror must remember the prior confirmed revision. Otherwise the
+        # retry sees an empty confirmed and selects every area, reloading DNS before DHCP (and a DNS failure can block it).
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        prior = self.head_full()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync(skip=("dhcp/dhcpd.conf",))
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+        with open(os.path.join(self.state, "rebind-base")) as handle:
+            self.assertEqual(handle.read().strip(), prior)
+        with open(os.path.join(self.state, "owed-areas")) as handle:
+            self.assertEqual(handle.read().strip(), "dhcp")
+        self.sync()
+        before_dns = len([c for c in self.calls() if c.endswith(" purge") or c.endswith(" rediscover")])
+        before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp + 1)
+        self.assertEqual(
+            len([c for c in self.calls() if c.endswith(" purge") or c.endswith(" rediscover")]), before_dns
+        )
+        self.assertFalse(os.path.exists(os.path.join(self.state, "rebind-base")))
+
+    def test_pending_apply_survives_apply_enabled_stamp_after_confirm(self):
+        # Upgrade race past the post-confirm apply-enabled read: --check writes confirmed, the read still sees no marker,
+        # then a busy --apply stamps apply-enabled before the lock. A durable pending-apply handoff must keep the next
+        # --apply from treating the DHCP change as already done.
+        from unittest import mock
+
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        before = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        module = self.load_module()
+        real_write = module.write_state
+        real_drop = module.drop_state
+        confirmed_written = {"done": False}
+
+        def track_confirmed(cfg, name, text):
+            real_write(cfg, name, text)
+            if name == "confirmed":
+                confirmed_written["done"] = True
+
+        def stamp_after_confirm_clear(cfg, *names):
+            if confirmed_written["done"] and "first-seen" in names:
+                real_write(cfg, "apply-enabled", "1")
+            real_drop(cfg, *names)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.multiple(
+                module,
+                write_state=track_confirmed,
+                drop_state=stamp_after_confirm_clear,
+            ),
+            ("--check",),
+            self.apply_env,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", err)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertNotEqual(handle.read().strip(), before)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertTrue(pending.startswith(before + " "), pending)
+        self.assertIn("dhcp", pending)
+        before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp + 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-apply")))
+
     def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
         # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
         # interpreter or a missing module must not make the gate reload DNS (and purge its cache) over and over.

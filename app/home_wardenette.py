@@ -52,7 +52,7 @@ Settings come from the environment. The ones marked (required) have no default, 
 fact of the host:
   HOME_WARDENETTE_GIT_DIR      (required)  the puller's git directory; the gate only reads it
   HOME_WARDENETTE_MIRROR       (required)  the mirror of the work tree that the services read
-  HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, alerted, last-run, HOLD)
+  HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
@@ -1024,7 +1024,9 @@ def check(cfg, force=False):
     if cfg.get("apply"):
         write_state(cfg, "apply-enabled", "1")
     recorded_dir = read_state(cfg, "postfix-dir")
-    rebind_base = ""
+    # Survives a mirror/live wait after a Postfix-dir rebind dropped confirmed: without it the retry diffs from empty
+    # and selects every area.
+    rebind_base = read_state(cfg, "rebind-base")
     rebind_layout = False  # revalidate Postfix on a directory switch without expanding the restart list
     if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
         # Another Postfix directory means the old confirmation does not cover this host layout. Report-only must never
@@ -1064,11 +1066,12 @@ def check(cfg, force=False):
                 "grace-live",
                 "attempts",
             )
+            if previous:
+                # Persist even when merged is empty so a mirror-wait retry does not fall back to an empty diff base.
+                rebind_base = previous
+                write_state(cfg, "rebind-base", previous)
             if merged:
                 write_state(cfg, "owed-areas", ",".join(merged))
-                # confirmed is empty after the drop; keep the old revision as the apply diff base so a DHCP-only owed set
-                # does not become "every area" (which would reload PowerDNS before the DHCP restart and can block it).
-                rebind_base = previous
             rebind_layout = True
             note(
                 "HOME_WARDENETTE_POSTFIX_DIR_CHANGED",
@@ -1081,6 +1084,19 @@ def check(cfg, force=False):
         write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     confirmed = read_state(cfg, "confirmed")
     owed_early = [a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES]
+    # Durable handoff from a --check that confirmed service work during the upgrade window (no apply-enabled yet): a
+    # concurrent busy --apply can stamp the marker after the final apply-enabled read. pending-apply keeps the prior
+    # revision and areas so the next --apply does not exit unchanged.
+    pending_raw = read_state(cfg, "pending-apply").split(None, 1)
+    pending_base = ""
+    pending_areas = []
+    if pending_raw:
+        pending_base = "" if pending_raw[0] == "-" else pending_raw[0]
+        if len(pending_raw) == 2:
+            pending_areas = [a for a in pending_raw[1].split(",") if a in AREA_NAMES]
+    if cfg.get("apply") and pending_areas:
+        owed_early = sorted(set(owed_early) | set(pending_areas))
+        write_state(cfg, "owed-areas", ",".join(owed_early))
     baseline = cfg.get("apply") and not confirmed and not owed_early
     if (
         baseline
@@ -1108,21 +1124,31 @@ def check(cfg, force=False):
         len(seen) == 2 and seen[0] == head
     )  # an earlier evaluation of this HEAD did not finish (a forced run, a wait)
     if confirmed == head and not force and not unresolved and not rebind_layout:
-        note("HOME_WARDENETTE_UNCHANGED", head=head[:7])
-        return 0
-    # Diff base: the last confirmation, or the revision preserved across a Postfix-dir rebind with owed work.
+        # An --apply must still run when owed work or a check handoff remains for this HEAD.
+        if not (cfg.get("apply") and (owed_early or pending_areas)):
+            if not cfg.get("apply") and not read_state(cfg, "apply-enabled"):
+                # Check-only: discard a stale handoff once HEAD is already confirmed and no apply host appeared.
+                drop_state(cfg, "pending-apply")
+            note("HOME_WARDENETTE_UNCHANGED", head=head[:7])
+            return 0
+    # Diff base: last confirmation, Postfix rebind survivor, or the revision a check handoff still owes.
     diff_base = confirmed or rebind_base
-    # A HEAD that is already confirmed is evaluated in full when it is evaluated again (forced, or unfinished before).
-    everything = force or confirmed == head
+    if cfg.get("apply") and pending_base and confirmed == head:
+        # confirmed already advanced past the unapplied work; diff from the handoff base instead.
+        diff_base = pending_base
+    # A HEAD that is already confirmed is evaluated in full when it is evaluated again (forced, or unfinished before),
+    # except an apply that is only finishing a pending-apply/owed handoff (diff against the handoff base).
+    everything = force or (confirmed == head and not (cfg.get("apply") and (owed_early or pending_areas)))
     areas = sorted(AREA_NAMES) if everything else changed_areas(cfg, diff_base, head)
     # What is applied: everything only on an explicit --apply --force. An evaluation that merely repeats (an unfinished or a
     # --check --force one) applies the areas that changed since the confirmed commit, which is none for a confirmed HEAD.
     owed = [
         a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES
     ]  # started by an earlier run (this or an older commit), not confirmed
+    own = sorted(AREA_NAMES) if force and cfg.get("apply") else changed_areas(cfg, diff_base, head, inputs=False)
     cfg = dict(
         cfg,
-        own=sorted(AREA_NAMES) if force and cfg.get("apply") else changed_areas(cfg, diff_base, head, inputs=False),
+        own=own,
         owed=owed,
         forced=force,
         base=diff_base,
@@ -1288,6 +1314,10 @@ def evaluate(cfg, head, areas, snap):
         return 0
     prior_confirmed = read_state(cfg, "confirmed")
     prior_postfix_dir = read_state(cfg, "postfix-dir")
+    # Handoff before confirmed: if a busy --apply stamps apply-enabled after the final marker read below, the next apply
+    # still sees the prior revision and areas instead of treating HEAD as already applied.
+    if to_apply and not cfg.get("apply") and not cfg.get("baseline"):
+        write_state(cfg, "pending-apply", "%s %s" % (prior_confirmed or "-", ",".join(to_apply)))
     write_state(cfg, "confirmed", head)
     # Check-only rebind: record the new directory only together with a successful confirmation.
     if cfg.get("rebind_layout") and not cfg.get("apply"):
@@ -1312,8 +1342,7 @@ def evaluate(cfg, head, areas, snap):
         return 0
     if cfg.get("apply") or cfg.get("baseline"):
         write_state(cfg, "apply-enabled", "1")
-    drop_state(
-        cfg,
+    clear = [
         "first-seen",
         "grace-mirror",
         "grace-live",
@@ -1323,7 +1352,13 @@ def evaluate(cfg, head, areas, snap):
         "applied-areas",
         "apply-error",
         "owed-areas",
-    )
+        "rebind-base",
+    ]
+    if cfg.get("apply") or cfg.get("baseline") or not to_apply:
+        # Apply finishes the handoff; a check with no service work drops a stale one. A check that just recorded to_apply
+        # leaves pending-apply for a concurrent busy --apply that stamps after this read.
+        clear.append("pending-apply")
+    drop_state(cfg, *clear)
     if areas:
         note("HOME_WARDENETTE_CONFIRMED", head=head[:7], areas=",".join(areas))
     else:
