@@ -136,6 +136,8 @@ class GateCase(unittest.TestCase):
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
             "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            # Isolate from a developer's exported override (e.g. ending in .lock).
+            "HOME_WARDENETTE_REPO_LOCK": "",
         }
         env.update(overrides)
         proc = subprocess.run(
@@ -179,6 +181,8 @@ class GateCase(unittest.TestCase):
             "HOME_WARDENETTE_POSTFIX_DIR": "postfix/gatehost",
             "HOME_WARDENETTE_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            # Isolate from a developer's exported override unless the test sets one.
+            "HOME_WARDENETTE_REPO_LOCK": "",
         }
         env.update(extra_env or {})
         err = io.StringIO()
@@ -314,6 +318,60 @@ class Check(GateCase):
         code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", out)
+
+    def test_a_missing_git_directory_still_retries_pending_mail(self):
+        # Take the state lock only to flush queued mail; do not run Git without the repo lock.
+        import json
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertEqual(self.mail_count(), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
+    def test_a_busy_state_lock_on_a_missing_git_directory_is_busy(self):
+        # Contention must stay exit 0; falling through to GIT_FAILED would fail the unit while another run holds state.
+        import fcntl
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "lock"), "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_BUSY", out)
+        self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
+
+    def test_a_pending_mail_drop_failure_is_reported_with_a_missing_git_directory(self):
+        # flush_mail raises after MAIL_SENT when pending-mail cannot be removed; that is STATE_UNWRITABLE exit 2
+        # (do not overlay GIT_FAILED — the helper already reported the actionable failure).
+        import errno
+        import json
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        real_drop = module.drop_state
+
+        def boom(cfg, *names):
+            if "pending-mail" in names:
+                raise OSError(errno.EACCES, "denied", os.path.join(cfg["state"], "pending-mail"))
+            return real_drop(cfg, *names)
+
+        code, out = self.run_in_process(
+            module,
+            mock.patch.object(module, "drop_state", side_effect=boom),
+            extra_env={"HOME_WARDENETTE_GIT_DIR": os.path.join(self.tmp, "nope.git")},
+        )
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_STATE_UNWRITABLE", out)
+        self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", out)
 
     def test_status_reports_without_changing_anything(self):
         self.gate()
@@ -605,6 +663,8 @@ class Check(GateCase):
             "HOME_WARDENETTE_GIT_DIR": ".git",
             "HOME_WARDENETTE_MIRROR": "mirror",
             "HOME_WARDENETTE_PULL_CHECKOUT": ".",
+            # Direct settings()/pull_settings() calls skip GateCase helpers; clear a developer override.
+            "HOME_WARDENETTE_REPO_LOCK": "",
         }
         with mock.patch.dict(os.environ, env):
             cfg = module.settings()
@@ -877,6 +937,189 @@ class Check(GateCase):
         self.assertEqual(code, 0)
         self.assertIn("HOME_WARDENETTE_BUSY", out)
 
+    def test_a_held_repo_lock_makes_the_gate_busy(self):
+        # #328 finding 15/17: gate and pull share HOME_WARDENETTE_REPO_LOCK so a pull cannot move
+        # the checkout under a running gate (and the gate's git reads are covered by that lock).
+        import fcntl
+
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=repo_lock)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_BUSY", out)
+        self.assertIn(repo_lock, out)
+
+    def test_repo_lock_must_not_end_in_lock_suffix(self):
+        # pull_stale_locks would otherwise unlink a custom $GIT_DIR/*.lock while the flock is held.
+        bad = os.path.join(self.clone, ".git", "repo.lock")
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=bad)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn(".lock", out)
+
+    def test_repo_lock_override_must_be_absolute(self):
+        # Relative overrides resolve per cwd; pull and gate would take different files.
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK="relative-repo-lock")
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("absolute", out)
+
+    def test_repo_lock_must_not_live_under_state(self):
+        # apply-enabled is replaced before the repo lock; a flock on that path would not exclude a concurrent pull.
+        bad = os.path.join(self.state, "apply-enabled")
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=bad)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state directory", out)
+
+    def test_repo_lock_must_not_live_under_the_git_directory(self):
+        # A fast-forward can replace refs/objects under a held flock; keep the reserved default by leaving REPO_LOCK unset.
+        bad = os.path.join(self.clone, ".git", "refs", "heads", "main")
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=bad)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("git directory", out)
+
+    def test_repo_lock_must_not_live_under_pull_state(self):
+        # Cross-mode: the gate refuses a path under HOME_WARDENETTE_PULL_STATE when that env is visible to it.
+        pull_state = os.path.join(self.tmp, "pull-state")
+        os.makedirs(pull_state, exist_ok=True)
+        bad = os.path.join(pull_state, "last-error")
+        code, out = self.gate(HOME_WARDENETTE_PULL_STATE=pull_state, HOME_WARDENETTE_REPO_LOCK=bad)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state directory", out)
+
+    def test_repo_lock_must_not_alias_the_state_lock(self):
+        # A second LOCK_EX on the same inode is always BUSY, so every run would no-op successfully.
+        alias = os.path.join(self.state, "lock")
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=alias)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state lock", out)
+
+    def test_repo_lock_must_not_alias_a_symlinked_state_lock(self):
+        # abspath alone misses STATE as a symlink to another directory; realpath must catch it.
+        real_state = os.path.join(self.tmp, "real-state")
+        os.makedirs(real_state, exist_ok=True)
+        link_state = os.path.join(self.tmp, "link-state")
+        os.symlink(real_state, link_state)
+        alias = os.path.join(real_state, "lock")
+        code, out = self.gate(HOME_WARDENETTE_STATE=link_state, HOME_WARDENETTE_REPO_LOCK=alias)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state lock", out)
+
+    def test_repo_lock_must_not_alias_a_hardlinked_state_lock(self):
+        os.makedirs(self.state, exist_ok=True)
+        state_lock = os.path.join(self.state, "lock")
+        with open(state_lock, "w") as handle:
+            handle.write("")
+        hard = os.path.join(self.tmp, "hard-repo-lock")
+        os.link(state_lock, hard)
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=hard)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state lock", out)
+
+    def test_status_does_not_take_the_repo_lock(self):
+        import fcntl
+
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock-status")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            code, out = self.gate("--status", HOME_WARDENETTE_REPO_LOCK=repo_lock)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", out)
+        self.assertIn("head:", out)
+
+    def test_status_tolerates_an_invalid_repo_lock_setting(self):
+        # Operators must still read last state while fixing HOME_WARDENETTE_REPO_LOCK.
+        code, out = self.gate("--status", HOME_WARDENETTE_REPO_LOCK="/tmp/repo.lock")
+        self.assertEqual(code, 0, out)
+        self.assertIn("head:", out)
+        self.assertNotIn("HOME_WARDENETTE_BAD_SETTING", out)
+
+    def test_repo_lock_defaults_under_the_git_dir_without_a_lock_suffix(self):
+        # Under git_dir so a work-tree `git status` stays clean. Must not end in .lock (pull_stale_locks). open_lock_file
+        # must not mkdir a missing git_dir (that would hide PULL_NO_GIT_DIR).
+        from unittest import mock
+
+        module = self.load_module()
+        git_dir = os.path.join(self.clone, ".git")
+        env = {
+            "HOME_WARDENETTE_GIT_DIR": git_dir,
+            "HOME_WARDENETTE_MIRROR": self.mirror,
+            "HOME_WARDENETTE_POSTFIX_DIR": "postfix/gatehost",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("HOME_WARDENETTE_REPO_LOCK", None)
+            cfg = module.settings()
+        self.assertEqual(cfg["repo_lock"], os.path.join(git_dir, "home-wardenette-repo"))
+        self.assertFalse(cfg["repo_lock"].endswith(".lock"))
+        missing = os.path.join(self.tmp, "no-such.git", "home-wardenette-repo")
+        with self.assertRaises(OSError):
+            module.open_lock_file(missing)
+        self.assertFalse(os.path.isdir(os.path.join(self.tmp, "no-such.git")))
+
+    def test_default_repo_lock_is_allowed_when_git_dir_is_under_state(self):
+        # The under-state ban applies to HOME_WARDENETTE_REPO_LOCK overrides only — not the default under git_dir.
+        from unittest import mock
+
+        module = self.load_module()
+        git_dir = os.path.join(self.state, "nested.git")
+        os.makedirs(git_dir, exist_ok=True)
+        env = {
+            "HOME_WARDENETTE_GIT_DIR": git_dir,
+            "HOME_WARDENETTE_MIRROR": self.mirror,
+            "HOME_WARDENETTE_POSTFIX_DIR": "postfix/gatehost",
+            "HOME_WARDENETTE_STATE": self.state,
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("HOME_WARDENETTE_REPO_LOCK", None)
+            cfg = module.settings()
+        self.assertEqual(cfg["repo_lock"], os.path.join(git_dir, "home-wardenette-repo"))
+
+    def test_open_lock_file_creates_world_writable_and_refuses_a_symlink(self):
+        # Create mode 0666 so root and the puller can both open; reopen preserves an existing mode; no symlink follow.
+        import errno
+
+        module = self.load_module()
+        path = os.path.join(self.tmp, "repo-lock-new")
+        with module.open_lock_file(path) as handle:
+            mode = os.fstat(handle.fileno()).st_mode & 0o777
+        self.assertEqual(mode, 0o666)
+        # An existing file keeps its permissions (an override may name a private file that was never a lock).
+        os.chmod(path, 0o600)
+        with module.open_lock_file(path) as handle:
+            mode = os.fstat(handle.fileno()).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+        target = os.path.join(self.tmp, "repo-lock-target")
+        with open(target, "w") as handle:
+            handle.write("x")
+        os.chmod(target, 0o600)
+        link = os.path.join(self.tmp, "repo-lock-link")
+        os.symlink(target, link)
+        with self.assertRaises(OSError) as raised:
+            module.open_lock_file(link)
+        self.assertIn(raised.exception.errno, (errno.ELOOP, errno.EPERM))
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+
+    def test_open_lock_file_does_not_widen_mode_through_a_hard_link(self):
+        # Reopen must not fchmod an existing file (hard link or otherwise).
+        module = self.load_module()
+        target = os.path.join(self.tmp, "repo-lock-hard-target")
+        with open(target, "w") as handle:
+            handle.write("x")
+        os.chmod(target, 0o600)
+        link = os.path.join(self.tmp, "repo-lock-hard-link")
+        os.link(target, link)
+        with module.open_lock_file(link) as handle:
+            mode = os.fstat(handle.fileno()).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+
     def test_concurrent_write_state_does_not_share_a_tmp_name(self):
         import threading
 
@@ -955,6 +1198,48 @@ class Check(GateCase):
 
     def test_a_lock_error_other_than_contention_is_a_failure(self):
         import errno
+        import fcntl
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        real_flock = fcntl.flock
+        calls = {"n": 0}
+
+        def enolck(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_flock(fd, op)
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        code, err = self.run_in_process(module, mock.patch("fcntl.flock", enolck))
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
+    def test_a_lock_permission_error_is_a_failure_not_busy(self):
+        import errno
+        import fcntl
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        real_flock = fcntl.flock
+        calls = {"n": 0}
+
+        def eacces(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_flock(fd, op)
+            raise OSError(errno.EACCES, "Permission denied")
+
+        code, err = self.run_in_process(module, mock.patch("fcntl.flock", eacces))
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
+    def test_a_repo_lock_error_other_than_contention_is_a_failure(self):
+        import errno
         from unittest import mock
 
         module = self.load_module()
@@ -965,23 +1250,124 @@ class Check(GateCase):
 
         code, err = self.run_in_process(module, mock.patch("fcntl.flock", enolck))
         self.assertEqual(code, 2, err)
-        self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
+        self.assertIn("HOME_WARDENETTE_REPO_LOCK_FAILED", err)
         self.assertNotIn("HOME_WARDENETTE_BUSY", err)
 
-    def test_a_lock_permission_error_is_a_failure_not_busy(self):
+    def test_a_repo_lock_error_still_retries_pending_mail(self):
+        # Before the shared repo lock, the gate flushed mail under the state lock; keep that on repo-lock failures.
         import errno
+        import fcntl
+        import json
         from unittest import mock
 
         module = self.load_module()
         os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        real_flock = fcntl.flock
+        calls = {"n": 0}
 
-        def eacces(_fd, _op):
-            raise OSError(errno.EACCES, "Permission denied")
+        def enolck_once(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.ENOLCK, "No locks available")
+            return real_flock(fd, op)
 
-        code, err = self.run_in_process(module, mock.patch("fcntl.flock", eacces))
+        code, err = self.run_in_process(module, mock.patch("fcntl.flock", enolck_once))
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_REPO_LOCK_FAILED", err)
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", err)
+        self.assertEqual(self.mail_count(), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
+    def test_a_busy_repo_lock_still_retries_pending_mail(self) -> None:
+        # Contention on the shared repo lock must still flush under the free state lock (no Git).
+        import fcntl
+        import json
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock-busy-mail")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=repo_lock)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_BUSY", out)
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", out)
+        self.assertEqual(self.mail_count(), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
+    def test_a_busy_repo_lock_with_mail_state_write_failure_is_a_failure(self) -> None:
+        # Repo-lock BUSY + flush_mail OSError must exit 2 (STATE_UNWRITABLE), not a successful busy skip.
+        import errno
+        import fcntl
+        import json
+        from typing import Any
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        real_drop = module.drop_state
+
+        def boom(cfg: dict[str, Any], *names: str) -> None:
+            if "pending-mail" in names:
+                raise OSError(errno.EACCES, "denied", os.path.join(cfg["state"], "pending-mail"))
+            return real_drop(cfg, *names)
+
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock-busy-mail-write")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, err = self.run_in_process(
+                module,
+                mock.patch.object(module, "drop_state", side_effect=boom),
+                extra_env={"HOME_WARDENETTE_REPO_LOCK": repo_lock},
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_STATE_UNWRITABLE", err)
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
+    def test_a_busy_repo_lock_with_state_lock_enolck_is_a_failure(self) -> None:
+        # Repo-lock BUSY must not exit 0 when the mail retry's state flock fails (ENOLCK) — that is LOCK_FAILED.
+        import errno
+        import fcntl
+        from typing import Any
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock-busy-enolck")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            repo_id = os.fstat(holder.fileno())
+            real_flock = fcntl.flock
+
+            def flock(fd: Any, op: int) -> None:
+                fileno = fd if isinstance(fd, int) else fd.fileno()
+                st = os.fstat(fileno)
+                if (st.st_dev, st.st_ino) == (repo_id.st_dev, repo_id.st_ino):
+                    return real_flock(fd, op)
+                raise OSError(errno.ENOLCK, "No locks available")
+
+            code, err = self.run_in_process(
+                module,
+                mock.patch("fcntl.flock", flock),
+                extra_env={"HOME_WARDENETTE_REPO_LOCK": repo_lock},
+            )
         self.assertEqual(code, 2, err)
         self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
         self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
+    def test_a_missing_git_directory_reports_an_unopenable_state_lock(self) -> None:
+        # A directory at state/lock is the actionable failure; do not overlay GIT_FAILED on top of it.
+        os.makedirs(os.path.join(self.state, "lock"))
+        code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_STATE_UNWRITABLE", out)
+        self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
 
     def test_changed_areas_tolerates_a_non_utf8_path_outside_the_areas(self):
         # A path that is not valid UTF-8 must be ignored when it is outside dns/dhcp/postfix: decoding the whole list as

@@ -89,6 +89,8 @@ class Pull(unittest.TestCase):
                 "HOME_WARDENETTE_PULL_STALE_AFTER": "3600",
                 "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
                 "HOME_WARDENETTE_MAIL_TO": "root",
+                # Isolate from a developer's exported override (e.g. ending in .lock).
+                "HOME_WARDENETTE_REPO_LOCK": "",
             }
         )
         env.update(overrides)
@@ -330,6 +332,95 @@ class Pull(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("NOTE: HOME_WARDENETTE_PULL_BUSY", result.stdout)
 
+    def test_a_held_repo_lock_makes_the_pull_busy(self):
+        # #328 finding 15/17: shared repo lock excludes the gate from a concurrent pull (and covers git on the
+        # pinned directory while either mode runs).
+        import fcntl
+
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=repo_lock)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("NOTE: HOME_WARDENETTE_PULL_BUSY", result.stdout)
+        self.assertIn(repo_lock, result.stdout)
+
+    def test_repo_lock_must_not_end_in_lock_suffix(self):
+        bad = os.path.join(self.checkout, ".git", "repo.lock")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn(".lock", out)
+
+    def test_repo_lock_override_must_be_absolute(self):
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK="relative-repo-lock")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("absolute", out)
+
+    def test_repo_lock_must_not_live_under_pull_state(self):
+        bad = os.path.join(self.state, "last-error")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state directory", out)
+
+    def test_repo_lock_must_not_live_under_the_checkout(self):
+        bad = os.path.join(self.checkout, "README.md")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("pull checkout", out)
+
+    def test_repo_lock_must_not_live_under_the_git_directory(self):
+        bad = os.path.join(self.checkout, ".git", "refs", "heads", "main")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("git directory", out)
+
+    def test_repo_lock_must_not_live_under_gate_state(self):
+        # Cross-mode: --pull refuses a path under HOME_WARDENETTE_STATE when that env is visible to it.
+        gate_state = os.path.join(self.tmp, "gate-state")
+        os.makedirs(gate_state, exist_ok=True)
+        bad = os.path.join(gate_state, "apply-enabled")
+        result = self.run_pull(HOME_WARDENETTE_STATE=gate_state, HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state directory", out)
+
+    def test_repo_lock_must_not_alias_the_pull_state_lock(self):
+        alias = os.path.join(self.state, "lock")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=alias)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state lock", out)
+
+    def test_pull_status_does_not_take_the_repo_lock(self):
+        import fcntl
+
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock-status")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            result = self.run_pull("--status", HOME_WARDENETTE_REPO_LOCK=repo_lock)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", result.stdout)
+        self.assertIn("head:", result.stdout)
+
+    def test_pull_status_tolerates_an_invalid_repo_lock_setting(self):
+        result = self.run_pull("--status", HOME_WARDENETTE_REPO_LOCK="/tmp/repo.lock")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("head:", result.stdout)
+        self.assertNotIn("HOME_WARDENETTE_BAD_SETTING", out)
+
     def test_a_lock_error_other_than_contention_is_a_failure(self):
         import errno
         import importlib.machinery
@@ -344,7 +435,14 @@ class Pull(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         loader.exec_module(module)
 
-        def enolck(_fd, _op):
+        # Repo lock is acquired first; let it succeed so this still covers the pull-state flock path.
+        real_flock = module.fcntl.flock
+        calls = {"n": 0}
+
+        def enolck(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_flock(fd, op)
             raise OSError(errno.ENOLCK, "No locks available")
 
         env = {
@@ -353,11 +451,13 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_PULL_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(module.fcntl, "flock", enolck),
             redirect_stdout(out),
             redirect_stderr(err),
@@ -385,7 +485,13 @@ class Pull(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         loader.exec_module(module)
 
-        def eacces(_fd, _op):
+        real_flock = module.fcntl.flock
+        calls = {"n": 0}
+
+        def eacces(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_flock(fd, op)
             raise OSError(errno.EACCES, "Permission denied")
 
         env = {
@@ -394,11 +500,13 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_PULL_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(module.fcntl, "flock", eacces),
             redirect_stdout(out),
             redirect_stderr(err),
@@ -408,6 +516,303 @@ class Pull(unittest.TestCase):
         self.assertEqual(code, 2, text)
         self.assertIn("HOME_WARDENETTE_PULL_LOCK_FAILED", text)
         self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", text)
+
+    def test_a_repo_lock_error_other_than_contention_is_a_failure(self):
+        import errno
+        import importlib.machinery
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_repo_lock_under_test", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_repo_lock_under_test", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        real_flock = module.fcntl.flock
+        calls = {"n": 0}
+
+        def enolck(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.ENOLCK, "No locks available")
+            return real_flock(fd, op)  # state lock must succeed so the outage can be recorded
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(module.fcntl, "flock", enolck),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        # Persistent repo-lock failure records an outage under the state lock (staleness mail / --pull --status).
+        self.assertEqual(code, 1, text)
+        self.assertIn("HOME_WARDENETTE_REPO_LOCK_FAILED", text)
+        self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", text)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_an_unopenable_repo_lock_with_git_dir_records_an_outage(self):
+        # Directory at the lock path: open_lock_file fails while git_dir exists → REPO_LOCK_UNWRITABLE via pull_fail.
+        repo_lock = os.path.join(self.tmp, "repo-lock-as-dir")
+        os.makedirs(repo_lock)
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=repo_lock)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, out)
+        self.assertIn("HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", out)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_a_repo_lock_failure_after_an_earlier_same_second_sync_is_recorded(self) -> None:
+        # A sync at T+0.1 must not suppress a repo-lock failure observed at T+0.8 (same truncated second).
+        import errno
+        import importlib.machinery
+        import importlib.util
+        import io
+        import time
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_repo_lock_earlier_sync", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_repo_lock_earlier_sync", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        os.makedirs(self.state, exist_ok=True)
+        now = float(int(time.time()))
+        with open(os.path.join(self.state, "last-sync"), "w") as handle:
+            handle.write("%.6f\n" % (now + 0.1))
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(module.time, "time", return_value=now + 0.8),
+            mock.patch.object(module, "open_lock_file", side_effect=OSError(errno.EACCES, "Permission denied")),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 1, text)
+        self.assertIn("HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", text)
+        self.assertNotIn("HOME_WARDENETTE_PULL_REPO_LOCK_SUPERSEDED", text)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_a_repo_lock_failure_superseded_by_a_newer_sync_is_not_recorded(self) -> None:
+        # Another pull can sync later in the same second and clear the outage before this run takes the state lock.
+        import errno
+        import importlib.machinery
+        import importlib.util
+        import io
+        import time
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_repo_lock_superseded", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_repo_lock_superseded", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        os.makedirs(self.state, exist_ok=True)
+        now = float(int(time.time()))
+        with open(os.path.join(self.state, "last-sync"), "w") as handle:
+            handle.write("%.6f\n" % (now + 0.8))
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(module.time, "time", return_value=now + 0.1),
+            mock.patch.object(module, "open_lock_file", side_effect=OSError(errno.EACCES, "Permission denied")),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 0, text)
+        self.assertIn("HOME_WARDENETTE_PULL_REPO_LOCK_SUPERSEDED", text)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_a_git_dir_that_returns_while_waiting_retries_the_repo_lock_path(self) -> None:
+        # missing_git must not record PULL_NO_GIT_DIR when the directory is back under the state lock.
+        import importlib.machinery
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_git_dir_returned", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_git_dir_returned", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        git_dir = os.path.join(self.checkout, ".git")
+        seen = {"n": 0}
+        real_isdir = module.os.path.isdir
+
+        def isdir(path: str) -> bool:
+            if module.os.path.abspath(path) == module.os.path.abspath(git_dir):
+                seen["n"] += 1
+                # First check: missing. Under the state lock (second check from missing_git): present.
+                return seen["n"] > 1
+            return real_isdir(path)
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": git_dir,
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(module.os.path, "isdir", isdir),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("HOME_WARDENETTE_PULL_NO_GIT_DIR", text)
+        self.assertTrue(
+            "HOME_WARDENETTE_PULL_UNCHANGED" in text or "HOME_WARDENETTE_PULL_UPDATED" in text,
+            text,
+        )
+
+    def test_a_busy_state_lock_after_repo_lock_failure_is_busy_not_an_outage(self):
+        import errno
+        import fcntl
+        import importlib.machinery
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_repo_lock_busy_state", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_repo_lock_busy_state", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        real_flock = module.fcntl.flock
+        calls = {"n": 0}
+
+        def repo_enolck_then_real(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.ENOLCK, "No locks available")
+            return real_flock(fd, op)  # hits the held state lock → EAGAIN → BUSY
+
+        os.makedirs(self.state, exist_ok=True)
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with open(os.path.join(self.state, "lock"), "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(module.fcntl, "flock", repo_enolck_then_real),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 0, text)
+        self.assertIn("HOME_WARDENETTE_PULL_BUSY", text)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_a_state_lock_error_after_repo_lock_failure_writes_no_outage(self):
+        import errno
+        import importlib.machinery
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_repo_lock_state_enolck", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_repo_lock_state_enolck", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        def enolck(_fd, _op):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(module.fcntl, "flock", enolck),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 2, text)
+        self.assertIn("HOME_WARDENETTE_REPO_LOCK_FAILED", text)
+        self.assertIn("HOME_WARDENETTE_PULL_LOCK_FAILED", text)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
 
     def test_status_changes_nothing_and_survives_a_missing_checkout(self):
         result = self.run_pull("--status")
@@ -500,6 +905,23 @@ class Pull(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("ERROR: HOME_WARDENETTE_PULL_NO_GIT_DIR", result.stdout)
+        self.assertEqual(self.mails(), 1)
+
+    def test_a_missing_git_directory_with_a_held_external_lock_still_records_an_outage(self):
+        # An absolute override outside git_dir can open while git_dir is missing; do not treat that as BUSY.
+        import fcntl
+
+        repo_lock = os.path.join(self.tmp, "external-repo-lock")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_pull(
+                HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "no-such.git"),
+                HOME_WARDENETTE_REPO_LOCK=repo_lock,
+                HOME_WARDENETTE_PULL_STALE_AFTER="0",
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ERROR: HOME_WARDENETTE_PULL_NO_GIT_DIR", result.stdout)
+        self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", result.stdout)
         self.assertEqual(self.mails(), 1)
 
     def test_an_unopenable_lock_file_is_a_failure_not_a_busy_run(self):
