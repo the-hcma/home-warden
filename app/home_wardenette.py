@@ -2112,8 +2112,9 @@ def main(argv: list[str] | None = None) -> int:
         # state lock only: do not run Git without the repo lock.
         if not os.path.isdir(cfg["git_dir"]):
             mail_status = flush_mail_under_state_lock(cfg)
-            if mail_status == 0:
-                return 0
+            # Busy (0) or state-lock failure (2): the helper already reported; do not overlay GIT_FAILED.
+            if mail_status is not None:
+                return mail_status
             print(
                 "ERROR: HOME_WARDENETTE_GIT_FAILED %s is not a directory" % cfg["git_dir"],
                 file=sys.stderr,
@@ -2123,6 +2124,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             repo = open_lock_file(cfg["repo_lock"])
         except OSError as exc:
+            # Still report the repo-lock error; mail retry may add STATE_UNWRITABLE / LOCK_FAILED.
             flush_mail_under_state_lock(cfg)
             print(
                 "ERROR: HOME_WARDENETTE_REPO_LOCK_UNWRITABLE %s: %s" % (cfg["repo_lock"], exc),
@@ -2135,7 +2137,10 @@ def main(argv: list[str] | None = None) -> int:
                 fcntl.flock(repo, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 if exc.errno in LOCK_HELD:
-                    flush_mail_under_state_lock(cfg)
+                    mail_status = flush_mail_under_state_lock(cfg)
+                    # Propagate state-lock ENOLCK / open failure: must not look like a successful busy skip.
+                    if mail_status == 2:
+                        return 2
                     note("HOME_WARDENETTE_BUSY", lock=cfg["repo_lock"])
                     return 0
                 flush_mail_under_state_lock(cfg)

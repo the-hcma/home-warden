@@ -1297,13 +1297,43 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
+    def test_a_busy_repo_lock_with_state_lock_enolck_is_a_failure(self):
+        # Repo-lock BUSY must not exit 0 when the mail retry's state flock fails (ENOLCK) — that is LOCK_FAILED.
+        import errno
+        import fcntl
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock-busy-enolck")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            repo_id = os.fstat(holder.fileno())
+            real_flock = fcntl.flock
+
+            def flock(fd, op):
+                fileno = fd if isinstance(fd, int) else fd.fileno()
+                st = os.fstat(fileno)
+                if (st.st_dev, st.st_ino) == (repo_id.st_dev, repo_id.st_ino):
+                    return real_flock(fd, op)
+                raise OSError(errno.ENOLCK, "No locks available")
+
+            code, err = self.run_in_process(
+                module,
+                mock.patch("fcntl.flock", flock),
+                extra_env={"HOME_WARDENETTE_REPO_LOCK": repo_lock},
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
     def test_a_missing_git_directory_reports_an_unopenable_state_lock(self):
-        # A directory at state/lock must not hide behind GIT_FAILED alone.
+        # A directory at state/lock is the actionable failure; do not overlay GIT_FAILED on top of it.
         os.makedirs(os.path.join(self.state, "lock"))
         code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_STATE_UNWRITABLE", out)
-        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
 
     def test_changed_areas_tolerates_a_non_utf8_path_outside_the_areas(self):
         # A path that is not valid UTF-8 must be ignored when it is outside dns/dhcp/postfix: decoding the whole list as
