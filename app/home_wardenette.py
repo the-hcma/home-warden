@@ -1056,22 +1056,24 @@ def check(cfg, force=False):
             # Keep owed restarts from a partial apply even when the new Git diff no longer lists them (a revert would
             # otherwise confirm without restarting the service back). Merge with the diff, then clear confirmed.
             merged = sorted(set(pending) | set(saved_owed))
+            # Write the replacements before dropping confirmed: a crash between drop and write would otherwise look like
+            # a fresh baseline and skip a leftover restart.
+            if previous:
+                rebind_base = previous
+                write_state(cfg, "rebind-base", previous)
+            if merged:
+                write_state(cfg, "owed-areas", ",".join(merged))
+            else:
+                drop_state(cfg, "owed-areas")
             drop_state(
                 cfg,
                 "confirmed",
                 "applied-areas",
-                "owed-areas",
                 "first-seen",
                 "grace-mirror",
                 "grace-live",
                 "attempts",
             )
-            if previous:
-                # Persist even when merged is empty so a mirror-wait retry does not fall back to an empty diff base.
-                rebind_base = previous
-                write_state(cfg, "rebind-base", previous)
-            if merged:
-                write_state(cfg, "owed-areas", ",".join(merged))
             rebind_layout = True
             note(
                 "HOME_WARDENETTE_POSTFIX_DIR_CHANGED",
@@ -1082,6 +1084,10 @@ def check(cfg, force=False):
     else:
         # Unchanged layout, or no confirmation yet: keep the recorded directory in sync with the configured one.
         write_state(cfg, "postfix-dir", cfg["postfix_dir"])
+    # An in-progress rebind (rebind-base still set after a failed validation or mirror wait) must keep validating
+    # Postfix even though postfix-dir already matches — the first attempt wrote the directory before validating.
+    if rebind_base and not rebind_layout:
+        rebind_layout = True
     confirmed = read_state(cfg, "confirmed")
     owed_early = [a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES]
     # Durable handoff from a --check that confirmed service work during the upgrade window (no apply-enabled yet): a
@@ -1097,7 +1103,8 @@ def check(cfg, force=False):
     if cfg.get("apply") and pending_areas:
         owed_early = sorted(set(owed_early) | set(pending_areas))
         write_state(cfg, "owed-areas", ",".join(owed_early))
-    baseline = cfg.get("apply") and not confirmed and not owed_early
+    # rebind-base means a prior confirmation existed: never treat an in-progress rebind as a first-apply baseline.
+    baseline = cfg.get("apply") and not confirmed and not owed_early and not rebind_base
     if (
         baseline
     ):  # nothing was ever confirmed here: record where the services stand, never restart them to catch up with history
@@ -1126,15 +1133,13 @@ def check(cfg, force=False):
     if confirmed == head and not force and not unresolved and not rebind_layout:
         # An --apply must still run when owed work or a check handoff remains for this HEAD.
         if not (cfg.get("apply") and (owed_early or pending_areas)):
-            if not cfg.get("apply") and not read_state(cfg, "apply-enabled"):
-                # Check-only: discard a stale handoff once HEAD is already confirmed and no apply host appeared.
-                drop_state(cfg, "pending-apply")
             note("HOME_WARDENETTE_UNCHANGED", head=head[:7])
             return 0
     # Diff base: last confirmation, Postfix rebind survivor, or the revision a check handoff still owes.
     diff_base = confirmed or rebind_base
-    if cfg.get("apply") and pending_base and confirmed == head:
-        # confirmed already advanced past the unapplied work; diff from the handoff base instead.
+    if cfg.get("apply") and pending_base:
+        # Apply the full handoff span even when HEAD moved past the check that wrote pending-apply (e.g. a docs-only
+        # commit after a dhcp/pdns.conf change): restart hints and own areas must still see the earlier revision.
         diff_base = pending_base
     # A HEAD that is already confirmed is evaluated in full when it is evaluated again (forced, or unfinished before),
     # except an apply that is only finishing a pending-apply/owed handoff (diff against the handoff base).
@@ -1315,9 +1320,20 @@ def evaluate(cfg, head, areas, snap):
     prior_confirmed = read_state(cfg, "confirmed")
     prior_postfix_dir = read_state(cfg, "postfix-dir")
     # Handoff before confirmed: if a busy --apply stamps apply-enabled after the final marker read below, the next apply
-    # still sees the prior revision and areas instead of treating HEAD as already applied.
-    if to_apply and not cfg.get("apply") and not cfg.get("baseline"):
-        write_state(cfg, "pending-apply", "%s %s" % (prior_confirmed or "-", ",".join(to_apply)))
+    # still sees the prior revision and areas instead of treating HEAD as already applied. Only when a prior confirmation
+    # exists (the first report-only run on a fresh host is a baseline, not work to replay). Keep the earliest base and
+    # merge areas across successive checks; never clear pending-apply from --check.
+    if to_apply and prior_confirmed and not cfg.get("apply") and not cfg.get("baseline"):
+        existing = read_state(cfg, "pending-apply").split(None, 1)
+        existing_base = ""
+        existing_areas = []
+        if existing:
+            existing_base = "" if existing[0] == "-" else existing[0]
+            if len(existing) == 2:
+                existing_areas = [a for a in existing[1].split(",") if a in AREA_NAMES]
+        handoff_base = existing_base if existing_base else prior_confirmed
+        handoff_areas = sorted(set(existing_areas) | set(to_apply))
+        write_state(cfg, "pending-apply", "%s %s" % (handoff_base, ",".join(handoff_areas)))
     write_state(cfg, "confirmed", head)
     # Check-only rebind: record the new directory only together with a successful confirmation.
     if cfg.get("rebind_layout") and not cfg.get("apply"):
@@ -1354,9 +1370,8 @@ def evaluate(cfg, head, areas, snap):
         "owed-areas",
         "rebind-base",
     ]
-    if cfg.get("apply") or cfg.get("baseline") or not to_apply:
-        # Apply finishes the handoff; a check with no service work drops a stale one. A check that just recorded to_apply
-        # leaves pending-apply for a concurrent busy --apply that stamps after this read.
+    if cfg.get("apply") or cfg.get("baseline"):
+        # Only --apply (or a true baseline) finishes the handoff; --check must not clear it on a docs-only confirm.
         clear.append("pending-apply")
     drop_state(cfg, *clear)
     if areas:
