@@ -289,16 +289,19 @@ def read_state(cfg, name):
         return ""
 
 
-def write_state(cfg, name, text):
+def write_state(cfg, name, text, mode=None):
     """Atomic replace via a unique temp name so two writers (e.g. a busy --apply stamping apply-enabled before the lock,
     and the holder writing under the lock) cannot share one name.tmp and lose the file between write and replace.
-    Mode is 0644 (not mkstemp's 0600) so a non-root --status can still read root-owned state."""
+    Default mode is 0644 (not mkstemp's 0600) so a non-root --status can still read root-owned state; pending-mail stays
+    0600 because it can hold a queued configuration diff."""
     path = os.path.join(cfg["state"], name)
+    if mode is None:
+        mode = 0o600 if name == "pending-mail" else 0o644
     fd, tmp = tempfile.mkstemp(prefix="%s." % name, suffix=".tmp", dir=cfg["state"])
     try:
         # Own the descriptor before fchmod so a mode failure still closes it (fdopen's context) and only leaves the unlink.
         with os.fdopen(fd, "w") as handle:
-            os.fchmod(handle.fileno(), 0o644)
+            os.fchmod(handle.fileno(), mode)
             handle.write(text + "\n")
         os.replace(tmp, path)
     except BaseException:
@@ -325,7 +328,13 @@ def grace_waited(cfg: dict, head: str, name: str) -> int:
     if len(seen) != 2 or seen[0] != head or not seen[1].isdigit():
         write_state(cfg, name, "%s %d" % (head, now))
         return 0
-    return now - int(seen[1])
+    # isdigit() accepts some non-ASCII digits (e.g. ²) that int() rejects: treat those as a fresh clock, same as missing.
+    try:
+        started = int(seen[1])
+    except ValueError:
+        write_state(cfg, name, "%s %d" % (head, now))
+        return 0
+    return now - started
 
 
 def changed_areas(cfg, base, head, inputs=True):
@@ -1085,10 +1094,20 @@ def check(cfg, force=False):
                 write_state(cfg, "owed-areas", ",".join(merged))
             else:
                 drop_state(cfg, "owed-areas")
+            # Layout change only invalidates Postfix completion; keep DHCP/DNS applied-areas so a retry does not
+            # restart services that already succeeded for this commit under the prior directory.
+            applied_raw = read_state(cfg, "applied-areas").split(None, 1)
+            if len(applied_raw) == 2 and applied_raw[0]:
+                kept = [a for a in applied_raw[1].split(",") if a in AREA_NAMES and a != "postfix"]
+                if kept:
+                    write_state(cfg, "applied-areas", "%s %s" % (applied_raw[0], ",".join(kept)))
+                else:
+                    drop_state(cfg, "applied-areas")
+            else:
+                drop_state(cfg, "applied-areas")
             drop_state(
                 cfg,
                 "confirmed",
-                "applied-areas",
                 "applied-postfix-dir",
                 "first-seen",
                 "grace-mirror",
@@ -1104,6 +1123,16 @@ def check(cfg, force=False):
             write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     else:
         # Unchanged layout, or no confirmation yet: keep the recorded directory in sync with the configured one.
+        # An unfinished apply rebind leaves rebind-base + postfix-dir without confirmed; --check must not overwrite that
+        # recorded layout (first-run with no checkpoint still initializes postfix-dir below).
+        if rebind_base and recorded_dir and recorded_dir != cfg["postfix_dir"] and not cfg.get("apply"):
+            return problem(
+                cfg,
+                head,
+                "HOME_WARDENETTE_POSTFIX_DIR_MISMATCH",
+                "HOME_WARDENETTE_POSTFIX_DIR is %s but an unfinished apply rebind used %s; run --apply with the new directory (or restore the old one)"
+                % (cfg["postfix_dir"], recorded_dir),
+            )
         write_state(cfg, "postfix-dir", cfg["postfix_dir"])
         # A prior --check mismatch writes last-error even though confirmed is untouched; once the operator restores the
         # recorded directory, clear only that code so --status is not stuck. Leave unrelated errors alone.
@@ -1248,6 +1277,11 @@ def evaluate(cfg, head, areas, snap):
             return 0
         return problem(cfg, head, "HOME_WARDENETTE_MIRROR_STALE", detail)
     drop_state(cfg, "grace-mirror")
+    # Mirror now matches: drop a resolved MIRROR_STALE from last-error so --status is not stuck when this run returns
+    # APPLY_OWED before confirmation clears the rest of the state.
+    last_err = read_state(cfg, "last-error")
+    if last_err.startswith("HOME_WARDENETTE_MIRROR_STALE"):
+        drop_state(cfg, "last-error")
     if unsafe:
         return problem(
             cfg,
@@ -1719,11 +1753,12 @@ def pull(cfg):
             if exc.errno in LOCK_HELD:
                 note("HOME_WARDENETTE_PULL_BUSY", lock=os.path.join(cfg["state"], "lock"))
                 return 0
-            # ENOLCK and friends: nothing ran, and inventing a busy skip would clear neither the outage clock nor the unit.
-            print(
-                "ERROR: HOME_WARDENETTE_PULL_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), exc),
-                file=sys.stderr,
-                flush=True,
+            # ENOLCK and friends: nothing ran. Record the outage (so alert mail can fire) but keep exit 2 — inventing a
+            # busy skip would clear neither the outage clock nor the unit.
+            pull_fail(
+                cfg,
+                "HOME_WARDENETTE_PULL_LOCK_FAILED",
+                "%s: %s" % (os.path.join(cfg["state"], "lock"), exc),
             )
             return 2
         # From here on every failure goes through pull_fail, so it counts toward the staleness alarm.

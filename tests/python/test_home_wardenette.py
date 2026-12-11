@@ -910,6 +910,31 @@ class Check(GateCase):
         mode = os.stat(os.path.join(self.state, "confirmed")).st_mode & 0o777
         self.assertEqual(mode, 0o644)
 
+    def test_write_state_keeps_pending_mail_private(self):
+        # Queued apply/alert mail can hold a configuration diff; keep it 0600 while status-facing state stays 0644.
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        module.write_state({"state": self.state}, "pending-mail", '{"subject":"x","body":"y"}')
+        mode = os.stat(os.path.join(self.state, "pending-mail")).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_grace_waited_resets_on_non_ascii_digit_timestamp(self):
+        # isdigit() accepts ² but int() raises; treat that as a fresh clock instead of crashing the gate.
+        import time
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        head = "abc123"
+        self.write(os.path.join(self.state, "grace-mirror"), "%s ²\n" % head)
+        waited = module.grace_waited({"state": self.state}, head, "grace-mirror")
+        self.assertEqual(waited, 0)
+        with open(os.path.join(self.state, "grace-mirror")) as handle:
+            seen_head, seen_ts = handle.read().split()
+        self.assertEqual(seen_head, head)
+        self.assertTrue(seen_ts.isdigit())
+        self.assertEqual(int(seen_ts), int(seen_ts))  # ASCII digits only
+        self.assertLessEqual(abs(int(seen_ts) - int(time.time())), 2)
+
     def test_write_state_fchmod_failure_unlinks_tmp(self):
         # fchmod runs after fdopen owns the descriptor so a mode failure still closes it; only the unlink remains.
         import errno
@@ -1576,6 +1601,94 @@ class Apply(GateCase):
         code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/third", **self.apply_env)
         self.assertEqual(code, 0, out)
         self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
+
+    def test_postfix_rebind_keeps_verified_dhcp_completion(self):
+        # DHCP succeeded and Postfix failed under layout P; rebinding to Q must not clear DHCP from applied-areas.
+        from unittest import mock
+
+        self.change(
+            {
+                "dhcp/dhcpd.conf": "ok 2\n",
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        module = self.load_module()
+
+        def fail_postfix(_cfg):
+            return 1, "simulated postfix failure"
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "apply_postfix", fail_postfix),
+            ("--apply",),
+            {
+                **self.apply_env,
+                "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+                "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            },
+        )
+        self.assertEqual(code, 1, err)
+        with open(os.path.join(self.state, "applied-areas")) as handle:
+            applied = handle.read().strip()
+        self.assertIn("dhcp", applied)
+        self.assertNotIn("postfix", applied)
+        before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.gate(
+            "--apply",
+            HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere",
+            HOME_WARDENETTE_POSTCONF=self.fake_postfix,
+            HOME_WARDENETTE_POSTFIX_ETC=self.etc,
+            **self.apply_env,
+        )
+        self.assertEqual(code, 0, out)
+        # Rebind note proves we took the layout-change path; DHCP was not restarted again (completion kept across rebind).
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp)
+
+    def test_check_does_not_overwrite_unfinished_apply_rebind_layout(self):
+        # Apply rebind to Q waiting on the mirror leaves rebind-base + postfix-dir=Q without confirmed. A later --check
+        # under P must not rewrite postfix-dir to P.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        shutil.rmtree(os.path.join(self.mirror, "postfix", "elsewhere"), ignore_errors=True)
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            self.assertEqual(handle.read().strip(), "postfix/elsewhere")
+        self.assertTrue(os.path.exists(os.path.join(self.state, "rebind-base")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+        code, out = self.gate("--check", **self.apply_env)  # default postfix/gatehost
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_MISMATCH", out)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            self.assertEqual(handle.read().strip(), "postfix/elsewhere")
+
+    def test_resolved_mirror_stale_clears_last_error_before_apply_owed(self):
+        # After MIRROR_STALE, sync and re-check: APPLY_OWED returns before confirmation, but last-error must not keep
+        # the resolved mirror problem.
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.apply()  # stamps apply-enabled
+        self.commit({"dhcp/dhcpd.conf": "ok 3\n"})
+        self.sync()
+        os.unlink(os.path.join(self.mirror, "dhcp", "dhcpd.conf"))
+        code, out = self.gate("--check", HOME_WARDENETTE_MIRROR_GRACE="0", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
+        with open(os.path.join(self.state, "last-error")) as handle:
+            self.assertIn("HOME_WARDENETTE_MIRROR_STALE", handle.read())
+        self.sync()
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
 
     def test_check_rebind_without_service_diff_keeps_pending_base(self):
         # Upgrade window: --check with a new Postfix directory and no service work under that directory must still
