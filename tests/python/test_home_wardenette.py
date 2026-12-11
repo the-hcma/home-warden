@@ -1229,6 +1229,46 @@ class Apply(GateCase):
         self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before + 1)
         self.assertEqual([c for c in self.calls() if c.endswith(" purge") or c.endswith(" rediscover")], [])
 
+    def test_check_postfix_dir_change_without_apply_enabled_keeps_confirmed(self):
+        # Upgrade window: apply-enabled is missing. --check with a new Postfix directory must not delete confirmed when
+        # layout validation fails (or when a concurrent --apply stamps the marker and returns BUSY): only --apply rebinds
+        # the checkpoint. Report-only validates the new layout without touching it.
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        before = self.head_full()
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            recorded = handle.read().strip()
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            self.assertEqual(handle.read().strip(), recorded)
+
+    def test_postfix_rebind_revalidates_layout_when_only_dhcp_changed(self):
+        # The new Postfix directory already existed at the confirmed revision; HEAD then changes only DHCP. Rebind must
+        # still run validate_postfix on the new directory (a bad main.cf must fail) without restarting Postfix.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "BAD\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        before_postfix = len([c for c in self.calls() if "reload postfix" in c or "restart postfix" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertIn("postfix:", out)
+        self.assertEqual(
+            len([c for c in self.calls() if "reload postfix" in c or "restart postfix" in c]),
+            before_postfix,
+        )
+
     def test_check_rolls_back_confirmed_when_apply_enabled_appears_mid_run(self):
         # Upgrade race: --check saw no apply-enabled, then a concurrent --apply stamped it before confirmed was written.
         # Rolling the confirmation back keeps the next --apply from skipping the service change.

@@ -1025,41 +1025,60 @@ def check(cfg, force=False):
         write_state(cfg, "apply-enabled", "1")
     recorded_dir = read_state(cfg, "postfix-dir")
     rebind_base = ""
+    rebind_layout = False  # revalidate Postfix on a directory switch without expanding the restart list
     if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
-        # Another Postfix directory means the old confirmation does not cover this host layout. Report-only must not clear
-        # it (an apply host would then baseline and skip pending restarts). --apply keeps areas that changed since the
-        # old confirmation as owed, then rebinds; with nothing pending it baselines as a first install for the new dir.
-        if not cfg.get("apply") and read_state(cfg, "apply-enabled"):
-            return problem(
-                cfg,
-                head,
-                "HOME_WARDENETTE_POSTFIX_DIR_MISMATCH",
-                "HOME_WARDENETTE_POSTFIX_DIR is %s but the last apply used %s; run --apply with the new directory (or restore the old one)"
-                % (cfg["postfix_dir"], recorded_dir or "unrecorded"),
+        # Another Postfix directory means the old confirmation does not cover this host layout. Report-only must never
+        # clear the apply checkpoint (a concurrent --apply can stamp apply-enabled and return BUSY after the check already
+        # deleted confirmed). --check only validates the new layout; --apply keeps owed restarts, then rebinds.
+        if not cfg.get("apply"):
+            if read_state(cfg, "apply-enabled"):
+                return problem(
+                    cfg,
+                    head,
+                    "HOME_WARDENETTE_POSTFIX_DIR_MISMATCH",
+                    "HOME_WARDENETTE_POSTFIX_DIR is %s but the last apply used %s; run --apply with the new directory (or restore the old one)"
+                    % (cfg["postfix_dir"], recorded_dir or "unrecorded"),
+                )
+            # Check-only host (never applied): validate the new directory without touching confirmed/owed/postfix-dir.
+            # Defer recording the new directory until a successful confirm still sees no apply-enabled.
+            rebind_layout = True
+            note(
+                "HOME_WARDENETTE_POSTFIX_DIR_CHANGED",
+                was=recorded_dir or "unrecorded",
+                now=cfg["postfix_dir"],
             )
-        previous = read_state(cfg, "confirmed")
-        saved_owed = [a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES]
-        pending = changed_areas(cfg, previous, head, inputs=False) if previous else []
-        # Keep owed restarts from a partial apply even when the new Git diff no longer lists them (a revert would otherwise
-        # confirm without restarting the service back). Merge with the diff, then clear confirmed for the new layout.
-        merged = sorted(set(pending) | set(saved_owed))
-        drop_state(
-            cfg,
-            "confirmed",
-            "applied-areas",
-            "owed-areas",
-            "first-seen",
-            "grace-mirror",
-            "grace-live",
-            "attempts",
-        )
-        if cfg.get("apply") and merged:
-            write_state(cfg, "owed-areas", ",".join(merged))
-            # confirmed is empty after the drop; keep the old revision as the apply diff base so a DHCP-only owed set does
-            # not become "every area" (which would reload PowerDNS before the DHCP restart and can block it on failure).
-            rebind_base = previous
-        note("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", was=recorded_dir or "unrecorded", now=cfg["postfix_dir"])
-    write_state(cfg, "postfix-dir", cfg["postfix_dir"])
+        else:
+            previous = read_state(cfg, "confirmed")
+            saved_owed = [a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES]
+            pending = changed_areas(cfg, previous, head, inputs=False) if previous else []
+            # Keep owed restarts from a partial apply even when the new Git diff no longer lists them (a revert would
+            # otherwise confirm without restarting the service back). Merge with the diff, then clear confirmed.
+            merged = sorted(set(pending) | set(saved_owed))
+            drop_state(
+                cfg,
+                "confirmed",
+                "applied-areas",
+                "owed-areas",
+                "first-seen",
+                "grace-mirror",
+                "grace-live",
+                "attempts",
+            )
+            if merged:
+                write_state(cfg, "owed-areas", ",".join(merged))
+                # confirmed is empty after the drop; keep the old revision as the apply diff base so a DHCP-only owed set
+                # does not become "every area" (which would reload PowerDNS before the DHCP restart and can block it).
+                rebind_base = previous
+            rebind_layout = True
+            note(
+                "HOME_WARDENETTE_POSTFIX_DIR_CHANGED",
+                was=recorded_dir or "unrecorded",
+                now=cfg["postfix_dir"],
+            )
+            write_state(cfg, "postfix-dir", cfg["postfix_dir"])
+    else:
+        # Unchanged layout, or no confirmation yet: keep the recorded directory in sync with the configured one.
+        write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     confirmed = read_state(cfg, "confirmed")
     owed_early = [a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES]
     baseline = cfg.get("apply") and not confirmed and not owed_early
@@ -1088,7 +1107,7 @@ def check(cfg, force=False):
     unresolved = (
         len(seen) == 2 and seen[0] == head
     )  # an earlier evaluation of this HEAD did not finish (a forced run, a wait)
-    if confirmed == head and not force and not unresolved:
+    if confirmed == head and not force and not unresolved and not rebind_layout:
         note("HOME_WARDENETTE_UNCHANGED", head=head[:7])
         return 0
     # Diff base: the last confirmation, or the revision preserved across a Postfix-dir rebind with owed work.
@@ -1108,8 +1127,13 @@ def check(cfg, force=False):
         forced=force,
         base=diff_base,
         hints=restart_hints(cfg, diff_base, head),
+        rebind_layout=rebind_layout,
     )
     areas = sorted(set(areas) | set(owed))
+    # A directory switch is not necessarily a Git change: the new tree may already match the confirmed revision. Still
+    # validate Postfix there; do not add it to own/owed (no restart expansion).
+    if rebind_layout:
+        areas = sorted(set(areas) | {"postfix"})
 
     # first-seen marks that this HEAD was evaluated and not finished (so a later run re-evaluates). Grace clocks for the
     # mirror and live-DNS waits are separate: a validation failure must not make the first mirror mismatch look hours old.
@@ -1253,19 +1277,38 @@ def evaluate(cfg, head, areas, snap):
     # Once a host has applied, report-only must not advance that baseline: after A is applied, --check on B with a
     # service change that validates would otherwise record B as confirmed and the next --apply would exit unchanged
     # without restarting. A check-only host (never --apply) still confirms so validation can move the baseline alone.
-    if not cfg.get("apply") and not cfg.get("baseline") and to_apply and read_state(cfg, "apply-enabled"):
-        note("HOME_WARDENETTE_APPLY_OWED", head=head[:7], areas=",".join(to_apply))
+    # A Postfix-dir rebind on --check is the same: only --apply may record the new directory on an apply host.
+    apply_checkpoint = to_apply or cfg.get("rebind_layout")
+    if not cfg.get("apply") and not cfg.get("baseline") and apply_checkpoint and read_state(cfg, "apply-enabled"):
+        note(
+            "HOME_WARDENETTE_APPLY_OWED",
+            head=head[:7],
+            **({"areas": ",".join(to_apply)} if to_apply else {"rebind": cfg["postfix_dir"]}),
+        )
         return 0
     prior_confirmed = read_state(cfg, "confirmed")
+    prior_postfix_dir = read_state(cfg, "postfix-dir")
     write_state(cfg, "confirmed", head)
+    # Check-only rebind: record the new directory only together with a successful confirmation.
+    if cfg.get("rebind_layout") and not cfg.get("apply"):
+        write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     # Upgrade race: --check saw no apply-enabled, then a concurrent --apply stamped it before we wrote confirmed. Roll
-    # the confirmation back so the next --apply still sees the service change.
-    if not cfg.get("apply") and not cfg.get("baseline") and to_apply and read_state(cfg, "apply-enabled"):
+    # the confirmation (and any deferred Postfix-dir write) back so the next --apply still sees the service change.
+    if not cfg.get("apply") and not cfg.get("baseline") and apply_checkpoint and read_state(cfg, "apply-enabled"):
         if prior_confirmed:
             write_state(cfg, "confirmed", prior_confirmed)
         else:
             drop_state(cfg, "confirmed")
-        note("HOME_WARDENETTE_APPLY_OWED", head=head[:7], areas=",".join(to_apply))
+        if cfg.get("rebind_layout"):
+            if prior_postfix_dir:
+                write_state(cfg, "postfix-dir", prior_postfix_dir)
+            else:
+                drop_state(cfg, "postfix-dir")
+        note(
+            "HOME_WARDENETTE_APPLY_OWED",
+            head=head[:7],
+            **({"areas": ",".join(to_apply)} if to_apply else {"rebind": cfg["postfix_dir"]}),
+        )
         return 0
     if cfg.get("apply") or cfg.get("baseline"):
         write_state(cfg, "apply-enabled", "1")
