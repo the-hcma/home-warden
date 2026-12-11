@@ -1603,6 +1603,68 @@ class Apply(GateCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
 
+    def test_check_rebind_crash_after_confirmed_does_not_pair_new_rev_with_old_dir(self):
+        # If --check writes confirmed before postfix-dir during a directory switch and then stops, the new revision is
+        # left paired with the old directory. A later docs-only revision under that old directory must still catch an
+        # invalid Postfix config there (it was never validated for the advanced confirmation).
+        from unittest import mock
+
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        prior = self.head_full()
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            recorded = handle.read().strip()
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+                "postfix/gatehost/etc/postfix/main.cf": "BAD\n",
+            }
+        )
+        module = self.load_module()
+        real_write = module.write_state
+        confirmed_written = {"done": False}
+
+        def drop_postfix_dir_after_confirmed(cfg, name, text):
+            # Crash window: confirmed lands, then the process dies before postfix-dir is updated.
+            if name == "confirmed":
+                real_write(cfg, name, text)
+                confirmed_written["done"] = True
+                return
+            if name == "postfix-dir" and confirmed_written["done"]:
+                return
+            real_write(cfg, name, text)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "write_state", drop_postfix_dir_after_confirmed),
+            ("--check",),
+            {
+                **self.apply_env,
+                "HOME_WARDENETTE_POSTFIX_DIR": "postfix/elsewhere",
+                "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+                "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            },
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(confirmed_written["done"], err)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            interrupted = handle.read().strip()
+        self.assertNotEqual(interrupted, prior)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            # Either the directory advanced with the revision, or a durable rebind marker remains — never a silent
+            # new-revision / old-directory pair with no marker.
+            after_dir = handle.read().strip()
+        rebind_base = os.path.exists(os.path.join(self.state, "rebind-base"))
+        self.assertTrue(
+            after_dir != recorded or rebind_base,
+            "confirmed advanced under the old directory with no rebind marker",
+        )
+        self.change({"README.md": "docs only\n"})
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR=recorded, **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertIn("postfix:", out)
+
     def test_failed_postfix_apply_clears_layout_completion_before_reload(self):
         # Without confirmed, a layout switch does not drop applied-postfix-dir. A failed reload under R must clear Q's
         # marker first; otherwise switching back to Q skips a needed reload because the old marker still matches.

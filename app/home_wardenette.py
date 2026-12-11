@@ -1052,8 +1052,9 @@ def check(cfg, force=False):
                     "HOME_WARDENETTE_POSTFIX_DIR is %s but the last apply used %s; run --apply with the new directory (or restore the old one)"
                     % (cfg["postfix_dir"], recorded_dir or "unrecorded"),
                 )
-            # Check-only host (never applied): validate the new directory without touching confirmed/owed/postfix-dir.
-            # Defer recording the new directory until a successful confirm still sees no apply-enabled.
+            # Check-only host (never applied): validate the new directory without touching confirmed/owed/postfix-dir
+            # yet. Confirm records the new directory before the revision (and keeps rebind-base until then) so a crash
+            # cannot leave a new confirmation paired with the old directory.
             rebind_layout = True
             note(
                 "HOME_WARDENETTE_POSTFIX_DIR_CHANGED",
@@ -1373,10 +1374,15 @@ def evaluate(cfg, head, areas, snap):
             "pending-apply",
             ("%s %s" % (handoff_base, ",".join(handoff_areas))) if handoff_areas else handoff_base,
         )
-    write_state(cfg, "confirmed", head)
-    # Check-only rebind: record the new directory only together with a successful confirmation.
+    # Check-only rebind: record the new directory before confirmation. Writing confirmed first would leave a new
+    # revision paired with the old directory if the process stopped mid-write; a later docs-only check under that old
+    # directory would then confirm without validating Postfix there. Persist rebind-base first so a crash after the
+    # directory write (and before confirmed) still forces Postfix revalidation on the next run.
     if cfg.get("rebind_layout") and not cfg.get("apply"):
+        if prior_confirmed and not read_state(cfg, "rebind-base"):
+            write_state(cfg, "rebind-base", prior_confirmed)
         write_state(cfg, "postfix-dir", cfg["postfix_dir"])
+    write_state(cfg, "confirmed", head)
     # Upgrade race: --check saw no apply-enabled, then a concurrent --apply stamped it before we wrote confirmed. Roll
     # the confirmation (and any deferred Postfix-dir write) back so the next --apply still sees the service change.
     if not cfg.get("apply") and not cfg.get("baseline") and apply_checkpoint and read_state(cfg, "apply-enabled"):
@@ -1389,6 +1395,10 @@ def evaluate(cfg, head, areas, snap):
                 write_state(cfg, "postfix-dir", prior_postfix_dir)
             else:
                 drop_state(cfg, "postfix-dir")
+            if prior_confirmed:
+                write_state(cfg, "rebind-base", prior_confirmed)
+            else:
+                drop_state(cfg, "rebind-base")
         note(
             "HOME_WARDENETTE_APPLY_OWED",
             head=head[:7],
