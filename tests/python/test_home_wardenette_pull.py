@@ -89,6 +89,8 @@ class Pull(unittest.TestCase):
                 "HOME_WARDENETTE_PULL_STALE_AFTER": "3600",
                 "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
                 "HOME_WARDENETTE_MAIL_TO": "root",
+                # Isolate from a developer's exported override (e.g. ending in .lock).
+                "HOME_WARDENETTE_REPO_LOCK": "",
             }
         )
         env.update(overrides)
@@ -351,6 +353,21 @@ class Pull(unittest.TestCase):
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
         self.assertIn(".lock", out)
 
+    def test_repo_lock_override_must_be_absolute(self):
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK="relative-repo-lock")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("absolute", out)
+
+    def test_repo_lock_must_not_live_under_pull_state(self):
+        bad = os.path.join(self.state, "last-error")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state directory", out)
+
     def test_repo_lock_must_not_alias_the_pull_state_lock(self):
         alias = os.path.join(self.state, "lock")
         result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=alias)
@@ -369,6 +386,13 @@ class Pull(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", result.stdout)
         self.assertIn("head:", result.stdout)
+
+    def test_pull_status_tolerates_an_invalid_repo_lock_setting(self):
+        result = self.run_pull("--status", HOME_WARDENETTE_REPO_LOCK="/tmp/repo.lock")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("head:", result.stdout)
+        self.assertNotIn("HOME_WARDENETTE_BAD_SETTING", out)
 
     def test_a_lock_error_other_than_contention_is_a_failure(self):
         import errno
@@ -400,6 +424,7 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_PULL_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
@@ -447,6 +472,7 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_PULL_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
@@ -476,8 +502,14 @@ class Pull(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         loader.exec_module(module)
 
-        def enolck(_fd, _op):
-            raise OSError(errno.ENOLCK, "No locks available")
+        real_flock = module.fcntl.flock
+        calls = {"n": 0}
+
+        def enolck(fd, op):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.ENOLCK, "No locks available")
+            return real_flock(fd, op)  # state lock must succeed so the outage can be recorded
 
         env = {
             "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
@@ -485,6 +517,7 @@ class Pull(unittest.TestCase):
             "HOME_WARDENETTE_PULL_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
             "PATH": PATH,
         }
         out, err = io.StringIO(), io.StringIO()
@@ -496,11 +529,12 @@ class Pull(unittest.TestCase):
         ):
             code = module.main(["--pull"])
         text = out.getvalue() + err.getvalue()
-        self.assertEqual(code, 2, text)
+        # Persistent repo-lock failure records an outage under the state lock (staleness mail / --pull --status).
+        self.assertEqual(code, 1, text)
         self.assertIn("HOME_WARDENETTE_REPO_LOCK_FAILED", text)
         self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", text)
-        self.assertFalse(os.path.exists(os.path.join(self.state, "first-failure")))
-        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "last-error")))
 
     def test_status_changes_nothing_and_survives_a_missing_checkout(self):
         result = self.run_pull("--status")

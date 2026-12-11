@@ -136,6 +136,8 @@ class GateCase(unittest.TestCase):
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
             "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
             "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            # Isolate from a developer's exported override (e.g. ending in .lock).
+            "HOME_WARDENETTE_REPO_LOCK": "",
         }
         env.update(overrides)
         proc = subprocess.run(
@@ -179,6 +181,8 @@ class GateCase(unittest.TestCase):
             "HOME_WARDENETTE_POSTFIX_DIR": "postfix/gatehost",
             "HOME_WARDENETTE_STATE": self.state,
             "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            # Isolate from a developer's exported override unless the test sets one.
+            "HOME_WARDENETTE_REPO_LOCK": "",
         }
         env.update(extra_env or {})
         err = io.StringIO()
@@ -315,6 +319,19 @@ class Check(GateCase):
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
         self.assertNotIn("HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", out)
+
+    def test_a_missing_git_directory_still_retries_pending_mail(self):
+        # Take the state lock only to flush queued mail; do not run Git without the repo lock.
+        import json
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertEqual(self.mail_count(), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
     def test_status_reports_without_changing_anything(self):
         self.gate()
@@ -899,6 +916,21 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
         self.assertIn(".lock", out)
 
+    def test_repo_lock_override_must_be_absolute(self):
+        # Relative overrides resolve per cwd; pull and gate would take different files.
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK="relative-repo-lock")
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("absolute", out)
+
+    def test_repo_lock_must_not_live_under_state(self):
+        # apply-enabled is replaced before the repo lock; a flock on that path would not exclude a concurrent pull.
+        bad = os.path.join(self.state, "apply-enabled")
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=bad)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state directory", out)
+
     def test_repo_lock_must_not_alias_the_state_lock(self):
         # A second LOCK_EX on the same inode is always BUSY, so every run would no-op successfully.
         alias = os.path.join(self.state, "lock")
@@ -942,6 +974,13 @@ class Check(GateCase):
         self.assertNotIn("HOME_WARDENETTE_BUSY", out)
         self.assertIn("head:", out)
 
+    def test_status_tolerates_an_invalid_repo_lock_setting(self):
+        # Operators must still read last state while fixing HOME_WARDENETTE_REPO_LOCK.
+        code, out = self.gate("--status", HOME_WARDENETTE_REPO_LOCK="/tmp/repo.lock")
+        self.assertEqual(code, 0, out)
+        self.assertIn("head:", out)
+        self.assertNotIn("HOME_WARDENETTE_BAD_SETTING", out)
+
     def test_repo_lock_defaults_under_the_git_dir_without_a_lock_suffix(self):
         # Under git_dir so a work-tree `git status` stays clean. Must not end in .lock (pull_stale_locks). open_lock_file
         # must not mkdir a missing git_dir (that would hide PULL_NO_GIT_DIR).
@@ -973,11 +1012,11 @@ class Check(GateCase):
         with module.open_lock_file(path) as handle:
             mode = os.fstat(handle.fileno()).st_mode & 0o777
         self.assertEqual(mode, 0o666)
-        # Re-open must not rewrite mode on an existing file (umask-sensitive hosts rely on the create-time chmod only).
-        os.chmod(path, 0o640)
+        # Re-open repairs a mode other cannot use (create-time fchmod may have failed under a tight umask).
+        os.chmod(path, 0o600)
         with module.open_lock_file(path) as handle:
             mode = os.fstat(handle.fileno()).st_mode & 0o777
-        self.assertEqual(mode, 0o640)
+        self.assertEqual(mode, 0o666)
         target = os.path.join(self.tmp, "repo-lock-target")
         with open(target, "w") as handle:
             handle.write("x")
