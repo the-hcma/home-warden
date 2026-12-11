@@ -779,6 +779,10 @@ def apply_all(cfg, head, areas):
                 "HOME_WARDENETTE_APPLY_PENDING", head=head[:7], area=area, reason="the mirror changed after validation"
             )
             return "pending", fresh
+        # Drop the prior layout marker before a Postfix reload: a failed verification under a new directory must not
+        # leave the old marker, or switching back would skip a needed reload.
+        if area == "postfix":
+            drop_state(cfg, "applied-postfix-dir")
         status, out = applier[area](dict(cfg, head=head))
         if status == MOVED:
             note("HOME_WARDENETTE_APPLY_PENDING", head=head[:7], area=area, reason=out)
@@ -1138,8 +1142,9 @@ def check(cfg, force=False):
         len(seen) == 2 and seen[0] == head
     )  # an earlier evaluation of this HEAD did not finish (a forced run, a wait)
     if confirmed == head and not force and not unresolved and not rebind_layout:
-        # An --apply must still run when owed work or a check handoff remains for this HEAD.
-        if not (cfg.get("apply") and (owed_early or pending_areas)):
+        # An --apply must still run when owed work or a check handoff remains for this HEAD. A pending-apply base alone
+        # (no areas yet) still counts: checks that switched Postfix directories can leave only the prior revision.
+        if not (cfg.get("apply") and (owed_early or pending_areas or pending_base)):
             note("HOME_WARDENETTE_UNCHANGED", head=head[:7])
             return 0
     # Diff base: last confirmation, Postfix rebind survivor, or the revision a check handoff still owes.
@@ -1150,7 +1155,9 @@ def check(cfg, force=False):
         diff_base = pending_base
     # A HEAD that is already confirmed is evaluated in full when it is evaluated again (forced, or unfinished before),
     # except an apply that is only finishing a pending-apply/owed handoff (diff against the handoff base).
-    everything = force or (confirmed == head and not (cfg.get("apply") and (owed_early or pending_areas)))
+    everything = force or (
+        confirmed == head and not (cfg.get("apply") and (owed_early or pending_areas or pending_base))
+    )
     areas = sorted(AREA_NAMES) if everything else changed_areas(cfg, diff_base, head)
     # What is applied: everything only on an explicit --apply --force. An evaluation that merely repeats (an unfinished or a
     # --check --force one) applies the areas that changed since the confirmed commit, which is none for a confirmed HEAD.

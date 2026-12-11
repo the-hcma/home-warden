@@ -1569,6 +1569,69 @@ class Apply(GateCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
 
+    def test_failed_postfix_apply_clears_layout_completion_before_reload(self):
+        # Without confirmed, a layout switch does not drop applied-postfix-dir. A failed reload under R must clear Q's
+        # marker first; otherwise switching back to Q skips a needed reload because the old marker still matches.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        self.change(
+            {
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "ok 2\n",
+            }
+        )
+        head = self.head_full()
+        # Mid-apply crash after Postfix completed under Q: completion markers remain, confirmed is gone, owed keeps
+        # the run from flipping into a first-install baseline on the next apply.
+        self.write(os.path.join(self.state, "applied-areas"), "%s postfix\n" % head)
+        self.write(os.path.join(self.state, "applied-postfix-dir"), "postfix/gatehost\n")
+        self.write(os.path.join(self.state, "owed-areas"), "postfix\n")
+        os.unlink(os.path.join(self.state, "confirmed"))
+        self.fail_tool("postfix-cmd.status")
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "applied-postfix-dir")))
+        os.unlink(self.log + ".fail.postfix-cmd.status")
+        before = len([c for c in self.calls() if "reload postfix" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
+
+    def test_pending_base_alone_keeps_apply_from_unchanged(self):
+        # Checks that switch away and back can leave pending-apply as only a base revision (no areas). Apply must still
+        # diff from that base instead of returning UNCHANGED for the already-confirmed HEAD.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            self.assertEqual(handle.read().strip(), base)
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            self.assertEqual(handle.read().strip(), base)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), self.head_full())
+        self.write(os.path.join(self.state, "apply-enabled"), "1\n")
+        before = len([c for c in self.calls() if "reload postfix" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
+        self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
+
     def test_first_check_without_prior_confirmed_does_not_write_pending_apply(self):
         # A fresh state directory's first --check is establishing a baseline, not recording work for --apply to replay.
         import shutil
