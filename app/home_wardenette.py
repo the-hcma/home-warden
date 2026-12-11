@@ -767,8 +767,9 @@ def flush_mail(cfg):
 
 def flush_mail_under_state_lock(cfg: dict[str, Any]) -> int | None:
     """Retry queued gate mail without the repo lock (missing git_dir / unopenable repo lock). Returns 0 when the state
-    lock is held elsewhere (busy skip), 2 on a non-contention flock failure or when the lock file itself cannot be
-    opened, and None after a flush attempt. Never runs Git."""
+    lock is held elsewhere (busy skip), 2 on a non-contention flock failure, when the lock file itself cannot be opened,
+    or when flush_mail raises OSError (state write after send), and None after a successful flush attempt. Never runs
+    Git. Callers must not treat a 2 as a successful busy skip."""
     lock_path = os.path.join(cfg["state"], "lock")
     try:
         lock = open(lock_path, "w")
@@ -800,6 +801,7 @@ def flush_mail_under_state_lock(cfg: dict[str, Any]) -> int | None:
                 file=sys.stderr,
                 flush=True,
             )
+            return 2
     return None
 
 

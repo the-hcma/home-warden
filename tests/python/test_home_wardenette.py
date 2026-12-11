@@ -346,7 +346,8 @@ class Check(GateCase):
         self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
 
     def test_a_pending_mail_drop_failure_is_reported_with_a_missing_git_directory(self):
-        # flush_mail raises after MAIL_SENT when pending-mail cannot be removed; surface that with GIT_FAILED.
+        # flush_mail raises after MAIL_SENT when pending-mail cannot be removed; that is STATE_UNWRITABLE exit 2
+        # (do not overlay GIT_FAILED — the helper already reported the actionable failure).
         import errno
         import json
         from unittest import mock
@@ -369,7 +370,7 @@ class Check(GateCase):
         )
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_STATE_UNWRITABLE", out)
-        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
         self.assertIn("HOME_WARDENETTE_MAIL_SENT", out)
 
     def test_status_reports_without_changing_anything(self):
@@ -1296,6 +1297,37 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_MAIL_SENT", out)
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
+    def test_a_busy_repo_lock_with_mail_state_write_failure_is_a_failure(self):
+        # Repo-lock BUSY + flush_mail OSError must exit 2 (STATE_UNWRITABLE), not a successful busy skip.
+        import errno
+        import fcntl
+        import json
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        real_drop = module.drop_state
+
+        def boom(cfg, *names):
+            if "pending-mail" in names:
+                raise OSError(errno.EACCES, "denied", os.path.join(cfg["state"], "pending-mail"))
+            return real_drop(cfg, *names)
+
+        repo_lock = os.path.join(self.tmp, "shared-repo-lock-busy-mail-write")
+        with open(repo_lock, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, err = self.run_in_process(
+                module,
+                mock.patch.object(module, "drop_state", side_effect=boom),
+                extra_env={"HOME_WARDENETTE_REPO_LOCK": repo_lock},
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_STATE_UNWRITABLE", err)
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
 
     def test_a_busy_repo_lock_with_state_lock_enolck_is_a_failure(self):
         # Repo-lock BUSY must not exit 0 when the mail retry's state flock fails (ENOLCK) — that is LOCK_FAILED.
