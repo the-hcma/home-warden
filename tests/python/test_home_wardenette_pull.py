@@ -577,8 +577,55 @@ class Pull(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
         self.assertTrue(os.path.exists(os.path.join(self.state, "last-error")))
 
-    def test_a_repo_lock_failure_superseded_by_a_newer_sync_is_not_recorded(self):
-        # Another pull can sync and clear the outage before this run takes the state lock.
+    def test_a_repo_lock_failure_after_an_earlier_same_second_sync_is_recorded(self) -> None:
+        # A sync at T+0.1 must not suppress a repo-lock failure observed at T+0.8 (same truncated second).
+        import errno
+        import importlib.machinery
+        import importlib.util
+        import io
+        import time
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_repo_lock_earlier_sync", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_repo_lock_earlier_sync", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        os.makedirs(self.state, exist_ok=True)
+        now = float(int(time.time()))
+        with open(os.path.join(self.state, "last-sync"), "w") as handle:
+            handle.write("%.6f\n" % (now + 0.1))
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "HOME_WARDENETTE_REPO_LOCK": "",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(module.time, "time", return_value=now + 0.8),
+            mock.patch.object(module, "open_lock_file", side_effect=OSError(errno.EACCES, "Permission denied")),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 1, text)
+        self.assertIn("HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", text)
+        self.assertNotIn("HOME_WARDENETTE_PULL_REPO_LOCK_SUPERSEDED", text)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_a_repo_lock_failure_superseded_by_a_newer_sync_is_not_recorded(self) -> None:
+        # Another pull can sync later in the same second and clear the outage before this run takes the state lock.
         import errno
         import importlib.machinery
         import importlib.util
@@ -594,9 +641,9 @@ class Pull(unittest.TestCase):
         loader.exec_module(module)
 
         os.makedirs(self.state, exist_ok=True)
-        now = int(time.time())
+        now = float(int(time.time()))
         with open(os.path.join(self.state, "last-sync"), "w") as handle:
-            handle.write("%d\n" % now)
+            handle.write("%.6f\n" % (now + 0.8))
 
         env = {
             "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
@@ -611,7 +658,7 @@ class Pull(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(module.time, "time", return_value=now),
+            mock.patch.object(module.time, "time", return_value=now + 0.1),
             mock.patch.object(module, "open_lock_file", side_effect=OSError(errno.EACCES, "Permission denied")),
             redirect_stdout(out),
             redirect_stderr(err),
@@ -623,7 +670,7 @@ class Pull(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.state, "first-failure")))
         self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
 
-    def test_a_git_dir_that_returns_while_waiting_retries_the_repo_lock_path(self):
+    def test_a_git_dir_that_returns_while_waiting_retries_the_repo_lock_path(self) -> None:
         # missing_git must not record PULL_NO_GIT_DIR when the directory is back under the state lock.
         import importlib.machinery
         import importlib.util
@@ -641,7 +688,7 @@ class Pull(unittest.TestCase):
         seen = {"n": 0}
         real_isdir = module.os.path.isdir
 
-        def isdir(path):
+        def isdir(path: str) -> bool:
             if module.os.path.abspath(path) == module.os.path.abspath(git_dir):
                 seen["n"] += 1
                 # First check: missing. Under the state lock (second check from missing_git): present.

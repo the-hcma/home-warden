@@ -1744,11 +1744,24 @@ def pull_head(cfg, *args):
     return first if re.fullmatch(r"[0-9a-f]{4,64}", first) else "?"
 
 
+def parse_state_time(value: str) -> float | None:
+    """Parse a state-file clock (integer seconds or fractional). Empty or non-numeric → None."""
+    if not value:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
 def pull_age(cfg, name):
     value = read_state(cfg, name)
     if not value and not os.path.exists(os.path.join(cfg["state"], name)):
         return "never"
-    return "%ds ago" % (int(time.time()) - int(value)) if value.isdigit() else "unreadable"
+    then = parse_state_time(value)
+    if then is None:
+        return "unreadable"
+    return "%ds ago" % max(0, int(time.time() - then))
 
 
 def pull_status(cfg):
@@ -1924,8 +1937,9 @@ def pull_record_repo_lock_failure(cfg: dict[str, Any], code: str, message: str) 
     """Skip Git after a persistent repo-lock failure. When the pull state lock is free, record an outage so --pull --status
     and the staleness mail can see it; normal lock contention is still a busy skip, not an outage. Without the state lock,
     print the repo-lock error and exit 2 without inventing outage state (#328 finding 7). If a concurrent pull already
-    wrote last-sync at or after this failure was observed, skip recording so a superseded error cannot revive the outage."""
-    failed_at = int(time.time())
+    wrote last-sync at or after this failure was observed, skip recording so a superseded error cannot revive the outage.
+    last-sync is fractional so a sync earlier in the same second does not suppress a later failure (and a later sync still does)."""
+    failed_at = time.time()
     try:
         lock = open(os.path.join(cfg["state"], "lock"), "w")
     except OSError as exc:
@@ -1949,12 +1963,13 @@ def pull_record_repo_lock_failure(cfg: dict[str, Any], code: str, message: str) 
             )
             return 2
         last_sync = read_state(cfg, "last-sync")
-        if last_sync.isdigit() and int(last_sync) >= failed_at:
+        last_sync_t = parse_state_time(last_sync)
+        if last_sync_t is not None and last_sync_t >= failed_at:
             note(
                 "HOME_WARDENETTE_PULL_REPO_LOCK_SUPERSEDED",
                 code=code,
                 last_sync=last_sync,
-                failed_at=str(failed_at),
+                failed_at="%.6f" % failed_at,
             )
             return 0
         return pull_fail(cfg, code, message)
@@ -2060,7 +2075,7 @@ def pull(cfg: dict[str, Any]) -> int:
                     "head=%s ahead/behind=%s HEAD is not upstream after the merge" % (before, counts),
                 )
             after = full_head[:7]
-            write_state(cfg, "last-sync", str(int(time.time())))
+            write_state(cfg, "last-sync", "%.6f" % time.time())
             drop_state(cfg, "first-failure", "alerted", "last-error")
             if before_full != full_head:
                 listed, text = (

@@ -1280,7 +1280,7 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
-    def test_a_busy_repo_lock_still_retries_pending_mail(self):
+    def test_a_busy_repo_lock_still_retries_pending_mail(self) -> None:
         # Contention on the shared repo lock must still flush under the free state lock (no Git).
         import fcntl
         import json
@@ -1298,11 +1298,12 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
-    def test_a_busy_repo_lock_with_mail_state_write_failure_is_a_failure(self):
+    def test_a_busy_repo_lock_with_mail_state_write_failure_is_a_failure(self) -> None:
         # Repo-lock BUSY + flush_mail OSError must exit 2 (STATE_UNWRITABLE), not a successful busy skip.
         import errno
         import fcntl
         import json
+        from typing import Any
         from unittest import mock
 
         module = self.load_module()
@@ -1311,7 +1312,7 @@ class Check(GateCase):
             handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
         real_drop = module.drop_state
 
-        def boom(cfg, *names):
+        def boom(cfg: dict[str, Any], *names: str) -> None:
             if "pending-mail" in names:
                 raise OSError(errno.EACCES, "denied", os.path.join(cfg["state"], "pending-mail"))
             return real_drop(cfg, *names)
@@ -1329,10 +1330,11 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_MAIL_SENT", err)
         self.assertNotIn("HOME_WARDENETTE_BUSY", err)
 
-    def test_a_busy_repo_lock_with_state_lock_enolck_is_a_failure(self):
+    def test_a_busy_repo_lock_with_state_lock_enolck_is_a_failure(self) -> None:
         # Repo-lock BUSY must not exit 0 when the mail retry's state flock fails (ENOLCK) — that is LOCK_FAILED.
         import errno
         import fcntl
+        from typing import Any
         from unittest import mock
 
         module = self.load_module()
@@ -1343,7 +1345,7 @@ class Check(GateCase):
             repo_id = os.fstat(holder.fileno())
             real_flock = fcntl.flock
 
-            def flock(fd, op):
+            def flock(fd: Any, op: int) -> None:
                 fileno = fd if isinstance(fd, int) else fd.fileno()
                 st = os.fstat(fileno)
                 if (st.st_dev, st.st_ino) == (repo_id.st_dev, repo_id.st_ino):
@@ -1359,7 +1361,7 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
         self.assertNotIn("HOME_WARDENETTE_BUSY", err)
 
-    def test_a_missing_git_directory_reports_an_unopenable_state_lock(self):
+    def test_a_missing_git_directory_reports_an_unopenable_state_lock(self) -> None:
         # A directory at state/lock is the actionable failure; do not overlay GIT_FAILED on top of it.
         os.makedirs(os.path.join(self.state, "lock"))
         code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
