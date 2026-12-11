@@ -148,6 +148,25 @@ def required(name):
     return os.path.abspath(value)  # git runs from another directory: a relative path would mean something else there
 
 
+def repo_lock_setting(git_dir: str, state: str) -> str:
+    """Shared flock path for --pull and --check/--apply. Must not end in .lock (pull_stale_locks would unlink it) and must
+    not be the mode's state/lock (a second flock on the same inode is always BUSY)."""
+    raw = os.environ.get("HOME_WARDENETTE_REPO_LOCK", "")
+    path = os.path.abspath(raw) if raw else os.path.join(git_dir, "home-wardenette-repo")
+    if path.endswith(".lock"):
+        raise Gate(
+            "HOME_WARDENETTE_BAD_SETTING",
+            "HOME_WARDENETTE_REPO_LOCK must not end in .lock (pull_stale_locks would remove it): %s" % path,
+        )
+    state_lock = os.path.abspath(os.path.join(state, "lock"))
+    if path == state_lock:
+        raise Gate(
+            "HOME_WARDENETTE_BAD_SETTING",
+            "HOME_WARDENETTE_REPO_LOCK must not be the mode state lock (%s)" % state_lock,
+        )
+    return path
+
+
 def postfix_dir():
     """This host's Postfix directory in the repository: HOME_WARDENETTE_POSTFIX_DIR, else postfix/<short host name>. It must be
     a relative path inside the repository, or the area would match nothing and Postfix changes would never be noticed."""
@@ -165,15 +184,16 @@ def postfix_dir():
 def settings():
     env = os.environ.get
     git_dir = required("HOME_WARDENETTE_GIT_DIR")
+    state = env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette")
     return {
         "git_dir": git_dir,
         "mirror": required("HOME_WARDENETTE_MIRROR"),
         "pdns_unit": env("HOME_WARDENETTE_PDNS_UNIT", "pdns"),
         "recursor_unit": env("HOME_WARDENETTE_RECURSOR_UNIT", "pdns-recursor"),
         "postfix_dir": postfix_dir(),
-        "state": env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette"),
+        "state": state,
         "mail_to": env("HOME_WARDENETTE_MAIL_TO", "root"),
-        "repo_lock": env("HOME_WARDENETTE_REPO_LOCK", "") or os.path.join(git_dir, "home-wardenette-repo"),
+        "repo_lock": repo_lock_setting(git_dir, state),
         "repo_url": env("HOME_WARDENETTE_REPO_URL", "").rstrip("/"),
         "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
         "postconf": env("HOME_WARDENETTE_POSTCONF", "/usr/sbin/postconf"),
@@ -1522,11 +1542,12 @@ def pull_settings():
     env = os.environ.get
     state_home = env("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     git_dir = required("HOME_WARDENETTE_GIT_DIR")
+    state = env("HOME_WARDENETTE_PULL_STATE", os.path.join(state_home, "home-wardenette-pull"))
     return {
         "checkout": required("HOME_WARDENETTE_PULL_CHECKOUT"),
         "git_dir": git_dir,
-        "state": env("HOME_WARDENETTE_PULL_STATE", os.path.join(state_home, "home-wardenette-pull")),
-        "repo_lock": env("HOME_WARDENETTE_REPO_LOCK", "") or os.path.join(git_dir, "home-wardenette-repo"),
+        "state": state,
+        "repo_lock": repo_lock_setting(git_dir, state),
         "git_timeout": number("HOME_WARDENETTE_PULL_GIT_TIMEOUT", "60"),
         "stale_after": number("HOME_WARDENETTE_PULL_STALE_AFTER", "3600"),
         "stale_lock_after": number("HOME_WARDENETTE_PULL_STALE_LOCK_AFTER", "600"),
@@ -1732,8 +1753,11 @@ def pull_stale_locks(cfg):
     except OSError:
         return
     now = time.time()
+    repo_lock = os.path.abspath(cfg.get("repo_lock") or "")
     old = {}
     for path in sorted(found):
+        if repo_lock and os.path.abspath(path) == repo_lock:
+            continue  # never unlink the shared repo flock, even if a custom path wrongly ends in .lock
         try:
             first = os.lstat(path)
         except OSError:

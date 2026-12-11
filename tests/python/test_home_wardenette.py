@@ -891,6 +891,22 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_BUSY", out)
         self.assertIn(repo_lock, out)
 
+    def test_repo_lock_must_not_end_in_lock_suffix(self):
+        # pull_stale_locks would otherwise unlink a custom $GIT_DIR/*.lock while the flock is held.
+        bad = os.path.join(self.clone, ".git", "repo.lock")
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=bad)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn(".lock", out)
+
+    def test_repo_lock_must_not_alias_the_state_lock(self):
+        # A second LOCK_EX on the same inode is always BUSY, so every run would no-op successfully.
+        alias = os.path.join(self.state, "lock")
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=alias)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state lock", out)
+
     def test_status_does_not_take_the_repo_lock(self):
         import fcntl
 

@@ -343,6 +343,22 @@ class Pull(unittest.TestCase):
         self.assertIn("NOTE: HOME_WARDENETTE_PULL_BUSY", result.stdout)
         self.assertIn(repo_lock, result.stdout)
 
+    def test_repo_lock_must_not_end_in_lock_suffix(self):
+        bad = os.path.join(self.checkout, ".git", "repo.lock")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn(".lock", out)
+
+    def test_repo_lock_must_not_alias_the_pull_state_lock(self):
+        alias = os.path.join(self.state, "lock")
+        result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=alias)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state lock", out)
+
     def test_pull_status_does_not_take_the_repo_lock(self):
         import fcntl
 
