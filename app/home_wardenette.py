@@ -1024,6 +1024,7 @@ def check(cfg, force=False):
     if cfg.get("apply"):
         write_state(cfg, "apply-enabled", "1")
     recorded_dir = read_state(cfg, "postfix-dir")
+    rebind_base = ""
     if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
         # Another Postfix directory means the old confirmation does not cover this host layout. Report-only must not clear
         # it (an apply host would then baseline and skip pending restarts). --apply keeps areas that changed since the
@@ -1037,7 +1038,11 @@ def check(cfg, force=False):
                 % (cfg["postfix_dir"], recorded_dir or "unrecorded"),
             )
         previous = read_state(cfg, "confirmed")
+        saved_owed = [a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES]
         pending = changed_areas(cfg, previous, head, inputs=False) if previous else []
+        # Keep owed restarts from a partial apply even when the new Git diff no longer lists them (a revert would otherwise
+        # confirm without restarting the service back). Merge with the diff, then clear confirmed for the new layout.
+        merged = sorted(set(pending) | set(saved_owed))
         drop_state(
             cfg,
             "confirmed",
@@ -1048,8 +1053,11 @@ def check(cfg, force=False):
             "grace-live",
             "attempts",
         )
-        if cfg.get("apply") and pending:
-            write_state(cfg, "owed-areas", ",".join(pending))
+        if cfg.get("apply") and merged:
+            write_state(cfg, "owed-areas", ",".join(merged))
+            # confirmed is empty after the drop; keep the old revision as the apply diff base so a DHCP-only owed set does
+            # not become "every area" (which would reload PowerDNS before the DHCP restart and can block it on failure).
+            rebind_base = previous
         note("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", was=recorded_dir or "unrecorded", now=cfg["postfix_dir"])
     write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     confirmed = read_state(cfg, "confirmed")
@@ -1083,9 +1091,11 @@ def check(cfg, force=False):
     if confirmed == head and not force and not unresolved:
         note("HOME_WARDENETTE_UNCHANGED", head=head[:7])
         return 0
+    # Diff base: the last confirmation, or the revision preserved across a Postfix-dir rebind with owed work.
+    diff_base = confirmed or rebind_base
     # A HEAD that is already confirmed is evaluated in full when it is evaluated again (forced, or unfinished before).
     everything = force or confirmed == head
-    areas = sorted(AREA_NAMES) if everything else changed_areas(cfg, confirmed, head)
+    areas = sorted(AREA_NAMES) if everything else changed_areas(cfg, diff_base, head)
     # What is applied: everything only on an explicit --apply --force. An evaluation that merely repeats (an unfinished or a
     # --check --force one) applies the areas that changed since the confirmed commit, which is none for a confirmed HEAD.
     owed = [
@@ -1093,11 +1103,11 @@ def check(cfg, force=False):
     ]  # started by an earlier run (this or an older commit), not confirmed
     cfg = dict(
         cfg,
-        own=sorted(AREA_NAMES) if force and cfg.get("apply") else changed_areas(cfg, confirmed, head, inputs=False),
+        own=sorted(AREA_NAMES) if force and cfg.get("apply") else changed_areas(cfg, diff_base, head, inputs=False),
         owed=owed,
         forced=force,
-        base=confirmed,
-        hints=restart_hints(cfg, confirmed, head),
+        base=diff_base,
+        hints=restart_hints(cfg, diff_base, head),
     )
     areas = sorted(set(areas) | set(owed))
 
@@ -1171,7 +1181,14 @@ def evaluate(cfg, head, areas, snap):
         if status != 0:
             failed.append("%s: exit %d: %s" % (area, status, out))
     if failed:
-        return problem(cfg, head, "HOME_WARDENETTE_VALIDATION_FAILED", "; ".join(failed))
+        # Validator detail can carry a raw filesystem name (e.g. a non-UTF-8 symlink under Postfix); escape before
+        # problem() writes last-error / prints, matching diag_path used on mirror and unsafe-symlink paths.
+        return problem(
+            cfg,
+            head,
+            "HOME_WARDENETTE_VALIDATION_FAILED",
+            "; ".join(diag_path(part) for part in failed),
+        )
 
     # Always, not only when dns/ changed: after an unfinished evaluation the running server may serve a revision that is not HEAD.
     to_apply = sorted(set(cfg["own"]) | set(cfg["owed"]))
@@ -1239,7 +1256,17 @@ def evaluate(cfg, head, areas, snap):
     if not cfg.get("apply") and not cfg.get("baseline") and to_apply and read_state(cfg, "apply-enabled"):
         note("HOME_WARDENETTE_APPLY_OWED", head=head[:7], areas=",".join(to_apply))
         return 0
+    prior_confirmed = read_state(cfg, "confirmed")
     write_state(cfg, "confirmed", head)
+    # Upgrade race: --check saw no apply-enabled, then a concurrent --apply stamped it before we wrote confirmed. Roll
+    # the confirmation back so the next --apply still sees the service change.
+    if not cfg.get("apply") and not cfg.get("baseline") and to_apply and read_state(cfg, "apply-enabled"):
+        if prior_confirmed:
+            write_state(cfg, "confirmed", prior_confirmed)
+        else:
+            drop_state(cfg, "confirmed")
+        note("HOME_WARDENETTE_APPLY_OWED", head=head[:7], areas=",".join(to_apply))
+        return 0
     if cfg.get("apply") or cfg.get("baseline"):
         write_state(cfg, "apply-enabled", "1")
     drop_state(

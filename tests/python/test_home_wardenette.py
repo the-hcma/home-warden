@@ -998,6 +998,27 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", err)
         self.assertIn(r"\xe9", err)
 
+    def test_validator_failure_detail_escapes_a_non_utf8_path(self):
+        # A Postfix validator can echo a raw filesystem name that is not valid UTF-8; problem() must still write last-error.
+        from unittest import mock
+
+        module = self.load_module()
+        self.gate()
+        self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        self.sync()
+        detail = "tracked-link caf\udce9 is not a link"
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "validate_postfix", return_value=(1, detail)),
+            ("--check",),
+            {},
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", err)
+        self.assertIn(r"\xe9", err)
+        with open(os.path.join(self.state, "last-error")) as handle:
+            self.assertIn(r"\xe9", handle.read())
+
     def test_mirror_grace_does_not_inherit_a_prior_validation_wait(self):
         # first-seen used to start at the first failed evaluation of HEAD. A validation failure that lasted past the
         # mirror grace would make the first mirror mismatch look already stale.
@@ -1183,6 +1204,58 @@ class Apply(GateCase):
         self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
         self.assertIn("systemctl restart isc-dhcp-server", "\n".join(self.calls()))
         self.assertNotIn("HOME_WARDENETTE_BASELINE", out)
+
+    def test_postfix_rebind_keeps_owed_areas_missing_from_the_new_diff(self):
+        # A partial apply left dhcp owed; the next commit reverts that DHCP change while Postfix moves. The rebind must
+        # merge saved owed-areas with the git diff so DHCP is still restarted (and must keep the old confirmed revision as
+        # the apply base so an empty confirmed does not own every area and reload PowerDNS first).
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        self.apply()
+        os.unlink(self.log + ".fail.systemctl.restart")
+        with open(os.path.join(self.state, "owed-areas")) as handle:
+            self.assertEqual(handle.read().strip(), "dhcp")
+        self.change(
+            {
+                "dhcp/dhcpd.conf": "ok 1\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        before = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before + 1)
+        self.assertEqual([c for c in self.calls() if c.endswith(" purge") or c.endswith(" rediscover")], [])
+
+    def test_check_rolls_back_confirmed_when_apply_enabled_appears_mid_run(self):
+        # Upgrade race: --check saw no apply-enabled, then a concurrent --apply stamped it before confirmed was written.
+        # Rolling the confirmation back keeps the next --apply from skipping the service change.
+        from unittest import mock
+
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        before = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        module = self.load_module()
+        real_write = module.write_state
+
+        def stamp_apply_enabled_before_confirmed(cfg, name, text):
+            if name == "confirmed":
+                real_write(cfg, "apply-enabled", "1")
+            real_write(cfg, name, text)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "write_state", stamp_apply_enabled_before_confirmed),
+            ("--check",),
+            self.apply_env,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", err)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", err)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
 
     def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
         # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
