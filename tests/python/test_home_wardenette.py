@@ -36,7 +36,13 @@ STUB_ZONES = (
     "import sys\ntry:\n    import shadow  # a planted module next to the script: isolated mode must not import it\n    sys.exit(7)\n"
     "except ImportError:\n    pass\nsys.exit(1 if 'BAD' in open(sys.argv[sys.argv.index('--zones') + 1]).read() else 0)\n"
 )
-STUB_DHCP = "import sys\nsys.exit(1 if 'BAD' in open(sys.argv[sys.argv.index('--conf') + 1]).read() else 0)\n"
+# DHCP reads dns/zones.yml too (INPUTS): fail on BAD in dhcpd.conf, or on DHCP-REFUSE in zones (a marker the zones stub ignores).
+STUB_DHCP = (
+    "import sys\n"
+    "conf = open(sys.argv[sys.argv.index('--conf') + 1]).read()\n"
+    "zones = open(sys.argv[sys.argv.index('--dns-zones') + 1]).read()\n"
+    "sys.exit(1 if 'BAD' in conf or 'DHCP-REFUSE' in zones else 0)\n"
+)
 # The live stub takes the directory of its marker files from a MARK= line in zones.yml, because it runs from a snapshot.
 STUB_LIVE = (
     "import os, re, sys\nzones = open(sys.argv[sys.argv.index('--zones') + 1]).read()\nm = re.search(r'^MARK=(.*)$', zones, re.M)\n"
@@ -212,7 +218,7 @@ class Check(GateCase):
         self.sync()
         code, out = self.gate()
         self.assertEqual(code, 0, out)
-        self.assertIn("areas=dhcp ", out + " ")
+        self.assertRegex(out, r"areas=dhcp(?:\s|$)")
 
     def test_a_torn_mirror_waits_then_becomes_a_problem_with_one_mail(self):
         self.gate()
@@ -322,15 +328,15 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
 
     def test_a_dns_change_also_runs_the_dhcp_validator_which_reads_zones_yml(self):
+        # Start from a confirmed revision so the only change is dns/zones.yml. If changed_areas ignored INPUTS, DHCP
+        # would not run and this content (no BAD) would confirm — the DHCP-REFUSE marker is only checked by the DHCP stub.
         self.gate()
-        self.commit({"dns/zones.yml": "ok 2\n", "dhcp/dhcpd.conf": "BAD but unchanged in the next commit\n"})
-        self.sync()
-        self.gate()  # records the BAD dhcp state as a problem
-        self.commit({"dns/zones.yml": "ok 3\n"})
+        self.commit({"dns/zones.yml": "ok 2\nDHCP-REFUSE\n"})
         self.sync()
         code, out = self.gate()
         self.assertEqual(code, 1, out)
         self.assertIn("dhcp: exit 1", out)
+        self.assertNotIn("dns: exit 1", out)
 
     def test_a_dhcp_only_change_hashes_zones_yml_which_its_validator_reads(self):
         self.gate()
@@ -871,6 +877,222 @@ class Check(GateCase):
         self.assertEqual(code, 0)
         self.assertIn("HOME_WARDENETTE_BUSY", out)
 
+    def test_concurrent_write_state_does_not_share_a_tmp_name(self):
+        import threading
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        cfg = {"state": self.state}
+        errors = []
+
+        def writer(n):
+            try:
+                for i in range(40):
+                    module.write_state(cfg, "apply-enabled", "1-%d-%d" % (n, i))
+            except Exception as exc:  # collect any race failure for the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [], errors)
+        with open(os.path.join(self.state, "apply-enabled")) as handle:
+            self.assertTrue(handle.read().strip().startswith("1-"))
+        leftovers = [name for name in os.listdir(self.state) if name.endswith(".tmp")]
+        self.assertEqual(leftovers, [], leftovers)
+
+    def test_write_state_keeps_status_readable_mode(self):
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        module.write_state({"state": self.state}, "confirmed", "abc")
+        mode = os.stat(os.path.join(self.state, "confirmed")).st_mode & 0o777
+        self.assertEqual(mode, 0o644)
+
+    def test_write_state_keeps_pending_mail_private(self):
+        # Queued apply/alert mail can hold a configuration diff; keep it 0600 while status-facing state stays 0644.
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        module.write_state({"state": self.state}, "pending-mail", '{"subject":"x","body":"y"}')
+        mode = os.stat(os.path.join(self.state, "pending-mail")).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_grace_waited_resets_on_non_ascii_digit_timestamp(self):
+        # isdigit() accepts ² but int() raises; treat that as a fresh clock instead of crashing the gate.
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        head = "abc123"
+        fixed_now = 1_700_000_000
+        self.write(os.path.join(self.state, "grace-mirror"), "%s ²\n" % head)
+        with mock.patch.object(module.time, "time", return_value=fixed_now):
+            waited = module.grace_waited({"state": self.state}, head, "grace-mirror")
+        self.assertEqual(waited, 0)
+        with open(os.path.join(self.state, "grace-mirror")) as handle:
+            seen_head, seen_ts = handle.read().split()
+        self.assertEqual(seen_head, head)
+        self.assertEqual(seen_ts, str(fixed_now))
+
+    def test_write_state_fchmod_failure_unlinks_tmp(self):
+        # fchmod runs after fdopen owns the descriptor so a mode failure still closes it; only the unlink remains.
+        import errno
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+
+        def boom(_fd, _mode):
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        with mock.patch.object(os, "fchmod", boom):
+            with self.assertRaises(OSError):
+                module.write_state({"state": self.state}, "confirmed", "abc")
+        leftovers = [name for name in os.listdir(self.state) if name.endswith(".tmp")]
+        self.assertEqual(leftovers, [], leftovers)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+
+    def test_a_lock_error_other_than_contention_is_a_failure(self):
+        import errno
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+
+        def enolck(_fd, _op):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        code, err = self.run_in_process(module, mock.patch("fcntl.flock", enolck))
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
+    def test_a_lock_permission_error_is_a_failure_not_busy(self):
+        import errno
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+
+        def eacces(_fd, _op):
+            raise OSError(errno.EACCES, "Permission denied")
+
+        code, err = self.run_in_process(module, mock.patch("fcntl.flock", eacces))
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
+    def test_changed_areas_tolerates_a_non_utf8_path_outside_the_areas(self):
+        # A path that is not valid UTF-8 must be ignored when it is outside dns/dhcp/postfix: decoding the whole list as
+        # UTF-8 would raise before those paths are filtered.
+        from unittest import mock
+
+        module = self.load_module()
+        cfg = {
+            "git_dir": os.path.join(self.clone, ".git"),
+            "postfix_dir": "postfix/gatehost",
+            "pdns_unit": "pdns",
+            "recursor_unit": "pdns-recursor",
+        }
+        payload = b"README.md\0docs/caf\xe9.txt\0"  # latin-1 é: not valid UTF-8
+        with mock.patch.object(module, "git_raw", return_value=payload):
+            areas = module.changed_areas(cfg, "a" * 40, "b" * 40)
+        self.assertEqual(areas, [])  # neither path is under a service area
+
+    def test_mirror_stale_detail_escapes_a_non_utf8_path(self):
+        # problem() writes last-error as text; a surrogate path must not raise UnicodeEncodeError there.
+        import time
+        from unittest import mock
+
+        module = self.load_module()
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\n"})
+        self.sync()
+        bad = "dns/caf\udce9.txt"  # decoded latin-1 é as a surrogate
+        os.makedirs(self.state, exist_ok=True)
+        self.write(os.path.join(self.state, "first-seen"), "%s %d" % (self.head_full(), int(time.time()) - 10_000))
+        with mock.patch.object(module, "snapshot", return_value=([bad], [])):
+            code, err = self.run_in_process(
+                module,
+                mock.patch.object(module, "grace_waited", return_value=10_000),
+                ("--check",),
+                {"HOME_WARDENETTE_MIRROR_GRACE": "0"},
+            )
+        self.assertEqual(code, 1, err)
+        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", err)
+        self.assertIn(r"\xe9", err)
+
+    def test_unsafe_symlink_detail_escapes_a_non_utf8_path(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\n"})
+        self.sync()
+        bad = "dns/caf\udce9.txt"
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "snapshot", return_value=([], [bad])),
+            ("--check",),
+            {},
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", err)
+        self.assertIn(r"\xe9", err)
+
+    def test_validator_failure_detail_escapes_a_non_utf8_path(self):
+        # A Postfix validator can echo a raw filesystem name that is not valid UTF-8; problem() must still write last-error.
+        from unittest import mock
+
+        module = self.load_module()
+        self.gate()
+        self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        self.sync()
+        detail = "tracked-link caf\udce9 is not a link"
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "validate_postfix", return_value=(1, detail)),
+            ("--check",),
+            {},
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", err)
+        self.assertIn(r"\xe9", err)
+        with open(os.path.join(self.state, "last-error")) as handle:
+            self.assertIn(r"\xe9", handle.read())
+
+    def test_mirror_grace_does_not_inherit_a_prior_validation_wait(self):
+        # first-seen used to start at the first failed evaluation of HEAD. A validation failure that lasted past the
+        # mirror grace would make the first mirror mismatch look already stale.
+        import time
+
+        self.gate()
+        self.commit({"dns/zones.yml": "BAD\n"})
+        self.sync()
+        self.gate()  # validation failed: leaves first-seen for this HEAD
+        self.write(os.path.join(self.state, "first-seen"), "%s %d" % (self.head_full(), int(time.time()) - 10_000))
+        os.unlink(os.path.join(self.mirror, "dns", "zones.yml"))  # mirror now differs; grace-mirror must start fresh
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="3600")
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
+
+    def test_live_dns_grace_does_not_inherit_a_prior_validation_wait(self):
+        # Same clock split as the mirror test: an aged first-seen for this HEAD (from an earlier unfinished evaluation)
+        # must not make the first live-DNS mismatch look already past HOME_WARDENETTE_LIVE_GRACE.
+        import time
+
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        self.sync()
+        self.write(os.path.join(self.state, "first-seen"), "%s %d" % (self.head_full(), int(time.time()) - 10_000))
+        self.write(os.path.join(self.live, "LIVE_BEHIND"), "")
+        code, out = self.gate(HOME_WARDENETTE_LIVE_GRACE="3600")
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_LIVE_DNS_PENDING", out)
+        self.assertNotIn("HOME_WARDENETTE_LIVE_DNS_BEHIND", out)
+
 
 # One stub for the chroot helper, systemctl and postfix (the gate runs them with a minimal environment, so the stub reads its paths
 # from stub.conf next to it): it logs its command line, fails when STATE.fail.<name> exists, and a pdns
@@ -934,6 +1156,795 @@ class Apply(GateCase):
         code, out = self.gate("--check", **self.apply_env)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.calls(), [])
+
+    def test_check_does_not_confirm_a_service_change_after_apply(self):
+        # After A is applied, a validating --check on B must not record B as confirmed: the next --apply would otherwise
+        # exit unchanged and leave DHCP running A.
+        before = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("systemctl restart isc-dhcp-server", "\n".join(self.calls()))
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+
+    def test_check_force_on_a_confirmed_head_still_confirms_after_apply(self):
+        # --check --force re-validates every area, but must not treat that as service work owed: own is every area only for
+        # --apply --force. Otherwise an apply host leaves first-seen and APPLY_OWED forever until the next --apply.
+        code, out = self.gate("--check", "--force", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.assertNotIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "first-seen")))
+
+    def test_apply_seeds_apply_enabled_even_when_head_is_unchanged(self):
+        # Hosts that applied under the old copy have confirmed but no apply-enabled. The first --apply after the switch
+        # must stamp the marker even when HEAD is already confirmed, so a later --check cannot advance the baseline.
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        before = self.head_full()
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)
+        with open(os.path.join(self.state, "apply-enabled")) as handle:
+            self.assertEqual(handle.read().strip(), "1")
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+
+    def test_a_busy_apply_still_stamps_apply_enabled(self):
+        # A contended lock must not leave an upgraded apply host unmarked: otherwise --check can confirm a service change
+        # that the next --apply then skips.
+        import fcntl
+
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        with open(os.path.join(self.state, "lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_BUSY", out)
+        with open(os.path.join(self.state, "apply-enabled")) as handle:
+            self.assertEqual(handle.read().strip(), "1")
+        before = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+
+    def test_check_rejects_a_postfix_dir_change_on_an_apply_host(self):
+        # Clearing confirmed on --check would make the next --apply a baseline that skips restarts for pending areas.
+        before = self.head_full()
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_MISMATCH", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "apply-enabled")))
+
+    def test_restoring_postfix_dir_clears_mismatch_last_error(self):
+        # A mismatch writes last-error without setting first-seen; restoring the recorded directory must clear that
+        # specific error so an UNCHANGED run does not leave --status stuck on the stale mismatch.
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        with open(os.path.join(self.state, "last-error")) as handle:
+            self.assertTrue(handle.read().startswith("HOME_WARDENETTE_POSTFIX_DIR_MISMATCH"))
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
+        code, out = self.gate("--status", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("POSTFIX_DIR_MISMATCH", out)
+
+    def test_apply_with_a_new_postfix_dir_still_restarts_pending_areas(self):
+        # Pending DHCP must not be dropped when --apply rebinds Postfix to a new directory.
+        self.change(
+            {
+                "dhcp/dhcpd.conf": "ok 2\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertIn("systemctl restart isc-dhcp-server", "\n".join(self.calls()))
+        self.assertNotIn("HOME_WARDENETTE_BASELINE", out)
+
+    def test_postfix_rebind_keeps_owed_areas_missing_from_the_new_diff(self):
+        # A partial apply left dhcp owed; the next commit reverts that DHCP change while Postfix moves. The rebind must
+        # merge saved owed-areas with the git diff so DHCP is still restarted (and must keep the old confirmed revision as
+        # the apply base so an empty confirmed does not own every area and reload PowerDNS first).
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        self.apply()
+        os.unlink(self.log + ".fail.systemctl.restart")
+        with open(os.path.join(self.state, "owed-areas")) as handle:
+            self.assertEqual(handle.read().strip(), "dhcp")
+        self.change(
+            {
+                "dhcp/dhcpd.conf": "ok 1\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        before = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before + 1)
+        self.assertEqual([c for c in self.calls() if c.endswith(" purge") or c.endswith(" rediscover")], [])
+
+    def test_check_postfix_dir_change_without_apply_enabled_keeps_confirmed(self):
+        # Upgrade window: apply-enabled is missing. --check with a new Postfix directory must not delete confirmed when
+        # layout validation fails (or when a concurrent --apply stamps the marker and returns BUSY): only --apply rebinds
+        # the checkpoint. Report-only validates the new layout without touching it.
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        before = self.head_full()
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            recorded = handle.read().strip()
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            self.assertEqual(handle.read().strip(), recorded)
+
+    def test_postfix_rebind_revalidates_layout_when_only_dhcp_changed(self):
+        # The new Postfix directory already existed at the confirmed revision; HEAD then changes only DHCP. Rebind must
+        # still run validate_postfix on the new directory (a bad main.cf must fail) without restarting Postfix — including
+        # a retry of the same HEAD after the first attempt already wrote postfix-dir.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "BAD\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        before_postfix = len([c for c in self.calls() if "reload postfix" in c or "restart postfix" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertIn("postfix:", out)
+        self.assertEqual(
+            len([c for c in self.calls() if "reload postfix" in c or "restart postfix" in c]),
+            before_postfix,
+        )
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertIn("postfix:", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+
+    def test_check_rolls_back_confirmed_when_apply_enabled_appears_mid_run(self):
+        # Upgrade race: --check saw no apply-enabled, then a concurrent --apply stamped it before confirmed was written.
+        # Rolling the confirmation back keeps the next --apply from skipping the service change.
+        from unittest import mock
+
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        before = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        module = self.load_module()
+        real_write = module.write_state
+
+        def stamp_apply_enabled_before_confirmed(cfg, name, text):
+            if name == "confirmed":
+                real_write(cfg, "apply-enabled", "1")
+            real_write(cfg, name, text)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "write_state", stamp_apply_enabled_before_confirmed),
+            ("--check",),
+            self.apply_env,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", err)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", err)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+
+    def test_postfix_rebind_persists_diff_base_across_mirror_wait(self):
+        # A DHCP-only rebind that returns for a torn mirror must remember the prior confirmed revision. Otherwise the
+        # retry sees an empty confirmed and selects every area, reloading DNS before DHCP (and a DNS failure can block it).
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        prior = self.head_full()
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync(skip=("dhcp/dhcpd.conf",))
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+        with open(os.path.join(self.state, "rebind-base")) as handle:
+            self.assertEqual(handle.read().strip(), prior)
+        with open(os.path.join(self.state, "owed-areas")) as handle:
+            self.assertEqual(handle.read().strip(), "dhcp")
+        self.sync()
+        before_dns = len([c for c in self.calls() if c.endswith(" purge") or c.endswith(" rediscover")])
+        before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp + 1)
+        self.assertEqual(
+            len([c for c in self.calls() if c.endswith(" purge") or c.endswith(" rediscover")]), before_dns
+        )
+        self.assertFalse(os.path.exists(os.path.join(self.state, "rebind-base")))
+
+    def test_pending_apply_survives_apply_enabled_stamp_after_confirm(self):
+        # Upgrade race past the post-confirm apply-enabled read: --check writes confirmed, the read still sees no marker,
+        # then a busy --apply stamps apply-enabled before the lock. A durable pending-apply handoff must keep the next
+        # --apply from treating the DHCP change as already done.
+        from unittest import mock
+
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        before = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        module = self.load_module()
+        real_write = module.write_state
+        real_drop = module.drop_state
+        confirmed_written = {"done": False}
+
+        def track_confirmed(cfg, name, text):
+            real_write(cfg, name, text)
+            if name == "confirmed":
+                confirmed_written["done"] = True
+
+        def stamp_after_confirm_clear(cfg, *names):
+            if confirmed_written["done"] and "first-seen" in names:
+                real_write(cfg, "apply-enabled", "1")
+            real_drop(cfg, *names)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.multiple(
+                module,
+                write_state=track_confirmed,
+                drop_state=stamp_after_confirm_clear,
+            ),
+            ("--check",),
+            self.apply_env,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", err)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertNotEqual(handle.read().strip(), before)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertTrue(pending.startswith(before + " "), pending)
+        self.assertIn("dhcp", pending)
+        before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp + 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-apply")))
+
+    def test_rebind_mirror_wait_then_new_commit_is_not_a_baseline(self):
+        # A directory-only rebind that waits on the mirror leaves rebind-base with no confirmed/owed. A DHCP commit before
+        # the retry must not flip the run into baseline mode (which would confirm without restarting DHCP).
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        shutil.rmtree(os.path.join(self.mirror, "postfix", "elsewhere"), ignore_errors=True)
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "rebind-base")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+        self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.sync()
+        before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("HOME_WARDENETTE_BASELINE", out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp + 1)
+
+    def test_rebind_writes_checkpoint_before_dropping_confirmed(self):
+        # Persist rebind-base and merged owed before unlinking confirmed, so a crash mid-rebind cannot look like a fresh
+        # baseline that skips a leftover restart.
+        from unittest import mock
+
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.fail_tool("systemctl.restart")
+        self.apply()
+        os.unlink(self.log + ".fail.systemctl.restart")
+        self.change(
+            {
+                "dhcp/dhcpd.conf": "ok 1\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        module = self.load_module()
+        real_write = module.write_state
+        real_drop = module.drop_state
+        saw = {"rebind": False, "owed": False}
+
+        def track_write(cfg, name, text):
+            if name == "rebind-base":
+                saw["rebind"] = True
+            if name == "owed-areas":
+                saw["owed"] = True
+            real_write(cfg, name, text)
+
+        def track_drop(cfg, *names):
+            if "confirmed" in names:
+                self.assertTrue(saw["rebind"], "rebind-base must be on disk before confirmed is dropped")
+                self.assertTrue(saw["owed"], "owed-areas must be on disk before confirmed is dropped")
+            real_drop(cfg, *names)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.multiple(module, write_state=track_write, drop_state=track_drop),
+            ("--apply",),
+            {
+                **self.apply_env,
+                "HOME_WARDENETTE_POSTFIX_DIR": "postfix/elsewhere",
+                "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+                "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            },
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", err)
+
+    def test_pending_apply_merges_across_checks_and_survives_docs_only(self):
+        # Upgrade window: successive --check runs must keep the earliest unapplied base and merge areas. A later
+        # docs-only confirmation must not clear the handoff, and apply must still restart DHCP (and hint a pdns.conf
+        # restart when that was in the handoff span).
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            self.assertEqual(handle.read().strip(), "%s dhcp" % base)
+        self.change({"dns/pdns.conf": "ok 2\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertTrue(pending.startswith(base + " "), pending)
+        self.assertIn("dhcp", pending)
+        self.assertIn("dns", pending)
+        self.change({"README.md": "docs only\n"})
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertTrue(pending.startswith(base + " "), pending)
+        self.assertIn("dhcp", pending)
+        before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp + 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-apply")))
+        # Apply mail for dns/pdns.conf must mention the unit that still needs a restart by hand — not merely the filename.
+        # Use decoded_mails (MIME-aware) rather than a whole-file quopri decode, which can raise UnicodeDecodeError on the
+        # multipart HTML part under CI.
+        self.assertIn(
+            "`systemctl restart pdns-custom` is still to do by hand.",
+            self.decoded_mails()[-1],
+        )
+
+    def test_postfix_completion_does_not_skip_reload_after_layout_change(self):
+        # applied-areas recording postfix under layout Q must not skip a reload when the next run uses layout R.
+        from unittest import mock
+
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+                "postfix/third/etc/postfix/main.cf": "# ok\n",
+                "postfix/third/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "ok 2\n",
+                "postfix/third/etc/postfix/main.cf": "ok 2\n",
+            }
+        )
+        # Partial apply under elsewhere: postfix reloads, then crash before confirmed.
+        module = self.load_module()
+        real_write = module.write_state
+
+        def fail_before_confirmed(cfg, name, text):
+            if name == "confirmed":
+                raise OSError("simulated crash before confirmed")
+            real_write(cfg, name, text)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "write_state", fail_before_confirmed),
+            ("--apply",),
+            {
+                **self.apply_env,
+                "HOME_WARDENETTE_POSTFIX_DIR": "postfix/elsewhere",
+                "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+                "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            },
+        )
+        self.assertEqual(code, 2, err)
+        with open(os.path.join(self.state, "applied-areas")) as handle:
+            self.assertIn("postfix", handle.read())
+        before = len([c for c in self.calls() if "reload postfix" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/third", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
+
+    def test_postfix_rebind_keeps_verified_dhcp_completion(self):
+        # DHCP succeeded and Postfix failed under layout P; rebinding to Q must not clear DHCP from applied-areas.
+        from unittest import mock
+
+        self.change(
+            {
+                "dhcp/dhcpd.conf": "ok 2\n",
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        module = self.load_module()
+
+        def fail_postfix(_cfg):
+            return 1, "simulated postfix failure"
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "apply_postfix", fail_postfix),
+            ("--apply",),
+            {
+                **self.apply_env,
+                "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+                "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            },
+        )
+        self.assertEqual(code, 1, err)
+        with open(os.path.join(self.state, "applied-areas")) as handle:
+            applied = handle.read().strip()
+        self.assertIn("dhcp", applied)
+        self.assertNotIn("postfix", applied)
+        before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        code, out = self.gate(
+            "--apply",
+            HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere",
+            HOME_WARDENETTE_POSTCONF=self.fake_postfix,
+            HOME_WARDENETTE_POSTFIX_ETC=self.etc,
+            **self.apply_env,
+        )
+        self.assertEqual(code, 0, out)
+        # Rebind note proves we took the layout-change path; DHCP was not restarted again (completion kept across rebind).
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp)
+
+    def test_check_does_not_overwrite_unfinished_apply_rebind_layout(self):
+        # Apply rebind to Q waiting on the mirror leaves rebind-base + postfix-dir=Q without confirmed. A later --check
+        # under P must not rewrite postfix-dir to P.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        shutil.rmtree(os.path.join(self.mirror, "postfix", "elsewhere"), ignore_errors=True)
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_PENDING", out)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            self.assertEqual(handle.read().strip(), "postfix/elsewhere")
+        self.assertTrue(os.path.exists(os.path.join(self.state, "rebind-base")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+        code, out = self.gate("--check", **self.apply_env)  # default postfix/gatehost
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_MISMATCH", out)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            self.assertEqual(handle.read().strip(), "postfix/elsewhere")
+
+    def test_resolved_mirror_stale_clears_last_error_before_apply_owed(self):
+        # After MIRROR_STALE, sync and re-check: APPLY_OWED returns before confirmation, but last-error must not keep
+        # the resolved mirror problem.
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        self.apply()  # stamps apply-enabled
+        self.commit({"dhcp/dhcpd.conf": "ok 3\n"})
+        self.sync()
+        os.unlink(os.path.join(self.mirror, "dhcp", "dhcpd.conf"))
+        code, out = self.gate("--check", HOME_WARDENETTE_MIRROR_GRACE="0", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
+        with open(os.path.join(self.state, "last-error")) as handle:
+            self.assertIn("HOME_WARDENETTE_MIRROR_STALE", handle.read())
+        self.sync()
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
+
+    def test_check_rebind_without_service_diff_keeps_pending_base(self):
+        # Upgrade window: --check with a new Postfix directory and no service work under that directory must still
+        # hand off the prior revision so --apply under the old directory can reload Postfix for the missed change.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertEqual(pending, base)
+        before = len([c for c in self.calls() if "reload postfix" in c])
+        # Simulate the concurrent apply stamp after check confirmed under elsewhere.
+        self.write(os.path.join(self.state, "apply-enabled"), "1\n")
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
+
+    def test_check_rebind_crash_after_confirmed_does_not_pair_new_rev_with_old_dir(self):
+        # If --check writes confirmed before postfix-dir during a directory switch and then stops, the new revision is
+        # left paired with the old directory. A later docs-only revision under that old directory must still catch an
+        # invalid Postfix config there (it was never validated for the advanced confirmation).
+        from unittest import mock
+
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        prior = self.head_full()
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            recorded = handle.read().strip()
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+                "postfix/gatehost/etc/postfix/main.cf": "BAD\n",
+            }
+        )
+        module = self.load_module()
+        real_write = module.write_state
+        confirmed_written = {"done": False}
+
+        def drop_postfix_dir_after_confirmed(cfg, name, text):
+            # Crash window: confirmed lands, then the process dies before postfix-dir is updated.
+            if name == "confirmed":
+                real_write(cfg, name, text)
+                confirmed_written["done"] = True
+                return
+            if name == "postfix-dir" and confirmed_written["done"]:
+                return
+            real_write(cfg, name, text)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "write_state", drop_postfix_dir_after_confirmed),
+            ("--check",),
+            {
+                **self.apply_env,
+                "HOME_WARDENETTE_POSTFIX_DIR": "postfix/elsewhere",
+                "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+                "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            },
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(confirmed_written["done"], err)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            interrupted = handle.read().strip()
+        self.assertNotEqual(interrupted, prior)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            # Either the directory advanced with the revision, or a durable rebind marker remains — never a silent
+            # new-revision / old-directory pair with no marker.
+            after_dir = handle.read().strip()
+        rebind_base = os.path.exists(os.path.join(self.state, "rebind-base"))
+        self.assertTrue(
+            after_dir != recorded or rebind_base,
+            "confirmed advanced under the old directory with no rebind marker",
+        )
+        self.change({"README.md": "docs only\n"})
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR=recorded, **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertIn("postfix:", out)
+
+    def test_failed_postfix_apply_clears_layout_completion_before_reload(self):
+        # Without confirmed, a layout switch does not drop applied-postfix-dir. A failed reload under R must clear Q's
+        # marker first; otherwise switching back to Q skips a needed reload because the old marker still matches.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        self.change(
+            {
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "ok 2\n",
+            }
+        )
+        head = self.head_full()
+        # Mid-apply crash after Postfix completed under Q: completion markers remain, confirmed is gone, owed keeps
+        # the run from flipping into a first-install baseline on the next apply.
+        self.write(os.path.join(self.state, "applied-areas"), "%s postfix\n" % head)
+        self.write(os.path.join(self.state, "applied-postfix-dir"), "postfix/gatehost\n")
+        self.write(os.path.join(self.state, "owed-areas"), "postfix\n")
+        os.unlink(os.path.join(self.state, "confirmed"))
+        self.fail_tool("postfix-cmd.status")
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "applied-postfix-dir")))
+        os.unlink(self.log + ".fail.postfix-cmd.status")
+        before = len([c for c in self.calls() if "reload postfix" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
+
+    def test_pending_base_alone_keeps_apply_from_unchanged(self):
+        # Checks that switch away and back can leave pending-apply as only a base revision (no areas). Apply must still
+        # diff from that base instead of returning UNCHANGED for the already-confirmed HEAD.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            self.assertEqual(handle.read().strip(), base)
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            self.assertEqual(handle.read().strip(), base)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), self.head_full())
+        self.write(os.path.join(self.state, "apply-enabled"), "1\n")
+        before = len([c for c in self.calls() if "reload postfix" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
+        self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
+
+    def test_apply_does_not_reload_postfix_for_a_check_handoff_under_another_directory(self):
+        # A --check under elsewhere that saw a Postfix change there must not make --apply under gatehost reload when
+        # gatehost's own files are unchanged. Recalculate areas for the apply directory from the handoff base.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change({"postfix/elsewhere/etc/postfix/main.cf": "ok 2\n"})
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertTrue(pending.startswith(base), pending)
+        self.assertIn("postfix", pending)
+        self.write(os.path.join(self.state, "apply-enabled"), "1\n")
+        before = list(self.calls())
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            [c for c in self.calls() if "reload postfix" in c],
+            [c for c in before if "reload postfix" in c],
+            out,
+        )
+
+    def test_apply_rebind_uses_pending_handoff_base_not_validation_confirmed(self):
+        # Upgrade window: --check under elsewhere confirms a revision that changed both layouts and hands off the prior
+        # base. A later commit restores gatehost. Apply under gatehost must compare from the handoff base, not the
+        # elsewhere validation revision, or the rebind invents a Postfix reload.
+        self.apply()
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+                "postfix/gatehost/etc/postfix/main.cf": "ok both layouts\n",
+            }
+        )
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        mid = self.head_full()
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), mid)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            self.assertEqual(handle.read().strip(), "postfix/elsewhere")
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertTrue(pending.startswith(base), pending)
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 1\n"})
+        self.write(os.path.join(self.state, "apply-enabled"), "1\n")
+        before = list(self.calls())
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            [c for c in self.calls() if "reload postfix" in c],
+            [c for c in before if "reload postfix" in c],
+            out,
+        )
+
+    def test_confirm_retires_owed_before_applied_areas(self):
+        # After confirmation, owed-areas must be dropped before applied-areas so a crash mid-cleanup cannot restart
+        # work that confirmed already records as done.
+        from unittest import mock
+
+        module = self.load_module()
+        order = []
+        real_drop = module.drop_state
+
+        def track(cfg, *names):
+            order.extend(names)
+            real_drop(cfg, *names)
+
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.run_in_process(
+            module,
+            mock.patch.object(module, "drop_state", track),
+            ("--apply",),
+            self.apply_env,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("owed-areas", order)
+        self.assertIn("applied-areas", order)
+        self.assertLess(order.index("owed-areas"), order.index("applied-areas"), order)
+
+    def test_first_check_without_prior_confirmed_does_not_write_pending_apply(self):
+        # A fresh state directory's first --check is establishing a baseline, not recording work for --apply to replay.
+        import shutil
+
+        shutil.rmtree(self.state)
+        os.makedirs(self.state)
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-apply")))
+        before = list(self.calls())
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)
+        self.assertEqual(self.calls(), before)
 
     def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
         # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
