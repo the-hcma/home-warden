@@ -41,7 +41,7 @@ def test_real_wrapper_creates_and_reads_the_selected_store(tmp_path: Path) -> No
     store = tmp_path / "pki"
     env = {**os.environ, "HOME_WARDEN_PKI_STORE": str(store), "HOME_WARDEN_SKIP_HOST_GUARD": "1"}
     for args in (
-        ["init", "--cn", "wrapper test CA", "--key-size", "2048", "--plaintext-key"],
+        ["init", "--cn", "wrapper test CA", "--key-size", "3072", "--plaintext-key"],
         ["create", "client", "alice"],
     ):
         result = subprocess.run([str(CLIENT_PKI), *args], capture_output=True, env=env, text=True, timeout=120)

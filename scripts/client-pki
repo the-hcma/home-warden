@@ -15,6 +15,10 @@
 #   HOME_WARDEN_PKI_STORE  CA store directory (default: conf/pki in this repo;
 #                          conf/ is gitignored, like conf/cloudflare.ini)
 #
+# New keys are ECDSA P-384 or RSA 3072 or more, on init, create, sign, enroll
+# and rotate (scripts/lib/client-pki-key-policy). tiny-pki's REPL would skip
+# that check, so the wrapper needs a command as its first argument.
+#
 # `init` encrypts the CA key at rest (tiny-pki --encrypt-key) unless given
 # --plaintext-key. The secret comes from --key-secret-file, TINY_PKI_KEY_SECRET_FILE,
 # a systemd tiny-pki-key credential (how the CRL timer gets it), or a prompt; never
@@ -29,7 +33,7 @@
 #   ./scripts/client-pki encrypt-key [--key-secret-file PATH]   # migrate a plaintext store
 #   ./scripts/client-pki enroll alice-phone --password-file PATH [--legacy]
 #   ./scripts/client-pki rotate alice-phone --password-file PATH [--legacy]
-#   ./scripts/client-pki enroll bob-laptop --csr PATH [--fingerprint HEX] [--out PATH]
+#   ./scripts/client-pki enroll bob-laptop --csr PATH [--fingerprint HEX] [--out PATH] [--allow-deprecated-key-type]
 #   ./scripts/client-pki rotate bob-laptop --csr PATH [--fingerprint HEX] [--out PATH]
 #   ./scripts/client-pki revoke 0x<old serial>                 # once rotated
 #   ./scripts/client-pki revoke alice-phone
@@ -47,6 +51,8 @@ readonly store
 
 # shellcheck source=scripts/lib/client-pki-devices
 source "${repo_dir}/scripts/lib/client-pki-devices"
+# shellcheck source=scripts/lib/client-pki-key-policy
+source "${repo_dir}/scripts/lib/client-pki-key-policy"
 # shellcheck source=scripts/lib/client-pki-store
 source "${repo_dir}/scripts/lib/client-pki-store"
 # shellcheck source=scripts/lib/host-guard
@@ -110,6 +116,7 @@ client_pki_init() {
   local encrypt=1
   local -a args=()
 
+  client_pki_check_key_flags "$@" || return
   for arg in "$@"; do
     case "${arg}" in
       --plaintext-key) encrypt=0 ;;
@@ -131,6 +138,14 @@ readonly requested_verb
 if ! is_read_only_verb "${requested_verb}" && ! hw_host_guard_enforce "client-pki"; then
   exit 1
 fi
+
+case "${requested_verb}" in
+  --help | -h | --version) ;;
+  "" | -*)
+    echo "client-pki: give a command first, for example 'client-pki list clients' or 'client-pki help'" >&2
+    exit 2
+    ;;
+esac
 
 case "${requested_verb}" in
   backup | restore)
@@ -158,6 +173,14 @@ case "${requested_verb}" in
   init)
     shift
     client_pki_init "$@"
+    ;;
+  sign)
+    shift
+    client_pki_sign_passthrough "$@"
+    ;;
+  create)
+    client_pki_check_key_flags "$@"
+    exec uv run --project "${repo_dir}" tiny-pki --store "${store}" "$@"
     ;;
   *)
     exec uv run --project "${repo_dir}" tiny-pki --store "${store}" "$@"

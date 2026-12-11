@@ -28,7 +28,7 @@ def test_a_store_made_by_the_wrapper_has_an_encrypted_key_that_only_signing_need
 ) -> None:
     store = _init_store(tmp_path)
     assert (store / "ca" / "ca.key").read_bytes().startswith(b"TINY-PKI-ENCRYPTED-CA-KEY-V1")
-    _ok(_client_pki(tmp_path, store, "create", "client", "alice", "--key-size", "2048"))
+    _ok(_client_pki(tmp_path, store, "create", "client", "alice", "--key-size", "3072"))
 
     # The read-only paths (GET /pki/status, catalog-health-check) run without the secret.
     no_secret: dict[str, str | None] = {"TINY_PKI_KEY_SECRET_FILE": None}
@@ -134,7 +134,7 @@ def test_encrypt_key_migrates_a_plaintext_store_in_place(tmp_path: Path) -> None
 
 def test_plaintext_key_is_an_explicit_opt_out_that_warns(tmp_path: Path) -> None:
     store = tmp_path / "pki"
-    result = _client_pki(tmp_path, store, "init", "--cn", "x", "--key-size", "2048", "--plaintext-key", extra_env={})
+    result = _client_pki(tmp_path, store, "init", "--cn", "x", "--key-size", "3072", "--plaintext-key", extra_env={})
     _ok(result)
     assert "unencrypted at rest" in result.stderr
     assert b"PRIVATE KEY" in (store / "ca" / "ca.key").read_bytes()
@@ -174,8 +174,8 @@ def test_backup_refuses_to_overwrite(tmp_path: Path) -> None:
 
 def test_backup_restore_round_trip_keeps_certificates_revocations_and_serials(tmp_path: Path) -> None:
     store = _init_store(tmp_path)
-    _ok(_client_pki(tmp_path, store, "create", "client", "alice", "--key-size", "2048"))
-    _ok(_client_pki(tmp_path, store, "create", "client", "bob", "--key-size", "2048"))
+    _ok(_client_pki(tmp_path, store, "create", "client", "alice", "--key-size", "3072"))
+    _ok(_client_pki(tmp_path, store, "create", "client", "bob", "--key-size", "3072"))
     _ok(_client_pki(tmp_path, store, "revoke", "bob"))
     passphrase = _passphrase(tmp_path)
     backup = tmp_path / "b.gpg"
@@ -199,7 +199,7 @@ def test_backup_restore_round_trip_keeps_certificates_revocations_and_serials(tm
     crl = x509.load_pem_x509_crl((restored / "public" / "crl.pem").read_bytes())
     assert crl.get_revoked_certificate_by_serial_number(bob_serial) is not None
 
-    _ok(_client_pki(tmp_path, restored, "create", "client", "carol", "--key-size", "2048"))
+    _ok(_client_pki(tmp_path, restored, "create", "client", "carol", "--key-size", "3072"))
     serials = [
         x509.load_pem_x509_certificate(p.read_bytes()).serial_number for p in (restored / "clients").glob("*.crt")
     ]
@@ -227,7 +227,7 @@ def test_backup_waits_for_the_store_lock_and_gives_up(tmp_path: Path) -> None:
 
 def test_permission_check_accepts_tiny_pkis_own_layout(tmp_path: Path) -> None:
     store = _init_store(tmp_path)
-    _ok(_client_pki(tmp_path, store, "create", "client", "alice", "--key-size", "2048"))
+    _ok(_client_pki(tmp_path, store, "create", "client", "alice", "--key-size", "3072"))
     _ok(_client_pki(tmp_path, store, "list", "clients"))
 
 
@@ -369,7 +369,7 @@ def _init_store(tmp_path: Path, plaintext: bool = False) -> Path:
             "--cn",
             "backup test CA",
             "--key-size",
-            "2048",
+            "3072",
             *flags,
             extra_env=_key_env(tmp_path),
         )

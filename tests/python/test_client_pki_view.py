@@ -26,9 +26,9 @@ _SERVICES = [
 def store(tmp_path_factory: pytest.TempPathFactory) -> Path:
     path = tmp_path_factory.mktemp("pki") / "store"
     for args in (
-        ["init", "--cn", "Test client CA", "--key-type", "ec-p256"],
-        ["create", "client", "bob-laptop", "--key-type", "ec-p256"],
-        ["create", "client", "alice-phone", "--key-type", "ec-p256"],
+        ["init", "--cn", "Test client CA", "--key-type", "ec-p384"],
+        ["create", "client", "bob-laptop", "--key-type", "ec-p384"],
+        ["create", "client", "alice-phone", "--key-type", "ec-p384"],
         ["revoke", "bob-laptop"],
     ):
         subprocess.run(
