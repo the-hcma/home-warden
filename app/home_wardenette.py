@@ -22,7 +22,7 @@ Before the fetch, a *.lock file in the git directory (or under refs/) older than
 git process runs on the host: a git killed mid-write leaves one, and every later pull then fails until it is deleted. One NOTE per file, or one STALE_LOCK_KEPT
 NOTE when a git process (or an unreadable process list) keeps them.
 
-Per run, under one lock, every external command with a timeout:
+Per run, under the shared repo lock then the mode's state lock, every external command with a timeout:
   1. HEAD of the checkout must equal its upstream (the puller only fast-forwards; a local commit is refused).
   2. Work out which areas changed since the last confirmed commit: dns/, dhcp/ and this host's Postfix directory (postfix/<host>/).
   3. Snapshot: every file of those areas is read from the mirror, hashed against the blob id in the git tree of HEAD, and the
@@ -55,6 +55,7 @@ fact of the host:
   HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, applied-postfix-dir, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
+  HOME_WARDENETTE_REPO_LOCK    $GIT_DIR/home-wardenette-repo   shared flock for --pull and --check/--apply (taken before each mode's state lock; --status skips it). Lives under the git directory (so a work-tree status stays clean) but is not created by mkdir of a missing git_dir. Must not end in .lock (pull_stale_locks would treat that as a killed git's lock). Mode 0666 so root and the puller can both open it.
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
   HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
   HOME_WARDENETTE_POSTFIX_ETC  /etc/postfix
@@ -163,14 +164,16 @@ def postfix_dir():
 
 def settings():
     env = os.environ.get
+    git_dir = required("HOME_WARDENETTE_GIT_DIR")
     return {
-        "git_dir": required("HOME_WARDENETTE_GIT_DIR"),
+        "git_dir": git_dir,
         "mirror": required("HOME_WARDENETTE_MIRROR"),
         "pdns_unit": env("HOME_WARDENETTE_PDNS_UNIT", "pdns"),
         "recursor_unit": env("HOME_WARDENETTE_RECURSOR_UNIT", "pdns-recursor"),
         "postfix_dir": postfix_dir(),
         "state": env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette"),
         "mail_to": env("HOME_WARDENETTE_MAIL_TO", "root"),
+        "repo_lock": env("HOME_WARDENETTE_REPO_LOCK", "") or os.path.join(git_dir, "home-wardenette-repo"),
         "repo_url": env("HOME_WARDENETTE_REPO_URL", "").rstrip("/"),
         "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
         "postconf": env("HOME_WARDENETTE_POSTCONF", "/usr/sbin/postconf"),
@@ -190,6 +193,18 @@ def settings():
 
 def note(event, /, **fields):
     print("NOTE: %s%s" % (event, "".join(" %s=%s" % kv for kv in fields.items())), flush=True)
+
+
+def open_lock_file(path: str):
+    """Create or open a lock file for flock. Mode 0666 so root (the gate) and the puller can both open the shared repo lock
+    even when the other user created it; umask is overridden with fchmod after create. Does not create parent directories:
+    the default repo lock lives under git_dir, and mkdir of a missing git_dir would hide HOME_WARDENETTE_PULL_NO_GIT_DIR."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        os.fchmod(fd, 0o666)
+    except OSError:
+        pass
+    return os.fdopen(fd, "r+")
 
 
 def run(cmd, timeout, env_extra=None, cwd="/", tail=6):
@@ -1491,10 +1506,12 @@ def status(cfg):
 def pull_settings():
     env = os.environ.get
     state_home = env("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    git_dir = required("HOME_WARDENETTE_GIT_DIR")
     return {
         "checkout": required("HOME_WARDENETTE_PULL_CHECKOUT"),
-        "git_dir": required("HOME_WARDENETTE_GIT_DIR"),
+        "git_dir": git_dir,
         "state": env("HOME_WARDENETTE_PULL_STATE", os.path.join(state_home, "home-wardenette-pull")),
+        "repo_lock": env("HOME_WARDENETTE_REPO_LOCK", "") or os.path.join(git_dir, "home-wardenette-repo"),
         "git_timeout": number("HOME_WARDENETTE_PULL_GIT_TIMEOUT", "60"),
         "stale_after": number("HOME_WARDENETTE_PULL_STALE_AFTER", "3600"),
         "stale_lock_after": number("HOME_WARDENETTE_PULL_STALE_LOCK_AFTER", "600"),
@@ -1742,88 +1759,135 @@ def pull(cfg):
             "ERROR: HOME_WARDENETTE_PULL_STATE cannot create %s: %s" % (cfg["state"], exc), file=sys.stderr, flush=True
         )
         return 2
-    try:  # an unopenable lock file (owned by root after a sudo run, read-only disk) must not look like a held lock
-        lock = open(os.path.join(cfg["state"], "lock"), "w")
-    except OSError:
-        return pull_fail(cfg, "HOME_WARDENETTE_PULL_STATE_UNWRITABLE", "cannot open %s/lock" % cfg["state"])
-    with lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in LOCK_HELD:
-                note("HOME_WARDENETTE_PULL_BUSY", lock=os.path.join(cfg["state"], "lock"))
-                return 0
-            # ENOLCK and friends: nothing ran. Exit 2 so the unit fails, but do not write first-failure/last-error —
-            # #328 finding 7: pull must not update shared outage state without the lock (a concurrent success could
-            # race-clear those files and leave a false outage or duplicate alert).
+    # Shared repo lock first (#328 findings 15/17): excludes a concurrent gate from the same git directory, and covers
+    # pull's own git writes. Mode state lock still serialises two pulls' outage-state updates. The default lock lives
+    # under git_dir and open_lock_file does not mkdir it: a missing git_dir must stay PULL_NO_GIT_DIR, not a created empty dir.
+    try:
+        repo = open_lock_file(cfg["repo_lock"])
+    except OSError as exc:
+        if os.path.isdir(cfg["git_dir"]):
             print(
-                "ERROR: HOME_WARDENETTE_PULL_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), exc),
+                "ERROR: HOME_WARDENETTE_REPO_LOCK_UNWRITABLE %s: %s" % (cfg["repo_lock"], exc),
+                file=sys.stderr,
                 flush=True,
             )
             return 2
-        # From here on every failure goes through pull_fail, so it counts toward the staleness alarm.
-        if not os.path.isdir(cfg["checkout"]):
-            return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_CHECKOUT", "%s is not a directory" % cfg["checkout"])
-        if not os.path.isdir(cfg["git_dir"]):
+        # No repository directory to exclude the gate from: take only the state lock to record the outage.
+        try:
+            lock = open(os.path.join(cfg["state"], "lock"), "w")
+        except OSError:
+            return pull_fail(cfg, "HOME_WARDENETTE_PULL_STATE_UNWRITABLE", "cannot open %s/lock" % cfg["state"])
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as lock_exc:
+                if lock_exc.errno in LOCK_HELD:
+                    note("HOME_WARDENETTE_PULL_BUSY", lock=os.path.join(cfg["state"], "lock"))
+                    return 0
+                print(
+                    "ERROR: HOME_WARDENETTE_PULL_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), lock_exc),
+                    flush=True,
+                )
+                return 2
+            if not os.path.isdir(cfg["checkout"]):
+                return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_CHECKOUT", "%s is not a directory" % cfg["checkout"])
             return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_GIT_DIR", "%s is not a directory" % cfg["git_dir"])
-        pull_stale_locks(cfg)
-        # The decisions below compare full ids ("?" when unreadable); the short form is only for messages, because
-        # core.abbrev can make it as short as 4 characters and two unreadable short ids would compare equal.
-        before_full = pull_head(cfg, "rev-parse", "HEAD")
-        before = before_full[:7]
-        status, out = pull_git(cfg, "fetch", "--prune", "origin", timeout=cfg["git_timeout"])
-        if status != 0:
-            return pull_fail(
-                cfg, "HOME_WARDENETTE_PULL_FETCH_FAILED", "head=%s %s" % (before, (out.splitlines() or [""])[-1][:160])
+    with repo:
+        try:
+            fcntl.flock(repo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in LOCK_HELD:
+                note("HOME_WARDENETTE_PULL_BUSY", lock=cfg["repo_lock"])
+                return 0
+            print(
+                "ERROR: HOME_WARDENETTE_REPO_LOCK_FAILED %s: %s" % (cfg["repo_lock"], exc),
+                flush=True,
             )
-        status, out = pull_git(cfg, "merge", "--ff-only", "@{upstream}", timeout=cfg["git_timeout"])
-        if status != 0:
-            counted, text = pull_git(
-                cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}", merge_stderr=False
-            )
-            counts = text.replace("\t", "/") if counted == 0 and text else "?"
-            return pull_fail(
-                cfg,
-                "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
-                "head=%s ahead/behind=%s %s" % (before, counts, (out.splitlines() or [""])[0][:160]),
-            )
-        # `merge --ff-only` also succeeds, changing nothing, when HEAD is ahead of upstream. The gate refuses such a checkout
-        # (HEAD must equal its upstream), so a pull that left one must not count as a sync: it would clear the outage state and
-        # keep the staleness alarm quiet while nothing merged can be applied.
-        full_head = pull_head(cfg, "rev-parse", "HEAD")
-        full_upstream = pull_head(cfg, "rev-parse", "@{upstream}")
-        if "?" in (full_head, full_upstream):  # pull_head's "no answer": two of them are not agreement
-            return pull_fail(
-                cfg,
-                "HOME_WARDENETTE_PULL_HEAD_UNREADABLE",
-                "head=%s cannot tell whether HEAD is upstream after the merge" % before,
-            )
-        if full_head != full_upstream:
-            counted, text = pull_git(
-                cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}", merge_stderr=False
-            )
-            counts = text.replace("\t", "/") if counted == 0 and text else "?"
-            return pull_fail(
-                cfg,
-                "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
-                "head=%s ahead/behind=%s HEAD is not upstream after the merge" % (before, counts),
-            )
-        after = full_head[:7]
-        write_state(cfg, "last-sync", str(int(time.time())))
-        drop_state(cfg, "first-failure", "alerted", "last-error")
-        if before_full != full_head:
-            listed, text = (
-                pull_git(cfg, "diff", "--name-only", before_full, full_head, merge_stderr=False)
-                if before_full != "?"
-                else (1, "")
-            )
-            note(
-                "HOME_WARDENETTE_PULL_UPDATED",
-                **{"from": before, "to": after, "files": len(text.splitlines()) if listed == 0 else "?"},
-            )
-        else:
-            note("HOME_WARDENETTE_PULL_UNCHANGED", head=after)
-        return 0
+            return 2
+        try:  # an unopenable lock file (owned by root after a sudo run, read-only disk) must not look like a held lock
+            lock = open(os.path.join(cfg["state"], "lock"), "w")
+        except OSError:
+            return pull_fail(cfg, "HOME_WARDENETTE_PULL_STATE_UNWRITABLE", "cannot open %s/lock" % cfg["state"])
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in LOCK_HELD:
+                    note("HOME_WARDENETTE_PULL_BUSY", lock=os.path.join(cfg["state"], "lock"))
+                    return 0
+                # ENOLCK and friends: nothing ran. Exit 2 so the unit fails, but do not write first-failure/last-error —
+                # #328 finding 7: pull must not update shared outage state without the lock (a concurrent success could
+                # race-clear those files and leave a false outage or duplicate alert).
+                print(
+                    "ERROR: HOME_WARDENETTE_PULL_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), exc),
+                    flush=True,
+                )
+                return 2
+            # From here on every failure goes through pull_fail, so it counts toward the staleness alarm.
+            if not os.path.isdir(cfg["checkout"]):
+                return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_CHECKOUT", "%s is not a directory" % cfg["checkout"])
+            if not os.path.isdir(cfg["git_dir"]):
+                return pull_fail(cfg, "HOME_WARDENETTE_PULL_NO_GIT_DIR", "%s is not a directory" % cfg["git_dir"])
+            pull_stale_locks(cfg)
+            # The decisions below compare full ids ("?" when unreadable); the short form is only for messages, because
+            # core.abbrev can make it as short as 4 characters and two unreadable short ids would compare equal.
+            before_full = pull_head(cfg, "rev-parse", "HEAD")
+            before = before_full[:7]
+            status, out = pull_git(cfg, "fetch", "--prune", "origin", timeout=cfg["git_timeout"])
+            if status != 0:
+                return pull_fail(
+                    cfg,
+                    "HOME_WARDENETTE_PULL_FETCH_FAILED",
+                    "head=%s %s" % (before, (out.splitlines() or [""])[-1][:160]),
+                )
+            status, out = pull_git(cfg, "merge", "--ff-only", "@{upstream}", timeout=cfg["git_timeout"])
+            if status != 0:
+                counted, text = pull_git(
+                    cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}", merge_stderr=False
+                )
+                counts = text.replace("\t", "/") if counted == 0 and text else "?"
+                return pull_fail(
+                    cfg,
+                    "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
+                    "head=%s ahead/behind=%s %s" % (before, counts, (out.splitlines() or [""])[0][:160]),
+                )
+            # `merge --ff-only` also succeeds, changing nothing, when HEAD is ahead of upstream. The gate refuses such a
+            # checkout (HEAD must equal its upstream), so a pull that left one must not count as a sync: it would clear the
+            # outage state and keep the staleness alarm quiet while nothing merged can be applied.
+            full_head = pull_head(cfg, "rev-parse", "HEAD")
+            full_upstream = pull_head(cfg, "rev-parse", "@{upstream}")
+            if "?" in (full_head, full_upstream):  # pull_head's "no answer": two of them are not agreement
+                return pull_fail(
+                    cfg,
+                    "HOME_WARDENETTE_PULL_HEAD_UNREADABLE",
+                    "head=%s cannot tell whether HEAD is upstream after the merge" % before,
+                )
+            if full_head != full_upstream:
+                counted, text = pull_git(
+                    cfg, "rev-list", "--left-right", "--count", "HEAD...@{upstream}", merge_stderr=False
+                )
+                counts = text.replace("\t", "/") if counted == 0 and text else "?"
+                return pull_fail(
+                    cfg,
+                    "HOME_WARDENETTE_PULL_NOT_FAST_FORWARD",
+                    "head=%s ahead/behind=%s HEAD is not upstream after the merge" % (before, counts),
+                )
+            after = full_head[:7]
+            write_state(cfg, "last-sync", str(int(time.time())))
+            drop_state(cfg, "first-failure", "alerted", "last-error")
+            if before_full != full_head:
+                listed, text = (
+                    pull_git(cfg, "diff", "--name-only", before_full, full_head, merge_stderr=False)
+                    if before_full != "?"
+                    else (1, "")
+                )
+                note(
+                    "HOME_WARDENETTE_PULL_UPDATED",
+                    **{"from": before, "to": after, "files": len(text.splitlines()) if listed == 0 else "?"},
+                )
+            else:
+                note("HOME_WARDENETTE_PULL_UNCHANGED", head=after)
+            return 0
 
 
 def main(argv=None):
@@ -1855,22 +1919,46 @@ def main(argv=None):
         # changes that were never applied (upgrade window after the old copy left confirmed without the marker).
         if args.apply:
             write_state(cfg, "apply-enabled", "1")
-        with open(os.path.join(cfg["state"], "lock"), "w") as lock:
+        # Shared repo lock first (#328 findings 15/17): excludes a concurrent --pull from moving the checkout under the
+        # gate, and covers the gate's git reads of the pinned directory. Mode state lock still serialises two gates.
+        try:
+            repo = open_lock_file(cfg["repo_lock"])
+        except OSError as exc:
+            print(
+                "ERROR: HOME_WARDENETTE_REPO_LOCK_UNWRITABLE %s: %s" % (cfg["repo_lock"], exc),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        with repo:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(repo, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 if exc.errno in LOCK_HELD:
-                    note("HOME_WARDENETTE_BUSY", lock=os.path.join(cfg["state"], "lock"))
+                    note("HOME_WARDENETTE_BUSY", lock=cfg["repo_lock"])
                     return 0
                 print(
-                    "ERROR: HOME_WARDENETTE_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), exc),
+                    "ERROR: HOME_WARDENETTE_REPO_LOCK_FAILED %s: %s" % (cfg["repo_lock"], exc),
                     file=sys.stderr,
                     flush=True,
                 )
                 return 2
-            code = check(cfg, args.force)
-            write_state(cfg, "last-run", "%d %d" % (time.time(), code))
-            return code
+            with open(os.path.join(cfg["state"], "lock"), "w") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno in LOCK_HELD:
+                        note("HOME_WARDENETTE_BUSY", lock=os.path.join(cfg["state"], "lock"))
+                        return 0
+                    print(
+                        "ERROR: HOME_WARDENETTE_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), exc),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 2
+                code = check(cfg, args.force)
+                write_state(cfg, "last-run", "%d %d" % (time.time(), code))
+                return code
     except Gate as exc:
         print("ERROR: %s %s" % (exc.code, exc), file=sys.stderr, flush=True)
         return exc.status
