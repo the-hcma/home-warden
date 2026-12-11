@@ -907,6 +907,30 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
         self.assertIn("state lock", out)
 
+    def test_repo_lock_must_not_alias_a_symlinked_state_lock(self):
+        # abspath alone misses STATE as a symlink to another directory; realpath must catch it.
+        real_state = os.path.join(self.tmp, "real-state")
+        os.makedirs(real_state, exist_ok=True)
+        link_state = os.path.join(self.tmp, "link-state")
+        os.symlink(real_state, link_state)
+        alias = os.path.join(real_state, "lock")
+        code, out = self.gate(HOME_WARDENETTE_STATE=link_state, HOME_WARDENETTE_REPO_LOCK=alias)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state lock", out)
+
+    def test_repo_lock_must_not_alias_a_hardlinked_state_lock(self):
+        os.makedirs(self.state, exist_ok=True)
+        state_lock = os.path.join(self.state, "lock")
+        with open(state_lock, "w") as handle:
+            handle.write("")
+        hard = os.path.join(self.tmp, "hard-repo-lock")
+        os.link(state_lock, hard)
+        code, out = self.gate(HOME_WARDENETTE_REPO_LOCK=hard)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("state lock", out)
+
     def test_status_does_not_take_the_repo_lock(self):
         import fcntl
 

@@ -150,7 +150,8 @@ def required(name):
 
 def repo_lock_setting(git_dir: str, state: str) -> str:
     """Shared flock path for --pull and --check/--apply. Must not end in .lock (pull_stale_locks would unlink it) and must
-    not be the mode's state/lock (a second flock on the same inode is always BUSY)."""
+    not be the mode's state/lock (a second flock on the same inode is always BUSY). Comparison uses realpath (and inode when
+    both exist) so a symlinked state directory or a hard link cannot bypass the alias check."""
     raw = os.environ.get("HOME_WARDENETTE_REPO_LOCK", "")
     path = os.path.abspath(raw) if raw else os.path.join(git_dir, "home-wardenette-repo")
     if path.endswith(".lock"):
@@ -158,11 +159,21 @@ def repo_lock_setting(git_dir: str, state: str) -> str:
             "HOME_WARDENETTE_BAD_SETTING",
             "HOME_WARDENETTE_REPO_LOCK must not end in .lock (pull_stale_locks would remove it): %s" % path,
         )
-    state_lock = os.path.abspath(os.path.join(state, "lock"))
-    if path == state_lock:
+    state_lock = os.path.join(state, "lock")
+    if os.path.realpath(path) == os.path.realpath(state_lock):
         raise Gate(
             "HOME_WARDENETTE_BAD_SETTING",
-            "HOME_WARDENETTE_REPO_LOCK must not be the mode state lock (%s)" % state_lock,
+            "HOME_WARDENETTE_REPO_LOCK must not be the mode state lock (%s)" % os.path.realpath(state_lock),
+        )
+    try:
+        repo_stat = os.stat(path)
+        state_stat = os.stat(state_lock)
+    except OSError:
+        return path
+    if (repo_stat.st_dev, repo_stat.st_ino) == (state_stat.st_dev, state_stat.st_ino):
+        raise Gate(
+            "HOME_WARDENETTE_BAD_SETTING",
+            "HOME_WARDENETTE_REPO_LOCK must not be the mode state lock (%s)" % os.path.realpath(state_lock),
         )
     return path
 
