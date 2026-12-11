@@ -910,6 +910,24 @@ class Check(GateCase):
         mode = os.stat(os.path.join(self.state, "confirmed")).st_mode & 0o777
         self.assertEqual(mode, 0o644)
 
+    def test_write_state_fchmod_failure_unlinks_tmp(self):
+        # fchmod runs after fdopen owns the descriptor so a mode failure still closes it; only the unlink remains.
+        import errno
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+
+        def boom(_fd, _mode):
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        with mock.patch.object(os, "fchmod", boom):
+            with self.assertRaises(OSError):
+                module.write_state({"state": self.state}, "confirmed", "abc")
+        leftovers = [name for name in os.listdir(self.state) if name.endswith(".tmp")]
+        self.assertEqual(leftovers, [], leftovers)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "confirmed")))
+
     def test_a_lock_error_other_than_contention_is_a_failure(self):
         import errno
         from unittest import mock
@@ -1189,6 +1207,21 @@ class Apply(GateCase):
         with open(os.path.join(self.state, "confirmed")) as handle:
             self.assertEqual(handle.read().strip(), before)
         self.assertTrue(os.path.exists(os.path.join(self.state, "apply-enabled")))
+
+    def test_restoring_postfix_dir_clears_mismatch_last_error(self):
+        # A mismatch writes last-error without setting first-seen; restoring the recorded directory must clear that
+        # specific error so an UNCHANGED run does not leave --status stuck on the stale mismatch.
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        with open(os.path.join(self.state, "last-error")) as handle:
+            self.assertTrue(handle.read().startswith("HOME_WARDENETTE_POSTFIX_DIR_MISMATCH"))
+        code, out = self.gate("--check", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_UNCHANGED", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
+        code, out = self.gate("--status", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("POSTFIX_DIR_MISMATCH", out)
 
     def test_apply_with_a_new_postfix_dir_still_restarts_pending_areas(self):
         # Pending DHCP must not be dropped when --apply rebinds Postfix to a new directory.
@@ -1661,6 +1694,66 @@ class Apply(GateCase):
             [c for c in before if "reload postfix" in c],
             out,
         )
+
+    def test_apply_rebind_uses_pending_handoff_base_not_validation_confirmed(self):
+        # Upgrade window: --check under elsewhere confirms a revision that changed both layouts and hands off the prior
+        # base. A later commit restores gatehost. Apply under gatehost must compare from the handoff base, not the
+        # elsewhere validation revision, or the rebind invents a Postfix reload.
+        self.apply()
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+                "postfix/gatehost/etc/postfix/main.cf": "ok both layouts\n",
+            }
+        )
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        mid = self.head_full()
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), mid)
+        with open(os.path.join(self.state, "postfix-dir")) as handle:
+            self.assertEqual(handle.read().strip(), "postfix/elsewhere")
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertTrue(pending.startswith(base), pending)
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 1\n"})
+        self.write(os.path.join(self.state, "apply-enabled"), "1\n")
+        before = list(self.calls())
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            [c for c in self.calls() if "reload postfix" in c],
+            [c for c in before if "reload postfix" in c],
+            out,
+        )
+
+    def test_confirm_retires_owed_before_applied_areas(self):
+        # After confirmation, owed-areas must be dropped before applied-areas so a crash mid-cleanup cannot restart
+        # work that confirmed already records as done.
+        from unittest import mock
+
+        module = self.load_module()
+        order = []
+        real_drop = module.drop_state
+
+        def track(cfg, *names):
+            order.extend(names)
+            real_drop(cfg, *names)
+
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        code, out = self.run_in_process(
+            module,
+            mock.patch.object(module, "drop_state", track),
+            ("--apply",),
+            self.apply_env,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("owed-areas", order)
+        self.assertIn("applied-areas", order)
+        self.assertLess(order.index("owed-areas"), order.index("applied-areas"), order)
 
     def test_first_check_without_prior_confirmed_does_not_write_pending_apply(self):
         # A fresh state directory's first --check is establishing a baseline, not recording work for --apply to replay.

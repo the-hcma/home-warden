@@ -296,8 +296,9 @@ def write_state(cfg, name, text):
     path = os.path.join(cfg["state"], name)
     fd, tmp = tempfile.mkstemp(prefix="%s." % name, suffix=".tmp", dir=cfg["state"])
     try:
-        os.fchmod(fd, 0o644)
+        # Own the descriptor before fchmod so a mode failure still closes it (fdopen's context) and only leaves the unlink.
         with os.fdopen(fd, "w") as handle:
+            os.fchmod(handle.fileno(), 0o644)
             handle.write(text + "\n")
         os.replace(tmp, path)
     except BaseException:
@@ -1061,6 +1062,14 @@ def check(cfg, force=False):
             )
         else:
             previous = read_state(cfg, "confirmed")
+            # Prefer a check handoff base when present: confirmed may be a validation revision under another Postfix
+            # directory, and comparing that to HEAD under this layout can invent a Postfix reload obligation.
+            # Validation alone must not add one; genuine owed work from earlier apply attempts is merged below.
+            pending_early = read_state(cfg, "pending-apply").split(None, 1)
+            if pending_early:
+                handoff = "" if pending_early[0] == "-" else pending_early[0]
+                if handoff:
+                    previous = handoff
             saved_owed = [a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES]
             pending = changed_areas(cfg, previous, head, inputs=False) if previous else []
             # Keep owed restarts from a partial apply even when the new Git diff no longer lists them (a revert would
@@ -1095,6 +1104,11 @@ def check(cfg, force=False):
     else:
         # Unchanged layout, or no confirmation yet: keep the recorded directory in sync with the configured one.
         write_state(cfg, "postfix-dir", cfg["postfix_dir"])
+        # A prior --check mismatch writes last-error even though confirmed is untouched; once the operator restores the
+        # recorded directory, clear only that code so --status is not stuck. Leave unrelated errors alone.
+        last_err = read_state(cfg, "last-error")
+        if last_err.startswith("HOME_WARDENETTE_POSTFIX_DIR_MISMATCH"):
+            drop_state(cfg, "last-error")
     # An in-progress rebind (rebind-base still set after a failed validation or mirror wait) must keep validating
     # Postfix even though postfix-dir already matches — the first attempt wrote the directory before validating.
     if rebind_base and not rebind_layout:
@@ -1386,6 +1400,9 @@ def evaluate(cfg, head, areas, snap):
         # Retire the handoff before dropping completion records: a crash between those removals would otherwise restore
         # the handoff and re-apply work that confirmed already records as done.
         drop_state(cfg, "pending-apply")
+    # Retire work records before completion markers: a crash after dropping applied-areas but before owed-areas would
+    # otherwise restart already-confirmed work (the retry gate treats owed without applied as unfinished).
+    drop_state(cfg, "owed-areas", "rebind-base")
     clear = [
         "first-seen",
         "grace-mirror",
@@ -1396,8 +1413,6 @@ def evaluate(cfg, head, areas, snap):
         "applied-areas",
         "applied-postfix-dir",
         "apply-error",
-        "owed-areas",
-        "rebind-base",
     ]
     drop_state(cfg, *clear)
     if areas:
