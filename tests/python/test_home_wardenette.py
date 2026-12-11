@@ -920,20 +920,20 @@ class Check(GateCase):
 
     def test_grace_waited_resets_on_non_ascii_digit_timestamp(self):
         # isdigit() accepts ² but int() raises; treat that as a fresh clock instead of crashing the gate.
-        import time
+        from unittest import mock
 
         module = self.load_module()
         os.makedirs(self.state, exist_ok=True)
         head = "abc123"
+        fixed_now = 1_700_000_000
         self.write(os.path.join(self.state, "grace-mirror"), "%s ²\n" % head)
-        waited = module.grace_waited({"state": self.state}, head, "grace-mirror")
+        with mock.patch.object(module.time, "time", return_value=fixed_now):
+            waited = module.grace_waited({"state": self.state}, head, "grace-mirror")
         self.assertEqual(waited, 0)
         with open(os.path.join(self.state, "grace-mirror")) as handle:
             seen_head, seen_ts = handle.read().split()
         self.assertEqual(seen_head, head)
-        self.assertTrue(seen_ts.isdigit())
-        self.assertEqual(int(seen_ts), int(seen_ts))  # ASCII digits only
-        self.assertLessEqual(abs(int(seen_ts) - int(time.time())), 2)
+        self.assertEqual(seen_ts, str(fixed_now))
 
     def test_write_state_fchmod_failure_unlinks_tmp(self):
         # fchmod runs after fdopen owns the descriptor so a mode failure still closes it; only the unlink remains.

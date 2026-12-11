@@ -367,9 +367,9 @@ class Pull(unittest.TestCase):
         self.assertEqual(code, 2, text)
         self.assertIn("HOME_WARDENETTE_PULL_LOCK_FAILED", text)
         self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", text)
-        # Non-contention lock failures still start the outage clock so alert mail can fire after stale_after.
-        self.assertTrue(os.path.exists(os.path.join(self.state, "first-failure")))
-        self.assertTrue(os.path.exists(os.path.join(self.state, "last-error")))
+        # #328 finding 7: without the lock, leave shared outage state alone (no race with a concurrent success).
+        self.assertFalse(os.path.exists(os.path.join(self.state, "first-failure")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "last-error")))
 
     def test_a_lock_permission_error_is_a_failure_not_busy(self):
         import errno

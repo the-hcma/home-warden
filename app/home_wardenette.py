@@ -1753,12 +1753,12 @@ def pull(cfg):
             if exc.errno in LOCK_HELD:
                 note("HOME_WARDENETTE_PULL_BUSY", lock=os.path.join(cfg["state"], "lock"))
                 return 0
-            # ENOLCK and friends: nothing ran. Record the outage (so alert mail can fire) but keep exit 2 — inventing a
-            # busy skip would clear neither the outage clock nor the unit.
-            pull_fail(
-                cfg,
-                "HOME_WARDENETTE_PULL_LOCK_FAILED",
-                "%s: %s" % (os.path.join(cfg["state"], "lock"), exc),
+            # ENOLCK and friends: nothing ran. Exit 2 so the unit fails, but do not write first-failure/last-error —
+            # #328 finding 7: pull must not update shared outage state without the lock (a concurrent success could
+            # race-clear those files and leave a false outage or duplicate alert).
+            print(
+                "ERROR: HOME_WARDENETTE_PULL_LOCK_FAILED %s: %s" % (os.path.join(cfg["state"], "lock"), exc),
+                flush=True,
             )
             return 2
         # From here on every failure goes through pull_fail, so it counts toward the staleness alarm.
