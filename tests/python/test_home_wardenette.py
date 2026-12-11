@@ -1633,6 +1633,35 @@ class Apply(GateCase):
         self.assertNotIn("HOME_WARDENETTE_UNCHANGED", out)
         self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
 
+    def test_apply_does_not_reload_postfix_for_a_check_handoff_under_another_directory(self):
+        # A --check under elsewhere that saw a Postfix change there must not make --apply under gatehost reload when
+        # gatehost's own files are unchanged. Recalculate areas for the apply directory from the handoff base.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change({"postfix/elsewhere/etc/postfix/main.cf": "ok 2\n"})
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertTrue(pending.startswith(base), pending)
+        self.assertIn("postfix", pending)
+        self.write(os.path.join(self.state, "apply-enabled"), "1\n")
+        before = list(self.calls())
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            [c for c in self.calls() if "reload postfix" in c],
+            [c for c in before if "reload postfix" in c],
+            out,
+        )
+
     def test_first_check_without_prior_confirmed_does_not_write_pending_apply(self):
         # A fresh state directory's first --check is establishing a baseline, not recording work for --apply to replay.
         import shutil

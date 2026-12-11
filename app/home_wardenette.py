@@ -1111,9 +1111,14 @@ def check(cfg, force=False):
         pending_base = "" if pending_raw[0] == "-" else pending_raw[0]
         if len(pending_raw) == 2:
             pending_areas = [a for a in pending_raw[1].split(",") if a in AREA_NAMES]
-    if cfg.get("apply") and pending_areas:
-        owed_early = sorted(set(owed_early) | set(pending_areas))
-        write_state(cfg, "owed-areas", ",".join(owed_early))
+    if cfg.get("apply") and pending_base:
+        # Areas a --check recorded may be for a different Postfix directory. Recalculate from the handoff base under
+        # this apply's layout, and keep owed work an earlier apply already recorded.
+        handoff_areas = changed_areas(cfg, pending_base, head, inputs=False)
+        owed_early = sorted(set(owed_early) | set(handoff_areas))
+        if owed_early:
+            write_state(cfg, "owed-areas", ",".join(owed_early))
+        pending_areas = handoff_areas
     # rebind-base means a prior confirmation existed: never treat an in-progress rebind as a first-apply baseline.
     baseline = cfg.get("apply") and not confirmed and not owed_early and not rebind_base
     if (
