@@ -1489,10 +1489,85 @@ class Apply(GateCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp + 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-apply")))
-        # Apply mail for dns/pdns.conf must mention the unit that still needs a restart by hand.
-        with open(self.mails) as handle:
-            mail = handle.read()
-        self.assertIn("pdns", mail)
+        # Apply mail for dns/pdns.conf must mention the unit that still needs a restart by hand — not merely the filename.
+        import quopri
+
+        with open(self.mails, "rb") as handle:
+            mail = quopri.decodestring(handle.read()).decode()
+        self.assertIn("`systemctl restart pdns-custom` is still to do by hand.", mail)
+
+    def test_postfix_completion_does_not_skip_reload_after_layout_change(self):
+        # applied-areas recording postfix under layout Q must not skip a reload when the next run uses layout R.
+        from unittest import mock
+
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+                "postfix/third/etc/postfix/main.cf": "# ok\n",
+                "postfix/third/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "ok 2\n",
+                "postfix/third/etc/postfix/main.cf": "ok 2\n",
+            }
+        )
+        # Partial apply under elsewhere: postfix reloads, then crash before confirmed.
+        module = self.load_module()
+        real_write = module.write_state
+
+        def fail_before_confirmed(cfg, name, text):
+            if name == "confirmed":
+                raise OSError("simulated crash before confirmed")
+            real_write(cfg, name, text)
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "write_state", fail_before_confirmed),
+            ("--apply",),
+            {
+                **self.apply_env,
+                "HOME_WARDENETTE_POSTFIX_DIR": "postfix/elsewhere",
+                "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+                "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+            },
+        )
+        self.assertEqual(code, 2, err)
+        with open(os.path.join(self.state, "applied-areas")) as handle:
+            self.assertIn("postfix", handle.read())
+        before = len([c for c in self.calls() if "reload postfix" in c])
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/third", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
+
+    def test_check_rebind_without_service_diff_keeps_pending_base(self):
+        # Upgrade window: --check with a new Postfix directory and no service work under that directory must still
+        # hand off the prior revision so --apply under the old directory can reload Postfix for the missed change.
+        self.change(
+            {
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        self.apply()
+        os.unlink(os.path.join(self.state, "apply-enabled"))
+        base = self.head_full()
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        with open(os.path.join(self.state, "pending-apply")) as handle:
+            pending = handle.read().strip()
+        self.assertEqual(pending, base)
+        before = len([c for c in self.calls() if "reload postfix" in c])
+        # Simulate the concurrent apply stamp after check confirmed under elsewhere.
+        self.write(os.path.join(self.state, "apply-enabled"), "1\n")
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/gatehost", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([c for c in self.calls() if "reload postfix" in c]), before + 1)
 
     def test_first_check_without_prior_confirmed_does_not_write_pending_apply(self):
         # A fresh state directory's first --check is establishing a baseline, not recording work for --apply to replay.

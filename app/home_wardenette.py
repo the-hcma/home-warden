@@ -52,7 +52,7 @@ Settings come from the environment. The ones marked (required) have no default, 
 fact of the host:
   HOME_WARDENETTE_GIT_DIR      (required)  the puller's git directory; the gate only reads it
   HOME_WARDENETTE_MIRROR       (required)  the mirror of the work tree that the services read
-  HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, alerted, last-run, HOLD)
+  HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, applied-postfix-dir, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
@@ -747,7 +747,11 @@ def apply_postfix(cfg):
 
 def applied_areas(cfg, head):
     done = read_state(cfg, "applied-areas").split()
-    return done[1].split(",") if len(done) == 2 and done[0] == head else []
+    areas = done[1].split(",") if len(done) == 2 and done[0] == head else []
+    # Postfix completion is layout-bound: a reload under directory Q must not skip a reload owed under R.
+    if "postfix" in areas and read_state(cfg, "applied-postfix-dir") != cfg["postfix_dir"]:
+        areas = [a for a in areas if a != "postfix"]
+    return areas
 
 
 def mirror_matches(cfg, head, area):
@@ -785,6 +789,8 @@ def apply_all(cfg, head, areas):
         done.append(area)
         fresh.append(area)
         write_state(cfg, "applied-areas", "%s %s" % (head, ",".join(done)))
+        if area == "postfix":
+            write_state(cfg, "applied-postfix-dir", cfg["postfix_dir"])
         note("HOME_WARDENETTE_APPLIED", head=head[:7], area=area)
     return "ok", fresh
 
@@ -1069,6 +1075,7 @@ def check(cfg, force=False):
                 cfg,
                 "confirmed",
                 "applied-areas",
+                "applied-postfix-dir",
                 "first-seen",
                 "grace-mirror",
                 "grace-live",
@@ -1322,8 +1329,10 @@ def evaluate(cfg, head, areas, snap):
     # Handoff before confirmed: if a busy --apply stamps apply-enabled after the final marker read below, the next apply
     # still sees the prior revision and areas instead of treating HEAD as already applied. Only when a prior confirmation
     # exists (the first report-only run on a fresh host is a baseline, not work to replay). Keep the earliest base and
-    # merge areas across successive checks; never clear pending-apply from --check.
-    if to_apply and prior_confirmed and not cfg.get("apply") and not cfg.get("baseline"):
+    # merge areas across successive checks; never clear pending-apply from --check. A directory-only check rebind with an
+    # empty to_apply still records the prior revision so apply can diff the old layout's changes (without adding a reload
+    # obligation for the directory switch itself).
+    if prior_confirmed and not cfg.get("apply") and not cfg.get("baseline") and (to_apply or cfg.get("rebind_layout")):
         existing = read_state(cfg, "pending-apply").split(None, 1)
         existing_base = ""
         existing_areas = []
@@ -1333,7 +1342,11 @@ def evaluate(cfg, head, areas, snap):
                 existing_areas = [a for a in existing[1].split(",") if a in AREA_NAMES]
         handoff_base = existing_base if existing_base else prior_confirmed
         handoff_areas = sorted(set(existing_areas) | set(to_apply))
-        write_state(cfg, "pending-apply", "%s %s" % (handoff_base, ",".join(handoff_areas)))
+        write_state(
+            cfg,
+            "pending-apply",
+            ("%s %s" % (handoff_base, ",".join(handoff_areas))) if handoff_areas else handoff_base,
+        )
     write_state(cfg, "confirmed", head)
     # Check-only rebind: record the new directory only together with a successful confirmation.
     if cfg.get("rebind_layout") and not cfg.get("apply"):
@@ -1358,6 +1371,9 @@ def evaluate(cfg, head, areas, snap):
         return 0
     if cfg.get("apply") or cfg.get("baseline"):
         write_state(cfg, "apply-enabled", "1")
+        # Retire the handoff before dropping completion records: a crash between those removals would otherwise restore
+        # the handoff and re-apply work that confirmed already records as done.
+        drop_state(cfg, "pending-apply")
     clear = [
         "first-seen",
         "grace-mirror",
@@ -1366,13 +1382,11 @@ def evaluate(cfg, head, areas, snap):
         "last-error",
         "attempts",
         "applied-areas",
+        "applied-postfix-dir",
         "apply-error",
         "owed-areas",
         "rebind-base",
     ]
-    if cfg.get("apply") or cfg.get("baseline"):
-        # Only --apply (or a true baseline) finishes the handoff; --check must not clear it on a docs-only confirm.
-        clear.append("pending-apply")
     drop_state(cfg, *clear)
     if areas:
         note("HOME_WARDENETTE_CONFIRMED", head=head[:7], areas=",".join(areas))
