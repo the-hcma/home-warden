@@ -1056,6 +1056,20 @@ class Check(GateCase):
         self.assertIn(raised.exception.errno, (errno.ELOOP, errno.EPERM))
         self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
 
+    def test_open_lock_file_does_not_repair_mode_through_a_hard_link(self):
+        # Reopen repair must not fchmod a hard-linked target (O_NOFOLLOW does not stop hard links).
+        module = self.load_module()
+        target = os.path.join(self.tmp, "repo-lock-hard-target")
+        with open(target, "w") as handle:
+            handle.write("x")
+        os.chmod(target, 0o600)
+        link = os.path.join(self.tmp, "repo-lock-hard-link")
+        os.link(target, link)
+        with module.open_lock_file(link) as handle:
+            mode = os.fstat(handle.fileno()).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+
     def test_concurrent_write_state_does_not_share_a_tmp_name(self):
         import threading
 

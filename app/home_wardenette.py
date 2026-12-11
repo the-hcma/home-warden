@@ -264,10 +264,10 @@ def note(event, /, **fields):
 def open_lock_file(path: str):
     """Create or open a lock file for flock. Mode 0666 so root (the gate) and the puller can both open the shared repo lock
     even when the other user created it; umask is overridden with fchmod on create (failure unlinks the new file so a later
-    reopen cannot leave an unopenable inode) and repaired on reopen when the mode is too tight. O_NOFOLLOW and an fstat
-    regular-file check stop a lower-privileged owner of git_dir from pointing the path at another file for root to chmod.
-    Does not create parent directories: the default repo lock lives under git_dir, and mkdir of a missing git_dir would hide
-    HOME_WARDENETTE_PULL_NO_GIT_DIR."""
+    reopen cannot leave an unopenable inode). On reopen, repair a too-tight mode only when this process owns a single-link
+    regular file (nlink == 1 and st_uid == euid): O_NOFOLLOW blocks symlinks, but a hard link at the lock path would
+    otherwise let root chmod another file the git_dir owner pointed at. Does not create parent directories: the default
+    repo lock lives under git_dir, and mkdir of a missing git_dir would hide HOME_WARDENETTE_PULL_NO_GIT_DIR."""
     created = False
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
@@ -280,11 +280,11 @@ def open_lock_file(path: str):
             raise OSError(errno.EPERM, "repo lock is not a regular file")
         if created:
             os.fchmod(fd, 0o666)
-        elif (info.st_mode & 0o666) != 0o666:
+        elif (info.st_mode & 0o666) != 0o666 and info.st_nlink == 1 and info.st_uid == os.geteuid():
             try:
                 os.fchmod(fd, 0o666)
             except OSError:
-                pass  # may not own it; this process already opened RDWR
+                pass
         try:
             return os.fdopen(fd, "r+")
         except Exception:
