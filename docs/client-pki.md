@@ -195,11 +195,11 @@ Modern devices take the default AES-256 bundle. Only an old device that rejects 
 
 A device that can generate its own key keeps it: it sends a certificate signing request, which holds only the public key, and gets back a certificate. Nothing secret travels, there is no bundle password, and the store (and every backup of it) holds no key that could impersonate the device.
 
-1. **On the device**, generate a key and a CSR. The subject doesn't matter; the CA names the certificate. Pick one:
-   - OpenSSL (Linux, macOS): `openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout bob-laptop.key -out bob-laptop.csr -subj "/CN=bob-laptop"`, then `chmod 600 bob-laptop.key`.
-   - macOS keychain: Keychain Access → Certificate Assistant → Request a Certificate From a Certificate Authority, "Saved to disk", with an ECC 256-bit or RSA 2048+ key.
-   - Windows: `certreq -new` with an `.inf` that sets `Exportable = FALSE` (and the TPM's "Microsoft Platform Crypto Provider" to keep the key in the TPM).
-   - YubiKey (PIV): `ykman piv keys generate --algorithm ECCP256 9a pub.pem`, then `ykman piv certificates request --subject "CN=bob-laptop" 9a pub.pem bob-laptop.csr`.
+1. **On the device**, generate a key and a CSR. The subject doesn't matter; the CA names the certificate. The key must be ECDSA P-384 or RSA of 3072 bits or more (see [Key types](#key-types)). Pick one:
+   - OpenSSL (Linux, macOS): `openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -keyout bob-laptop.key -out bob-laptop.csr -subj "/CN=bob-laptop"`, then `chmod 600 bob-laptop.key`.
+   - macOS keychain: Keychain Access → Certificate Assistant → Request a Certificate From a Certificate Authority, "Saved to disk"; tick "Let me specify key pair information" and choose RSA with 4096 bits.
+   - Windows: `certreq -new` with an `.inf` that sets `KeyLength = 3072` or more (smaller keys are refused) and `Exportable = FALSE` (and the TPM's "Microsoft Platform Crypto Provider" to keep the key in the TPM). Many TPMs only do RSA 2048 and P-256. If `certreq` fails there, try `KeyAlgorithm = ECDSA_P384` with `KeyLength = 384`, or drop the provider line for a non-exportable software key; keeping a P-256 key in the TPM instead needs `--allow-deprecated-key-type` when signing.
+   - YubiKey (PIV): `ykman piv keys generate --algorithm ECCP384 9a pub.pem`, then `ykman piv certificates request --subject "CN=bob-laptop" 9a pub.pem bob-laptop.csr`. RSA 3072 on a YubiKey needs firmware 5.7 or later; P-384 works from YubiKey 4.
 2. **Read the fingerprint on the device**: `openssl req -in bob-laptop.csr -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 | awk '{print $NF}'`. (OpenSSL 3 prints `SHA2-256(stdin)= <hex>`; `awk` keeps only the hex, which is the fingerprint to read out.)
 3. **Copy the CSR to the designated host** over any channel; it's public.
 4. **Sign it**, vouching for the fingerprint the device's owner reads out:
@@ -212,6 +212,16 @@ A device that can generate its own key keeps it: it sends a certificate signing 
 5. **Install the certificate next to the key**: copy `bob-laptop.crt` and the store's `public/ca.crt` back (both public). With OpenSSL, build a browser bundle on the device (`openssl pkcs12 -export -inkey bob-laptop.key -in bob-laptop.crt -certfile ca.crt -out bob-laptop.p12`) and import it; macOS Keychain Access pairs an imported certificate with the key it made; `certreq -accept bob-laptop.crt` installs it on Windows; `ykman piv certificates import 9a bob-laptop.crt` writes it to the YubiKey slot.
 
 `export p12` refuses such a device, since the store has no key to put in a bundle; `export pem` writes the certificate alone.
+
+### Key types
+
+`init`, `create`, `sign`, `enroll` and `rotate` issue only for ECDSA P-384 or RSA keys of 3072 bits or more (`scripts/lib/client-pki-key-policy`). The defaults already comply (RSA 3072 for a certificate, 4096 for the CA), so this matters for CSRs and for `--key-type` / `--key-size`. Certificates issued earlier keep working. For the same reason the wrapper needs a command as its first argument: tiny-pki's interactive prompt would skip the check.
+
+P-256 is deprecated. A device or token that can't do better can still be issued for with `--allow-deprecated-key-type` (or `TINY_PKI_ALLOW_DEPRECATED_KEY_TYPE=1`), which prints a warning; RSA below 3072 has no override. `./scripts/client-pki list certs` shows each certificate's key, marking P-256 ones `(deprecated)`, and `./scripts/client-pki check` warns about them. To replace one, `rotate` the device with a new key, then revoke the old serial.
+
+```bash
+./scripts/client-pki enroll old-token --csr old-token.csr --fingerprint 3A:7F:...:C2 --allow-deprecated-key-type
+```
 
 ### Rotate a device's certificate
 

@@ -26,6 +26,131 @@ CLIENT_PKI = REPO / "scripts" / "client-pki"
 PASSWORD = "a-long-enough-bundle-password"
 
 
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [("p256", "P-256"), ("rsa2048", "3072")],
+)
+@pytest.mark.parametrize("verb", ["enroll", "rotate", "sign"])
+def test_a_weak_csr_key_is_refused_on_every_signing_path(tmp_path: Path, verb: str, kind: str, message: str) -> None:
+    store = _init_store(tmp_path)
+    if verb == "rotate":
+        _ok(_client_pki(tmp_path, store, "create", "client", "bob-laptop"))
+    before = _active_serials(tmp_path, store, "bob-laptop")
+    csr, key = _device_csr(tmp_path, "bob-laptop", key=_weak_key(kind))
+    out = str(tmp_path / "bob-laptop.crt")
+    args = (
+        ["sign", "client", "bob-laptop", "--csr", str(csr), "--out", out]
+        if verb == "sign"
+        else [verb, "bob-laptop", "--csr", str(csr), "--fingerprint", _fingerprint(key), "--out", out]
+    )
+    result = _client_pki(tmp_path, store, *args)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert message in result.stderr and "nothing issued" in result.stderr
+    assert _active_serials(tmp_path, store, "bob-laptop") == before
+
+
+@pytest.mark.parametrize("verb", ["enroll", "sign"])
+def test_a_p256_csr_is_signed_only_with_the_opt_in(tmp_path: Path, verb: str) -> None:
+    store = _init_store(tmp_path)
+    csr, key = _device_csr(tmp_path, "old-token", key=_weak_key("p256"))
+    out = str(tmp_path / "old-token.crt")
+    args = (
+        ["sign", "client", "old-token", "--csr", str(csr), "--out", out]
+        if verb == "sign"
+        else ["enroll", "old-token", "--csr", str(csr), "--fingerprint", _fingerprint(key), "--out", out]
+    )
+    result = _client_pki(tmp_path, store, *args, "--allow-deprecated-key-type")
+    _ok(result)
+    assert "WARNING" in result.stderr and "P-256" in result.stderr
+    assert len(_active_serials(tmp_path, store, "old-token")) == 1
+
+
+def test_the_p256_opt_in_does_not_let_a_2048_bit_key_through(tmp_path: Path) -> None:
+    store = _init_store(tmp_path)
+    csr, key = _device_csr(tmp_path, "bob-laptop", key=_weak_key("rsa2048"))
+    result = _client_pki(
+        tmp_path,
+        store,
+        "enroll",
+        "bob-laptop",
+        "--csr",
+        str(csr),
+        "--fingerprint",
+        _fingerprint(key),
+        "--out",
+        str(tmp_path / "bob-laptop.crt"),
+        "--allow-deprecated-key-type",
+    )
+    assert result.returncode != 0 and "3072" in result.stderr
+    assert _active_serials(tmp_path, store, "bob-laptop") == []
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--key-type", "ec-p256"],
+        ["--key-size", "2048"],
+        ["--key-size", " 2048"],
+        ["--key-size", "3072", "--key-size", "2048"],
+    ],
+    ids=["p256", "2048", "padded", "repeated"],
+)
+def test_a_weak_key_cannot_be_asked_for_on_the_command_line(tmp_path: Path, flags: list[str]) -> None:
+    store = _init_store(tmp_path)
+    result = _client_pki(tmp_path, store, "create", "client", "alice", *flags)
+    assert result.returncode != 0 and "nothing issued" in result.stderr, result.stdout + result.stderr
+    assert _active_serials(tmp_path, store, "alice") == []
+    other = tmp_path / "other"
+    result = _client_pki(tmp_path, other, "init", "--cn", "x", "--plaintext-key", *flags)
+    assert result.returncode != 0 and "nothing issued" in result.stderr, result.stdout + result.stderr
+    assert not (other / "public" / "ca.crt").exists()
+
+
+def test_a_p384_csr_is_signed_without_any_opt_in(tmp_path: Path) -> None:
+    store = _init_store(tmp_path)
+    csr, _ = _device_csr(tmp_path, "new-token", key=ec.generate_private_key(ec.SECP384R1()))
+    out = tmp_path / "new-token.crt"
+    _ok(_client_pki(tmp_path, store, "sign", "client", "new-token", "--csr", str(csr), "--out", str(out)))
+    assert out.is_file()
+
+
+def test_the_tiny_pki_variable_opts_in_to_p256_too(tmp_path: Path) -> None:
+    store = _init_store(tmp_path)
+    result = _client_pki(
+        tmp_path,
+        store,
+        "create",
+        "client",
+        "old-token",
+        "--key-type",
+        "EC-P256",
+        extra_env={"TINY_PKI_ALLOW_DEPRECATED_KEY_TYPE": "1"},
+    )
+    _ok(result)
+    assert "WARNING" in result.stderr
+
+
+@pytest.mark.parametrize("verb", ["create", "sign"])
+def test_an_option_between_a_flag_and_its_value_cannot_hide_it(tmp_path: Path, verb: str) -> None:
+    store = _init_store(tmp_path)
+    if verb == "create":
+        args = ["create", "client", "alice", "--key-size", "--color", "never", "2048"]
+    else:
+        csr, _ = _device_csr(tmp_path, "alice", key=_weak_key("rsa2048"))
+        args = ["sign", "client", "alice", "--csr", "--color", "never", str(csr)]
+    result = _client_pki(tmp_path, store, *args)
+    assert result.returncode != 0 and "nothing issued" in result.stderr, result.stdout + result.stderr
+    assert _active_serials(tmp_path, store, "alice") == []
+
+
+@pytest.mark.parametrize("args", [[], ["--color", "never", "create", "client", "alice", "--key-size", "2048"]])
+def test_the_wrapper_needs_a_command_first(tmp_path: Path, args: list[str]) -> None:
+    store = _init_store(tmp_path)
+    result = _client_pki(tmp_path, store, *args)
+    assert result.returncode == 2 and "give a command first" in result.stderr
+    assert _active_serials(tmp_path, store, "alice") == []
+
+
 def test_enroll_accepts_a_fingerprint_in_any_case_with_or_without_colons(tmp_path: Path) -> None:
     store = _init_store(tmp_path)
     csr, key = _device_csr(tmp_path, "bob-laptop")
@@ -382,6 +507,8 @@ def _client_pki(
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env = {**os.environ, "HOME": str(home), "HOME_WARDEN_PKI_STORE": str(store)}
+    # The refusal tests must not depend on the developer's shell opting in to P-256.
+    env.pop("TINY_PKI_ALLOW_DEPRECATED_KEY_TYPE", None)
     if path is not None:
         env["PATH"] = path
     env.update(extra_env or {})
@@ -399,11 +526,17 @@ def _client_pki(
     )
 
 
+def _weak_key(kind: str) -> ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey:
+    if kind == "p256":
+        return ec.generate_private_key(ec.SECP256R1())
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
 def _device_csr(
     tmp_path: Path, name: str, *, key: ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey | None = None
 ) -> tuple[Path, ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey]:
     """A CSR as a device would make it; the key stays with the test, never in the store."""
-    key = key or ec.generate_private_key(ec.SECP256R1())
+    key = key or rsa.generate_private_key(public_exponent=65537, key_size=3072)
     csr = x509.CertificateSigningRequestBuilder().subject_name(x509.Name([])).sign(key, hashes.SHA256())
     path = tmp_path / f"{name}.csr"
     path.write_bytes(csr.public_bytes(serialization.Encoding.PEM))
@@ -417,7 +550,7 @@ def _fingerprint(key: ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey) -> str:
 
 def _init_store(tmp_path: Path) -> Path:
     store = tmp_path / "pki"
-    _ok(_client_pki(tmp_path, store, "init", "--cn", "device test CA", "--key-size", "2048", "--plaintext-key"))
+    _ok(_client_pki(tmp_path, store, "init", "--cn", "device test CA", "--key-size", "3072", "--plaintext-key"))
     return store
 
 

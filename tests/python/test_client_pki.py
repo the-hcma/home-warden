@@ -161,7 +161,7 @@ def test_client_signed_from_a_csr_is_accepted_then_rejected_after_revoke(tmp_pat
     store = _init_store(tmp_path)
     device_key = tmp_path / "device" / "bob-laptop.key"
     device_key.parent.mkdir(mode=0o700)
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = ec.generate_private_key(ec.SECP384R1())
     device_key.write_bytes(
         key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
     )
