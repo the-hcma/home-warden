@@ -1490,11 +1490,12 @@ class Apply(GateCase):
         self.assertEqual(len([c for c in self.calls() if "restart isc-dhcp-server" in c]), before_dhcp + 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-apply")))
         # Apply mail for dns/pdns.conf must mention the unit that still needs a restart by hand — not merely the filename.
-        import quopri
-
-        with open(self.mails, "rb") as handle:
-            mail = quopri.decodestring(handle.read()).decode()
-        self.assertIn("`systemctl restart pdns-custom` is still to do by hand.", mail)
+        # Use decoded_mails (MIME-aware) rather than a whole-file quopri decode, which can raise UnicodeDecodeError on the
+        # multipart HTML part under CI.
+        self.assertIn(
+            "`systemctl restart pdns-custom` is still to do by hand.",
+            self.decoded_mails()[-1],
+        )
 
     def test_postfix_completion_does_not_skip_reload_after_layout_change(self):
         # applied-areas recording postfix under layout Q must not skip a reload when the next run uses layout R.
