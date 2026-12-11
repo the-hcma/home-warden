@@ -272,6 +272,11 @@ def decode_git_paths(data: bytes) -> list[str]:
     return [os.fsdecode(part) for part in data.split(b"\0") if part]
 
 
+def diag_path(path: str) -> str:
+    """Render a filesystem path for logs and last-error without raising on surrogate-decoded non-UTF-8 names."""
+    return path.encode("utf-8", "surrogateescape").decode("ascii", "backslashreplace")
+
+
 def blob_id(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
@@ -1020,10 +1025,10 @@ def check(cfg, force=False):
         write_state(cfg, "apply-enabled", "1")
     recorded_dir = read_state(cfg, "postfix-dir")
     if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
-        # What was confirmed and applied was for another Postfix directory: it says nothing about this one, so evaluate
-        # everything again (and, on --apply, only record where the services stand, as on a first run). A report-only run
-        # must not clear that apply baseline: otherwise the next --apply looks like a first install and skips restarts.
-        if not cfg.get("apply") and not cfg.get("baseline") and read_state(cfg, "apply-enabled"):
+        # Another Postfix directory means the old confirmation does not cover this host layout. Report-only must not clear
+        # it (an apply host would then baseline and skip pending restarts). --apply keeps areas that changed since the
+        # old confirmation as owed, then rebinds; with nothing pending it baselines as a first install for the new dir.
+        if not cfg.get("apply") and read_state(cfg, "apply-enabled"):
             return problem(
                 cfg,
                 head,
@@ -1031,6 +1036,8 @@ def check(cfg, force=False):
                 "HOME_WARDENETTE_POSTFIX_DIR is %s but the last apply used %s; run --apply with the new directory (or restore the old one)"
                 % (cfg["postfix_dir"], recorded_dir or "unrecorded"),
             )
+        previous = read_state(cfg, "confirmed")
+        pending = changed_areas(cfg, previous, head, inputs=False) if previous else []
         drop_state(
             cfg,
             "confirmed",
@@ -1041,10 +1048,13 @@ def check(cfg, force=False):
             "grace-live",
             "attempts",
         )
+        if cfg.get("apply") and pending:
+            write_state(cfg, "owed-areas", ",".join(pending))
         note("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", was=recorded_dir or "unrecorded", now=cfg["postfix_dir"])
     write_state(cfg, "postfix-dir", cfg["postfix_dir"])
     confirmed = read_state(cfg, "confirmed")
-    baseline = cfg.get("apply") and not confirmed
+    owed_early = [a for a in read_state(cfg, "owed-areas").split(",") if a in AREA_NAMES]
+    baseline = cfg.get("apply") and not confirmed and not owed_early
     if (
         baseline
     ):  # nothing was ever confirmed here: record where the services stand, never restart them to catch up with history
@@ -1121,7 +1131,7 @@ def evaluate(cfg, head, areas, snap):
     if differing:
         waited = grace_waited(cfg, head, "grace-mirror")
         # Decode paths keep surrogates for the filesystem; diagnostics must not raise when writing last-error.
-        first_path = differing[0].encode("utf-8", "surrogateescape").decode("ascii", "backslashreplace")
+        first_path = diag_path(differing[0])
         detail = "%d file(s) in %s differ from HEAD, first %s, for %ds" % (
             len(differing),
             cfg["mirror"],
@@ -1144,7 +1154,7 @@ def evaluate(cfg, head, areas, snap):
             cfg,
             head,
             "HOME_WARDENETTE_VALIDATION_FAILED",
-            "tracked symlink(s) lead out of the verified files: %s" % ", ".join(unsafe[:3]),
+            "tracked symlink(s) lead out of the verified files: %s" % ", ".join(diag_path(p) for p in unsafe[:3]),
         )
 
     # Every evaluated run needs the interpreter to be complete: the validators import PyYAML, and so does the live DNS check

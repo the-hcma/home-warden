@@ -980,6 +980,24 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_MIRROR_STALE", err)
         self.assertIn(r"\xe9", err)
 
+    def test_unsafe_symlink_detail_escapes_a_non_utf8_path(self):
+        from unittest import mock
+
+        module = self.load_module()
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\n"})
+        self.sync()
+        bad = "dns/caf\udce9.txt"
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "snapshot", return_value=([], [bad])),
+            ("--check",),
+            {},
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", err)
+        self.assertIn(r"\xe9", err)
+
     def test_mirror_grace_does_not_inherit_a_prior_validation_wait(self):
         # first-seen used to start at the first failed evaluation of HEAD. A validation failure that lasted past the
         # mirror grace would make the first mirror mismatch look already stale.
@@ -1150,6 +1168,21 @@ class Apply(GateCase):
         with open(os.path.join(self.state, "confirmed")) as handle:
             self.assertEqual(handle.read().strip(), before)
         self.assertTrue(os.path.exists(os.path.join(self.state, "apply-enabled")))
+
+    def test_apply_with_a_new_postfix_dir_still_restarts_pending_areas(self):
+        # Pending DHCP must not be dropped when --apply rebinds Postfix to a new directory.
+        self.change(
+            {
+                "dhcp/dhcpd.conf": "ok 2\n",
+                "postfix/elsewhere/etc/postfix/main.cf": "# ok\n",
+                "postfix/elsewhere/etc/postfix/master.cf": "# ok\n",
+            }
+        )
+        code, out = self.gate("--apply", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_CHANGED", out)
+        self.assertIn("systemctl restart isc-dhcp-server", "\n".join(self.calls()))
+        self.assertNotIn("HOME_WARDENETTE_BASELINE", out)
 
     def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
         # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken
