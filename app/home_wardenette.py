@@ -1849,9 +1849,10 @@ def pull_stale_locks(cfg):
 
 
 def pull_with_state_lock(cfg, then):
-    """Take the pull state lock and run then(cfg). Contention is a busy skip; other flock errors exit 2 without outage
-    writes (#328 finding 7). Open failure is PULL_STATE_UNWRITABLE via pull_fail only when then is not reached — callers
-    that already hold the repo lock use this after that lock succeeds."""
+    """Take the pull state lock and run then(cfg). Used both under a held repo lock (normal pull) and without one (missing
+    git_dir: record PULL_NO_GIT_DIR / PULL_NO_CHECKOUT only). Contention is a busy skip; other flock errors exit 2 without
+    outage writes (#328 finding 7). If the state lock file itself cannot be opened, return pull_fail(PULL_STATE_UNWRITABLE)
+    without holding the lock (the state directory is unwritable, so that is the failure to report)."""
     try:
         lock = open(os.path.join(cfg["state"], "lock"), "w")
     except OSError:
