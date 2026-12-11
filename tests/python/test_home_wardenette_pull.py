@@ -368,6 +368,44 @@ class Pull(unittest.TestCase):
         self.assertIn("HOME_WARDENETTE_PULL_LOCK_FAILED", text)
         self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", text)
 
+    def test_a_lock_permission_error_is_a_failure_not_busy(self):
+        import errno
+        import importlib.machinery
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("wardenette_pull_eacces_under_test", SCRIPT)
+        spec = importlib.util.spec_from_loader("wardenette_pull_eacces_under_test", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+
+        def eacces(_fd, _op):
+            raise OSError(errno.EACCES, "Permission denied")
+
+        env = {
+            "HOME_WARDENETTE_PULL_CHECKOUT": self.checkout,
+            "HOME_WARDENETTE_GIT_DIR": os.path.join(self.checkout, ".git"),
+            "HOME_WARDENETTE_PULL_STATE": self.state,
+            "HOME_WARDENETTE_MAIL_CMD": self.mail_cmd,
+            "HOME_WARDENETTE_MAIL_TO": "root",
+            "PATH": PATH,
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(module.fcntl, "flock", eacces),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = module.main(["--pull"])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 2, text)
+        self.assertIn("HOME_WARDENETTE_PULL_LOCK_FAILED", text)
+        self.assertNotIn("HOME_WARDENETTE_PULL_BUSY", text)
+
     def test_status_changes_nothing_and_survives_a_missing_checkout(self):
         result = self.run_pull("--status")
         self.assertEqual(result.returncode, 0)

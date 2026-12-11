@@ -925,6 +925,21 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
         self.assertNotIn("HOME_WARDENETTE_BUSY", err)
 
+    def test_a_lock_permission_error_is_a_failure_not_busy(self):
+        import errno
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+
+        def eacces(_fd, _op):
+            raise OSError(errno.EACCES, "Permission denied")
+
+        code, err = self.run_in_process(module, mock.patch("fcntl.flock", eacces))
+        self.assertEqual(code, 2, err)
+        self.assertIn("HOME_WARDENETTE_LOCK_FAILED", err)
+        self.assertNotIn("HOME_WARDENETTE_BUSY", err)
+
     def test_changed_areas_tolerates_a_non_utf8_path_outside_the_areas(self):
         # A path that is not valid UTF-8 must be ignored when it is outside dns/dhcp/postfix: decoding the whole list as
         # UTF-8 would raise before those paths are filtered.
@@ -941,6 +956,29 @@ class Check(GateCase):
         with mock.patch.object(module, "git_raw", return_value=payload):
             areas = module.changed_areas(cfg, "a" * 40, "b" * 40)
         self.assertEqual(areas, [])  # neither path is under a service area
+
+    def test_mirror_stale_detail_escapes_a_non_utf8_path(self):
+        # problem() writes last-error as text; a surrogate path must not raise UnicodeEncodeError there.
+        import time
+        from unittest import mock
+
+        module = self.load_module()
+        self.gate()
+        self.commit({"dns/zones.yml": "ok 2\n"})
+        self.sync()
+        bad = "dns/caf\udce9.txt"  # decoded latin-1 é as a surrogate
+        os.makedirs(self.state, exist_ok=True)
+        self.write(os.path.join(self.state, "first-seen"), "%s %d" % (self.head_full(), int(time.time()) - 10_000))
+        with mock.patch.object(module, "snapshot", return_value=([bad], [])):
+            code, err = self.run_in_process(
+                module,
+                mock.patch.object(module, "grace_waited", return_value=10_000),
+                ("--check",),
+                {"HOME_WARDENETTE_MIRROR_GRACE": "0"},
+            )
+        self.assertEqual(code, 1, err)
+        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", err)
+        self.assertIn(r"\xe9", err)
 
     def test_mirror_grace_does_not_inherit_a_prior_validation_wait(self):
         # first-seen used to start at the first failed evaluation of HEAD. A validation failure that lasted past the
@@ -1100,6 +1138,18 @@ class Apply(GateCase):
         self.assertIn("HOME_WARDENETTE_APPLY_OWED", out)
         with open(os.path.join(self.state, "confirmed")) as handle:
             self.assertEqual(handle.read().strip(), before)
+
+    def test_check_rejects_a_postfix_dir_change_on_an_apply_host(self):
+        # Clearing confirmed on --check would make the next --apply a baseline that skips restarts for pending areas.
+        before = self.head_full()
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+        code, out = self.gate("--check", HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere", **self.apply_env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_POSTFIX_DIR_MISMATCH", out)
+        with open(os.path.join(self.state, "confirmed")) as handle:
+            self.assertEqual(handle.read().strip(), before)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "apply-enabled")))
 
     def test_a_live_check_that_cannot_even_import_is_not_taken_for_dns_that_is_behind(self) -> None:
         # Python exits 1 on an uncaught exception, the same status check-live-dns uses for "answers differ": a broken

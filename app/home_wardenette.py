@@ -99,7 +99,7 @@ import tempfile
 import time
 
 # flock(LOCK_NB) reports these when another holder has the lock. Anything else (ENOLCK, …) is a real failure.
-LOCK_HELD = (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK)
+LOCK_HELD = (errno.EAGAIN, errno.EWOULDBLOCK)  # EACCES is a permission denial, not contention
 
 AREA_NAMES = ("dhcp", "dns", "postfix")
 
@@ -1021,7 +1021,16 @@ def check(cfg, force=False):
     recorded_dir = read_state(cfg, "postfix-dir")
     if read_state(cfg, "confirmed") and recorded_dir != cfg["postfix_dir"]:
         # What was confirmed and applied was for another Postfix directory: it says nothing about this one, so evaluate
-        # everything again (and, on --apply, only record where the services stand, as on a first run).
+        # everything again (and, on --apply, only record where the services stand, as on a first run). A report-only run
+        # must not clear that apply baseline: otherwise the next --apply looks like a first install and skips restarts.
+        if not cfg.get("apply") and not cfg.get("baseline") and read_state(cfg, "apply-enabled"):
+            return problem(
+                cfg,
+                head,
+                "HOME_WARDENETTE_POSTFIX_DIR_MISMATCH",
+                "HOME_WARDENETTE_POSTFIX_DIR is %s but the last apply used %s; run --apply with the new directory (or restore the old one)"
+                % (cfg["postfix_dir"], recorded_dir or "unrecorded"),
+            )
         drop_state(
             cfg,
             "confirmed",
@@ -1111,10 +1120,12 @@ def evaluate(cfg, head, areas, snap):
     differing, unsafe = snapshot(cfg, head, sorted(AREA_NAMES), snap)
     if differing:
         waited = grace_waited(cfg, head, "grace-mirror")
+        # Decode paths keep surrogates for the filesystem; diagnostics must not raise when writing last-error.
+        first_path = differing[0].encode("utf-8", "surrogateescape").decode("ascii", "backslashreplace")
         detail = "%d file(s) in %s differ from HEAD, first %s, for %ds" % (
             len(differing),
             cfg["mirror"],
-            differing[0],
+            first_path,
             waited,
         )
         if waited < cfg["mirror_grace"]:
@@ -1122,7 +1133,7 @@ def evaluate(cfg, head, areas, snap):
                 "HOME_WARDENETTE_MIRROR_PENDING",
                 head=head[:7],
                 files=len(differing),
-                first=differing[0],
+                first=first_path,
                 waited="%ds" % waited,
             )
             return 0
