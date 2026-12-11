@@ -507,6 +507,8 @@ def _client_pki(
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env = {**os.environ, "HOME": str(home), "HOME_WARDEN_PKI_STORE": str(store)}
+    # The refusal tests must not depend on the developer's shell opting in to P-256.
+    env.pop("TINY_PKI_ALLOW_DEPRECATED_KEY_TYPE", None)
     if path is not None:
         env["PATH"] = path
     env.update(extra_env or {})
