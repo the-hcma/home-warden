@@ -197,13 +197,28 @@ def note(event, /, **fields):
 
 def open_lock_file(path: str):
     """Create or open a lock file for flock. Mode 0666 so root (the gate) and the puller can both open the shared repo lock
-    even when the other user created it; umask is overridden with fchmod after create. Does not create parent directories:
-    the default repo lock lives under git_dir, and mkdir of a missing git_dir would hide HOME_WARDENETTE_PULL_NO_GIT_DIR."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    even when the other user created it; umask is overridden with fchmod only when this call creates the file. O_NOFOLLOW and
+    an fstat regular-file check stop a lower-privileged owner of git_dir from pointing the path at another file for root to
+    chmod. Does not create parent directories: the default repo lock lives under git_dir, and mkdir of a missing git_dir
+    would hide HOME_WARDENETTE_PULL_NO_GIT_DIR."""
+    created = False
     try:
-        os.fchmod(fd, 0o666)
-    except OSError:
-        pass
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
+        created = True
+    except FileExistsError:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EPERM, "repo lock is not a regular file")
+        if created:
+            try:
+                os.fchmod(fd, 0o666)
+            except OSError:
+                pass
+    except Exception:
+        os.close(fd)
+        raise
     return os.fdopen(fd, "r+")
 
 
@@ -1921,6 +1936,14 @@ def main(argv=None):
             write_state(cfg, "apply-enabled", "1")
         # Shared repo lock first (#328 findings 15/17): excludes a concurrent --pull from moving the checkout under the
         # gate, and covers the gate's git reads of the pinned directory. Mode state lock still serialises two gates.
+        # Name a missing git_dir before blaming the lock (open_lock_file does not mkdir it).
+        if not os.path.isdir(cfg["git_dir"]):
+            print(
+                "ERROR: HOME_WARDENETTE_GIT_FAILED %s is not a directory" % cfg["git_dir"],
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
         try:
             repo = open_lock_file(cfg["repo_lock"])
         except OSError as exc:

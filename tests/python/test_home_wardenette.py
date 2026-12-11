@@ -311,10 +311,10 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
 
     def test_a_missing_git_directory_is_an_environment_error(self):
-        # The shared repo lock lives under git_dir; open fails before any git command runs.
         code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
         self.assertEqual(code, 2, out)
-        self.assertIn("HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", out)
+        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertNotIn("HOME_WARDENETTE_REPO_LOCK_UNWRITABLE", out)
 
     def test_status_reports_without_changing_anything(self):
         self.gate()
@@ -923,6 +923,31 @@ class Check(GateCase):
         with self.assertRaises(OSError):
             module.open_lock_file(missing)
         self.assertFalse(os.path.isdir(os.path.join(self.tmp, "no-such.git")))
+
+    def test_open_lock_file_creates_world_writable_and_refuses_a_symlink(self):
+        # Mode 0666 so root and the puller can both open; a symlink must not be followed (or chmod'd) as root.
+        import errno
+
+        module = self.load_module()
+        path = os.path.join(self.tmp, "repo-lock-new")
+        with module.open_lock_file(path) as handle:
+            mode = os.fstat(handle.fileno()).st_mode & 0o777
+        self.assertEqual(mode, 0o666)
+        # Re-open must not rewrite mode on an existing file (umask-sensitive hosts rely on the create-time chmod only).
+        os.chmod(path, 0o640)
+        with module.open_lock_file(path) as handle:
+            mode = os.fstat(handle.fileno()).st_mode & 0o777
+        self.assertEqual(mode, 0o640)
+        target = os.path.join(self.tmp, "repo-lock-target")
+        with open(target, "w") as handle:
+            handle.write("x")
+        os.chmod(target, 0o600)
+        link = os.path.join(self.tmp, "repo-lock-link")
+        os.symlink(target, link)
+        with self.assertRaises(OSError) as raised:
+            module.open_lock_file(link)
+        self.assertIn(raised.exception.errno, (errno.ELOOP, errno.EPERM))
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
 
     def test_concurrent_write_state_does_not_share_a_tmp_name(self):
         import threading
