@@ -423,7 +423,11 @@ class Check(GateCase):
             redirect_stdout(out),
         ):
             module.flush_mail(cfg)
-        pending = [json.loads(line)["subject"] for line in open(os.path.join(self.state, "pending-mail")).read().splitlines() if line]
+        pending = [
+            json.loads(line)["subject"]
+            for line in open(os.path.join(self.state, "pending-mail")).read().splitlines()
+            if line
+        ]
         self.assertEqual(pending, ["later", "sticky"], "deferred then failed so the next flush tries later first")
         logged = out.getvalue()
         self.assertIn("HOME_WARDENETTE_ALERT_FAILED", logged)
