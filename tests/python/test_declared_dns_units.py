@@ -167,6 +167,128 @@ def test_the_wrapper_waits_out_a_missing_file_during_settle(tmp_path: Path) -> N
     assert restorer_proc.returncode == 0
 
 
+def test_the_wrapper_waits_out_a_missing_parent_dir_during_settle(tmp_path: Path) -> None:
+    """git may remove an empty dns/ while checking out a tree without the file."""
+    repo, target = _init_declared_repo(tmp_path)
+    target.unlink()
+    (repo / "dns").rmdir()
+
+    stub = tmp_path / "stub-sync"
+    seen = tmp_path / "seen"
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.chmod(0o755)
+
+    restorer = tmp_path / "restorer"
+    restorer.write_text(
+        f"#!/usr/bin/env bash\nsleep 1\nmkdir -p {repo / 'dns'}\ngit -C {repo} checkout -- dns/external.yml\n"
+    )
+    restorer.chmod(0o755)
+    restorer_proc = subprocess.Popen([str(restorer)], cwd=tmp_path)
+    try:
+        result = _run_wrapper(
+            tmp_path,
+            str(target),
+            env={
+                "DECLARED_DNS_SYNC_BIN": str(stub),
+                "DECLARED_DNS_SETTLE_SEC": "15",
+                "DECLARED_DNS_SETTLE_STABLE": "1",
+            },
+            timeout=30,
+        )
+    finally:
+        restorer_proc.wait(timeout=15)
+
+    assert result.returncode == 0, result.stderr
+    assert seen.read_text().strip() == f"--declared {target} --require-committed"
+    assert restorer_proc.returncode == 0
+
+
+def test_the_wrapper_waits_while_index_lock_exists(tmp_path: Path) -> None:
+    repo, target = _init_declared_repo(tmp_path)
+    git_dir = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--git-dir"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    lock = Path(git_dir if git_dir.startswith("/") else str(repo / git_dir)) / "index.lock"
+    lock.write_text("locked\n")
+
+    stub = tmp_path / "stub-sync"
+    seen = tmp_path / "seen"
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.chmod(0o755)
+
+    unlocker = tmp_path / "unlocker"
+    unlocker.write_text(f"#!/usr/bin/env bash\nsleep 1\nrm -f -- {lock}\n")
+    unlocker.chmod(0o755)
+    unlocker_proc = subprocess.Popen([str(unlocker)], cwd=tmp_path)
+    started = time.monotonic()
+    try:
+        result = _run_wrapper(
+            tmp_path,
+            str(target),
+            env={
+                "DECLARED_DNS_SYNC_BIN": str(stub),
+                "DECLARED_DNS_SETTLE_SEC": "15",
+                "DECLARED_DNS_SETTLE_STABLE": "1",
+            },
+            timeout=30,
+        )
+    finally:
+        unlocker_proc.wait(timeout=10)
+        lock.unlink(missing_ok=True)
+
+    assert result.returncode == 0, result.stderr
+    assert seen.read_text().strip() == f"--declared {target} --require-committed"
+    assert time.monotonic() - started >= 1.0
+    assert unlocker_proc.returncode == 0
+
+
+def test_the_wrapper_resets_the_clean_streak_when_the_file_goes_dirty_again(tmp_path: Path) -> None:
+    """A mid-settle dirty after a clean poll must clear the streak (consecutive cleans, not total)."""
+    repo, target = _init_declared_repo(tmp_path)
+
+    stub = tmp_path / "stub-sync"
+    seen = tmp_path / "seen"
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.chmod(0o755)
+
+    # Polls sleep 1s. With STABLE=2 and no reset: clean@0 (1) → dirty@0.3 → clean@1.5 keeps
+    # a stale streak and a clean@2 reaches 2. With reset, that clean@2 is only streak 1, so a
+    # further poll is required (~3s+).
+    flapper = tmp_path / "flapper"
+    flapper.write_text(
+        "#!/usr/bin/env bash\n"
+        f"sleep 0.3\n"
+        f"printf '%s\\n' 'zone: example.com' 'records: {{}}' '# mid-dirty' >{target}\n"
+        f"sleep 1.2\n"
+        f"git -C {repo} checkout -- dns/external.yml\n"
+    )
+    flapper.chmod(0o755)
+    flapper_proc = subprocess.Popen([str(flapper)], cwd=tmp_path)
+    started = time.monotonic()
+    try:
+        result = _run_wrapper(
+            tmp_path,
+            str(target),
+            env={
+                "DECLARED_DNS_SYNC_BIN": str(stub),
+                "DECLARED_DNS_SETTLE_SEC": "20",
+                "DECLARED_DNS_SETTLE_STABLE": "2",
+            },
+            timeout=35,
+        )
+    finally:
+        flapper_proc.wait(timeout=15)
+
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0, result.stderr
+    assert seen.read_text().strip() == f"--declared {target} --require-committed"
+    assert elapsed >= 2.8
+    assert flapper_proc.returncode == 0
+
+
 def test_the_wrapper_still_runs_after_the_settle_deadline(tmp_path: Path) -> None:
     _repo, target = _init_declared_repo(tmp_path)
     target.write_text("zone: example.com\nrecords: {}\n# stays dirty\n")

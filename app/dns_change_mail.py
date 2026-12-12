@@ -98,6 +98,41 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
     return commit, subject, status.returncode == 0 and not status.stdout.strip()
 
 
+def committed_blob_matches(path: Path, content: bytes) -> bool | None:
+    """True when `content` is exactly the blob HEAD holds for `path`.
+
+    Used with `--require-committed` after a read so a `git pull` that rewrites the file between the read and a
+    porcelain check cannot apply stale bytes while the check passes on the new file. None when `path` is not in a
+    checkout (or git is missing or fails). Raises `subprocess.TimeoutExpired` when git times out.
+    """
+    resolved = path.resolve()
+    directory = str(resolved.parent)
+
+    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", "-C", directory, *args], capture_output=True, timeout=10, check=False)
+
+    try:
+        inside = git("rev-parse", "--is-inside-work-tree")
+        if inside.returncode != 0 or inside.stdout.strip() != b"true":
+            return None
+        top = git("rev-parse", "--show-toplevel")
+        if top.returncode != 0 or not top.stdout.strip():
+            return None
+        root = Path(top.stdout.decode().strip())
+        try:
+            rel = resolved.relative_to(root).as_posix()
+        except ValueError:
+            return None
+        head = git("show", f"HEAD:{rel}")
+    except subprocess.TimeoutExpired:
+        raise
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if head.returncode != 0:
+        return False
+    return head.stdout == content
+
+
 def mail_settings() -> tuple[str, str]:
     """(recipient, sendmail command) from DNS_SYNC_MAIL_TO and DNS_SYNC_MAIL_CMD."""
     env = os.environ.get

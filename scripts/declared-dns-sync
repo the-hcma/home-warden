@@ -6,10 +6,10 @@
 #     external.yml before rewrite) while the real write is still ahead.
 #   - Git updates the work-tree before the index, so status can look dirty
 #     until the index catches up; an early refuse would not re-trigger.
-# Wait while the file is missing, while index.lock exists, or while status
-# is dirty; then require a short streak of consecutive clean polls so a
-# rewrite that starts after a clean-old read still resets settle. After the
-# window, runs once (or exits 2 if the file never appeared).
+# Wait while the parent dir or file is missing, while index.lock exists, or
+# while status is dirty; then require a short streak of consecutive clean
+# polls so a rewrite that starts after a clean-old read still resets settle.
+# After the window, runs once (or exits 2 if the file never appeared).
 #
 # Usage (systemd): scripts/declared-dns-sync <declared-file>
 # Extra args are not accepted — the unit always passes --require-committed.
@@ -28,11 +28,14 @@ if [[ $# -ne 1 ]]; then
 fi
 
 declared_file="$1"
+# Absolute path so a missing parent during settle still has a stable dirname.
+if [[ "${declared_file}" != /* ]]; then
+  declared_file="$(pwd)/${declared_file}"
+fi
 readonly declared_file
-
-declared_dir="$(cd "$(dirname "${declared_file}")" && pwd)"
-readonly declared_dir
-declared_base="$(basename "${declared_file}")"
+declared_parent="$(dirname -- "${declared_file}")"
+readonly declared_parent
+declared_base="$(basename -- "${declared_file}")"
 readonly declared_base
 
 settle_sec="${DECLARED_DNS_SETTLE_SEC:-20}"
@@ -43,10 +46,19 @@ settle_deadline=$((SECONDS + settle_sec))
 readonly settle_deadline
 
 clean_streak=0
+declared_dir=""
 git_dir=""
 index_lock=""
 status=""
 while ((SECONDS < settle_deadline)); do
+  # Parent may vanish briefly when git removes an empty dns/ mid-checkout.
+  if [[ ! -d "${declared_parent}" ]]; then
+    clean_streak=0
+    sleep 1
+    continue
+  fi
+  declared_dir="$(cd "${declared_parent}" && pwd)"
+
   # Wait out a concurrent pull/checkout holding the index (delete-before-rewrite
   # and other-file-under-dns/ triggers often land in this window).
   if git_dir="$(git -C "${declared_dir}" rev-parse --git-dir 2>/dev/null)"; then

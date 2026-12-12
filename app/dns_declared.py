@@ -135,11 +135,15 @@ def list_zone_records(zone: str, cf_headers: dict[str, str], timeout: float, max
         page += 1
 
 
-def load_declared(path: Path) -> Declared:
+def load_declared(path: Path, *, content: bytes | None = None) -> Declared:
     """Read and check the declared file. Raises ValueError (message names the file) for anything a write depends on:
-    structure, duplicate keys, names inside the zone, one address family per set, canonical TTLs."""
+    structure, duplicate keys, names inside the zone, one address family per set, canonical TTLs.
+
+    Pass `content` to parse those bytes instead of reading the path again (so `--require-committed` can hash the
+    same bytes it applies against HEAD).
+    """
     try:
-        data = _load_yaml(path)
+        data = _load_yaml(path, content=content)
     except OSError as e:
         raise ValueError(f"{path}: cannot read: {e}") from e
     except yaml.YAMLError as e:
@@ -265,7 +269,7 @@ def _is_name(value: object) -> TypeGuard[str]:
     )
 
 
-def _load_yaml(path: Path) -> object:
+def _load_yaml(path: Path, *, content: bytes | None = None) -> object:
     """safe_load that refuses a duplicate mapping key (PyYAML would silently keep the last one)."""
 
     class _Loader(yaml.SafeLoader):
@@ -285,6 +289,8 @@ def _load_yaml(path: Path) -> object:
         return yaml.SafeLoader.construct_mapping(loader, node, deep)
 
     _Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    if content is not None:
+        return yaml.load(content, Loader=_Loader)  # noqa: S506 - a SafeLoader subclass
     with open(path) as handle:
         return yaml.load(handle, Loader=_Loader)  # noqa: S506 - a SafeLoader subclass
 

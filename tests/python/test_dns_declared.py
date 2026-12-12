@@ -20,7 +20,7 @@ import yaml
 from app import catalog_checks, catalog_dns_sync_cli, dns_address_set, dns_change_mail, dns_declared
 from app.catalog_checks import SyncResult
 from app.dns_address_set import sync_dns_address_set
-from app.dns_change_mail import ChangeMail, commit_links, declared_file_commit, render, send
+from app.dns_change_mail import ChangeMail, commit_links, committed_blob_matches, declared_file_commit, render, send
 from app.dns_declared import (
     AUTO_TTL,
     DeclaredRecord,
@@ -750,8 +750,40 @@ def test_cli_require_committed_still_reconciles_a_clean_commit(monkeypatch, tmp_
     monkeypatch.setattr(
         catalog_dns_sync_cli, "declared_file_commit", lambda path: ("b" * 40, "declare the records (#7)", True)
     )
+    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", lambda path, content: True)
     assert catalog_dns_sync_cli.main() == 0
     assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
+
+
+def test_cli_require_committed_refuses_when_read_bytes_are_not_head(
+    monkeypatch, tmp_path, declared_file, capsys
+) -> None:
+    """A pull that rewrites the file after the read must not apply the stale bytes."""
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("b" * 40, "declare the records (#7)", True)
+    )
+    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", lambda path, content: False)
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    assert "changed underfoot" in capsys.readouterr().err
+
+
+def test_committed_blob_matches_the_head_bytes_of_a_tracked_file(tmp_path: Path) -> None:
+    repo = tmp_path / "home"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
+    path = repo / "external.yml"
+    body = b"zone: example.com\nrecords: {}\n"
+    path.write_bytes(body)
+    subprocess.run(["git", "add", "external.yml"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    assert committed_blob_matches(path, body) is True
+    assert committed_blob_matches(path, body + b"# stale\n") is False
+    path.write_bytes(body + b"# dirty\n")
+    assert committed_blob_matches(path, body) is True  # compare the bytes, not the dirty tree
 
 
 def test_cli_without_require_committed_still_writes_a_dirty_file(monkeypatch, tmp_path, declared_file) -> None:

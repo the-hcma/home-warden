@@ -58,7 +58,15 @@ from app.catalog_health_settings import (
     timeout_seconds,
 )
 from app.dns_address_set import parse_address_set, sync_dns_address_set
-from app.dns_change_mail import ChangeMail, commit_links, declared_file_commit, mail_settings, repo_url_for, send
+from app.dns_change_mail import (
+    ChangeMail,
+    commit_links,
+    committed_blob_matches,
+    declared_file_commit,
+    mail_settings,
+    repo_url_for,
+    send,
+)
 from app.dns_cutover import find_stragglers, load_snapshot, restore_snapshot, take_snapshot, write_snapshot
 from app.dns_declared import (
     Declared,
@@ -322,16 +330,29 @@ def _normalize_name(name: str) -> str:
 
 def _declared(args: argparse.Namespace) -> int:
     """Reconcile to the declared file, then name the live records it does not list."""
-    try:
-        declared = load_declared(args.declared)
-        cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
-    except (FileNotFoundError, ValueError) as e:
-        print(f"catalog-dns-sync: {e}", file=sys.stderr)
-        return 2
     if args.require_committed:
+        # Check → read those bytes → parse them → confirm they are still HEAD's blob, so a pull that rewrites
+        # the file after the read cannot apply stale contents while porcelain looks clean on the new file.
         refused = _refuse_uncommitted_declared(args.declared)
         if refused is not None:
             return refused
+        try:
+            raw = args.declared.read_bytes()
+            declared = load_declared(args.declared, content=raw)
+            cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
+        except (FileNotFoundError, OSError, ValueError) as e:
+            print(f"catalog-dns-sync: {e}", file=sys.stderr)
+            return 2
+        refused = _refuse_if_bytes_not_head(args.declared, raw)
+        if refused is not None:
+            return refused
+    else:
+        try:
+            declared = load_declared(args.declared)
+            cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
+        except (FileNotFoundError, ValueError) as e:
+            print(f"catalog-dns-sync: {e}", file=sys.stderr)
+            return 2
     code, protected = _protected_names()
     if code:
         return code
@@ -544,6 +565,33 @@ def _refuse_uncommitted_declared(path: Path) -> int | None:
         print(
             f"catalog-dns-sync: --require-committed: {path} has uncommitted changes "
             "(or was never committed); refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    return None
+
+
+def _refuse_if_bytes_not_head(path: Path, content: bytes) -> int | None:
+    """Exit 2 when the bytes about to be applied are not exactly HEAD's blob for `path`."""
+    try:
+        matched = committed_blob_matches(path, content)
+    except subprocess.TimeoutExpired:
+        print(
+            f"catalog-dns-sync: --require-committed: git timed out checking {path}; refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    if matched is None:
+        print(
+            f"catalog-dns-sync: --require-committed: {path} is not in a git checkout "
+            "(or git is missing or failed); refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    if not matched:
+        print(
+            f"catalog-dns-sync: --require-committed: {path} changed underfoot "
+            "(read bytes are not HEAD); refusing to reconcile",
             file=sys.stderr,
         )
         return 2
