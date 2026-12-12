@@ -447,24 +447,27 @@ class Check(GateCase):
             mode=0o755,
         )
         cfg = {"mail_to": "root", "mail_cmd": sticky}
-        descendant = None
         started = time.monotonic()
-        try:
-            ok = module.send_mail(cfg, "subj", "body", timeout=1.0)
-            elapsed = time.monotonic() - started
-            self.assertFalse(ok)
-            self.assertLess(elapsed, 25.0, "process-group kill must return well before the sleeper finishes")
-            with open(descendant_pid_path) as handle:
-                descendant = int(handle.read().strip())
-            # A leader-only kill leaves this background sleep alive; the group kill must reap it too.
-            with self.assertRaises(OSError):
-                os.kill(descendant, 0)
-        finally:
-            if descendant is not None:
-                try:
-                    os.kill(descendant, signal.SIGKILL)
-                except OSError:
-                    pass
+        ok = module.send_mail(cfg, "subj", "body", timeout=1.0)
+        elapsed = time.monotonic() - started
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 25.0, "process-group kill must return well before the sleeper finishes")
+        with open(descendant_pid_path) as handle:
+            descendant = int(handle.read().strip())
+        # Not kill(pid, 0): a zombie still answers that, and init may not have reaped yet (same as the pull timeout test).
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(descendant)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if state.stdout.strip()[:1] in ("", "Z"):
+                return
+            time.sleep(0.05)
+        os.kill(descendant, signal.SIGKILL)
+        self.fail("the descendant outlived the process-group kill")
 
     def test_a_busy_state_lock_on_a_missing_git_directory_is_busy(self):
         # Contention must stay exit 0; falling through to GIT_FAILED would fail the unit while another run holds state.
