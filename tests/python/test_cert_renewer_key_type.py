@@ -105,10 +105,21 @@ def test_only_limits_the_run_to_one_listed_domain(tmp_path: Path) -> None:
     assert "other.example.com" in calls[0] and "app.example.com" not in calls[0]
 
 
-@pytest.mark.parametrize("args", [("--only",), ("--only", "--dry-run"), ("--only", "unlisted.example.com")])
-def test_only_needs_a_listed_domain_and_certbot_never_runs_otherwise(tmp_path: Path, args: tuple[str, ...]) -> None:
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("--only",), "--only needs a domain"),
+        (("--only", "--dry-run"), "--only needs a domain"),
+        (("--dry-run", "--only", "unlisted.example.com"), "--only unlisted.example.com: not listed in"),
+    ],
+    ids=["no-value", "flag-as-value", "unlisted"],
+)
+def test_only_needs_a_listed_domain_and_certbot_never_runs_otherwise(
+    tmp_path: Path, args: tuple[str, ...], message: str
+) -> None:
     result = _run(tmp_path, args=args)
     assert result.returncode == 2
+    assert message in result.stderr  # refused for this reason, not an unrelated usage error
     assert not (tmp_path / "args").exists()
 
 
