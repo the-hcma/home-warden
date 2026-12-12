@@ -15,6 +15,19 @@ client_pki_refuse_p256() {
   return 1
 }
 
+# Refuse the retired --allow-deprecated-key-type, whichever tiny-pki is pinned:
+# 1.1 still takes it, 2.0 doesn't, and nothing here honours it any more.
+client_pki_reject_retired_flag() {
+  local arg
+
+  for arg in "$@"; do
+    if [[ "${arg}" == --allow-deprecated-key-type ]]; then
+      echo "client-pki: --allow-deprecated-key-type is gone: P-256 is no longer issued; nothing issued" >&2
+      return 1
+    fi
+  done
+}
+
 # Check the --key-type and --key-size given to create or init, every occurrence
 # of them. A value must follow its flag directly: tiny-pki's launcher removes
 # options such as --color from anywhere on the line before the command sees it.
@@ -22,6 +35,8 @@ client_pki_check_key_flags() {
   local flag="" value
   local -a args=("$@")
   local index
+
+  client_pki_reject_retired_flag "$@" || return
 
   for ((index = 0; index < ${#args[@]}; index++)); do
     flag="${args[index]}"
@@ -88,6 +103,8 @@ client_pki_check_csr_key() {
 client_pki_sign_passthrough() {
   local -a args=("$@")
   local csr_index=-1 index snapshot_dir summary
+
+  client_pki_reject_retired_flag "$@" || return
 
   for ((index = 0; index < ${#args[@]}; index++)); do
     case "${args[index]}" in
