@@ -498,10 +498,15 @@ def deleted_paths_still_on_mirror(cfg, previous, head, areas):
     Only deletions relative to the evaluation base are considered — untracked leftovers (postmap `.db`, operator files)
     are not, so a sync without `--delete` for unrelated names does not block forever.
     A path HEAD replaced with a tree (blob `dns/foo` → `dns/foo/zone.yml`) becomes a directory on the mirror; that is
-    not a leftover blob and must not stick the gate on MIRROR_STALE."""
+    not a leftover blob and must not stick the gate on MIRROR_STALE.
+    An unreadable `previous` (force-push / GC dropped the last confirmed commit) skips the orphan check — same fallback
+    as `changed_areas` — so snapshot cannot raise and leave the gate stuck until state is cleared by hand."""
     if not previous or previous == head:
         return []
-    previous_paths = {path for _mode, _sha, path in tree_entries(cfg, previous, areas)}
+    try:
+        previous_paths = {path for _mode, _sha, path in tree_entries(cfg, previous, areas)}
+    except Gate:
+        return []  # the last confirmed commit is gone from the clone: no orphan check
     head_paths = {path for _mode, _sha, path in tree_entries(cfg, head, areas)}
     leftover: list[str] = []
     for path in sorted(previous_paths - head_paths):

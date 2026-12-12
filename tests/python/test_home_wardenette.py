@@ -774,6 +774,25 @@ class Check(GateCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
 
+    def test_an_unreadable_evaluation_base_skips_the_orphan_check(self) -> None:
+        # When the last confirmed commit is gone from the clone, orphan check must not raise and stick the gate.
+        self.gate()
+        self.commit({"dns/extra-zone.yml": "keep-me\n"})
+        self.sync()
+        self.gate()
+        sh("git", "rm", "-q", "dns/extra-zone.yml", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "drop-extra", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        self.sync()
+        self.assertTrue(os.path.exists(os.path.join(self.mirror, "dns", "extra-zone.yml")))
+        with open(os.path.join(self.state, "confirmed"), "w") as handle:
+            handle.write("0" * 40)
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
+        self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
+        self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
+
     def test_an_untracked_file_in_the_mirror_is_never_staged_for_postfix(self):
         # Untracked leftovers are not finding 5 (only base→HEAD deletions); staging still ignores junk.cf.
         self.gate()
