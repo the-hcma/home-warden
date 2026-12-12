@@ -62,7 +62,7 @@ fact of the host:
   HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, applied-postfix-dir, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
-  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 90  wall-clock seconds one flush_mail pass may spend under the lock (#328 finding 2); must be >= 60 (a BAD_SETTING otherwise); a send is started only when a full 60s sendmail wait still fits, else leftover mails stay queued
+  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 90  wall-clock seconds one flush_mail pass may spend under the lock (#328 finding 2); must be >= 70 (60s send + ~10s kill cleanup; a BAD_SETTING otherwise); a send is started only when that full reserve still fits, else leftover mails stay queued
   HOME_WARDENETTE_REPO_LOCK    $GIT_DIR/home-wardenette-repo   shared flock for --pull and --check/--apply (taken before each mode's state lock; --status skips it and does not validate this setting). Leave unset in both units, or set the same dedicated absolute path in both: a one-sided override opens a different file from the other unit's default and they no longer exclude each other. Default lives under the git directory (so a work-tree status stays clean) but is not created by mkdir of a missing git_dir. An override must be an absolute path, must not end in .lock (pull_stale_locks would treat that as a killed git's lock), must not live under the git directory or the pull checkout (Git can replace those paths; keep the reserved default by leaving the setting unset), and must not live under this process's view of either mode's state directory (HOME_WARDENETTE_STATE / HOME_WARDENETTE_PULL_STATE or their defaults for this user — a root gate does not see the puller's ~ unless PULL_STATE is exported). Create mode 0666 so root and the puller can both open a new lock; an existing file keeps its permissions.
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
   HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
@@ -132,8 +132,11 @@ class Gate(Exception):
 
 # About 23 days: poll() takes milliseconds in a C int (24.8 days), and a timeout gets 60 seconds added.
 MAX_SECONDS = 2_000_000
-# Full per-message sendmail wait; HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC must be at least this so a flush can start one send.
+# Full per-message sendmail wait. end_process_group adds up to ~10s (SIGTERM grace + final communicate) on timeout.
 _MAIL_SEND_TIMEOUT_SEC = 60.0
+_MAIL_SEND_CLEANUP_SEC = 10.0
+# Budget must cover one full wait plus kill cleanup, or a timed-out send would overrun the flush wall clock.
+_MAIL_FLUSH_MIN_SEC = int(_MAIL_SEND_TIMEOUT_SEC + _MAIL_SEND_CLEANUP_SEC)
 
 
 def number(name: str, default: str) -> int:
@@ -252,12 +255,12 @@ def settings(*, require_repo_lock: bool = True) -> dict[str, Any]:
     git_dir = required("HOME_WARDENETTE_GIT_DIR")
     state = env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette")
     mail_flush_budget = number("HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC", "90")
-    # Below one full sendmail wait every queued mail would defer forever with only a NOTE.
-    if mail_flush_budget < int(_MAIL_SEND_TIMEOUT_SEC):
+    # Below one full wait plus kill cleanup every queued mail would defer forever (or a timeout would overrun the budget).
+    if mail_flush_budget < _MAIL_FLUSH_MIN_SEC:
         raise Gate(
             "HOME_WARDENETTE_BAD_SETTING",
-            "HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC must be at least %d (one full sendmail wait), not %d"
-            % (int(_MAIL_SEND_TIMEOUT_SEC), mail_flush_budget),
+            "HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC must be at least %d (one sendmail wait plus kill cleanup), not %d"
+            % (_MAIL_FLUSH_MIN_SEC, mail_flush_budget),
         )
     return {
         "git_dir": git_dir,
@@ -784,7 +787,7 @@ def live_dns(cfg):
 def send_mail(cfg, subject, body, rich=None, timeout: float = _MAIL_SEND_TIMEOUT_SEC):
     """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first.
     `timeout` is the per-message sendmail wait. On expiry the whole process group is ended (same as pull git), so a forked
-    helper that keeps a pipe open cannot hold the gate lock past the budget."""
+    helper that keeps a pipe open cannot outlive the send; flush_mail reserves `_MAIL_SEND_CLEANUP_SEC` for that kill."""
     msg = email.message.EmailMessage()
     msg["To"], msg["Subject"] = cfg["mail_to"], subject
     if rich:
@@ -831,17 +834,19 @@ def queue_mail(cfg, subject, body, rich=None):
 
 def flush_mail(cfg):
     """Hand queued mails to sendmail under a wall-clock budget (#328 finding 2) so a long queue cannot hold the gate lock
-    for minutes before HEAD is read. A send starts only when a full `_MAIL_SEND_TIMEOUT_SEC` still fits; otherwise it is
-    deferred. Unattempted and failed mails stay in pending-mail for the next run. A budget deferral alone is a NOTE;
-    HOME_WARDENETTE_ALERT_FAILED is only for a send that was tried and failed."""
+    for minutes before HEAD is read. A send starts only when `_MAIL_SEND_TIMEOUT_SEC` plus `_MAIL_SEND_CLEANUP_SEC` still
+    fit (so a timed-out send's process-group kill stays inside the budget); otherwise it is deferred. Unattempted and
+    failed mails stay in pending-mail for the next run. A budget deferral alone is a NOTE; HOME_WARDENETTE_ALERT_FAILED
+    is only for a send that was tried and failed."""
     lines = [l for l in read_state(cfg, "pending-mail").splitlines() if l]
     failed = []
     deferred = []
     budget = int(cfg.get("mail_flush_budget", 90))
     started = time.monotonic()
+    reserve = _MAIL_SEND_TIMEOUT_SEC + _MAIL_SEND_CLEANUP_SEC
     for line in lines:
         remaining = budget - (time.monotonic() - started)
-        if remaining < _MAIL_SEND_TIMEOUT_SEC:
+        if remaining < reserve:
             deferred.append(line)
             continue
         try:

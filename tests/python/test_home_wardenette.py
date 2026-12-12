@@ -369,7 +369,7 @@ class Check(GateCase):
         ):
             module.flush_mail(cfg)
         pending = open(os.path.join(self.state, "pending-mail")).read().strip().splitlines()
-        self.assertEqual(len(pending), 4, "one full 60s send fits in a 90s budget; the rest defer")
+        self.assertEqual(len(pending), 4, "one 60s send plus cleanup reserve fits in a 90s budget; the rest defer")
         logged = out.getvalue()
         self.assertIn("HOME_WARDENETTE_MAIL_SENT", logged)
         self.assertIn("HOME_WARDENETTE_MAIL_FLUSH_BUDGET", logged)
@@ -380,8 +380,8 @@ class Check(GateCase):
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
     def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self):
-        # Below 60s every queued mail would defer forever; refuse that as a configuration error.
-        code, out = self.gate(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC="30")
+        # Below one send wait plus kill cleanup every queued mail would defer forever (or a timeout would overrun).
+        code, out = self.gate(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC="65")
         self.assertEqual(code, 2, out)
         self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
         self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
