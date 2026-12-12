@@ -793,6 +793,25 @@ class Check(GateCase):
         self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
         self.assertNotIn("HOME_WARDENETTE_GIT_FAILED", out)
 
+    def test_a_tree_replaced_by_a_tracked_symlink_is_not_a_mirror_orphan(self) -> None:
+        # HEAD replaces dns/alias/ with a symlink to dns/real/; lexists(alias/zone.yml) follows the link — not leftover.
+        self.gate()
+        self.commit({"dns/alias/zone.yml": "via-alias\n", "dns/real/zone.yml": "via-real\n"})
+        self.sync()
+        self.gate()
+        shutil.rmtree(os.path.join(self.clone, "dns", "alias"))
+        os.symlink("real", os.path.join(self.clone, "dns", "alias"))
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "alias-symlink", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        shutil.rmtree(os.path.join(self.mirror, "dns", "alias"))
+        self.sync()
+        self.assertTrue(os.path.islink(os.path.join(self.mirror, "dns", "alias")))
+        self.assertTrue(os.path.lexists(os.path.join(self.mirror, "dns", "alias", "zone.yml")))
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
+
     def test_an_untracked_file_in_the_mirror_is_never_staged_for_postfix(self):
         # Untracked leftovers are not finding 5 (only base→HEAD deletions); staging still ignores junk.cf.
         self.gate()
@@ -2549,6 +2568,30 @@ class Apply(GateCase):
         self.assertIn("does not match the verified tree", out)
         self.assertIn("main.cf", out)
         self.assertEqual([c for c in self.calls() if "reload" in c], [])
+
+    def test_postfix_diverge_detail_escapes_a_non_utf8_path(self) -> None:
+        # apply-error is strict text; a surrogate in the diverge path must not raise before the attempt is recorded.
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        bad = "caf\udce9.cf"
+        env = {
+            **self.apply_env,
+            "HOME_WARDENETTE_POSTCONF": self.fake_postfix,
+            "HOME_WARDENETTE_POSTFIX_ETC": self.etc,
+        }
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "live_postfix_diverges", return_value=bad),
+            ("--apply",),
+            env,
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_FAILED", err)
+        self.assertIn(r"\xe9", err)
+        with open(os.path.join(self.state, "apply-error")) as handle:
+            self.assertIn(r"\xe9", handle.read())
 
     def test_several_areas_apply_in_the_order_dns_dhcp_postfix(self):
         self.change(

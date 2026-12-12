@@ -510,8 +510,10 @@ def deleted_paths_still_on_mirror(cfg, previous, head, areas):
     head_paths = {path for _mode, _sha, path in tree_entries(cfg, head, areas)}
     leftover: list[str] = []
     for path in sorted(previous_paths - head_paths):
-        if any(hp == path or hp.startswith(path + "/") for hp in head_paths):
-            continue  # HEAD still uses this path as a tree prefix
+        # Skip when HEAD still has this path as a tree prefix (blob→tree) or a HEAD blob covers it
+        # (tree→tracked symlink: lexists follows the symlink and would false-positive on the target).
+        if any(hp == path or hp.startswith(path + "/") or path.startswith(hp + "/") for hp in head_paths):
+            continue
         target = os.path.join(cfg["mirror"], path)
         try:
             if os.path.isdir(target) and not os.path.islink(target):
@@ -986,7 +988,7 @@ def apply_postfix(cfg):
             return (
                 1,
                 "live %s does not match the verified tree (first %s); deploy the mirror files before apply"
-                % (cfg["postfix_etc"], diverged),
+                % (cfg["postfix_etc"], diag_path(diverged)),
             )
         if not mirror_matches(
             cfg, cfg["head"], "postfix"
