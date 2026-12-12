@@ -64,7 +64,7 @@ fact of the host:
   HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, applied-postfix-dir, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
-  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 90  wall-clock seconds one gate flush_mail pass may spend under the lock (#328 finding 2); must be >= 70 (60s send + ~10s kill cleanup; a BAD_SETTING otherwise, validated by --pull too so both units refuse a too-low value even though pull alerts use send_mail directly); a send is started only when that full reserve still fits, else leftover mails stay queued
+  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 90  wall-clock seconds one gate flush_mail pass may spend under the lock (#328 finding 2); must be > 70 (60s send + ~10s kill cleanup; equal to the reserve would defer every send forever; a BAD_SETTING otherwise, validated by --pull too so both units refuse a too-low value even though pull alerts use send_mail directly); a send is started only when that full reserve still fits, else leftover mails stay queued (unattempted ahead of attempted failures so a sticky timeout cannot starve the rest)
   HOME_WARDENETTE_REPO_LOCK    $GIT_DIR/home-wardenette-repo   shared flock for --pull and --check/--apply (taken before each mode's state lock; --status skips it and does not validate this setting). Leave unset in both units, or set the same dedicated absolute path in both: a one-sided override opens a different file from the other unit's default and they no longer exclude each other. Default lives under the git directory (so a work-tree status stays clean) but is not created by mkdir of a missing git_dir. An override must be an absolute path, must not end in .lock (pull_stale_locks would treat that as a killed git's lock), must not live under the git directory or the pull checkout (Git can replace those paths; keep the reserved default by leaving the setting unset), and must not live under this process's view of either mode's state directory (HOME_WARDENETTE_STATE / HOME_WARDENETTE_PULL_STATE or their defaults for this user — a root gate does not see the puller's ~ unless PULL_STATE is exported). Create mode 0666 so root and the puller can both open a new lock; an existing file keeps its permissions.
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
   HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
@@ -137,8 +137,11 @@ MAX_SECONDS = 2_000_000
 # Full per-message sendmail wait. end_process_group adds up to ~10s (SIGTERM grace + final communicate) on timeout.
 _MAIL_SEND_TIMEOUT_SEC = 60.0
 _MAIL_SEND_CLEANUP_SEC = 10.0
-# Budget must cover one full wait plus kill cleanup, or a timed-out send would overrun the flush wall clock.
-_MAIL_FLUSH_MIN_SEC = int(_MAIL_SEND_TIMEOUT_SEC + _MAIL_SEND_CLEANUP_SEC)
+# One full wait plus kill cleanup: a send starts only when this still fits inside the remaining budget.
+_MAIL_FLUSH_RESERVE_SEC = int(_MAIL_SEND_TIMEOUT_SEC + _MAIL_SEND_CLEANUP_SEC)
+# Budget must be strictly above the reserve; equal to it leaves remaining < reserve after any elapsed time, so every
+# mail would defer forever.
+_MAIL_FLUSH_MIN_SEC = _MAIL_FLUSH_RESERVE_SEC + 1
 
 
 def number(name: str, default: str) -> int:
@@ -256,12 +259,12 @@ def mail_flush_budget_setting() -> int:
     """HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC. Only the gate's flush_mail spends this budget; --pull validates the same
     floor so both units refuse a too-low override the same way (pull alerts go through send_mail directly)."""
     budget = number("HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC", "90")
-    # Below one full wait plus kill cleanup every queued mail would defer forever (or a timeout would overrun the budget).
+    # Equal to the reserve (or below) every queued mail would defer forever; a timeout would also overrun the budget.
     if budget < _MAIL_FLUSH_MIN_SEC:
         raise Gate(
             "HOME_WARDENETTE_BAD_SETTING",
-            "HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC must be at least %d (one sendmail wait plus kill cleanup), not %d"
-            % (_MAIL_FLUSH_MIN_SEC, budget),
+            "HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC must be greater than %d (one sendmail wait plus kill cleanup), not %d"
+            % (_MAIL_FLUSH_RESERVE_SEC, budget),
         )
     return budget
 
@@ -842,16 +845,16 @@ def queue_mail(cfg, subject, body, rich=None):
 
 def flush_mail(cfg):
     """Hand queued mails to sendmail under a wall-clock budget (#328 finding 2) so a long queue cannot hold the gate lock
-    for minutes before HEAD is read. A send starts only when `_MAIL_SEND_TIMEOUT_SEC` plus `_MAIL_SEND_CLEANUP_SEC` still
-    fit (so a timed-out send's process-group kill stays inside the budget); otherwise it is deferred. Unattempted and
-    failed mails stay in pending-mail for the next run. A budget deferral alone is a NOTE; HOME_WARDENETTE_ALERT_FAILED
-    is only for a send that was tried and failed."""
+    for minutes before HEAD is read. A send starts only when `_MAIL_FLUSH_RESERVE_SEC` still fits (so a timed-out send's
+    process-group kill stays inside the budget); otherwise it is deferred. Unattempted mails are rewritten ahead of
+    attempted failures so a sticky timeout cannot starve later alerts on every run. A budget deferral alone is a NOTE;
+    HOME_WARDENETTE_ALERT_FAILED is only for a send that was tried and failed."""
     lines = [l for l in read_state(cfg, "pending-mail").splitlines() if l]
     failed = []
     deferred = []
     budget = int(cfg.get("mail_flush_budget", 90))
     started = time.monotonic()
-    reserve = _MAIL_SEND_TIMEOUT_SEC + _MAIL_SEND_CLEANUP_SEC
+    reserve = float(_MAIL_FLUSH_RESERVE_SEC)
     for line in lines:
         remaining = budget - (time.monotonic() - started)
         if remaining < reserve:
@@ -866,7 +869,8 @@ def flush_mail(cfg):
             note("HOME_WARDENETTE_MAIL_SENT", to=cfg["mail_to"], subject=json.dumps(item["subject"]))
         else:
             failed.append(line)
-    kept = failed + deferred
+    # Deferred (never tried) before failed (tried) so the next flush gives later alerts a turn first.
+    kept = deferred + failed
     if kept:
         write_state(cfg, "pending-mail", "\n".join(kept))
     else:

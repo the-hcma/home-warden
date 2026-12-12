@@ -347,11 +347,13 @@ class Pull(unittest.TestCase):
 
     def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self):
         # --pull does not flush queued mail, but validates the same floor so a too-low override fails both units alike.
-        result = self.run_pull(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC="65")
-        out = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 2, out)
-        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
-        self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
+        for value in ("65", "70"):
+            with self.subTest(budget=value):
+                result = self.run_pull(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC=value)
+                out = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 2, out)
+                self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+                self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
 
     def test_repo_lock_must_not_end_in_lock_suffix(self):
         bad = os.path.join(self.checkout, ".git", "repo.lock")

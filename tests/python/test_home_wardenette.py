@@ -380,11 +380,54 @@ class Check(GateCase):
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
     def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self):
-        # Below one send wait plus kill cleanup every queued mail would defer forever (or a timeout would overrun).
-        code, out = self.gate(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC="65")
-        self.assertEqual(code, 2, out)
-        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
-        self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
+        # Equal to the reserve (or below) every queued mail would defer forever (or a timeout would overrun).
+        for value in ("65", "70"):
+            with self.subTest(budget=value):
+                code, out = self.gate(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC=value)
+                self.assertEqual(code, 2, out)
+                self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+                self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
+
+    def test_mail_flush_keeps_deferred_ahead_of_failed(self):
+        # A sticky timeout must not starve later alerts: rewrite unattempted mails ahead of attempted failures.
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        subjects = ["sticky", "later"]
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            for subject in subjects:
+                handle.write(json.dumps({"subject": subject, "body": subject}) + "\n")
+        cfg = {
+            "state": self.state,
+            "mail_to": "root",
+            "mail_cmd": self.mail_cmd,
+            "mail_flush_budget": 90,
+        }
+        clock = [0.0]
+
+        def fake_mono():
+            return clock[0]
+
+        def fake_send(cfg, subject, body, rich=None, timeout=60.0):
+            clock[0] += float(timeout)
+            return False
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(module.time, "monotonic", side_effect=fake_mono),
+            mock.patch.object(module, "send_mail", side_effect=fake_send),
+            redirect_stdout(out),
+        ):
+            module.flush_mail(cfg)
+        pending = [json.loads(line)["subject"] for line in open(os.path.join(self.state, "pending-mail")).read().splitlines() if line]
+        self.assertEqual(pending, ["later", "sticky"], "deferred then failed so the next flush tries later first")
+        logged = out.getvalue()
+        self.assertIn("HOME_WARDENETTE_ALERT_FAILED", logged)
+        self.assertIn("HOME_WARDENETTE_MAIL_FLUSH_BUDGET", logged)
 
     def test_send_mail_timeout_ends_the_process_group(self):
         # A hung sendmail (or a child that keeps a pipe open) must not hold the lock past the timeout.
