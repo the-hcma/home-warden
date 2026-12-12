@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # scripts/lib/client-pki-key-policy — which keys home-warden's client CA will
 # issue for: ECDSA P-384, or RSA of 3072 bits or more. P-256 is no longer
-# issued (tiny-pki 2.0 refuses it too, with no opt-in) and nothing lets a
-# smaller RSA key through. Certificates already issued are left alone.
+# issued (this wrapper refuses it whatever tiny-pki version is pinned; 2.0 does
+# too, with no opt-in) and nothing lets a smaller RSA key through. Certificates already issued are left alone.
 # Sourced by scripts/client-pki, which defines client_pki_tiny_pki. See
 # docs/client-pki.md and the-hcma/home-warden#325.
 
@@ -40,7 +40,10 @@ client_pki_check_key_flags() {
     fi
     case "${value,,}" in
       ec-p384 | rsa) ;;
-      ec-p256) client_pki_refuse_p256 ;;
+      ec-p256)
+        client_pki_refuse_p256
+        return 1
+        ;;
       *)
         echo "client-pki: --key-type must be rsa or ec-p384; nothing issued" >&2
         return 1
@@ -61,7 +64,10 @@ client_pki_check_csr_key() {
   fi
   read -r type size <<<"${key}"
   case "${type}" in
-    ec-p256) client_pki_refuse_p256 ;;
+    ec-p256)
+      client_pki_refuse_p256
+      return 1
+      ;;
     ec-p384) ;;
     rsa)
       if [[ ! "${size}" =~ ^[0-9]+$ ]] || ((size < client_pki_min_rsa_bits)); then

@@ -217,7 +217,7 @@ A device that can generate its own key keeps it: it sends a certificate signing 
 
 `init`, `create`, `sign`, `enroll` and `rotate` issue only for ECDSA P-384 or RSA keys of 3072 bits or more (`scripts/lib/client-pki-key-policy`). The defaults already comply (RSA 3072 for a certificate, 4096 for the CA), so this matters for CSRs and for `--key-type` / `--key-size`. Certificates issued earlier keep working. For the same reason the wrapper needs a command as its first argument: tiny-pki's interactive prompt would skip the check.
 
-P-256 is no longer issued: tiny-pki 2.0 removed it, with no opt-in, and the wrapper refuses it before tiny-pki asks for the CA secret. A device or token that can only do P-256 (some TPMs) can't be enrolled; use a P-384 or RSA 3072+ key, another device, or a different CA. RSA below 3072 is refused too. Certificates already issued stay readable: `./scripts/client-pki list certs` shows each certificate's key, marking P-256 ones `(deprecated)`, and `./scripts/client-pki check` warns about them. To replace one, `rotate` the device with a new key, then revoke the old serial.
+P-256 is no longer issued: the wrapper refuses it before tiny-pki asks for the CA secret, whatever tiny-pki version is installed, and tiny-pki 2.0 removed it too, with no opt-in. A device or token that can only do P-256 (some TPMs) can't be enrolled; use a P-384 or RSA 3072+ key, another device, or a different CA. RSA below 3072 is refused too. Certificates already issued stay readable: `./scripts/client-pki list certs` shows each certificate's key, marking P-256 ones `(deprecated)`, and `./scripts/client-pki check` warns about them. To replace one, `rotate` the device with a new key, then revoke the old serial.
 
 ### Rotate a device's certificate
 

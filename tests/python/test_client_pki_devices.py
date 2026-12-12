@@ -89,11 +89,13 @@ def test_the_retired_opt_in_flag_is_not_accepted_for_a_p384_csr_either(tmp_path:
     "flags",
     [
         ["--key-type", "ec-p256"],
+        ["--key-type", "ec-p256", "--key-size", "4096"],
+        ["--key-type", "ec-p256", "--key-type", "rsa"],
         ["--key-size", "2048"],
         ["--key-size", " 2048"],
         ["--key-size", "3072", "--key-size", "2048"],
     ],
-    ids=["p256", "2048", "padded", "repeated"],
+    ids=["p256", "p256-then-size", "p256-then-rsa", "2048", "padded", "repeated"],
 )
 def test_a_weak_key_cannot_be_asked_for_on_the_command_line(tmp_path: Path, flags: list[str]) -> None:
     store = _init_store(tmp_path)
