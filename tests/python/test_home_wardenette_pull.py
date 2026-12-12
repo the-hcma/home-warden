@@ -345,6 +345,17 @@ class Pull(unittest.TestCase):
         self.assertIn("NOTE: HOME_WARDENETTE_PULL_BUSY", result.stdout)
         self.assertIn(repo_lock, result.stdout)
 
+    def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self) -> None:
+        # --pull does not flush queued mail, but validates the same floor so a too-low override fails both units alike.
+        # run_pull is the established entrypoint check in this suite (not a stubbed subprocess), matching sibling BAD_SETTING tests.
+        for value in ("65", "70"):
+            with self.subTest(budget=value):
+                result = self.run_pull(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC=value)
+                out = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 2, out)
+                self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+                self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
+
     def test_repo_lock_must_not_end_in_lock_suffix(self):
         bad = os.path.join(self.checkout, ".git", "repo.lock")
         result = self.run_pull(HOME_WARDENETTE_REPO_LOCK=bad)

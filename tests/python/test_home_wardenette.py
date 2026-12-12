@@ -333,6 +333,173 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
+    def test_mail_flush_stops_when_the_budget_is_exhausted(self) -> None:
+        # #328 finding 2: a long queue must not hold the lock for minutes; leftover mails stay for the next run.
+        # Drive the clock in-process: no sleep stubs (those race CI load and orphan pipe holders on timeout).
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            for i in range(5):
+                handle.write(json.dumps({"subject": "m%d" % i, "body": "body %d" % i}) + "\n")
+        cfg = {
+            "state": self.state,
+            "mail_to": "root",
+            "mail_cmd": self.mail_cmd,
+            "mail_flush_budget": 90,
+        }
+        clock = [0.0]
+
+        def fake_mono() -> float:
+            return clock[0]
+
+        def fake_send(
+            cfg: dict[str, Any], subject: str, body: str, rich: str | None = None, timeout: float = 60.0
+        ) -> bool:
+            clock[0] += float(timeout)
+            return True
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(module.time, "monotonic", side_effect=fake_mono),
+            mock.patch.object(module, "send_mail", side_effect=fake_send),
+            redirect_stdout(out),
+        ):
+            module.flush_mail(cfg)
+        pending = open(os.path.join(self.state, "pending-mail")).read().strip().splitlines()
+        self.assertEqual(len(pending), 4, "one 60s send plus cleanup reserve fits in a 90s budget; the rest defer")
+        logged = out.getvalue()
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", logged)
+        self.assertIn("HOME_WARDENETTE_MAIL_FLUSH_BUDGET", logged)
+        self.assertNotIn("HOME_WARDENETTE_ALERT_FAILED", logged)
+        # A later flush with real send_mail drains what was left.
+        cfg["mail_flush_budget"] = 600
+        module.flush_mail(cfg)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
+    def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self) -> None:
+        # Equal to the reserve (or below) every queued mail would defer forever (or a timeout would overrun).
+        # This suite stays unittest.TestCase (ported with the gate); new cases match that shape rather than a one-file pytest migration.
+        for value in ("65", "70"):
+            with self.subTest(budget=value):
+                code, out = self.gate(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC=value)
+                self.assertEqual(code, 2, out)
+                self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+                self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
+
+    def test_mail_flush_keeps_deferred_ahead_of_failed(self) -> None:
+        # A sticky timeout must not starve later alerts: rewrite unattempted mails ahead of attempted failures.
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        module = self.load_module()
+        os.makedirs(self.state, exist_ok=True)
+        subjects = ["sticky", "later"]
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            for subject in subjects:
+                handle.write(json.dumps({"subject": subject, "body": subject}) + "\n")
+        cfg = {
+            "state": self.state,
+            "mail_to": "root",
+            "mail_cmd": self.mail_cmd,
+            "mail_flush_budget": 90,
+        }
+        clock = [0.0]
+
+        def fake_mono() -> float:
+            return clock[0]
+
+        def fake_send(
+            cfg: dict[str, Any], subject: str, body: str, rich: str | None = None, timeout: float = 60.0
+        ) -> bool:
+            clock[0] += float(timeout)
+            return False
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(module.time, "monotonic", side_effect=fake_mono),
+            mock.patch.object(module, "send_mail", side_effect=fake_send),
+            redirect_stdout(out),
+        ):
+            module.flush_mail(cfg)
+        pending = [
+            json.loads(line)["subject"]
+            for line in open(os.path.join(self.state, "pending-mail")).read().splitlines()
+            if line
+        ]
+        self.assertEqual(pending, ["later", "sticky"], "deferred then failed so the next flush tries later first")
+        logged = out.getvalue()
+        self.assertIn("HOME_WARDENETTE_ALERT_FAILED", logged)
+        self.assertIn("HOME_WARDENETTE_MAIL_FLUSH_BUDGET", logged)
+
+    def test_send_mail_timeout_ends_the_process_group(self) -> None:
+        # A hung sendmail (or a child that keeps a pipe open) must not hold the lock past the timeout.
+        import signal
+        import time
+
+        module = self.load_module()
+        sticky = os.path.join(self.tmp, "sticky-mail")
+        descendant_pid_path = os.path.join(self.tmp, "sticky-descendant.pid")
+        leader_pid_path = os.path.join(self.tmp, "sticky-leader.pid")
+        self.write(
+            sticky,
+            "#!/bin/sh\nsleep 120 &\necho $! >%s\necho $$ >%s\nexec sleep 120\n"
+            % (descendant_pid_path, leader_pid_path),
+            mode=0o755,
+        )
+        cfg = {"mail_to": "root", "mail_cmd": sticky}
+
+        def _pid_from(path: str) -> int | None:
+            try:
+                with open(path) as handle:
+                    return int(handle.read().strip())
+            except (OSError, ValueError):
+                return None
+
+        def _gone_or_zombie(pid: int) -> bool:
+            state = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            return state.stdout.strip()[:1] in ("", "Z")
+
+        def _kill_fixture_pids() -> None:
+            for path in (descendant_pid_path, leader_pid_path):
+                pid = _pid_from(path)
+                if pid is None:
+                    continue
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        started = time.monotonic()
+        try:
+            ok = module.send_mail(cfg, "subj", "body", timeout=1.0)
+            elapsed = time.monotonic() - started
+            self.assertFalse(ok)
+            self.assertLess(elapsed, 25.0, "process-group kill must return well before the sleeper finishes")
+            descendant = _pid_from(descendant_pid_path)
+            self.assertIsNotNone(descendant)
+            assert descendant is not None
+            # Not kill(pid, 0): a zombie still answers that, and init may not have reaped yet (same as the pull timeout test).
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if _gone_or_zombie(descendant):
+                    return
+                time.sleep(0.05)
+            self.fail("the descendant outlived the process-group kill")
+        finally:
+            _kill_fixture_pids()
+
     def test_a_busy_state_lock_on_a_missing_git_directory_is_busy(self):
         # Contention must stay exit 0; falling through to GIT_FAILED would fail the unit while another run holds state.
         import fcntl
@@ -427,6 +594,36 @@ class Check(GateCase):
         )
         self.assertEqual(code, 0, err)
         self.assertIn("HOME_WARDENETTE_CONFIRMED", err)
+
+    def test_a_sibling_helper_loaded_by_absolute_path_works_under_isolated_mode(self):
+        # #328 finding 18: the gate runs check-live-dns via sys.executable -I + _LAUNCHER. A sibling helper
+        # loaded by absolute path (importlib), as real check-live-dns does for validate-zones, must succeed
+        # on that path. Implicit same-dir imports stay refused (planted-module test).
+        self.gate()
+        live_with_sibling = (
+            "import importlib.machinery\n"
+            "import importlib.util\n"
+            "import os\n"
+            "import sys\n"
+            "here = os.path.dirname(os.path.abspath(__file__))\n"
+            "path = os.path.join(here, 'zones_helper.py')\n"
+            "loader = importlib.machinery.SourceFileLoader('zones_helper', path)\n"
+            "spec = importlib.util.spec_from_loader('zones_helper', loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            "sys.exit(0 if mod.VALUE == 42 else 1)\n"
+        )
+        self.commit(
+            {
+                "dns/zones.yml": "ok sibling\n",
+                "dns/scripts/zones_helper.py": "VALUE = 42\n",
+                "dns/scripts/check-live-dns": live_with_sibling,
+            }
+        )
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
 
     def test_a_symlink_in_the_mirror_must_point_where_the_tree_says(self):
         self.gate()
@@ -2832,6 +3029,62 @@ class Apply(GateCase):
         self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
         self.assertNotIn("CONFIRMED", err)
         self.assertEqual(self.calls(), [])
+
+    def test_a_mirror_that_moves_during_apply_is_not_stamped_applied(self) -> None:
+        # #328 finding 1: after a successful restart the mirror must still match HEAD before applied-areas is written.
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        calls = {"n": 0}
+        real_matches = module.mirror_matches
+
+        def matches_then_moves(cfg: dict[str, Any], head: str, area: str) -> bool:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_matches(cfg, head, area)  # pre-apply: still HEAD
+            # Post-apply: a newer sync landed during the restart — refuse to stamp applied for B.
+            self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "ok 3 from a later sync\n")
+            return real_matches(cfg, head, area)
+
+        code, err = self.run_in_process(
+            module, mock.patch.object(module, "mirror_matches", matches_then_moves), ("--apply",), self.apply_env
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
+        self.assertIn("the mirror changed during apply", err)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", err)
+        self.assertNotIn("HOME_WARDENETTE_APPLIED", err)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "applied-areas")))
+
+    def test_postfix_apply_stamps_even_if_the_mirror_moves_after_reload(self) -> None:
+        # Postfix reloads from live /etc/postfix; a mirror sync after a verified reload must not unstamp.
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        real_systemctl = module.systemctl
+
+        def systemctl_and_move(cfg: dict[str, Any], *args: str) -> tuple[int, str]:
+            result = real_systemctl(cfg, *args)
+            if len(args) >= 2 and args[0] == "reload" and args[1] == "postfix":
+                self.write(
+                    os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "main.cf"),
+                    "ok 3 from a later sync\n",
+                )
+            return result
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "systemctl", systemctl_and_move),
+            ("--apply",),
+            dict(self.apply_env, HOME_WARDENETTE_POSTCONF=self.fake_postfix, HOME_WARDENETTE_POSTFIX_ETC=self.etc),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLIED", err)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", err)
+        self.assertNotIn("HOME_WARDENETTE_APPLY_PENDING", err)
+        # Confirm retires applied-areas; the APPLIED note is the stamp signal for this run.
 
     def test_dns_that_slipped_back_after_it_was_applied_is_applied_again_before_confirming(self):
         self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live, "dhcp/dhcpd.conf": "ok 2\n"})
