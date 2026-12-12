@@ -73,9 +73,27 @@ def test_an_rsa_certificate_below_3072_bits_is_flagged_as_key_drift(tmp_path: Pa
     assert any("rsa-2048" in finding and "below rsa-3072" in finding for finding in row.findings)
 
 
+class _CertWithUnloadableKey:
+    """The real certificate, except that its key is one this cryptography build cannot load.
+
+    A proxy rather than a patch of `x509.Certificate`, which is an abstract class in some cryptography versions
+    and the concrete one in others.
+    """
+
+    def __init__(self, cert: x509.Certificate) -> None:
+        self._cert = cert
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._cert, name)
+
+    def public_key(self) -> object:
+        raise UnsupportedAlgorithm("no such key")
+
+
 def test_a_key_the_library_cannot_load_gives_no_key_type_instead_of_an_error(tmp_path: Path) -> None:
     make_lineage(tmp_path, "odd.example.com")
-    with patch.object(x509.Certificate, "public_key", side_effect=UnsupportedAlgorithm("no such key")):
+    real_load = x509.load_pem_x509_certificate
+    with patch.object(x509, "load_pem_x509_certificate", lambda data: _CertWithUnloadableKey(real_load(data))):
         row = _rows(tmp_path, catalog={"services": []}, domains=None)["odd.example.com"]
 
     assert row.key_type is None
