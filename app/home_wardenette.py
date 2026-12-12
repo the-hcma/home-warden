@@ -31,7 +31,9 @@ Per run, under the shared repo lock then the mode's state lock, every external c
      retried next cycle and becomes a problem only after a grace period (timed from when that mirror mismatch began, not
      from an earlier unrelated failure of the same HEAD). Untracked leftovers (for example a postmap `.db`) are not that
      signal. Steps 4 and 5 run from the snapshot only (python -I -B with a fresh bytecode cache), so what the rsync leaves
-     behind or swaps in later cannot reach a validator.
+     behind or swaps in later cannot reach a validator. Isolated mode omits the script directory from sys.path: validators
+     must not rely on implicit same-dir imports (third-party deps such as PyYAML come from this interpreter; a sibling helper
+     must load by absolute path via importlib — #328 finding 18).
   4. Validate the snapshot: validate-zones (DNS), validate-dhcp (DHCP, which also reads dns/zones.yml), `postconf -n`
      (read-only: `postfix check` can create directories) on a copy of /etc/postfix with the verified Postfix files laid over it.
   5. DNS only: check-live-dns against the running authoritative server. A mismatch means the reload has not happened
@@ -43,7 +45,9 @@ Per run, under the shared repo lock then the mode's state lock, every external c
                         unless each tracked file already matches under the live config directory, systemctl reload postfix
                         (a reload, not a restart: inet_interfaces and inet_protocols changes need a restart by hand), then
                         `postfix status` must report the master running
-     DNS is also applied when its files did not change but the running server is behind them. An area that was applied stays
+     DNS is also applied when its files did not change but the running server is behind them. After each successful apply the
+     area is hashed against HEAD again before it is stamped applied: a mirror that moved during the reload leaves the commit
+     pending so HEAD cannot be confirmed for a revision the service did not keep (#328 finding 1). An area that was applied stays
      applied for this commit, so a retry only repeats what failed; after HOME_WARDENETTE_APPLY_TRIES attempts it stops and mails.
      The first --apply run on a host with no confirmed commit only records HEAD (HOME_WARDENETTE_BASELINE): it never restarts
      services to catch up with history. Only the dns/, dhcp/ and Postfix areas are applied: nothing under hosts/ or elsewhere is.
@@ -58,6 +62,7 @@ fact of the host:
   HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, applied-postfix-dir, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
+  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 30  wall-clock seconds one flush_mail pass may spend under the lock (#328 finding 2); leftover mails stay queued
   HOME_WARDENETTE_REPO_LOCK    $GIT_DIR/home-wardenette-repo   shared flock for --pull and --check/--apply (taken before each mode's state lock; --status skips it and does not validate this setting). Leave unset in both units, or set the same dedicated absolute path in both: a one-sided override opens a different file from the other unit's default and they no longer exclude each other. Default lives under the git directory (so a work-tree status stays clean) but is not created by mkdir of a missing git_dir. An override must be an absolute path, must not end in .lock (pull_stale_locks would treat that as a killed git's lock), must not live under the git directory or the pull checkout (Git can replace those paths; keep the reserved default by leaving the setting unset), and must not live under this process's view of either mode's state directory (HOME_WARDENETTE_STATE / HOME_WARDENETTE_PULL_STATE or their defaults for this user — a root gate does not see the puller's ~ unless PULL_STATE is exported). Create mode 0666 so root and the puller can both open a new lock; an existing file keeps its permissions.
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
   HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
@@ -256,6 +261,7 @@ def settings(*, require_repo_lock: bool = True) -> dict[str, Any]:
         "repo_lock": repo_lock_setting(git_dir, state) if require_repo_lock else "",
         "repo_url": env("HOME_WARDENETTE_REPO_URL", "").rstrip("/"),
         "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
+        "mail_flush_budget": number("HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC", "30"),
         "postconf": env("HOME_WARDENETTE_POSTCONF", "/usr/sbin/postconf"),
         "postfix_etc": env("HOME_WARDENETTE_POSTFIX_ETC", "/etc/postfix"),
         "step_timeout": number("HOME_WARDENETTE_STEP_TIMEOUT", "120"),
@@ -765,8 +771,9 @@ def live_dns(cfg):
     return (2 if status == 1 else status), out
 
 
-def send_mail(cfg, subject, body, rich=None):
-    """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first."""
+def send_mail(cfg, subject, body, rich=None, timeout=60):
+    """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first.
+    `timeout` is the per-message sendmail wait (flush_mail may pass a shorter remaining budget)."""
     msg = email.message.EmailMessage()
     msg["To"], msg["Subject"] = cfg["mail_to"], subject
     if rich:
@@ -784,7 +791,9 @@ def send_mail(cfg, subject, body, rich=None):
     else:
         msg.set_content(body + "\n")
     try:
-        proc = subprocess.run(cfg["mail_cmd"].split(), input=msg.as_bytes(), capture_output=True, timeout=60, cwd="/")
+        proc = subprocess.run(
+            cfg["mail_cmd"].split(), input=msg.as_bytes(), capture_output=True, timeout=timeout, cwd="/"
+        )
     except (subprocess.TimeoutExpired, OSError):
         return False
     return proc.returncode == 0
@@ -800,12 +809,22 @@ def queue_mail(cfg, subject, body, rich=None):
 
 
 def flush_mail(cfg):
+    """Hand queued mails to sendmail under a wall-clock budget (#328 finding 2) so a long queue cannot hold the gate lock
+    for minutes before HEAD is read. Unattempted and failed mails stay in pending-mail for the next run."""
     lines = [l for l in read_state(cfg, "pending-mail").splitlines() if l]
     kept = []
+    budget = max(1, int(cfg.get("mail_flush_budget", 30)))
+    started = time.monotonic()
+    budget_hit = False
     for line in lines:
+        remaining = budget - (time.monotonic() - started)
+        if remaining <= 0:
+            budget_hit = True
+            kept.append(line)
+            continue
         try:
             item = json.loads(line)
-            ok = send_mail(cfg, item["subject"], item["body"], item.get("html"))
+            ok = send_mail(cfg, item["subject"], item["body"], item.get("html"), timeout=min(60.0, remaining))
         except (ValueError, KeyError, TypeError):
             continue  # a damaged entry cannot be sent: drop it
         if ok:
@@ -814,9 +833,10 @@ def flush_mail(cfg):
             kept.append(line)
     if kept:
         write_state(cfg, "pending-mail", "\n".join(kept))
+        reason = "budget exhausted; " if budget_hit else ""
         print(
-            "ERROR: HOME_WARDENETTE_ALERT_FAILED to=%s (%d mail(s) kept for the next run)"
-            % (cfg["mail_to"], len(kept)),
+            "ERROR: HOME_WARDENETTE_ALERT_FAILED to=%s (%s%d mail(s) kept for the next run)"
+            % (cfg["mail_to"], reason, len(kept)),
             flush=True,
         )
     else:
@@ -919,8 +939,7 @@ def stays_active(cfg, unit):
 
 
 def apply_dns(cfg):
-    # apply_all already rechecks the mirror immediately before calling here. A second hash here would not close the
-    # remaining race (services still read the live mirror after that check — #328 finding 1 stays open).
+    # apply_all rechecks the mirror immediately before and after this call (#328 finding 1).
     for command in ("reload", "rediscover", "purge"):
         status, out = run(
             [
@@ -941,7 +960,7 @@ def apply_dns(cfg):
 
 
 def apply_dhcp(cfg):
-    # Same as apply_dns: apply_all's recheck is the last hash before restart; finding 1 is only narrowed, not closed.
+    # Same as apply_dns: apply_all hashes before and after this restart (#328 finding 1).
     status, out = systemctl(cfg, "restart", "isc-dhcp-server")
     if status != 0:
         return status, "restart isc-dhcp-server: %s" % out
@@ -1069,8 +1088,10 @@ def mirror_matches(cfg, head, area):
 
 def apply_all(cfg, head, areas):
     """Apply the areas in order, skipping what already took effect for this commit. ("ok" | "failed" | "pending", applied this run)
-    The services read the live mirror, not the snapshot: the area is hashed against HEAD once more right before its reload, and a
-    mirror that has moved on (a newer sync) leaves the commit pending for the next run instead of loading unvalidated files."""
+    The services read the live mirror, not the snapshot: the area is hashed against HEAD once before its reload and again
+    before stamping applied (#328 finding 1). A mirror that moved on leaves the commit pending so HEAD is not confirmed for
+    a revision the service did not keep. A residual race after the post-check (another sync while the service is still
+    reading) is the same class the host README already acknowledges."""
     applier = {"dns": apply_dns, "dhcp": apply_dhcp, "postfix": apply_postfix}
     done = applied_areas(cfg, head)
     fresh = []
@@ -1093,6 +1114,15 @@ def apply_all(cfg, head, areas):
         if status != 0:
             write_state(cfg, "apply-error", ("%s: exit %d: %s" % (area, status, out))[:300])
             return "failed", fresh
+        # Do not stamp applied for B if the mirror moved to C during the reload (finding 1).
+        if not mirror_matches(cfg, head, area):
+            note(
+                "HOME_WARDENETTE_APPLY_PENDING",
+                head=head[:7],
+                area=area,
+                reason="the mirror changed during apply",
+            )
+            return "pending", fresh
         done.append(area)
         fresh.append(area)
         write_state(cfg, "applied-areas", "%s %s" % (head, ",".join(done)))

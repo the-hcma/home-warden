@@ -333,6 +333,37 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
+    def test_mail_flush_stops_when_the_budget_is_exhausted(self):
+        # #328 finding 2: a long queue must not hold the lock for minutes; leftover mails stay for the next run.
+        import json
+        import time
+
+        module = self.load_module()
+        slow = os.path.join(self.tmp, "slow-mail")
+        self.write(slow, "#!/bin/sh\nsleep 2\ncat >> '%s'\necho ---- >> '%s'\n" % (self.mails, self.mails), mode=0o755)
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            for i in range(5):
+                handle.write(json.dumps({"subject": "m%d" % i, "body": "body %d" % i}) + "\n")
+        cfg = {
+            "state": self.state,
+            "mail_to": "root",
+            "mail_cmd": slow,
+            "mail_flush_budget": 3,
+        }
+        started = time.monotonic()
+        module.flush_mail(cfg)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 8.0, "flush must return once the budget is spent, not after every sleep")
+        pending = open(os.path.join(self.state, "pending-mail")).read().strip().splitlines()
+        self.assertGreaterEqual(len(pending), 1, "unattempted mails must remain queued")
+        self.assertLess(len(pending), 5, "at least one mail should have been attempted")
+        # A later flush with a working mail_cmd drains what was left.
+        cfg["mail_cmd"] = self.mail_cmd
+        cfg["mail_flush_budget"] = 30
+        module.flush_mail(cfg)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
     def test_a_busy_state_lock_on_a_missing_git_directory_is_busy(self):
         # Contention must stay exit 0; falling through to GIT_FAILED would fail the unit while another run holds state.
         import fcntl
@@ -427,6 +458,26 @@ class Check(GateCase):
         )
         self.assertEqual(code, 0, err)
         self.assertIn("HOME_WARDENETTE_CONFIRMED", err)
+
+    def test_a_sibling_helper_loaded_by_absolute_path_works_under_isolated_mode(self):
+        # #328 finding 18: check-live-dns loads validate-zones via importlib + absolute path; that must work with -I.
+        helper = os.path.join(self.tmp, "sibling_helper.py")
+        self.write(helper, "VALUE = 42\n")
+        loader = os.path.join(self.tmp, "sibling_loader.py")
+        self.write(
+            loader,
+            "import importlib.machinery, importlib.util, os, sys\n"
+            "path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sibling_helper.py')\n"
+            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('sibling_helper', importlib.machinery.SourceFileLoader('sibling_helper', path)))\n"
+            "importlib.machinery.SourceFileLoader('sibling_helper', path).exec_module(mod)\n"
+            "sys.exit(0 if mod.VALUE == 42 else 1)\n",
+        )
+        module = self.load_module()
+        status, out = module.run(
+            [sys.executable, "-I", "-B", "-c", module._LAUNCHER, loader],
+            30,
+        )
+        self.assertEqual(status, 0, out)
 
     def test_a_symlink_in_the_mirror_must_point_where_the_tree_says(self):
         self.gate()
@@ -2832,6 +2883,33 @@ class Apply(GateCase):
         self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
         self.assertNotIn("CONFIRMED", err)
         self.assertEqual(self.calls(), [])
+
+    def test_a_mirror_that_moves_during_apply_is_not_stamped_applied(self):
+        # #328 finding 1: after a successful restart the mirror must still match HEAD before applied-areas is written.
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
+        calls = {"n": 0}
+        real_matches = module.mirror_matches
+
+        def matches_then_moves(cfg, head, area):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_matches(cfg, head, area)  # pre-apply: still HEAD
+            # Post-apply: a newer sync landed during the restart — refuse to stamp applied for B.
+            self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "ok 3 from a later sync\n")
+            return real_matches(cfg, head, area)
+
+        code, err = self.run_in_process(
+            module, mock.patch.object(module, "mirror_matches", matches_then_moves), ("--apply",), self.apply_env
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
+        self.assertIn("the mirror changed during apply", err)
+        self.assertNotIn("HOME_WARDENETTE_CONFIRMED", err)
+        self.assertNotIn("HOME_WARDENETTE_APPLIED", err)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "applied-areas")))
 
     def test_dns_that_slipped_back_after_it_was_applied_is_applied_again_before_confirming(self):
         self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live, "dhcp/dhcpd.conf": "ok 2\n"})
