@@ -335,14 +335,13 @@ class Check(GateCase):
 
     def test_mail_flush_stops_when_the_budget_is_exhausted(self):
         # #328 finding 2: a long queue must not hold the lock for minutes; leftover mails stay for the next run.
+        # Drive the clock in-process: no sleep stubs (those race CI load and orphan pipe holders on timeout).
         import io
         import json
-        import time
         from contextlib import redirect_stdout
+        from unittest import mock
 
         module = self.load_module()
-        slow = os.path.join(self.tmp, "slow-mail")
-        self.write(slow, "#!/bin/sh\nsleep 2\ncat >> '%s'\necho ---- >> '%s'\n" % (self.mails, self.mails), mode=0o755)
         os.makedirs(self.state, exist_ok=True)
         with open(os.path.join(self.state, "pending-mail"), "w") as handle:
             for i in range(5):
@@ -350,24 +349,33 @@ class Check(GateCase):
         cfg = {
             "state": self.state,
             "mail_to": "root",
-            "mail_cmd": slow,
-            "mail_flush_budget": 3,
+            "mail_cmd": self.mail_cmd,
+            "mail_flush_budget": 90,
         }
-        started = time.monotonic()
+        clock = [0.0]
+
+        def fake_mono():
+            return clock[0]
+
+        def fake_send(cfg, subject, body, rich=None, timeout=60.0):
+            clock[0] += float(timeout)
+            return True
+
         out = io.StringIO()
-        with redirect_stdout(out):
+        with (
+            mock.patch.object(module.time, "monotonic", side_effect=fake_mono),
+            mock.patch.object(module, "send_mail", side_effect=fake_send),
+            redirect_stdout(out),
+        ):
             module.flush_mail(cfg)
-        elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 8.0, "flush must return once the budget is spent, not after every sleep")
         pending = open(os.path.join(self.state, "pending-mail")).read().strip().splitlines()
-        self.assertGreaterEqual(len(pending), 1, "unattempted mails must remain queued")
-        self.assertLess(len(pending), 5, "at least one mail should have been attempted")
+        self.assertEqual(len(pending), 4, "one full 60s send fits in a 90s budget; the rest defer")
         logged = out.getvalue()
+        self.assertIn("HOME_WARDENETTE_MAIL_SENT", logged)
         self.assertIn("HOME_WARDENETTE_MAIL_FLUSH_BUDGET", logged)
         self.assertNotIn("HOME_WARDENETTE_ALERT_FAILED", logged)
-        # A later flush with a working mail_cmd drains what was left.
-        cfg["mail_cmd"] = self.mail_cmd
-        cfg["mail_flush_budget"] = 30
+        # A later flush with real send_mail drains what was left.
+        cfg["mail_flush_budget"] = 600
         module.flush_mail(cfg)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 

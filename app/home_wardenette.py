@@ -62,7 +62,7 @@ fact of the host:
   HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, applied-postfix-dir, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
-  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 30  wall-clock seconds one flush_mail pass may spend under the lock (#328 finding 2); leftover mails stay queued
+  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 90  wall-clock seconds one flush_mail pass may spend under the lock (#328 finding 2); a send is started only when a full 60s sendmail wait still fits, else leftover mails stay queued
   HOME_WARDENETTE_REPO_LOCK    $GIT_DIR/home-wardenette-repo   shared flock for --pull and --check/--apply (taken before each mode's state lock; --status skips it and does not validate this setting). Leave unset in both units, or set the same dedicated absolute path in both: a one-sided override opens a different file from the other unit's default and they no longer exclude each other. Default lives under the git directory (so a work-tree status stays clean) but is not created by mkdir of a missing git_dir. An override must be an absolute path, must not end in .lock (pull_stale_locks would treat that as a killed git's lock), must not live under the git directory or the pull checkout (Git can replace those paths; keep the reserved default by leaving the setting unset), and must not live under this process's view of either mode's state directory (HOME_WARDENETTE_STATE / HOME_WARDENETTE_PULL_STATE or their defaults for this user — a root gate does not see the puller's ~ unless PULL_STATE is exported). Create mode 0666 so root and the puller can both open a new lock; an existing file keeps its permissions.
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
   HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
@@ -261,7 +261,7 @@ def settings(*, require_repo_lock: bool = True) -> dict[str, Any]:
         "repo_lock": repo_lock_setting(git_dir, state) if require_repo_lock else "",
         "repo_url": env("HOME_WARDENETTE_REPO_URL", "").rstrip("/"),
         "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
-        "mail_flush_budget": number("HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC", "30"),
+        "mail_flush_budget": number("HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC", "90"),
         "postconf": env("HOME_WARDENETTE_POSTCONF", "/usr/sbin/postconf"),
         "postfix_etc": env("HOME_WARDENETTE_POSTFIX_ETC", "/etc/postfix"),
         "step_timeout": number("HOME_WARDENETTE_STEP_TIMEOUT", "120"),
@@ -771,13 +771,14 @@ def live_dns(cfg):
     return (2 if status == 1 else status), out
 
 
-# Do not start sendmail with a sub-second leftover: a healthy hand-off can still be killed and leave a duplicate or a false ALERT_FAILED.
-_MAIL_SEND_MIN_SEC = 1.0
+# Full per-message wait: flush_mail starts a send only when this many seconds of budget remain (never a shrunken timeout).
+_MAIL_SEND_TIMEOUT_SEC = 60.0
 
 
-def send_mail(cfg, subject, body, rich=None, timeout: float = 60.0):
+def send_mail(cfg, subject, body, rich=None, timeout: float = _MAIL_SEND_TIMEOUT_SEC):
     """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first.
-    `timeout` is the per-message sendmail wait (flush_mail may pass a shorter remaining budget, never below `_MAIL_SEND_MIN_SEC`)."""
+    `timeout` is the per-message sendmail wait. On expiry the whole process group is ended (same as pull git), so a forked
+    helper that keeps a pipe open cannot hold the gate lock past the budget."""
     msg = email.message.EmailMessage()
     msg["To"], msg["Subject"] = cfg["mail_to"], subject
     if rich:
@@ -795,10 +796,20 @@ def send_mail(cfg, subject, body, rich=None, timeout: float = 60.0):
     else:
         msg.set_content(body + "\n")
     try:
-        proc = subprocess.run(
-            cfg["mail_cmd"].split(), input=msg.as_bytes(), capture_output=True, timeout=timeout, cwd="/"
+        proc = subprocess.Popen(
+            cfg["mail_cmd"].split(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd="/",
+            start_new_session=True,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except OSError:
+        return False
+    try:
+        proc.communicate(input=msg.as_bytes(), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        end_process_group(proc)
         return False
     return proc.returncode == 0
 
@@ -814,21 +825,22 @@ def queue_mail(cfg, subject, body, rich=None):
 
 def flush_mail(cfg):
     """Hand queued mails to sendmail under a wall-clock budget (#328 finding 2) so a long queue cannot hold the gate lock
-    for minutes before HEAD is read. Unattempted and failed mails stay in pending-mail for the next run. A budget deferral
-    alone is a NOTE; HOME_WARDENETTE_ALERT_FAILED is only for a send that was tried and failed."""
+    for minutes before HEAD is read. A send starts only when a full `_MAIL_SEND_TIMEOUT_SEC` still fits; otherwise it is
+    deferred. Unattempted and failed mails stay in pending-mail for the next run. A budget deferral alone is a NOTE;
+    HOME_WARDENETTE_ALERT_FAILED is only for a send that was tried and failed."""
     lines = [l for l in read_state(cfg, "pending-mail").splitlines() if l]
     failed = []
     deferred = []
-    budget = max(1, int(cfg.get("mail_flush_budget", 30)))
+    budget = max(1, int(cfg.get("mail_flush_budget", 90)))
     started = time.monotonic()
     for line in lines:
         remaining = budget - (time.monotonic() - started)
-        if remaining < _MAIL_SEND_MIN_SEC:
+        if remaining < _MAIL_SEND_TIMEOUT_SEC:
             deferred.append(line)
             continue
         try:
             item = json.loads(line)
-            ok = send_mail(cfg, item["subject"], item["body"], item.get("html"), timeout=min(60.0, remaining))
+            ok = send_mail(cfg, item["subject"], item["body"], item.get("html"), timeout=_MAIL_SEND_TIMEOUT_SEC)
         except (ValueError, KeyError, TypeError):
             continue  # a damaged entry cannot be sent: drop it
         if ok:
