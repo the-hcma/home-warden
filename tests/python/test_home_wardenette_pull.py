@@ -346,7 +346,7 @@ class Pull(unittest.TestCase):
         self.assertIn(repo_lock, result.stdout)
 
     def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self):
-        # --pull shares mail_flush_budget_setting with the gate; a low value must not be silently ignored.
+        # --pull does not flush queued mail, but validates the same floor so a too-low override fails both units alike.
         result = self.run_pull(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC="65")
         out = result.stdout + result.stderr
         self.assertEqual(result.returncode, 2, out)

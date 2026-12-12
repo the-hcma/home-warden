@@ -64,7 +64,7 @@ fact of the host:
   HOME_WARDENETTE_STATE        /var/lib/home-wardenette   (lock, confirmed, apply-enabled, first-seen, grace-mirror, grace-live, rebind-base, pending-apply, applied-postfix-dir, alerted, last-run, HOLD)
   HOME_WARDENETTE_MAIL_TO      root
   HOME_WARDENETTE_MAIL_CMD     "/usr/sbin/sendmail -t"
-  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 90  wall-clock seconds one flush_mail pass may spend under the lock (#328 finding 2); must be >= 70 (60s send + ~10s kill cleanup; a BAD_SETTING otherwise); a send is started only when that full reserve still fits, else leftover mails stay queued
+  HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC 90  wall-clock seconds one gate flush_mail pass may spend under the lock (#328 finding 2); must be >= 70 (60s send + ~10s kill cleanup; a BAD_SETTING otherwise, validated by --pull too so both units refuse a too-low value even though pull alerts use send_mail directly); a send is started only when that full reserve still fits, else leftover mails stay queued
   HOME_WARDENETTE_REPO_LOCK    $GIT_DIR/home-wardenette-repo   shared flock for --pull and --check/--apply (taken before each mode's state lock; --status skips it and does not validate this setting). Leave unset in both units, or set the same dedicated absolute path in both: a one-sided override opens a different file from the other unit's default and they no longer exclude each other. Default lives under the git directory (so a work-tree status stays clean) but is not created by mkdir of a missing git_dir. An override must be an absolute path, must not end in .lock (pull_stale_locks would treat that as a killed git's lock), must not live under the git directory or the pull checkout (Git can replace those paths; keep the reserved default by leaving the setting unset), and must not live under this process's view of either mode's state directory (HOME_WARDENETTE_STATE / HOME_WARDENETTE_PULL_STATE or their defaults for this user — a root gate does not see the puller's ~ unless PULL_STATE is exported). Create mode 0666 so root and the puller can both open a new lock; an existing file keeps its permissions.
   HOME_WARDENETTE_REPO_URL     (empty)   the apply mail links the commit, pull request and issues here; empty turns the links off
   HOME_WARDENETTE_POSTCONF     /usr/sbin/postconf
@@ -253,7 +253,8 @@ def postfix_dir():
 
 
 def mail_flush_budget_setting() -> int:
-    """HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC for gate and pull flush_mail; shared so --pull cannot ignore a low value."""
+    """HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC. Only the gate's flush_mail spends this budget; --pull validates the same
+    floor so both units refuse a too-low override the same way (pull alerts go through send_mail directly)."""
     budget = number("HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC", "90")
     # Below one full wait plus kill cleanup every queued mail would defer forever (or a timeout would overrun the budget).
     if budget < _MAIL_FLUSH_MIN_SEC:
