@@ -1823,9 +1823,11 @@ main() {
     else
       # Install-without-activation: cutover replacement until stage 5d. disable --now
       # clears a prior enable so a re-run cannot leave a dual writer during confirm_running.
+      # Units were just expanded and daemon-reloaded above — propagate shutdown failures
+      # rather than claiming inactive while a writer is still running.
       echo "DECLARED_DNS_ACTIVATE=0: declared-dns units installed but left inactive (enable at cutover stage 5d)"
-      run sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer 2>/dev/null || true
-      run sudo systemctl stop home-warden-declared-dns.service 2>/dev/null || true
+      run sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+      run sudo systemctl stop home-warden-declared-dns.service
     fi
   fi
   if ((client_pki_crl_enabled)); then

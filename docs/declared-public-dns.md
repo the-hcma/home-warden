@@ -64,11 +64,12 @@ Units carry `ConditionHost` for the host `setup-service` expanded them on, and `
 
 ```bash
 # Skip the if-body when the units were never installed (manual --declared only).
+# Chain restore with && so a failed disable/stop does not rewrite Cloudflare while automation is still up.
 if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 ||
    systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then
   sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer &&
-  sudo systemctl stop home-warden-declared-dns.service   # fails closed if stop fails
-fi
+  sudo systemctl stop home-warden-declared-dns.service
+fi &&
 ./scripts/dns-sync --restore <snapshot>
 # revert the committed dns/external.yml to the pre-change revision (PR revert or checkout), then:
 sudo systemctl enable --now home-warden-declared-dns.path home-warden-declared-dns.timer
