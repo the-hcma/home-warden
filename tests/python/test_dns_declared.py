@@ -769,6 +769,30 @@ def test_cli_require_committed_refuses_when_read_bytes_are_not_head(
     assert "changed underfoot" in capsys.readouterr().err
 
 
+def test_cli_require_committed_mail_keeps_the_commit_pinned_at_check_time(monkeypatch, tmp_path, declared_file) -> None:
+    """A pull after the apply must not rename the source commit in the change mail."""
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    calls = {"n": 0}
+    first = ("a" * 40, "declare the records (#1)", True)
+    later = ("b" * 40, "declare the records (#2)", True)
+
+    def moving_head(_path: Path) -> tuple[str, str, bool]:
+        calls["n"] += 1
+        return first if calls["n"] == 1 else later
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", moving_head)
+    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", lambda path, content: True)
+    monkeypatch.setenv("DNS_SYNC_REPO_URL", "https://example.net/x")
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
+    facts = {label: text for label, text, _ in sent[0].facts}
+    assert facts["Pull request"] == "#1 https://example.net/x/pull/1"
+    assert facts["Commit"].endswith(f"/commit/{'a' * 40}")
+    assert "b" * 40 not in facts["Commit"]
+    # If mail had re-queried git it would have seen the second commit; it must not.
+    assert calls["n"] == 1
+
+
 def test_committed_blob_matches_the_head_bytes_of_a_tracked_file(tmp_path: Path) -> None:
     repo = tmp_path / "home"
     repo.mkdir()

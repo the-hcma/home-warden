@@ -203,6 +203,51 @@ def test_the_wrapper_waits_out_a_missing_parent_dir_during_settle(tmp_path: Path
     assert restorer_proc.returncode == 0
 
 
+def test_the_wrapper_survives_parent_dir_vanishing_between_stat_and_cd(tmp_path: Path) -> None:
+    """A -d/cd race mid-checkout must reset settle, not abort with set -e exit 1."""
+    repo, target = _init_declared_repo(tmp_path)
+    dns = repo / "dns"
+
+    stub = tmp_path / "stub-sync"
+    seen = tmp_path / "seen"
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.chmod(0o755)
+
+    # Flap dns/ so the settle loop's cd can fail after -d succeeded; then leave it restored.
+    flapper = tmp_path / "flapper"
+    flapper.write_text(
+        "#!/usr/bin/env bash\n"
+        f"for _ in 1 2 3 4 5 6 7 8; do\n"
+        f"  rm -rf -- {dns}\n"
+        f"  sleep 0.05\n"
+        f"  mkdir -p -- {dns}\n"
+        f"  git -C {repo} checkout -- dns/external.yml\n"
+        f"  sleep 0.05\n"
+        f"done\n"
+    )
+    flapper.chmod(0o755)
+    flapper_proc = subprocess.Popen([str(flapper)], cwd=tmp_path)
+    try:
+        result = _run_wrapper(
+            tmp_path,
+            str(target),
+            env={
+                "DECLARED_DNS_SYNC_BIN": str(stub),
+                "DECLARED_DNS_SETTLE_SEC": "15",
+                "DECLARED_DNS_SETTLE_STABLE": "1",
+            },
+            timeout=30,
+        )
+    finally:
+        flapper_proc.wait(timeout=15)
+        dns.mkdir(exist_ok=True)
+        subprocess.run(["git", "-C", str(repo), "checkout", "--", "dns/external.yml"], check=False, capture_output=True)
+
+    assert result.returncode == 0, result.stderr
+    assert seen.read_text().strip() == f"--declared {target} --require-committed"
+    assert "if ! declared_dir=" in (REPO / "scripts" / "declared-dns-sync").read_text()
+
+
 def test_the_wrapper_waits_while_index_lock_exists(tmp_path: Path) -> None:
     repo, target = _init_declared_repo(tmp_path)
     git_dir = subprocess.run(

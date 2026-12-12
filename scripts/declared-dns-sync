@@ -52,12 +52,18 @@ index_lock=""
 status=""
 while ((SECONDS < settle_deadline)); do
   # Parent may vanish briefly when git removes an empty dns/ mid-checkout.
+  # The -d check and cd are not atomic: wrap cd so a vanish in the gap does not
+  # abort the script under set -e (exit 1) before the settle window ends.
   if [[ ! -d "${declared_parent}" ]]; then
     clean_streak=0
     sleep 1
     continue
   fi
-  declared_dir="$(cd "${declared_parent}" && pwd)"
+  if ! declared_dir="$(cd "${declared_parent}" && pwd)"; then
+    clean_streak=0
+    sleep 1
+    continue
+  fi
 
   # Wait out a concurrent pull/checkout holding the index (delete-before-rewrite
   # and other-file-under-dns/ triggers often land in this window).

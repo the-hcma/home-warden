@@ -330,12 +330,16 @@ def _normalize_name(name: str) -> str:
 
 def _declared(args: argparse.Namespace) -> int:
     """Reconcile to the declared file, then name the live records it does not list."""
+    # When --require-committed, pin the (commit, subject) that matches the applied bytes so mail
+    # cannot name a later HEAD if a pull lands between reconcile and send.
+    applied_commit: tuple[str, str] | None = None
     if args.require_committed:
         # Check → read those bytes → parse them → confirm they are still HEAD's blob, so a pull that rewrites
         # the file after the read cannot apply stale contents while porcelain looks clean on the new file.
-        refused = _refuse_uncommitted_declared(args.declared)
-        if refused is not None:
-            return refused
+        meta = _require_committed_meta(args.declared)
+        if isinstance(meta, int):
+            return meta
+        applied_commit = meta
         try:
             raw = args.declared.read_bytes()
             declared = load_declared(args.declared, content=raw)
@@ -438,7 +442,7 @@ def _declared(args: argparse.Namespace) -> int:
     changed = [r for r in results if r.status in ("created", "updated")]
     problems = [r for r in results if r.status in ("failed", "manual")]
     if (changed or problems) and not args.no_mail:
-        mail = _change_mail(args, declared, results, extra, diff, snapshot_path)
+        mail = _change_mail(args, declared, results, extra, diff, snapshot_path, applied_commit=applied_commit)
         recipient, mail_cmd = mail_settings()
         if send(mail, recipient, mail_cmd):
             print(f"catalog-dns-sync: change mail sent to {recipient}", file=sys.stderr)
@@ -459,8 +463,14 @@ def _change_mail(
     extra: list[dict],
     diff: str,
     snapshot_path: Path | None,
+    *,
+    applied_commit: tuple[str, str] | None = None,
 ) -> ChangeMail:
-    """The mail for a real `--declared` run, laid out like home-wardenette's apply mail."""
+    """The mail for a real `--declared` run, laid out like home-wardenette's apply mail.
+
+    `applied_commit` is (hash, subject) pinned at `--require-committed` check time so a later pull cannot
+    rename the source of the change in the mail.
+    """
     host = os.uname().nodename
     repo_url = repo_url_for(args.declared)
     counts = {s: sum(1 for r in results if r.status == s) for s in ("created", "updated", "noop", "failed", "manual")}
@@ -471,11 +481,14 @@ def _change_mail(
         ("Declared file", str(args.declared), None),
         ("Result", summary, f"<b>{html.escape(summary)}</b>"),
     ]
-    try:
-        found = declared_file_commit(args.declared)
-    except subprocess.TimeoutExpired:
-        # Writes already happened: mail without a commit name rather than traceback after the fact.
-        found = None
+    if applied_commit is not None:
+        found: tuple[str, str, bool] | None = (applied_commit[0], applied_commit[1], True)
+    else:
+        try:
+            found = declared_file_commit(args.declared)
+        except subprocess.TimeoutExpired:
+            # Writes already happened: mail without a commit name rather than traceback after the fact.
+            found = None
     unfinished = [r for r in results if r.status in ("failed", "manual")]
     notes = [f"{r.status.upper()}: {r.service}: {r.detail}" for r in unfinished]
     if unfinished:
@@ -543,8 +556,8 @@ def _mode_conflicts(args: argparse.Namespace) -> list[str]:
     return conflicts
 
 
-def _refuse_uncommitted_declared(path: Path) -> int | None:
-    """Exit 2 when --require-committed and FILE is not exactly what a commit holds; else None."""
+def _require_committed_meta(path: Path) -> tuple[str, str] | int:
+    """(commit, subject) when FILE matches a commit; else exit code 2 (message already printed)."""
     try:
         found = declared_file_commit(path)
     except subprocess.TimeoutExpired:
@@ -560,7 +573,7 @@ def _refuse_uncommitted_declared(path: Path) -> int | None:
             file=sys.stderr,
         )
         return 2
-    commit, _subject, clean = found
+    commit, subject, clean = found
     if not clean or not commit:
         print(
             f"catalog-dns-sync: --require-committed: {path} has uncommitted changes "
@@ -568,7 +581,7 @@ def _refuse_uncommitted_declared(path: Path) -> int | None:
             file=sys.stderr,
         )
         return 2
-    return None
+    return commit, subject
 
 
 def _refuse_if_bytes_not_head(path: Path, content: bytes) -> int | None:
