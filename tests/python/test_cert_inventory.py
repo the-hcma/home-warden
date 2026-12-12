@@ -9,8 +9,9 @@ from unittest.mock import patch
 
 import pytest
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 
@@ -18,8 +19,16 @@ from app.api.app import create_app
 from app.cert_inventory import list_managed_certificates, read_certbot_domains
 
 
-def make_lineage(live_dir: Path, name: str, *, days: int = 365, sans: list[str] | None = None) -> None:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+def make_lineage(
+    live_dir: Path,
+    name: str,
+    *,
+    days: int = 365,
+    sans: list[str] | None = None,
+    key: ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey | None = None,
+) -> None:
+    # P-384 by default: it is what cert-renewer asks certbot for, so a plain fixture has no key drift (#324).
+    key = key or ec.generate_private_key(ec.SECP384R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     now = datetime.datetime.now(datetime.timezone.utc)
     cert = (
@@ -35,6 +44,42 @@ def make_lineage(live_dir: Path, name: str, *, days: int = 365, sans: list[str] 
     )
     (live_dir / name).mkdir(parents=True)
     (live_dir / name / "fullchain.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+
+
+def test_each_row_names_its_certificates_key_type(tmp_path: Path) -> None:
+    make_lineage(tmp_path, "p384.example.com")
+    make_lineage(tmp_path, "rsa.example.com", key=rsa.generate_private_key(public_exponent=65537, key_size=3072))
+    rows = _rows(tmp_path, catalog={"services": []}, domains=None)
+
+    assert rows["p384.example.com"].key_type == "ec-p384"
+    assert rows["rsa.example.com"].key_type == "rsa-3072"
+    assert rows["p384.example.com"].findings == [] and rows["rsa.example.com"].findings == []
+
+
+def test_a_p256_certificate_is_flagged_as_key_drift(tmp_path: Path) -> None:
+    make_lineage(tmp_path, "old.example.com", key=ec.generate_private_key(ec.SECP256R1()))
+    row = _rows(tmp_path, catalog={"services": []}, domains=None)["old.example.com"]
+
+    assert row.key_type == "ec-p256"
+    assert row.status == "ok"  # drift is a finding, not a health failure: the certificate still serves
+    assert any("P-256" in finding and "re-issue" in finding for finding in row.findings)
+
+
+def test_an_rsa_certificate_below_3072_bits_is_flagged_as_key_drift(tmp_path: Path) -> None:
+    make_lineage(tmp_path, "small.example.com", key=rsa.generate_private_key(public_exponent=65537, key_size=2048))
+    row = _rows(tmp_path, catalog={"services": []}, domains=None)["small.example.com"]
+
+    assert row.key_type == "rsa-2048"
+    assert any("rsa-2048" in finding and "below rsa-3072" in finding for finding in row.findings)
+
+
+def test_a_key_the_library_cannot_load_gives_no_key_type_instead_of_an_error(tmp_path: Path) -> None:
+    make_lineage(tmp_path, "odd.example.com")
+    with patch.object(x509.Certificate, "public_key", side_effect=UnsupportedAlgorithm("no such key")):
+        row = _rows(tmp_path, catalog={"services": []}, domains=None)["odd.example.com"]
+
+    assert row.key_type is None
+    assert row.status == "ok"
 
 
 def test_another_lineage_covering_the_name_does_not_make_it_servable(tmp_path: Path) -> None:
