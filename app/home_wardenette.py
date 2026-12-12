@@ -496,14 +496,24 @@ def tree_entries(cfg, head, areas):
 def deleted_paths_still_on_mirror(cfg, previous, head, areas):
     """Paths present in `previous` but not in `head` that are still on the mirror (#328 finding 5).
     Only deletions relative to the evaluation base are considered — untracked leftovers (postmap `.db`, operator files)
-    are not, so a sync without `--delete` for unrelated names does not block forever."""
+    are not, so a sync without `--delete` for unrelated names does not block forever.
+    A path HEAD replaced with a tree (blob `dns/foo` → `dns/foo/zone.yml`) becomes a directory on the mirror; that is
+    not a leftover blob and must not stick the gate on MIRROR_STALE."""
     if not previous or previous == head:
         return []
     previous_paths = {path for _mode, _sha, path in tree_entries(cfg, previous, areas)}
     head_paths = {path for _mode, _sha, path in tree_entries(cfg, head, areas)}
     leftover: list[str] = []
     for path in sorted(previous_paths - head_paths):
-        if os.path.lexists(os.path.join(cfg["mirror"], path)):
+        if any(hp == path or hp.startswith(path + "/") for hp in head_paths):
+            continue  # HEAD still uses this path as a tree prefix
+        target = os.path.join(cfg["mirror"], path)
+        try:
+            if os.path.isdir(target) and not os.path.islink(target):
+                continue  # directory where a blob used to be: HEAD's tree, not a leftover file
+        except OSError:
+            pass
+        if os.path.lexists(target):
             leftover.append(path)
     return leftover
 

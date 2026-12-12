@@ -722,17 +722,23 @@ class Check(GateCase):
         self.assertFalse(os.path.exists(self.state))
 
     def test_a_validator_deleted_from_head_but_left_in_the_mirror_is_not_executed(self):
-        # #328 finding 5: a path HEAD deleted but left on the mirror is an orphan mismatch (not a validator run).
-        self.gate()
+        # Snapshot-only: with no evaluation base the orphan check does not apply, so a leftover mirror validator must
+        # still not run. First evaluation has no confirmed/base; plant a BOOM script on the mirror after HEAD drops it.
+        boom = os.path.join(self.tmp, "validator-boom")
         sh("git", "rm", "-q", "dhcp/scripts/validate-dhcp", cwd=self.clone)
         sh("git", "commit", "-q", "-m", "drop", cwd=self.clone)
         self.commit({"dhcp/dhcpd.conf": "ok 2\n"})
         self.sync()
+        self.write(
+            os.path.join(self.mirror, "dhcp", "scripts", "validate-dhcp"),
+            "open(%r, 'w').write('ran')\n" % boom,
+        )
         self.assertTrue(os.path.exists(os.path.join(self.mirror, "dhcp", "scripts", "validate-dhcp")))
-        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        code, out = self.gate()
         self.assertEqual(code, 1, out)
-        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
-        self.assertIn("validate-dhcp", out)
+        self.assertIn("dhcp: exit", out)
+        self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
+        self.assertFalse(os.path.exists(boom), "leftover mirror validator must not run from outside the snapshot")
 
     def test_a_file_deleted_in_head_but_left_on_the_mirror_blocks_confirmation(self) -> None:
         # #328 finding 5: rsync without --delete leaves a removed zone file; the gate must not confirm.
@@ -749,6 +755,24 @@ class Check(GateCase):
         self.assertEqual(code, 1, out)
         self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
         self.assertIn("extra-zone.yml", out)
+
+    def test_a_blob_replaced_by_a_tree_on_head_is_not_a_mirror_orphan(self) -> None:
+        # #328 finding 5: base had blob dns/foo; HEAD has dns/foo/zone.yml. The mirror path is now a directory — not leftover.
+        self.gate()
+        self.commit({"dns/foo": "was-a-file\n"})
+        self.sync()
+        self.gate()
+        os.unlink(os.path.join(self.clone, "dns", "foo"))
+        self.write(os.path.join(self.clone, "dns", "foo", "zone.yml"), "now-a-tree\n")
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "file-to-tree", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        os.unlink(os.path.join(self.mirror, "dns", "foo"))  # make room for the directory HEAD now has
+        self.sync()
+        self.assertTrue(os.path.isdir(os.path.join(self.mirror, "dns", "foo")))
+        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
 
     def test_an_untracked_file_in_the_mirror_is_never_staged_for_postfix(self):
         # Untracked leftovers are not finding 5 (only base→HEAD deletions); staging still ignores junk.cf.
