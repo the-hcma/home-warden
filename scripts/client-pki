@@ -33,7 +33,7 @@
 #   ./scripts/client-pki encrypt-key [--key-secret-file PATH]   # migrate a plaintext store
 #   ./scripts/client-pki enroll alice-phone --password-file PATH [--legacy]
 #   ./scripts/client-pki rotate alice-phone --password-file PATH [--legacy]
-#   ./scripts/client-pki enroll bob-laptop --csr PATH [--fingerprint HEX] [--out PATH] [--allow-deprecated-key-type]
+#   ./scripts/client-pki enroll bob-laptop --csr PATH [--fingerprint HEX] [--out PATH]
 #   ./scripts/client-pki rotate bob-laptop --csr PATH [--fingerprint HEX] [--out PATH]
 #   ./scripts/client-pki revoke 0x<old serial>                 # once rotated
 #   ./scripts/client-pki revoke alice-phone

@@ -64,7 +64,7 @@ client_pki_note_issued_but_unwritten() {
 }
 
 # enroll <cn> (--password-file PATH [--legacy] | --csr PATH [--fingerprint HEX]
-# [--out PATH] [--allow-deprecated-key-type]): issue a device's first certificate.
+# [--out PATH]): issue a device's first certificate.
 client_pki_enroll() {
   local cn previous rc=0
   client_pki_parse_device_args "enroll" "$@" || return
@@ -116,7 +116,7 @@ client_pki_csr_fingerprint() {
     echo "client-pki: tiny-pki refuses this CSR (see above); have the device generate a new one" >&2
     return 1
   fi
-  client_pki_check_csr_key "${summary}" "${client_pki_device_allow_deprecated}" || return
+  client_pki_check_csr_key "${summary}" || return
   fingerprint="$(awk '/^public key sha256 / { print $4 }' <<<"${summary}")"
   if [[ -z "${fingerprint}" ]]; then
     echo "client-pki: tiny-pki printed no public-key fingerprint for ${csr}; nothing issued" >&2
@@ -160,9 +160,6 @@ client_pki_sign_csr() {
   local fingerprint out snapshot_dir snapshot rc=0
   local -a extra=("$@")
 
-  if ((client_pki_device_allow_deprecated)); then
-    extra+=(--allow-deprecated-key-type)
-  fi
   snapshot_dir="$(mktemp -d "${TMPDIR:-/tmp}/client-pki-csr.XXXXXX")" || return
   # The script ends after this verb, so an EXIT trap also covers Ctrl-C.
   # shellcheck disable=SC2064 # expand the directory now, not when the trap fires
@@ -213,17 +210,15 @@ client_pki_locked() {
 client_pki_device_usage() {
   local -r device_verb="$1"
   echo "usage: client-pki ${device_verb} <cn> --password-file PATH [--legacy]" >&2
-  echo "       client-pki ${device_verb} <cn> --csr PATH [--fingerprint HEX] [--out PATH]" \
-    "[--allow-deprecated-key-type]" >&2
+  echo "       client-pki ${device_verb} <cn> --csr PATH [--fingerprint HEX] [--out PATH]" >&2
 }
 
 # Parse `<cn>` plus either `--password-file PATH [--legacy]` or `--csr PATH
-# [--fingerprint HEX] [--out PATH] [--allow-deprecated-key-type]` into
+# [--fingerprint HEX] [--out PATH]` into
 # client_pki_device_*.
 client_pki_parse_device_args() {
   local -r device_verb="$1"
   shift
-  client_pki_device_allow_deprecated=0
   client_pki_device_cn=""
   client_pki_device_csr=""
   client_pki_device_fingerprint=""
@@ -233,10 +228,6 @@ client_pki_parse_device_args() {
 
   while (($# > 0)); do
     case "$1" in
-      --allow-deprecated-key-type)
-        client_pki_device_allow_deprecated=1
-        shift
-        ;;
       --legacy)
         client_pki_device_legacy=1
         shift
@@ -286,9 +277,8 @@ client_pki_parse_device_args() {
     client_pki_device_usage "${device_verb}"
     return 2
   fi
-  if [[ -n "${client_pki_device_fingerprint}" || -n "${client_pki_device_out}" ]] ||
-    ((client_pki_device_allow_deprecated)); then
-    echo "client-pki: --fingerprint, --out and --allow-deprecated-key-type go with --csr" >&2
+  if [[ -n "${client_pki_device_fingerprint}" || -n "${client_pki_device_out}" ]]; then
+    echo "client-pki: --fingerprint and --out go with --csr" >&2
     client_pki_device_usage "${device_verb}"
     return 2
   fi
@@ -296,7 +286,7 @@ client_pki_parse_device_args() {
 }
 
 # rotate <cn> (--password-file PATH [--legacy] | --csr PATH [--fingerprint HEX]
-# [--out PATH] [--allow-deprecated-key-type]): issue a replacement while the current certificate stays
+# [--out PATH]): issue a replacement while the current certificate stays
 # valid, and print the serials to revoke once the device has the new one.
 client_pki_rotate() {
   local cn previous rc=0

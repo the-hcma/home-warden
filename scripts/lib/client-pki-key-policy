@@ -1,44 +1,43 @@
 #!/usr/bin/env bash
 # scripts/lib/client-pki-key-policy — which keys home-warden's client CA will
-# issue for: ECDSA P-384, or RSA of 3072 bits or more. P-256 is deprecated and
-# needs --allow-deprecated-key-type (or TINY_PKI_ALLOW_DEPRECATED_KEY_TYPE=1,
-# which tiny-pki reads too), for a device that can't do better; nothing lets
-# a smaller RSA key through. Certificates already issued are left alone.
+# issue for: ECDSA P-384, or RSA of 3072 bits or more. P-256 is no longer
+# issued (this wrapper refuses it whatever tiny-pki version is pinned; 2.0 does
+# too, with no opt-in) and nothing lets a smaller RSA key through. Certificates already issued are left alone.
 # Sourced by scripts/client-pki, which defines client_pki_tiny_pki. See
 # docs/client-pki.md and the-hcma/home-warden#325.
 
 readonly client_pki_min_rsa_bits=3072
 
-client_pki_p256_allowed() {
-  local -r opted_in="$1"
-  ((opted_in)) || [[ "${TINY_PKI_ALLOW_DEPRECATED_KEY_TYPE:-}" == 1 ]]
+# Refuse a P-256 key before tiny-pki is asked for a CA secret.
+client_pki_refuse_p256() {
+  echo "client-pki: P-256 keys are no longer issued; use ec-p384 or RSA ${client_pki_min_rsa_bits} or more;" \
+    "nothing issued" >&2
+  return 1
 }
 
-# Refuse a P-256 key that wasn't opted in to, and warn about one that was.
-client_pki_check_p256() {
-  local -r opted_in="$1"
+# Refuse the retired --allow-deprecated-key-type, whichever tiny-pki is pinned:
+# 1.1 still takes it, 2.0 doesn't, and nothing here honours it any more.
+client_pki_reject_retired_flag() {
+  local arg
 
-  if ! client_pki_p256_allowed "${opted_in}"; then
-    echo "client-pki: P-256 keys are deprecated; use ec-p384 or RSA ${client_pki_min_rsa_bits} or more" \
-      "(--allow-deprecated-key-type for a device that can't); nothing issued" >&2
-    return 1
-  fi
-  echo "client-pki: WARNING: issuing for a deprecated P-256 key; replace the device or token when you can" >&2
+  for arg in "$@"; do
+    if [[ "${arg}" == --allow-deprecated-key-type ]]; then
+      echo "client-pki: --allow-deprecated-key-type is gone: P-256 is no longer issued; nothing issued" >&2
+      return 1
+    fi
+  done
 }
 
 # Check the --key-type and --key-size given to create or init, every occurrence
 # of them. A value must follow its flag directly: tiny-pki's launcher removes
 # options such as --color from anywhere on the line before the command sees it.
 client_pki_check_key_flags() {
-  local arg flag="" opted_in=0 wants_p256=0 value
+  local flag="" value
   local -a args=("$@")
   local index
 
-  for arg in "${args[@]}"; do
-    if [[ "${arg}" == --allow-deprecated-key-type ]]; then
-      opted_in=1
-    fi
-  done
+  client_pki_reject_retired_flag "$@" || return
+
   for ((index = 0; index < ${#args[@]}; index++)); do
     flag="${args[index]}"
     if [[ "${flag}" != --key-size && "${flag}" != --key-type ]]; then
@@ -56,22 +55,21 @@ client_pki_check_key_flags() {
     fi
     case "${value,,}" in
       ec-p384 | rsa) ;;
-      ec-p256) wants_p256=1 ;;
+      ec-p256)
+        client_pki_refuse_p256
+        return 1
+        ;;
       *)
         echo "client-pki: --key-type must be rsa or ec-p384; nothing issued" >&2
         return 1
         ;;
     esac
   done
-  if ((wants_p256)); then
-    client_pki_check_p256 "${opted_in}"
-  fi
 }
 
 # Check the key line of <summary>, tiny-pki's `inspect` output for a CSR.
 client_pki_check_csr_key() {
   local -r summary="$1"
-  local -r opted_in="$2"
   local key type size
 
   key="$(awk '$1 == "key" { print $2, $3 }' <<<"${summary}")"
@@ -81,7 +79,10 @@ client_pki_check_csr_key() {
   fi
   read -r type size <<<"${key}"
   case "${type}" in
-    ec-p256) client_pki_check_p256 "${opted_in}" ;;
+    ec-p256)
+      client_pki_refuse_p256
+      return 1
+      ;;
     ec-p384) ;;
     rsa)
       if [[ ! "${size}" =~ ^[0-9]+$ ]] || ((size < client_pki_min_rsa_bits)); then
@@ -101,11 +102,12 @@ client_pki_check_csr_key() {
 # signing both read a private copy, so the file can't change in between.
 client_pki_sign_passthrough() {
   local -a args=("$@")
-  local csr_index=-1 index opted_in=0 snapshot_dir summary
+  local csr_index=-1 index snapshot_dir summary
+
+  client_pki_reject_retired_flag "$@" || return
 
   for ((index = 0; index < ${#args[@]}; index++)); do
     case "${args[index]}" in
-      --allow-deprecated-key-type) opted_in=1 ;;
       --csr)
         if ((csr_index >= 0)) || [[ -z "${args[index + 1]:-}" || "${args[index + 1]}" == -* ]]; then
           echo "client-pki: give --csr once, followed by its file; nothing issued" >&2
@@ -135,6 +137,6 @@ client_pki_sign_passthrough() {
     echo "client-pki: could not read the CSR; nothing issued" >&2
     return 1
   fi
-  client_pki_check_csr_key "${summary}" "${opted_in}" || return
+  client_pki_check_csr_key "${summary}" || return
   client_pki_tiny_pki sign "${args[@]}"
 }
