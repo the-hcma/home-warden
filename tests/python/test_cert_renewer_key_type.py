@@ -100,8 +100,9 @@ def test_only_limits_the_run_to_one_listed_domain(tmp_path: Path) -> None:
     (tmp_path / "certbot-domains").write_text("app.example.com\nother.example.com\n")
     result = _run(tmp_path, args=("--dry-run", "--only", "other.example.com"), keep_domains=True)
     assert result.returncode == 0, result.stderr
-    args = _certbot_args(tmp_path)
-    assert "other.example.com" in args and "app.example.com" not in args
+    calls = _certbot_args(tmp_path).splitlines()
+    assert len(calls) == 1, calls  # the stub appends, so a second domain would be a second line
+    assert "other.example.com" in calls[0] and "app.example.com" not in calls[0]
 
 
 @pytest.mark.parametrize("args", [("--only",), ("--only", "--dry-run"), ("--only", "unlisted.example.com")])
@@ -123,7 +124,7 @@ def _run(
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     certbot = tmp_path / "certbot"
-    certbot.write_text('#!/usr/bin/env bash\necho "$@" >"$(dirname "$0")/args"\n')
+    certbot.write_text('#!/usr/bin/env bash\necho "$@" >>"$(dirname "$0")/args"\n')
     certbot.chmod(0o755)
     domains = tmp_path / "certbot-domains"
     if not keep_domains:
