@@ -315,46 +315,69 @@ def test_the_wrapper_waits_while_index_lock_exists(tmp_path: Path) -> None:
 
 def test_the_wrapper_resets_the_clean_streak_when_the_file_goes_dirty_again(tmp_path: Path) -> None:
     """A mid-settle dirty after a clean poll must clear the streak (consecutive cleans, not total)."""
-    repo, target = _init_declared_repo(tmp_path)
+    _repo, target = _init_declared_repo(tmp_path)
+    real_git = shutil.which("git")
+    assert real_git is not None
 
     stub = tmp_path / "stub-sync"
     seen = tmp_path / "seen"
     stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\nexit 0\n")
     stub.chmod(0o755)
 
-    # Polls sleep 1s. With STABLE=2 and no reset: clean@0 (1) → dirty@0.3 → clean@1.5 keeps
-    # a stale streak and a clean@2 reaches 2. With reset, that clean@2 is only streak 1, so a
-    # further poll is required (~3s+).
-    flapper = tmp_path / "flapper"
-    flapper.write_text(
+    # Controlled status sequence (not wall-clock): clean → dirty → clean → clean.
+    # With STABLE=2 and no reset on dirty, the third clean would finish early; with reset,
+    # four polls are required. Log each observation and assert that sequence.
+    poll_log = tmp_path / "status-polls"
+    seq_file = tmp_path / "status-sequence"
+    # One line per status poll: empty = clean porcelain, non-empty = dirty.
+    seq_file.write_text("\n M dns/external.yml\n\n\n")
+    counter = tmp_path / "status-counter"
+    counter.write_text("0\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    git_stub = bin_dir / "git"
+    git_stub.write_text(
         "#!/usr/bin/env bash\n"
-        f"sleep 0.3\n"
-        f"printf '%s\\n' 'zone: example.com' 'records: {{}}' '# mid-dirty' >{shlex.quote(str(target))}\n"
-        f"sleep 1.2\n"
-        f"git -C {shlex.quote(str(repo))} checkout -- dns/external.yml\n"
+        "set -euo pipefail\n"
+        f"real={shlex.quote(real_git)}\n"
+        f"seq_file={shlex.quote(str(seq_file))}\n"
+        f"counter={shlex.quote(str(counter))}\n"
+        f"poll_log={shlex.quote(str(poll_log))}\n"
+        "is_status=0\n"
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == status ]]; then is_status=1; fi\n'
+        "done\n"
+        "if ((is_status)); then\n"
+        '  n=$(cat -- "$counter")\n'
+        '  printf \'%s\\n\' "$((n + 1))" >"$counter"\n'
+        '  line=$(sed -n "$((n + 1))p" -- "$seq_file" || true)\n'
+        '  if [[ -z "$line" ]]; then\n'
+        "    printf 'clean\\n' >>\"$poll_log\"\n"
+        "  else\n"
+        "    printf 'dirty\\n' >>\"$poll_log\"\n"
+        "    printf '%s\\n' \"$line\"\n"
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'exec "$real" "$@"\n'
     )
-    flapper.chmod(0o755)
-    flapper_proc = subprocess.Popen([str(flapper)], cwd=tmp_path)
-    started = time.monotonic()
-    try:
-        result = _run_wrapper(
-            tmp_path,
-            str(target),
-            env={
-                "DECLARED_DNS_SYNC_BIN": str(stub),
-                "DECLARED_DNS_SETTLE_SEC": "20",
-                "DECLARED_DNS_SETTLE_STABLE": "2",
-            },
-            timeout=35,
-        )
-    finally:
-        flapper_proc.wait(timeout=15)
+    git_stub.chmod(0o755)
 
-    elapsed = time.monotonic() - started
+    result = _run_wrapper(
+        tmp_path,
+        str(target),
+        env={
+            "DECLARED_DNS_SYNC_BIN": str(stub),
+            "DECLARED_DNS_SETTLE_SEC": "20",
+            "DECLARED_DNS_SETTLE_STABLE": "2",
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        },
+        timeout=35,
+    )
+
     assert result.returncode == 0, result.stderr
     assert seen.read_text().strip() == f"--declared {target} --require-committed"
-    assert elapsed >= 2.8
-    assert flapper_proc.returncode == 0
+    assert poll_log.read_text().splitlines()[:4] == ["clean", "dirty", "clean", "clean"]
 
 
 def test_the_wrapper_still_runs_after_the_settle_deadline(tmp_path: Path) -> None:

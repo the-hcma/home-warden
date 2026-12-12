@@ -15,7 +15,7 @@ When `scripts/setup-service` runs on the designated host and `HOME_REPO_DIR` hol
 
 `--declared` and `--export` do not take `--target`, `--service`, `--dns-only`, `--old-target` or `--proxied`: the file carries each record's own addresses, TTL and proxied flag (`ttl` defaults to automatic, `proxied` to off; a proxied record must have an automatic `ttl`, because Cloudflare reports automatic for it and any other value would show as a change on every run). The `DNS_SYNC_TARGET` environment variable is not a conflict. Flags must be spelled in full: an abbreviation such as `--targ` is refused, so it can never slip past that check.
 
-`--require-committed` exits 2 without writing (and without mail) when the file is missing from a git checkout, never committed, has uncommitted changes, the bytes read for the apply are not exactly the working-tree form of the pinned commit's blob (a pull rewriting the file underfoot; compared via `git cat-file --filters` from the repo root so directory-anchored checkout filters still match and a clean-filter collision cannot hide a DNS-value change), or git times out / cannot be run. The pinned commit id may be SHA-1 (40 hex) or SHA-256 (64 hex). The path and timer always pass it via `scripts/declared-dns-sync`. A manual apply without the flag still warns in the mail and applies (today's behaviour).
+`--require-committed` exits 2 without writing (and without mail) when the file is missing from a git checkout, never committed, has uncommitted changes, the bytes read for the apply are not exactly the filter-rendered working-tree form of the pinned commit's blob (a pull rewriting the file underfoot; compared via `git cat-file --filters` from the repo root so directory-anchored `eol=` / smudge checkouts still match), or git times out / cannot be run. That is filter-rendered equality, not a guarantee that a round-trip clean/smudge pair in the host's git config cannot change a DNS value while `git status` stays clean — refuse filters that rewrite record content on this host. The pinned commit id may be SHA-1 (40 hex) or SHA-256 (64 hex). The path and timer always pass it via `scripts/declared-dns-sync`. A manual apply without the flag still warns in the mail and applies (today's behaviour).
 
 ## What it touches
 
@@ -65,17 +65,20 @@ Units carry `ConditionHost` for the host `setup-service` expanded them on, and `
 ```bash
 # Skip the if-body when the units were never installed (manual --declared only).
 # Chain restore with && so a failed disable/stop does not rewrite Cloudflare while automation is still up.
+# Do not put enable in this block: a failed restore must leave automation off.
 if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 ||
    systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then
   sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer &&
   sudo systemctl stop home-warden-declared-dns.service
 fi &&
 ./scripts/dns-sync --restore <snapshot>
-# revert the committed dns/external.yml to the pre-change revision (PR revert or checkout), then:
-sudo systemctl enable --now home-warden-declared-dns.path home-warden-declared-dns.timer
 ```
 
-Do not re-enable the path or timer until the declaration on disk matches what Cloudflare should hold.
+Only after that restore succeeds **and** the committed `dns/external.yml` matches what Cloudflare should hold (PR revert or checkout of the pre-change revision), re-enable in a separate step:
+
+```bash
+sudo systemctl enable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+```
 
 ## Before the first real apply
 
