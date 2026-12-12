@@ -62,13 +62,17 @@ certbot_elliptic_curve="${CERTBOT_ELLIPTIC_CURVE:-secp384r1}"
 certbot_rsa_key_size="${CERTBOT_RSA_KEY_SIZE:-3072}"
 service_group="$(hw_service_group "")"
 dry_run=0
+force_renewal=0
+only_domain=""
 
 usage() {
   cat <<'EOF'
-Usage: cert-renewer [--dry-run] [-h|--help]
+Usage: cert-renewer [--dry-run] [--force-renewal] [--only DOMAIN] [-h|--help]
 
 Obtain or renew certificates listed in CERTBOT_DOMAINS_FILE (DNS-01 Cloudflare).
-  --dry-run   Pass --dry-run to certbot (no lasting cert changes)
+  --dry-run          Pass --dry-run to certbot (no lasting cert changes)
+  --force-renewal    Renew existing lineages now, with the configured key type (re-issue after a key policy change)
+  --only DOMAIN      Handle just this domain from the domains file
 
 In a linked git worktree, runs scripts/link-runtime-conf first so conf/
 secrets resolve from the primary clone (unless CERT_RENEWER_RELINK_CONF=0).
@@ -78,6 +82,15 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) dry_run=1 ;;
+    --force-renewal) force_renewal=1 ;;
+    --only)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "cert-renewer: --only needs a domain" >&2
+        exit 2
+      fi
+      only_domain="$2"
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
@@ -216,11 +229,28 @@ mkdir -p "${certbot_config_dir}" "${scratch_dir}/logs/certbot" "${scratch_dir}/c
 
 domains=()
 load_domains domains
+if [[ -n "${only_domain}" ]]; then
+  only_found=0
+  for domain in "${domains[@]}"; do
+    if [[ "${domain}" == "${only_domain}" ]]; then
+      only_found=1
+    fi
+  done
+  if ((only_found == 0)); then
+    echo "cert-renewer: --only ${only_domain}: not listed in ${certbot_domains_file}" >&2
+    exit 2
+  fi
+  domains=("${only_domain}")
+fi
 echo "cert-renewer: config-dir=${certbot_config_dir} domains=${#domains[@]} dry_run=${dry_run} dns_propagation=${dns_propagation_seconds}s key=${key_args[*]}"
 
 dry_run_args=()
 if ((dry_run)); then
   dry_run_args+=(--dry-run)
+fi
+renew_args=()
+if ((force_renewal)); then
+  renew_args+=(--force-renewal)
 fi
 
 cf_args=(
@@ -256,6 +286,7 @@ for domain in "${domains[@]}"; do
       --cert-name "${domain}" \
       --non-interactive \
       "${key_args[@]}" \
+      "${renew_args[@]}" \
       "${dry_run_args[@]}"
   else
     if [[ -e "${certbot_config_dir}/live/${domain}" ]] || [[ -e "${certbot_config_dir}/archive/${domain}" ]] || [[ -f "${renewal_conf}" ]]; then

@@ -39,7 +39,7 @@ def test_a_renewal_passes_the_key_type_too(tmp_path: Path) -> None:
 
 
 def test_rsa_is_asked_for_at_3072_bits_by_default(tmp_path: Path) -> None:
-    result = _run(tmp_path, CERTBOT_KEY_TYPE="rsa")
+    result = _run(tmp_path, env={"CERTBOT_KEY_TYPE": "rsa"})
     assert result.returncode == 0, result.stderr
     args = _certbot_args(tmp_path)
     assert "--key-type rsa --rsa-key-size 3072" in args
@@ -47,7 +47,7 @@ def test_rsa_is_asked_for_at_3072_bits_by_default(tmp_path: Path) -> None:
 
 
 def test_rsa_size_can_be_raised(tmp_path: Path) -> None:
-    result = _run(tmp_path, CERTBOT_KEY_TYPE="rsa", CERTBOT_RSA_KEY_SIZE="4096")
+    result = _run(tmp_path, env={"CERTBOT_KEY_TYPE": "rsa", "CERTBOT_RSA_KEY_SIZE": "4096"})
     assert result.returncode == 0, result.stderr
     assert "--rsa-key-size 4096" in _certbot_args(tmp_path)
 
@@ -66,9 +66,47 @@ def test_rsa_size_can_be_raised(tmp_path: Path) -> None:
 def test_a_disallowed_key_setting_is_a_usage_error_and_certbot_never_runs(
     tmp_path: Path, env: dict[str, str], message: str
 ) -> None:
-    result = _run(tmp_path, **env)
+    result = _run(tmp_path, env=env)
     assert result.returncode == 2
     assert message in result.stderr
+    assert not (tmp_path / "args").exists()
+
+
+def _existing_lineage(tmp_path: Path, domain: str) -> None:
+    certs = tmp_path / "conf" / "certs"
+    (certs / "live" / domain).mkdir(parents=True)
+    (certs / "live" / domain / "fullchain.pem").write_text("cert")
+    (certs / "renewal").mkdir(exist_ok=True)
+    (certs / "renewal" / f"{domain}.conf").write_text("# certbot renewal profile\n")
+
+
+def test_force_renewal_re_issues_an_existing_lineage_with_the_configured_key(tmp_path: Path) -> None:
+    _existing_lineage(tmp_path, "app.example.com")
+    result = _run(tmp_path, args=("--dry-run", "--force-renewal"))
+    assert result.returncode == 0, result.stderr
+    args = _certbot_args(tmp_path)
+    assert args.startswith("renew ") and "--force-renewal" in args
+    assert "--key-type ecdsa --elliptic-curve secp384r1" in args
+
+
+def test_a_plain_renewal_does_not_force_anything(tmp_path: Path) -> None:
+    _existing_lineage(tmp_path, "app.example.com")
+    assert _run(tmp_path).returncode == 0
+    assert "--force-renewal" not in _certbot_args(tmp_path)
+
+
+def test_only_limits_the_run_to_one_listed_domain(tmp_path: Path) -> None:
+    (tmp_path / "certbot-domains").write_text("app.example.com\nother.example.com\n")
+    result = _run(tmp_path, args=("--dry-run", "--only", "other.example.com"), keep_domains=True)
+    assert result.returncode == 0, result.stderr
+    args = _certbot_args(tmp_path)
+    assert "other.example.com" in args and "app.example.com" not in args
+
+
+@pytest.mark.parametrize("args", [("--only",), ("--only", "--dry-run"), ("--only", "unlisted.example.com")])
+def test_only_needs_a_listed_domain_and_certbot_never_runs_otherwise(tmp_path: Path, args: tuple[str, ...]) -> None:
+    result = _run(tmp_path, args=args)
+    assert result.returncode == 2
     assert not (tmp_path / "args").exists()
 
 
@@ -76,15 +114,22 @@ def _certbot_args(tmp_path: Path) -> str:
     return (tmp_path / "args").read_text()
 
 
-def _run(tmp_path: Path, **extra_env: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    tmp_path: Path,
+    *,
+    args: tuple[str, ...] = ("--dry-run",),
+    keep_domains: bool = False,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     certbot = tmp_path / "certbot"
     certbot.write_text('#!/usr/bin/env bash\necho "$@" >"$(dirname "$0")/args"\n')
     certbot.chmod(0o755)
     domains = tmp_path / "certbot-domains"
-    domains.write_text("app.example.com\n")
+    if not keep_domains:
+        domains.write_text("app.example.com\n")
     credentials = tmp_path / "cloudflare.ini"
     credentials.write_text("dns_cloudflare_api_token=placeholder\n")
-    env = {
+    run_env = {
         **os.environ,
         "CERTBOT": str(certbot),
         "CERTBOT_DOMAINS_FILE": str(domains),
@@ -96,6 +141,6 @@ def _run(tmp_path: Path, **extra_env: str) -> subprocess.CompletedProcess[str]:
         "SERVICE_GROUP": "",
     }
     for name in ("CERTBOT_ELLIPTIC_CURVE", "CERTBOT_KEY_TYPE", "CERTBOT_RSA_KEY_SIZE"):
-        env.pop(name, None)
-    env.update(extra_env)
-    return subprocess.run([str(CERT_RENEWER), "--dry-run"], capture_output=True, env=env, text=True, timeout=90)
+        run_env.pop(name, None)
+    run_env.update(env or {})
+    return subprocess.run([str(CERT_RENEWER), *args], capture_output=True, env=run_env, text=True, timeout=90)

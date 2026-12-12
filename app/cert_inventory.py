@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from app.timefmt import format_timestamp, to_utc_iso
@@ -220,7 +221,7 @@ def _read_lineage(certs_live_dir: Path, name: str) -> _Lineage | None:
 def _key_type(cert: x509.Certificate) -> str | None:
     try:
         key = cert.public_key()
-    except ValueError:  # a key type this cryptography build cannot load
+    except (UnsupportedAlgorithm, ValueError):  # a key type this cryptography build cannot load
         return None
     if isinstance(key, ec.EllipticCurvePublicKey):
         curve = key.curve.name

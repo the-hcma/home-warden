@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
@@ -19,7 +20,12 @@ from app.cert_inventory import list_managed_certificates, read_certbot_domains
 
 
 def make_lineage(
-    live_dir: Path, name: str, *, days: int = 365, sans: list[str] | None = None, key: object | None = None
+    live_dir: Path,
+    name: str,
+    *,
+    days: int = 365,
+    sans: list[str] | None = None,
+    key: ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey | None = None,
 ) -> None:
     # P-384 by default: it is what cert-renewer asks certbot for, so a plain fixture has no key drift (#324).
     key = key or ec.generate_private_key(ec.SECP384R1())
@@ -65,6 +71,15 @@ def test_an_rsa_certificate_below_3072_bits_is_flagged_as_key_drift(tmp_path: Pa
 
     assert row.key_type == "rsa-2048"
     assert any("rsa-2048" in finding and "below rsa-3072" in finding for finding in row.findings)
+
+
+def test_a_key_the_library_cannot_load_gives_no_key_type_instead_of_an_error(tmp_path: Path) -> None:
+    make_lineage(tmp_path, "odd.example.com")
+    with patch.object(x509.Certificate, "public_key", side_effect=UnsupportedAlgorithm("no such key")):
+        row = _rows(tmp_path, catalog={"services": []}, domains=None)["odd.example.com"]
+
+    assert row.key_type is None
+    assert row.status == "ok"
 
 
 def test_another_lineage_covering_the_name_does_not_make_it_servable(tmp_path: Path) -> None:
