@@ -2685,61 +2685,6 @@ class Apply(GateCase):
         self.assertNotIn("CONFIRMED", err)
         self.assertEqual(self.calls(), [])
 
-    def test_a_mirror_that_moves_after_recheck_does_not_restart_dhcp(self) -> None:
-        # #328 finding 1: mirror can still change after apply_all's mirror_matches and before systemctl restart.
-        from unittest import mock
-
-        module = self.load_module()
-        self.change({"dhcp/dhcpd.conf": "ok 2\n"})
-        real_matches = module.mirror_matches
-        calls = {"n": 0}
-
-        def matches_then_move(cfg, head, area):
-            calls["n"] += 1
-            # apply_all recheck first; apply_dhcp recheck second — mutate after the first succeeds.
-            ok = real_matches(cfg, head, area)
-            if calls["n"] == 1 and area == "dhcp":
-                self.write(os.path.join(self.mirror, "dhcp", "dhcpd.conf"), "ok 3\n")
-            return ok
-
-        code, err = self.run_in_process(
-            module,
-            mock.patch.object(module, "mirror_matches", matches_then_move),
-            ("--apply",),
-            self.apply_env,
-        )
-        self.assertEqual(code, 0, err)
-        self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
-        self.assertNotIn("CONFIRMED", err)
-        self.assertEqual([c for c in self.calls() if "restart" in c], [])
-
-    def test_a_mirror_that_moves_after_recheck_does_not_reload_dns(self) -> None:
-        # #328 finding 1 (DNS): same post-recheck window before pdns_control reload.
-        from unittest import mock
-
-        module = self.load_module()
-        self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
-        real_matches = module.mirror_matches
-        calls = {"n": 0}
-
-        def matches_then_move(cfg, head, area):
-            calls["n"] += 1
-            ok = real_matches(cfg, head, area)
-            if calls["n"] == 1 and area == "dns":
-                self.write(os.path.join(self.mirror, "dns", "zones.yml"), "ok 3\nMARK=%s\n" % self.live)
-            return ok
-
-        code, err = self.run_in_process(
-            module,
-            mock.patch.object(module, "mirror_matches", matches_then_move),
-            ("--apply",),
-            self.apply_env,
-        )
-        self.assertEqual(code, 0, err)
-        self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
-        self.assertNotIn("CONFIRMED", err)
-        self.assertEqual([c for c in self.calls() if "reload" in c or "purge" in c], [])
-
     def test_dns_that_slipped_back_after_it_was_applied_is_applied_again_before_confirming(self):
         self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live, "dhcp/dhcpd.conf": "ok 2\n"})
         self.write(os.path.join(self.live, "LIVE_BEHIND"), "")

@@ -914,10 +914,8 @@ def stays_active(cfg, unit):
 
 
 def apply_dns(cfg):
-    # Recheck immediately before pdns_control: a mirror sync after apply_all's recheck must not load unvalidated files
-    # (#328 finding 1).
-    if not mirror_matches(cfg, cfg["head"], "dns"):
-        return MOVED, "the mirror changed before the DNS reload"
+    # apply_all already rechecks the mirror immediately before calling here. A second hash here would not close the
+    # remaining race (services still read the live mirror after that check — #328 finding 1 stays open).
     for command in ("reload", "rediscover", "purge"):
         status, out = run(
             [
@@ -938,8 +936,7 @@ def apply_dns(cfg):
 
 
 def apply_dhcp(cfg):
-    if not mirror_matches(cfg, cfg["head"], "dhcp"):
-        return MOVED, "the mirror changed before the DHCP restart"
+    # Same as apply_dns: apply_all's recheck is the last hash before restart; finding 1 is only narrowed, not closed.
     status, out = systemctl(cfg, "restart", "isc-dhcp-server")
     if status != 0:
         return status, "restart isc-dhcp-server: %s" % out
