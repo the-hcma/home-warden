@@ -20,7 +20,8 @@
 #   CERTBOT_KEY_TYPE       default: ecdsa (or rsa) — the key type certbot is asked for, so certbot's own
 #                          default (P-256) never decides it (#324); applies to new and renewed certificates
 #   CERTBOT_ELLIPTIC_CURVE default: secp384r1 (the only curve accepted; P-256 is not issued)
-#   CERTBOT_RSA_KEY_SIZE   default: 3072 (3072 to 4096; only used when CERTBOT_KEY_TYPE=rsa)
+#   CERTBOT_RSA_KEY_SIZE   default: 3072 (3072 or 4096, the sizes Let's Encrypt accepts at that strength;
+#                          only used when CERTBOT_KEY_TYPE=rsa)
 #   SERVICE_GROUP          default: the installed home-warden-nginx.service's Group= (the group it
 #                          reads certs through; skipped when the unit has no Group=)
 #
@@ -199,11 +200,11 @@ case "${certbot_key_type}" in
     key_args=(--key-type ecdsa --elliptic-curve "${certbot_elliptic_curve}")
     ;;
   rsa)
-    if [[ ! "${certbot_rsa_key_size}" =~ ^[0-9]{4}$ ]] || ((10#${certbot_rsa_key_size} < 3072 || 10#${certbot_rsa_key_size} > 4096)); then
-      echo "cert-renewer: CERTBOT_RSA_KEY_SIZE must be 3072 to 4096, got '${certbot_rsa_key_size}'" >&2
+    if [[ "${certbot_rsa_key_size}" != 3072 && "${certbot_rsa_key_size}" != 4096 ]]; then
+      echo "cert-renewer: CERTBOT_RSA_KEY_SIZE must be 3072 or 4096, got '${certbot_rsa_key_size}'" >&2
       exit 2
     fi
-    key_args=(--key-type rsa --rsa-key-size "$((10#${certbot_rsa_key_size}))")
+    key_args=(--key-type rsa --rsa-key-size "${certbot_rsa_key_size}")
     ;;
   *)
     echo "cert-renewer: CERTBOT_KEY_TYPE must be ecdsa or rsa, got '${certbot_key_type}'" >&2

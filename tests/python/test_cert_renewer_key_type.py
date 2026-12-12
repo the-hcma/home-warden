@@ -57,11 +57,12 @@ def test_rsa_size_can_be_raised(tmp_path: Path) -> None:
     [
         ({"CERTBOT_ELLIPTIC_CURVE": "secp256r1"}, "CERTBOT_ELLIPTIC_CURVE must be secp384r1"),
         ({"CERTBOT_KEY_TYPE": "ed25519"}, "CERTBOT_KEY_TYPE must be ecdsa or rsa"),
-        ({"CERTBOT_KEY_TYPE": "rsa", "CERTBOT_RSA_KEY_SIZE": "2048"}, "CERTBOT_RSA_KEY_SIZE must be 3072 to 4096"),
-        ({"CERTBOT_KEY_TYPE": "rsa", "CERTBOT_RSA_KEY_SIZE": "8192"}, "CERTBOT_RSA_KEY_SIZE must be 3072 to 4096"),
-        ({"CERTBOT_KEY_TYPE": "rsa", "CERTBOT_RSA_KEY_SIZE": "abc"}, "CERTBOT_RSA_KEY_SIZE must be 3072 to 4096"),
+        ({"CERTBOT_KEY_TYPE": "rsa", "CERTBOT_RSA_KEY_SIZE": "2048"}, "CERTBOT_RSA_KEY_SIZE must be 3072 or 4096"),
+        ({"CERTBOT_KEY_TYPE": "rsa", "CERTBOT_RSA_KEY_SIZE": "8192"}, "CERTBOT_RSA_KEY_SIZE must be 3072 or 4096"),
+        ({"CERTBOT_KEY_TYPE": "rsa", "CERTBOT_RSA_KEY_SIZE": "3584"}, "CERTBOT_RSA_KEY_SIZE must be 3072 or 4096"),
+        ({"CERTBOT_KEY_TYPE": "rsa", "CERTBOT_RSA_KEY_SIZE": "abc"}, "CERTBOT_RSA_KEY_SIZE must be 3072 or 4096"),
     ],
-    ids=["p256", "ed25519", "rsa-2048", "rsa-8192", "rsa-garbage"],
+    ids=["p256", "ed25519", "rsa-2048", "rsa-8192", "rsa-3584", "rsa-garbage"],
 )
 def test_a_disallowed_key_setting_is_a_usage_error_and_certbot_never_runs(
     tmp_path: Path, env: dict[str, str], message: str
@@ -135,6 +136,7 @@ def _run(
         "CERTBOT_DOMAINS_FILE": str(domains),
         "CLOUDFLARE_CREDENTIALS": str(credentials),
         "CONF_DIR": str(tmp_path / "conf"),
+        "CERTBOT_CONFIG_DIR": str(tmp_path / "conf" / "certs"),
         "HOME_WARDEN_RELOAD": "0",
         "HOME_WARDEN_SKIP_HOST_GUARD": "1",
         "SCRATCH_DIR": str(tmp_path / "scratch"),

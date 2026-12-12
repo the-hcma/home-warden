@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `CERTBOT_KEY_TYPE` | `ecdsa` | `ecdsa` or `rsa` |
 | `CERTBOT_ELLIPTIC_CURVE` | `secp384r1` | the only curve accepted; P-256 is refused |
-| `CERTBOT_RSA_KEY_SIZE` | `3072` | 3072 to 4096; used only with `CERTBOT_KEY_TYPE=rsa` |
+| `CERTBOT_RSA_KEY_SIZE` | `3072` | `3072` or `4096`; used only with `CERTBOT_KEY_TYPE=rsa` |
 
 Let's Encrypt issues RSA and ECDSA on P-256 or P-384 only, not Ed25519. P-384 is still a NIST curve. If you want no NIST curve at all, set `CERTBOT_KEY_TYPE=rsa`: that is the one-line change, and the next steps are the same.
 
@@ -39,7 +39,9 @@ Use the renewer itself, not a hand-typed `certbot` line: it knows the work and l
 ```bash
 set -a; . ~/.config/home-warden-certbot.env; set +a   # the same environment the timer has
 ./scripts/cert-renewer --dry-run --force-renewal --only app.example.com
-./scripts/cert-renewer --force-renewal --only app.example.com
+HOME_WARDEN_RELOAD=1 ./scripts/cert-renewer --force-renewal --only app.example.com
 ```
+
+The timer reloads nginx in its unit's `ExecStartPost`, and the unit sets `HOME_WARDEN_RELOAD=0`, which the env file you just loaded may carry too. A hand run has no such step, so `HOME_WARDEN_RELOAD=1` makes the renewer reload nginx itself; without it nginx keeps serving the old certificate.
 
 Let's Encrypt limits duplicate certificates (five a week per name set), so do not loop over every lineage repeatedly. Afterwards check that `renewal/app.example.com.conf` names the new key (`key_type = ecdsa`, `elliptic_curve = secp384r1`), that nginx reloaded (the renewer does it), and that the Certificates panel no longer shows the finding.
