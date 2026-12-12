@@ -514,10 +514,10 @@ def _change_mail(
         put_back = (
             "sudo systemctl disable --now home-warden-declared-dns.path "
             "home-warden-declared-dns.timer && "
-            "sudo systemctl stop home-warden-declared-dns.service; "
+            "sudo systemctl stop home-warden-declared-dns.service && "
             f"catalog-dns-sync --restore {shlex.quote(str(snapshot_path))} "
             f"--cloudflare-credentials {shlex.quote(str(args.cloudflare_credentials))}; "
-            "revert the committed dns/external.yml before re-enabling the path and timer"
+            "then revert the committed dns/external.yml before re-enabling the path and timer"
         )
         facts.append(("Put back", put_back, None))
         notes.append(

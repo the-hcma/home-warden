@@ -63,8 +63,8 @@ Units carry `ConditionHost` for the host `setup-service` expanded them on, and `
 `dns-sync --restore <snapshot>` only rewrites Cloudflare. With the path and timer enabled, the next reconcile reapplies the committed `dns/external.yml` and undoes that restore within about 15 minutes. The change mail's **Put back** line therefore stops automation first. Manual sequence:
 
 ```bash
-sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
-sudo systemctl stop home-warden-declared-dns.service   # wait if a oneshot is still running
+sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer &&
+sudo systemctl stop home-warden-declared-dns.service &&   # fails closed if a oneshot is still wedged
 ./scripts/dns-sync --restore <snapshot>
 # revert the committed dns/external.yml to the pre-change revision (PR revert or checkout), then:
 sudo systemctl enable --now home-warden-declared-dns.path home-warden-declared-dns.timer
