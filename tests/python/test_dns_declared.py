@@ -803,20 +803,36 @@ def test_cli_require_committed_mail_keeps_the_commit_pinned_at_check_time(monkey
     assert calls["n"] == 1
 
 
+def _unsigned_git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Disposable git that ignores the developer's global signing config."""
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
 def test_committed_blob_matches_the_pinned_commit_bytes_of_a_tracked_file(tmp_path: Path) -> None:
     repo = tmp_path / "home"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
     path = repo / "external.yml"
     body = b"zone: example.com\nrecords: {}\n"
     path.write_bytes(body)
-    subprocess.run(["git", "add", "external.yml"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-    commit = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
-    ).stdout.strip()
+    _unsigned_git(repo, "add", "external.yml")
+    _unsigned_git(repo, "commit", "-m", "init")
+    commit = _unsigned_git(repo, "rev-parse", "HEAD").stdout.decode().strip()
     assert committed_blob_matches(path, body, commit=commit) is True
     assert committed_blob_matches(path, body + b"# stale\n", commit=commit) is False
     path.write_bytes(body + b"# dirty\n")
@@ -831,35 +847,27 @@ def test_committed_blob_matches_none_outside_a_checkout(tmp_path: Path) -> None:
 
 
 def test_committed_blob_matches_through_directory_anchored_eol_crlf_filters(tmp_path: Path) -> None:
-    """A dns/*.yml eol=crlf rule must apply when hashing from the repo root (real external.yml layout)."""
+    """A dns/*.yml eol=crlf rule must apply via cat-file --filters from the repo root."""
     repo = tmp_path / "home"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True, capture_output=True)
-    # Directory-anchored rule: broken --path=dns/external.yml from inside dns/ would miss this.
+    _unsigned_git(repo, "config", "core.autocrlf", "false")
+    # Directory-anchored rule: must be resolved from the repo root, not from dns/.
     (repo / ".gitattributes").write_text("dns/*.yml text eol=crlf\n")
-    subprocess.run(["git", "add", ".gitattributes"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "attrs"], cwd=repo, check=True, capture_output=True)
+    _unsigned_git(repo, "add", ".gitattributes")
+    _unsigned_git(repo, "commit", "-m", "attrs")
     dns = repo / "dns"
     dns.mkdir()
     path = dns / "external.yml"
     path.write_bytes(b"zone: example.com\nrecords: {}\n")
-    subprocess.run(["git", "add", "dns/external.yml"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "file"], cwd=repo, check=True, capture_output=True)
+    _unsigned_git(repo, "add", "dns/external.yml")
+    _unsigned_git(repo, "commit", "-m", "file")
     path.unlink()
-    subprocess.run(
-        ["git", "-C", str(repo), "checkout", "HEAD", "--", "dns/external.yml"], check=True, capture_output=True
-    )
-    commit = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
-    ).stdout.strip()
+    _unsigned_git(repo, "checkout", "HEAD", "--", "dns/external.yml")
+    commit = _unsigned_git(repo, "rev-parse", "HEAD").stdout.decode().strip()
     working = path.read_bytes()
     assert b"\r\n" in working, working  # smudged by eol=crlf
-    blob = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{commit}:dns/external.yml"], check=True, capture_output=True
-    ).stdout
+    blob = _unsigned_git(repo, "show", f"{commit}:dns/external.yml").stdout
     assert blob != working  # raw blob compare would false-negative
     assert committed_blob_matches(path, working, commit=commit) is True
 

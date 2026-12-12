@@ -100,15 +100,16 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
 
 
 def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool | None:
-    """True when `content` is what `commit` holds for `path` (after path filters).
+    """True when `content` is exactly the working-tree form of `commit`'s blob for `path`.
 
-    Compares `git hash-object --path=` of `content` to `git rev-parse <commit>:<path>`, so a checkout with
-    `eol=` / `ident` / smudge filters still matches when `git status` is clean. Both commands run from the
-    repo root with the path relative to that root, so directory-anchored `.gitattributes` rules apply.
-    Pass the commit pinned at the `--require-committed` check (not a floating `HEAD`) so a pull between that
-    check and the read cannot pair new bytes with an older mail subject. None when `path` is not in a checkout
-    (or git is missing or fails). Raises `subprocess.TimeoutExpired` when git times out. `commit` must be a
-    full object id (40-char SHA-1 or 64-char SHA-256 hex).
+    Uses `git cat-file --filters <commit>:<path>` from the repo root (so directory-anchored `.gitattributes`
+    apply) and compares those bytes to `content`. That keeps `eol=` / smudge checkouts matching, and refuses a
+    clean-filter collision that would make `hash-object --path` agree while the unfiltered file (what
+    `load_declared` parses) still differs. Pass the commit pinned at the `--require-committed` check (not a
+    floating `HEAD`) so a pull between that check and the read cannot pair new bytes with an older mail
+    subject. None when `path` is not in a checkout (or git is missing or fails). Raises
+    `subprocess.TimeoutExpired` when git times out. `commit` must be a full object id (40-char SHA-1 or
+    64-char SHA-256 hex).
     """
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         return False
@@ -129,14 +130,8 @@ def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool |
             rel = resolved.relative_to(root).as_posix()
         except ValueError:
             return None
-
-        def git_root(*args: str) -> subprocess.CompletedProcess[bytes]:
-            return subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=10, check=False)
-
-        oid = git_root("rev-parse", "--verify", f"{commit}:{rel}")
-        hashed = subprocess.run(
-            ["git", "-C", str(root), "hash-object", f"--path={rel}", "--stdin"],
-            input=content,
+        filtered = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--filters", f"{commit}:{rel}"],
             capture_output=True,
             timeout=10,
             check=False,
@@ -145,9 +140,9 @@ def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool |
         raise
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
-    if oid.returncode != 0 or hashed.returncode != 0:
+    if filtered.returncode != 0:
         return False
-    return oid.stdout.strip() == hashed.stdout.strip()
+    return filtered.stdout == content
 
 
 def mail_settings() -> tuple[str, str]:

@@ -64,18 +64,33 @@ def _run_wrapper(
     )
 
 
+def _git(repo: Path, *args: str) -> None:
+    # Isolate from the developer's global signing config (same shape as test_home_wardenette_pull).
+    env = {
+        **os.environ,
+        "HOME": "/nonexistent",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+
+
 def _init_declared_repo(tmp_path: Path) -> tuple[Path, Path]:
     repo = tmp_path / "home"
     repo.mkdir()
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
     dns = repo / "dns"
     dns.mkdir()
     target = dns / "external.yml"
     target.write_text("zone: example.com\nrecords: {}\n")
-    subprocess.run(["git", "add", "dns/external.yml"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    _git(repo, "add", "dns/external.yml")
+    _git(repo, "commit", "-m", "init")
     return repo, target
 
 
