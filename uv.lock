@@ -475,7 +475,7 @@ requires-dist = [
     { name = "python-pam", specifier = ">=2.1.1" },
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "six", specifier = ">=1.17.0" },
-    { name = "tiny-pki", extras = ["cli"], specifier = "==1.1.0" },
+    { name = "tiny-pki", extras = ["cli"], specifier = "==2.0.0" },
     { name = "tldextract", specifier = ">=5.4.0" },
     { name = "urllib3", specifier = "==2.8.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.55.0" },
@@ -1063,14 +1063,14 @@ wheels = [
 
 [[package]]
 name = "tiny-pki"
-version = "1.1.0"
+version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/28/71/4d68d7de0400b33b4ef3e794314199de1ed3d95fc6ddf4d1814ca4affa08/tiny_pki-1.1.0.tar.gz", hash = "sha256:ed1b608f73c9643faddfdd7fd7bb51c0f5c620c90fa7aa112abbd879260e7cc1", size = 335048, upload-time = "2026-12-11T16:32:46.975Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/77/5e/8ec131d752256dbf0af70336e446e7558f04b408ec4439f3b61119556e39/tiny_pki-2.0.0.tar.gz", hash = "sha256:cde5ac29ca46bb18ebae1ff1f2cf929107de56fdf7507600ccbbef0a4e87de70", size = 336358, upload-time = "2026-12-12T12:26:57.813Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/de/3b/7b57a9fe92bece3d32f8453b47dd3d59a9e18fc0e10a585450c5f22ef2ad/tiny_pki-1.1.0-py3-none-any.whl", hash = "sha256:f1cbe63955a70206e5425765e4627cb33f3d3b44db2e9e1be39df8cd853fcc30", size = 107580, upload-time = "2026-12-11T16:32:45.777Z" },
+    { url = "https://files.pythonhosted.org/packages/f7/86/312bc967d216e0fe502ab94e8f2d9976b440205f1e07ca15c92b4ea2140c/tiny_pki-2.0.0-py3-none-any.whl", hash = "sha256:7a03ebabd3bf4ac96b6166798b1d01ea99b530d07c04ca51e9e3abdac9127e1c", size = 107578, upload-time = "2026-12-12T12:26:56.183Z" },
 ]
 
 [package.optional-dependencies]

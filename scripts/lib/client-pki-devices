@@ -113,7 +113,7 @@ client_pki_csr_fingerprint() {
   fi
   printf '%s\n' "${summary}" >&2
   if [[ "${summary}" == *"status    refused"* ]]; then
-    echo "client-pki: tiny-pki refuses this CSR (see above); have the device generate a new one" >&2
+    echo "client-pki: tiny-pki refuses this CSR (see above); have the device generate a new one; nothing issued" >&2
     return 1
   fi
   client_pki_check_csr_key "${summary}" || return
