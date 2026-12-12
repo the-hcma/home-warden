@@ -335,8 +335,10 @@ class Check(GateCase):
 
     def test_mail_flush_stops_when_the_budget_is_exhausted(self):
         # #328 finding 2: a long queue must not hold the lock for minutes; leftover mails stay for the next run.
+        import io
         import json
         import time
+        from contextlib import redirect_stdout
 
         module = self.load_module()
         slow = os.path.join(self.tmp, "slow-mail")
@@ -352,12 +354,17 @@ class Check(GateCase):
             "mail_flush_budget": 3,
         }
         started = time.monotonic()
-        module.flush_mail(cfg)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            module.flush_mail(cfg)
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 8.0, "flush must return once the budget is spent, not after every sleep")
         pending = open(os.path.join(self.state, "pending-mail")).read().strip().splitlines()
         self.assertGreaterEqual(len(pending), 1, "unattempted mails must remain queued")
         self.assertLess(len(pending), 5, "at least one mail should have been attempted")
+        logged = out.getvalue()
+        self.assertIn("HOME_WARDENETTE_MAIL_FLUSH_BUDGET", logged)
+        self.assertNotIn("HOME_WARDENETTE_ALERT_FAILED", logged)
         # A later flush with a working mail_cmd drains what was left.
         cfg["mail_cmd"] = self.mail_cmd
         cfg["mail_flush_budget"] = 30

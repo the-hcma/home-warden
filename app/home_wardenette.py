@@ -814,17 +814,17 @@ def queue_mail(cfg, subject, body, rich=None):
 
 def flush_mail(cfg):
     """Hand queued mails to sendmail under a wall-clock budget (#328 finding 2) so a long queue cannot hold the gate lock
-    for minutes before HEAD is read. Unattempted and failed mails stay in pending-mail for the next run."""
+    for minutes before HEAD is read. Unattempted and failed mails stay in pending-mail for the next run. A budget deferral
+    alone is a NOTE; HOME_WARDENETTE_ALERT_FAILED is only for a send that was tried and failed."""
     lines = [l for l in read_state(cfg, "pending-mail").splitlines() if l]
-    kept = []
+    failed = []
+    deferred = []
     budget = max(1, int(cfg.get("mail_flush_budget", 30)))
     started = time.monotonic()
-    budget_hit = False
     for line in lines:
         remaining = budget - (time.monotonic() - started)
         if remaining < _MAIL_SEND_MIN_SEC:
-            budget_hit = True
-            kept.append(line)
+            deferred.append(line)
             continue
         try:
             item = json.loads(line)
@@ -834,17 +834,25 @@ def flush_mail(cfg):
         if ok:
             note("HOME_WARDENETTE_MAIL_SENT", to=cfg["mail_to"], subject=json.dumps(item["subject"]))
         else:
-            kept.append(line)
+            failed.append(line)
+    kept = failed + deferred
     if kept:
         write_state(cfg, "pending-mail", "\n".join(kept))
-        reason = "budget exhausted; " if budget_hit else ""
-        print(
-            "ERROR: HOME_WARDENETTE_ALERT_FAILED to=%s (%s%d mail(s) kept for the next run)"
-            % (cfg["mail_to"], reason, len(kept)),
-            flush=True,
-        )
     else:
         drop_state(cfg, "pending-mail")
+    if failed:
+        print(
+            "ERROR: HOME_WARDENETTE_ALERT_FAILED to=%s (%d mail(s) kept for the next run)"
+            % (cfg["mail_to"], len(failed)),
+            flush=True,
+        )
+    if deferred:
+        note(
+            "HOME_WARDENETTE_MAIL_FLUSH_BUDGET",
+            to=cfg["mail_to"],
+            deferred="%d" % len(deferred),
+            kept_for="next run",
+        )
 
 
 def flush_mail_under_state_lock(cfg: dict[str, Any]) -> int | None:
