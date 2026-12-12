@@ -682,7 +682,38 @@ def test_cli_require_committed_refuses_a_file_outside_a_checkout(monkeypatch, tm
     monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", lambda path: None)
     assert catalog_dns_sync_cli.main() == 2
     assert reconciled == [] and snaps == [] and sent == []
-    assert "not in a git checkout" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "not in a git checkout" in err and "refusing" in err
+
+
+def test_cli_require_committed_refuses_when_git_times_out(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+
+    def boom(_path: Path) -> None:
+        raise subprocess.TimeoutExpired(cmd="git", timeout=10)
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", boom)
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    assert "git timed out" in capsys.readouterr().err
+
+
+def test_cli_require_committed_alone_is_a_usage_error(monkeypatch, tmp_path, capsys) -> None:
+    monkeypatch.setattr(sys, "argv", ["catalog-dns-sync", "--require-committed"])
+    monkeypatch.setattr(catalog_dns_sync_cli, "enforce_host_guard", lambda _label: True)
+    assert catalog_dns_sync_cli.main() == 2
+    assert "--require-committed needs --declared" in capsys.readouterr().err
+
+
+def test_cli_require_committed_with_export_alone_is_a_usage_error(monkeypatch, tmp_path, capsys) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["catalog-dns-sync", "--export", "example.com", "--require-committed", "--cloudflare-credentials", "c"],
+    )
+    monkeypatch.setattr(catalog_dns_sync_cli, "enforce_host_guard", lambda _label: True)
+    assert catalog_dns_sync_cli.main() == 2
+    assert "--require-committed needs --declared" in capsys.readouterr().err
 
 
 def test_cli_require_committed_still_reconciles_a_clean_commit(monkeypatch, tmp_path, declared_file) -> None:

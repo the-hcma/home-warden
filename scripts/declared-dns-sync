@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Unattended wrapper for dns-sync --declared --require-committed (#331).
+# Settles briefly after a path-unit trigger: git pull/checkout updates the
+# work-tree file before the index, so PathModified can fire while
+# `git status` still reports the file dirty; --require-committed would then
+# exit 2 and the index write under .git/ would not re-trigger the path unit.
+# After the settle window, runs once and exits with dns-sync's status.
+#
+# Usage (systemd): scripts/declared-dns-sync <declared-file>
+# Extra args are not accepted — the unit always passes --require-committed.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+if [[ $# -ne 1 ]]; then
+  echo "declared-dns-sync: usage: declared-dns-sync <declared-file>" >&2
+  exit 2
+fi
+
+declared_file="$1"
+readonly declared_file
+
+if [[ ! -f "${declared_file}" ]]; then
+  echo "declared-dns-sync: not a file: ${declared_file}" >&2
+  exit 2
+fi
+
+declared_dir="$(cd "$(dirname "${declared_file}")" && pwd)"
+readonly declared_dir
+declared_base="$(basename "${declared_file}")"
+readonly declared_base
+
+# Bounded settle for a path trigger racing git's index update (about 20s).
+settle_deadline=$((SECONDS + 20))
+readonly settle_deadline
+status=""
+while ((SECONDS < settle_deadline)); do
+  status=""
+  if status="$(git -C "${declared_dir}" status --porcelain -- "${declared_base}" 2>/dev/null)"; then
+    if [[ -z "${status}" ]]; then
+      break
+    fi
+  fi
+  sleep 1
+done
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "declared-dns-sync: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
+  exit 1
+fi
+
+cd "${repo_dir}"
+exec uv run catalog-dns-sync --declared "${declared_file}" --require-committed

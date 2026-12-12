@@ -42,6 +42,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -151,14 +152,16 @@ def main() -> int:
         print(f"catalog-dns-sync: {e}", file=sys.stderr)
         return 2
 
+    # --require-committed is declared-only: check before the generic --target requirement so
+    # `--require-committed` alone (or with --export) names the real problem instead of "need --target".
+    if args.require_committed and args.declared is None:
+        print("catalog-dns-sync: --require-committed needs --declared", file=sys.stderr)
+        return 2
+
     # `is not None`: an empty --export "" is a (bad) zone name, not "no mode", and must never fall through to the
     # catalog sync that DNS_SYNC_TARGET would otherwise enable.
     if not args.target and not args.restore and args.declared is None and args.export is None:
         print("catalog-dns-sync: --target is required (or set DNS_SYNC_TARGET)", file=sys.stderr)
-        return 2
-
-    if args.require_committed and args.declared is None:
-        print("catalog-dns-sync: --require-committed needs --declared", file=sys.stderr)
         return 2
 
     if not enforce_host_guard("catalog-dns-sync"):
@@ -512,18 +515,23 @@ def _mode_conflicts(args: argparse.Namespace) -> list[str]:
     conflicts = [flag for flag in flags if given(flag)]
     if args.declared is not None and args.export is not None:
         conflicts.append("--export" if given("--export") else "--declared")
-    # --require-committed is declared-only; with --export alone it would be a silent no-op.
-    if args.export is not None and args.require_committed and args.declared is None:
-        conflicts.append("--require-committed")
     return conflicts
 
 
 def _refuse_uncommitted_declared(path: Path) -> int | None:
     """Exit 2 when --require-committed and FILE is not exactly what a commit holds; else None."""
-    found = declared_file_commit(path)
+    try:
+        found = declared_file_commit(path)
+    except subprocess.TimeoutExpired:
+        print(
+            f"catalog-dns-sync: --require-committed: git timed out checking {path}; refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
     if found is None:
         print(
-            f"catalog-dns-sync: --require-committed: {path} is not in a git checkout; refusing to reconcile",
+            f"catalog-dns-sync: --require-committed: {path} is not in a git checkout "
+            "(or git is missing or failed); refusing to reconcile",
             file=sys.stderr,
         )
         return 2

@@ -70,8 +70,9 @@ def commit_links(repo_url: str, commit: str, subject: str) -> list[tuple[str, st
 def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
     """(commit, subject, clean) for the git checkout holding `path`: the last commit that changed it, and whether the
     file on disk is exactly what that commit holds. A file that was never committed (untracked, or only staged) gives
-    an empty commit and subject and `clean` False. None when `path` is not in a checkout (or git is missing or slow):
-    the mail then says nothing about a commit."""
+    an empty commit and subject and `clean` False. None when `path` is not in a checkout (or git is missing or fails):
+    the mail then says nothing about a commit. Raises `subprocess.TimeoutExpired` when git itself times out, so
+    `--require-committed` can refuse with a timeout message instead of "not in a checkout"."""
     resolved = path.resolve()  # git is asked about the file itself, not about the symlink that led here
     directory = str(resolved.parent)
 
@@ -84,6 +85,9 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
             return None
         log = git("log", "-1", "--format=%H%x00%s", "--", resolved.name)
         status = git("status", "--porcelain", "--", resolved.name)
+    except subprocess.TimeoutExpired:
+        # Re-raise so --require-committed can say "git timed out" instead of "not in a checkout".
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     commit, _, subject = log.stdout.strip().partition("\x00")

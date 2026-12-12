@@ -27,13 +27,13 @@ def test_every_placeholder_of_the_units_is_one_setup_service_expands() -> None:
     assert used <= expanded
 
 
-def test_the_service_runs_declared_with_require_committed() -> None:
+def test_the_service_runs_declared_dns_sync_wrapper() -> None:
     exec_start = next(line for line in SERVICE.splitlines() if line.startswith("ExecStart="))
-    assert exec_start == (
-        'ExecStart="@@REPO_DIR@@/scripts/dns-sync" --declared "@@DECLARED_DNS_FILE@@" --require-committed'
-    )
+    assert exec_start == 'ExecStart="@@REPO_DIR@@/scripts/declared-dns-sync" "@@DECLARED_DNS_FILE@@"'
     assert "--apply-dns" not in exec_start
     assert "Type=oneshot" in SERVICE and not re.search(r"^\[Install\]$", SERVICE, re.M)
+    wrapper = (REPO / "scripts" / "declared-dns-sync").read_text()
+    assert "--require-committed" in wrapper and "status --porcelain" in wrapper
 
 
 def test_the_service_loads_certbot_credentials_then_its_own_env() -> None:

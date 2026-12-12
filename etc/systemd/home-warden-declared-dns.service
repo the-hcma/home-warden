@@ -1,21 +1,23 @@
 # Oneshot: reconcile Cloudflare to the served-config repository's dns/external.yml
-# (home-warden#331). Auto-apply on the pinned Cloudflare writer: the file is
-# the wanted state, snapshots, no undeclared deletes, host-guarded — the
-# opposite of catalog-heal --apply-dns, which stays operator-only.
+# (home-warden#331). Auto-apply when setup-service installs these units on the
+# designated host and dns/external.yml exists: the file is the wanted state,
+# snapshots, no undeclared deletes, host-guarded — the opposite of catalog-heal
+# --apply-dns, which stays operator-only. During cutover, disable the path and
+# timer on the retiring host so two writers do not race.
 # Template: etc/systemd/home-warden-declared-dns.service — expanded by
 # scripts/setup-service.
 #
 # No [Install] — activated by home-warden-declared-dns.path (file change) or
 # home-warden-declared-dns.timer (15-minute backstop), or a manual start.
 #
-# --require-committed refuses a dirty or never-committed file (exit 2): an
-# unattended run must only apply what a commit holds. Manual operators keep
-# today's warn-and-apply without that flag.
+# scripts/declared-dns-sync settles briefly for a path trigger that races git
+# pull/checkout, then runs dns-sync --declared --require-committed. A refuse
+# (dirty/untracked/timeout) exits 2 with no mail — check the unit log /
+# systemctl --failed. Change and reconcile-failure mail still use DNS_SYNC_MAIL_TO.
 #
 # Optional env: ~/.config/home-warden-declared-dns.env (see
-# etc/home-warden-declared-dns.env.example) — DNS_SYNC_MAIL_TO for change and
-# failure mail. Credentials come from home-warden-certbot.env first (same
-# pattern as dynamic-dns), then this file.
+# etc/home-warden-declared-dns.env.example). Credentials come from
+# home-warden-certbot.env first (same pattern as dynamic-dns), then this file.
 
 [Unit]
 Description=home-warden declared public DNS sync (oneshot)
@@ -40,9 +42,10 @@ Environment="CONF_DIR=@@CONF_DIR@@"
 # and dynamic-dns. declared-dns.env last so its own variables win.
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-declared-dns.env
-ExecStart="@@REPO_DIR@@/scripts/dns-sync" --declared "@@DECLARED_DNS_FILE@@" --require-committed
-# Snapshot + zone list + per-record Cloudflare writes; 15 minutes covers a
-# large zone with retries without letting a hung API stall the timer forever.
+ExecStart="@@REPO_DIR@@/scripts/declared-dns-sync" "@@DECLARED_DNS_FILE@@"
+# Settle (up to ~20s) + snapshot + zone list + per-record Cloudflare writes;
+# 15 minutes covers a large zone with retries without letting a hung API stall
+# the timer forever.
 TimeoutStartSec=15min
 TimeoutStopSec=30s
 StandardOutput=append:@@SCRATCH_DIR@@/declared-dns.log

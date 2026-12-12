@@ -811,13 +811,13 @@ check_prerequisites() {
       echo "ERROR: missing declared-dns unit templates under ${unit_template_dir}" >&2
       missing=1
     fi
-    if [[ ! -x "${repo_dir}/scripts/dns-sync" ]]; then
-      echo "ERROR: scripts/dns-sync missing or not executable" >&2
+    if [[ ! -x "${repo_dir}/scripts/declared-dns-sync" ]]; then
+      echo "ERROR: scripts/declared-dns-sync missing or not executable" >&2
       missing=1
     fi
     # The unit runs the wrapper through uv, with the unit's PATH.
     if [[ ! -x "${HOME}/.local/bin/uv" ]] && ! PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" command -v uv >/dev/null 2>&1; then
-      echo "ERROR: uv not found in ${HOME}/.local/bin or the system PATH; the declared-dns unit runs scripts/dns-sync through uv" \
+      echo "ERROR: uv not found in ${HOME}/.local/bin or the system PATH; the declared-dns unit runs scripts/declared-dns-sync through uv" \
         "(install it: https://docs.astral.sh/uv/)" >&2
       missing=1
     fi
