@@ -830,30 +830,35 @@ def test_committed_blob_matches_none_outside_a_checkout(tmp_path: Path) -> None:
     assert committed_blob_matches(path, path.read_bytes(), commit="a" * 40) is None
 
 
-def test_committed_blob_matches_through_eol_crlf_filters(tmp_path: Path) -> None:
-    """Working-tree CRLF with eol=crlf must still match the committed blob via --path hashing."""
+def test_committed_blob_matches_through_directory_anchored_eol_crlf_filters(tmp_path: Path) -> None:
+    """A dns/*.yml eol=crlf rule must apply when hashing from the repo root (real external.yml layout)."""
     repo = tmp_path / "home"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True, capture_output=True)
-    (repo / ".gitattributes").write_text("*.yml text eol=crlf\n")
+    # Directory-anchored rule: broken --path=dns/external.yml from inside dns/ would miss this.
+    (repo / ".gitattributes").write_text("dns/*.yml text eol=crlf\n")
     subprocess.run(["git", "add", ".gitattributes"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "attrs"], cwd=repo, check=True, capture_output=True)
-    path = repo / "external.yml"
+    dns = repo / "dns"
+    dns.mkdir()
+    path = dns / "external.yml"
     path.write_bytes(b"zone: example.com\nrecords: {}\n")
-    subprocess.run(["git", "add", "external.yml"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "dns/external.yml"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "file"], cwd=repo, check=True, capture_output=True)
     path.unlink()
-    subprocess.run(["git", "-C", str(repo), "checkout", "HEAD", "--", "external.yml"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "HEAD", "--", "dns/external.yml"], check=True, capture_output=True
+    )
     commit = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
     working = path.read_bytes()
     assert b"\r\n" in working, working  # smudged by eol=crlf
     blob = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{commit}:external.yml"], check=True, capture_output=True
+        ["git", "-C", str(repo), "show", f"{commit}:dns/external.yml"], check=True, capture_output=True
     ).stdout
     assert blob != working  # raw blob compare would false-negative
     assert committed_blob_matches(path, working, commit=commit) is True

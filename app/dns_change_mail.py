@@ -93,7 +93,8 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
     except (OSError, subprocess.SubprocessError):
         return None
     commit, _, subject = log.stdout.strip().partition("\x00")
-    if log.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", commit):
+    # SHA-1 (40) or SHA-256 (64) object ids.
+    if log.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         return "", "", False
     return commit, subject, status.returncode == 0 and not status.stdout.strip()
 
@@ -102,24 +103,25 @@ def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool |
     """True when `content` is what `commit` holds for `path` (after path filters).
 
     Compares `git hash-object --path=` of `content` to `git rev-parse <commit>:<path>`, so a checkout with
-    `eol=` / `ident` / smudge filters still matches when `git status` is clean. Pass the commit pinned at the
-    `--require-committed` check (not a floating `HEAD`) so a pull between that check and the read cannot pair
-    new bytes with an older mail subject. None when `path` is not in a checkout (or git is missing or fails).
-    Raises `subprocess.TimeoutExpired` when git times out. `commit` must be a full 40-char lowercase hex hash.
+    `eol=` / `ident` / smudge filters still matches when `git status` is clean. Both commands run from the
+    repo root with the path relative to that root, so directory-anchored `.gitattributes` rules apply.
+    Pass the commit pinned at the `--require-committed` check (not a floating `HEAD`) so a pull between that
+    check and the read cannot pair new bytes with an older mail subject. None when `path` is not in a checkout
+    (or git is missing or fails). Raises `subprocess.TimeoutExpired` when git times out. `commit` must be a
+    full object id (40-char SHA-1 or 64-char SHA-256 hex).
     """
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         return False
     resolved = path.resolve()
-    directory = str(resolved.parent)
 
-    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(["git", "-C", directory, *args], capture_output=True, timeout=10, check=False)
+    def git_near(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", "-C", str(resolved.parent), *args], capture_output=True, timeout=10, check=False)
 
     try:
-        inside = git("rev-parse", "--is-inside-work-tree")
+        inside = git_near("rev-parse", "--is-inside-work-tree")
         if inside.returncode != 0 or inside.stdout.strip() != b"true":
             return None
-        top = git("rev-parse", "--show-toplevel")
+        top = git_near("rev-parse", "--show-toplevel")
         if top.returncode != 0 or not top.stdout.strip():
             return None
         root = Path(top.stdout.decode().strip())
@@ -127,9 +129,13 @@ def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool |
             rel = resolved.relative_to(root).as_posix()
         except ValueError:
             return None
-        oid = git("rev-parse", "--verify", f"{commit}:{rel}")
+
+        def git_root(*args: str) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=10, check=False)
+
+        oid = git_root("rev-parse", "--verify", f"{commit}:{rel}")
         hashed = subprocess.run(
-            ["git", "-C", directory, "hash-object", f"--path={rel}", "--stdin"],
+            ["git", "-C", str(root), "hash-object", f"--path={rel}", "--stdin"],
             input=content,
             capture_output=True,
             timeout=10,
