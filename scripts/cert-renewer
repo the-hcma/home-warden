@@ -17,6 +17,10 @@
 #   DNS_CLOUDFLARE_PROPAGATION_SECONDS  default: 60 (plugin default 10 is often too short)
 #   CERTBOT_TIMEOUT_SEC    default: 600 — cap per certbot run (one domain); a run that
 #                          overruns is killed and fails the renewer, never retried here
+#   CERTBOT_KEY_TYPE       default: ecdsa (or rsa) — the key type certbot is asked for, so certbot's own
+#                          default (P-256) never decides it (#324); applies to new and renewed certificates
+#   CERTBOT_ELLIPTIC_CURVE default: secp384r1 (the only curve accepted; P-256 is not issued)
+#   CERTBOT_RSA_KEY_SIZE   default: 3072 (3072 to 4096; only used when CERTBOT_KEY_TYPE=rsa)
 #   SERVICE_GROUP          default: the installed home-warden-nginx.service's Group= (the group it
 #                          reads certs through; skipped when the unit has no Group=)
 #
@@ -53,6 +57,9 @@ certbot_domains_file="${CERTBOT_DOMAINS_FILE:-${repo_dir}/conf/certbot-domains}"
 certbot_bin="${CERTBOT:-/usr/bin/certbot}"
 dns_propagation_seconds="${DNS_CLOUDFLARE_PROPAGATION_SECONDS:-60}"
 certbot_timeout_sec="${CERTBOT_TIMEOUT_SEC:-600}"
+certbot_key_type="${CERTBOT_KEY_TYPE:-ecdsa}"
+certbot_elliptic_curve="${CERTBOT_ELLIPTIC_CURVE:-secp384r1}"
+certbot_rsa_key_size="${CERTBOT_RSA_KEY_SIZE:-3072}"
 service_group="$(hw_service_group "")"
 dry_run=0
 
@@ -169,6 +176,27 @@ if [[ ! "${certbot_timeout_sec}" =~ ^[1-9][0-9]*$ ]]; then
   echo "cert-renewer: CERTBOT_TIMEOUT_SEC must be a positive integer, got '${certbot_timeout_sec}'" >&2
   exit 2
 fi
+key_args=()
+case "${certbot_key_type}" in
+  ecdsa)
+    if [[ "${certbot_elliptic_curve}" != secp384r1 ]]; then
+      echo "cert-renewer: CERTBOT_ELLIPTIC_CURVE must be secp384r1 (P-256 is not issued), got '${certbot_elliptic_curve}'" >&2
+      exit 2
+    fi
+    key_args=(--key-type ecdsa --elliptic-curve "${certbot_elliptic_curve}")
+    ;;
+  rsa)
+    if [[ ! "${certbot_rsa_key_size}" =~ ^[0-9]{4}$ ]] || ((10#${certbot_rsa_key_size} < 3072 || 10#${certbot_rsa_key_size} > 4096)); then
+      echo "cert-renewer: CERTBOT_RSA_KEY_SIZE must be 3072 to 4096, got '${certbot_rsa_key_size}'" >&2
+      exit 2
+    fi
+    key_args=(--key-type rsa --rsa-key-size "$((10#${certbot_rsa_key_size}))")
+    ;;
+  *)
+    echo "cert-renewer: CERTBOT_KEY_TYPE must be ecdsa or rsa, got '${certbot_key_type}'" >&2
+    exit 2
+    ;;
+esac
 if [[ ! -x "${certbot_bin}" ]]; then
   echo "cert-renewer: certbot not found at ${certbot_bin}" >&2
   echo "  sudo apt-get install -y certbot python3-certbot-dns-cloudflare" >&2
@@ -188,7 +216,7 @@ mkdir -p "${certbot_config_dir}" "${scratch_dir}/logs/certbot" "${scratch_dir}/c
 
 domains=()
 load_domains domains
-echo "cert-renewer: config-dir=${certbot_config_dir} domains=${#domains[@]} dry_run=${dry_run} dns_propagation=${dns_propagation_seconds}s"
+echo "cert-renewer: config-dir=${certbot_config_dir} domains=${#domains[@]} dry_run=${dry_run} dns_propagation=${dns_propagation_seconds}s key=${key_args[*]}"
 
 dry_run_args=()
 if ((dry_run)); then
@@ -227,6 +255,7 @@ for domain in "${domains[@]}"; do
       --agree-tos \
       --cert-name "${domain}" \
       --non-interactive \
+      "${key_args[@]}" \
       "${dry_run_args[@]}"
   else
     if [[ -e "${certbot_config_dir}/live/${domain}" ]] || [[ -e "${certbot_config_dir}/archive/${domain}" ]] || [[ -f "${renewal_conf}" ]]; then
@@ -264,6 +293,7 @@ for domain in "${domains[@]}"; do
       -m "${certbot_email}" \
       --agree-tos \
       --non-interactive \
+      "${key_args[@]}" \
       "${dry_run_args[@]}"
   fi
 done

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from app.timefmt import format_timestamp, to_utc_iso
 
@@ -28,6 +29,8 @@ class ManagedCertificate:
     name: str
     days_left: int | None
     detail: str
+    # The certificate's key, as tiny-pki names it ("ec-p384", "rsa-3072"); None when it can't be read.
+    key_type: str | None = None
     # Out-of-step findings between the sources; not a health failure by themselves (see `status`).
     findings: list[str] = field(default_factory=list)
     not_after: str | None = None
@@ -106,9 +109,14 @@ def san_covers(san: str, name: str) -> bool:
     return False
 
 
+# Smallest RSA key cert-renewer asks certbot for (scripts/cert-renewer CERTBOT_RSA_KEY_SIZE): a smaller one is drift.
+MIN_RSA_BITS = 3072
+
+
 @dataclass(frozen=True)
 class _Lineage:
     name: str
+    key_type: str | None
     not_after: datetime.datetime
     sans: tuple[str, ...]
 
@@ -142,6 +150,8 @@ def _build_row(
         return row
 
     row.sans = list(lineage.sans)
+    row.key_type = lineage.key_type
+    row.findings.extend(_key_findings(lineage.key_type))
     row.not_after = to_utc_iso(lineage.not_after)
     row.days_left = int((lineage.not_after - moment).total_seconds() // 86400)
     expiry = f"notAfter={format_timestamp(lineage.not_after)}"
@@ -158,6 +168,15 @@ def _build_row(
     else:
         row.detail = expiry
     return row
+
+
+def _key_findings(key_type: str | None) -> list[str]:
+    """Drift between the key a certificate has and the one cert-renewer asks certbot for (#324)."""
+    if key_type == "ec-p256":
+        return ["key is ECDSA P-256, which cert-renewer no longer asks for: re-issue it (docs/cert-key-type.md)"]
+    if key_type and key_type.startswith("rsa-") and int(key_type[4:]) < MIN_RSA_BITS:
+        return [f"key is {key_type}, below rsa-{MIN_RSA_BITS}: re-issue it (docs/cert-key-type.md)"]
+    return []
 
 
 def _findings(
@@ -195,7 +214,20 @@ def _read_lineage(certs_live_dir: Path, name: str) -> _Lineage | None:
         names = tuple(sans.get_values_for_type(x509.DNSName))
     except x509.ExtensionNotFound:
         names = ()
-    return _Lineage(name=name, not_after=cert.not_valid_after_utc, sans=names)
+    return _Lineage(name=name, key_type=_key_type(cert), not_after=cert.not_valid_after_utc, sans=names)
+
+
+def _key_type(cert: x509.Certificate) -> str | None:
+    try:
+        key = cert.public_key()
+    except ValueError:  # a key type this cryptography build cannot load
+        return None
+    if isinstance(key, ec.EllipticCurvePublicKey):
+        curve = key.curve.name
+        return {"secp256r1": "ec-p256", "secp384r1": "ec-p384"}.get(curve, f"ec-{curve}")
+    if isinstance(key, rsa.RSAPublicKey):
+        return f"rsa-{key.key_size}"
+    return type(key).__name__.removeprefix("_").removesuffix("PublicKey").lower() or None
 
 
 def _services_by_server_name(catalog: dict) -> dict[str, list[str]]:
