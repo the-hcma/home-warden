@@ -27,10 +27,11 @@ Per run, under the shared repo lock then the mode's state lock, every external c
   2. Work out which areas changed since the last confirmed commit: dns/, dhcp/ and this host's Postfix directory (postfix/<host>/).
   3. Snapshot: every file of those areas is read from the mirror, hashed against the blob id in the git tree of HEAD, and the
      bytes that were hashed are written to a root-private temporary directory. A file that is missing, differs or is
-     reached through a symlink is retried next cycle and becomes a problem only after a grace period (timed from when that
-     mirror mismatch began, not from an earlier unrelated failure of the same HEAD). Steps 4 and 5 run from the snapshot
-     only (python -I -B with a fresh bytecode cache), so what the rsync leaves behind or swaps in later cannot reach a
-     validator.
+     reached through a symlink, or a path the evaluation base still had that HEAD deleted but the mirror still holds, is
+     retried next cycle and becomes a problem only after a grace period (timed from when that mirror mismatch began, not
+     from an earlier unrelated failure of the same HEAD). Untracked leftovers (for example a postmap `.db`) are not that
+     signal. Steps 4 and 5 run from the snapshot only (python -I -B with a fresh bytecode cache), so what the rsync leaves
+     behind or swaps in later cannot reach a validator.
   4. Validate the snapshot: validate-zones (DNS), validate-dhcp (DHCP, which also reads dns/zones.yml), `postconf -n`
      (read-only: `postfix check` can create directories) on a copy of /etc/postfix with the verified Postfix files laid over it.
   5. DNS only: check-live-dns against the running authoritative server. A mismatch means the reload has not happened
@@ -38,10 +39,10 @@ Per run, under the shared repo lock then the mode's state lock, every external c
   6. --apply only: apply the changed areas, one at a time, in the order DNS, DHCP, Postfix, and verify each:
        dns      pdns_control reload, rediscover, purge (through the wrapper in HOME_WARDENETTE_CHROOT_EXEC when one is set), then check-live-dns must report 0 mismatches
        dhcp     systemctl restart isc-dhcp-server, then the unit must stay active
-       postfix  stage live /etc/postfix overlaid with the verified tree, `postfix -c` check that stage, deploy the
-                        overlay onto the live config directory, systemctl reload postfix (a reload, not a restart:
-                        inet_interfaces and inet_protocols changes need a restart by hand), then `postfix status` must
-                        report the master running
+       postfix  stage live /etc/postfix overlaid with the verified tree, `postfix -c` check that stage, refuse to reload
+                        unless each tracked file already matches under the live config directory, systemctl reload postfix
+                        (a reload, not a restart: inet_interfaces and inet_protocols changes need a restart by hand), then
+                        `postfix status` must report the master running
      DNS is also applied when its files did not change but the running server is behind them. An area that was applied stays
      applied for this commit, so a retry only repeats what failed; after HOME_WARDENETTE_APPLY_TRIES attempts it stops and mails.
      The first --apply run on a host with no confirmed commit only records HEAD (HOME_WARDENETTE_BASELINE): it never restarts
@@ -492,52 +493,30 @@ def tree_entries(cfg, head, areas):
     return entries
 
 
-def mirror_orphans(cfg, areas, expected):
-    """Paths still on the mirror under these areas (or their INPUTS) that HEAD no longer tracks (#328 finding 5)."""
-    root = os.path.realpath(cfg["mirror"])
-    orphans: list[str] = []
-    for area in areas:
-        for prefix in area_prefixes(cfg)[area]:
-            base = os.path.join(cfg["mirror"], prefix.rstrip("/"))
-            if not os.path.isdir(base):
-                continue
-            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-                # Do not descend through a directory that is itself a symlink (walk followlinks=False still lists it).
-                dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
-                try:
-                    if os.path.realpath(dirpath) != os.path.join(root, os.path.relpath(dirpath, cfg["mirror"])):
-                        dirnames[:] = []
-                        continue
-                except OSError:
-                    dirnames[:] = []
-                    continue
-                for name in filenames:
-                    full = os.path.join(dirpath, name)
-                    rel = os.path.relpath(full, cfg["mirror"])
-                    if os.sep != "/":
-                        rel = rel.replace(os.sep, "/")
-                    if rel not in expected:
-                        orphans.append(rel)
-        for inp in INPUTS.get(area, ()):
-            if inp in expected:
-                continue
-            target = os.path.join(cfg["mirror"], inp)
-            if os.path.lexists(target):
-                orphans.append(inp)
-    return orphans
+def deleted_paths_still_on_mirror(cfg, previous, head, areas):
+    """Paths present in `previous` but not in `head` that are still on the mirror (#328 finding 5).
+    Only deletions relative to the evaluation base are considered — untracked leftovers (postmap `.db`, operator files)
+    are not, so a sync without `--delete` for unrelated names does not block forever."""
+    if not previous or previous == head:
+        return []
+    previous_paths = {path for _mode, _sha, path in tree_entries(cfg, previous, areas)}
+    head_paths = {path for _mode, _sha, path in tree_entries(cfg, head, areas)}
+    leftover: list[str] = []
+    for path in sorted(previous_paths - head_paths):
+        if os.path.lexists(os.path.join(cfg["mirror"], path)):
+            leftover.append(path)
+    return leftover
 
 
-def snapshot(cfg, head, areas, into):
+def snapshot(cfg, head, areas, into, previous=""):
     """Copy the files of HEAD's tree for these areas from the mirror into `into`, verifying the very bytes that are copied.
-    Returns (paths whose mirror file is missing, is reached through a symlink, is not the blob HEAD has, or is an orphan
-    left after HEAD deleted it; tracked symlinks that lead out of the snapshot). What is executed later comes from `into`
-    only: a file the mirror gains afterwards, an untracked leftover or a file swapped by the next rsync cannot reach a
-    validator."""
+    Returns (paths whose mirror file is missing, is reached through a symlink, is not the blob HEAD has, or is still present
+    after HEAD deleted it relative to `previous`; tracked symlinks that lead out of the snapshot). What is executed later
+    comes from `into` only: a file the mirror gains afterwards, an untracked leftover or a file swapped by the next rsync
+    cannot reach a validator."""
     root = os.path.realpath(cfg["mirror"])
     bad, links = [], []
-    entries = tree_entries(cfg, head, areas)
-    expected = {path for _mode, _sha, path in entries}
-    for mode, sha, path in entries:
+    for mode, sha, path in tree_entries(cfg, head, areas):
         target = os.path.join(cfg["mirror"], path)
         dest = os.path.join(into, path)
         try:  # reading the mirror: any failure here means the mirror is not what HEAD has
@@ -568,7 +547,7 @@ def snapshot(cfg, head, areas, into):
                 os.chmod(dest, 0o755 if mode == "100755" else 0o644)
         except OSError as exc:
             raise Gate("HOME_WARDENETTE_SNAPSHOT_FAILED", "cannot write %s into the snapshot: %s" % (path, exc))
-    bad.extend(mirror_orphans(cfg, areas, expected))
+    bad.extend(deleted_paths_still_on_mirror(cfg, previous, head, areas))
     # A tracked link must lead to another verified file of the snapshot, never out of it: python would run its target as root.
     inside = os.path.realpath(into) + os.sep
     unsafe = [
@@ -952,9 +931,33 @@ def apply_dhcp(cfg):
     return stays_active(cfg, "isc-dhcp-server")
 
 
+def live_postfix_diverges(cfg, source):
+    """Return the first tracked relative path whose live postfix_etc bytes (or symlink target) differ from `source`, or ''."""
+    for dirpath, _dirnames, filenames in os.walk(source):
+        for name in filenames:
+            rel = os.path.relpath(os.path.join(dirpath, name), source)
+            if os.sep != "/":
+                rel = rel.replace(os.sep, "/")
+            src = os.path.join(source, rel)
+            live = os.path.join(cfg["postfix_etc"], rel)
+            try:
+                if os.path.islink(src):
+                    if not os.path.islink(live) or os.readlink(os.fsencode(live)) != os.readlink(os.fsencode(src)):
+                        return rel
+                    continue
+                if os.path.islink(live) or not os.path.isfile(live):
+                    return rel
+                with open(src, "rb") as left, open(live, "rb") as right:
+                    if left.read() != right.read():
+                        return rel
+            except OSError:
+                return rel
+    return ""
+
+
 def apply_postfix(cfg):
-    """Stage the same overlay validate_postfix checked, run `postfix -c` against it, deploy that overlay onto the live
-    postfix_etc so the reload reads those bytes, then reload (#328 finding 16)."""
+    """Stage the same overlay validate_postfix checked, run `postfix -c` against it, require the live postfix_etc tracked
+    files to already match that overlay, then reload (#328 finding 16). The gate does not rewrite /etc/postfix."""
     source = postfix_tracked_source(cfg)
     if source is None:
         return 1, "HEAD has no files under %s/etc/postfix/" % cfg["postfix_dir"].strip("/")
@@ -966,15 +969,17 @@ def apply_postfix(cfg):
         status, out = run([cfg["postfix"], "-c", target, "check"], cfg["step_timeout"])
         if status != 0 or "fatal:" in out or "error:" in out:
             return status or 1, "postfix check: %s" % out
+        diverged = live_postfix_diverges(cfg, source)
+        if diverged:
+            return (
+                1,
+                "live %s does not match the verified tree (first %s); deploy the mirror files before apply"
+                % (cfg["postfix_etc"], diverged),
+            )
         if not mirror_matches(
             cfg, cfg["head"], "postfix"
-        ):  # the check can take a while: look again right before deploying/reloading
+        ):  # the check can take a while: look again right before the reload
             return MOVED, "the mirror changed during postfix check"
-        # Deploy the verified tracked files onto the live config directory so reload reads what the staged check passed.
-        try:
-            overlay(source, cfg["postfix_etc"])
-        except OSError as exc:
-            return 1, "cannot deploy verified Postfix files into %s: %s" % (cfg["postfix_etc"], exc)
         status, out = systemctl(cfg, "reload", "postfix")
         if status != 0:
             return status, "reload postfix: %s" % out
@@ -1002,7 +1007,7 @@ def mirror_matches(cfg, head, area):
     """Read the area's files from the mirror again and compare them with HEAD, just before the service reads them."""
     scratch = tempfile.mkdtemp(prefix="home-wardenette-recheck-")
     try:
-        differing, _ = snapshot(cfg, head, [area], scratch)
+        differing, _ = snapshot(cfg, head, [area], scratch, previous=cfg.get("base") or "")
         return not differing
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -1489,7 +1494,7 @@ def evaluate(cfg, head, areas, snap):
         "forced"
     ):  # a forced apply owes every area from the start: a wait below must not drop that
         write_state(cfg, "owed-areas", ",".join(sorted(set(cfg["own"]) | set(cfg["owed"]))))
-    differing, unsafe = snapshot(cfg, head, sorted(AREA_NAMES), snap)
+    differing, unsafe = snapshot(cfg, head, sorted(AREA_NAMES), snap, previous=cfg.get("base") or "")
     if differing:
         waited = grace_waited(cfg, head, "grace-mirror")
         # Decode paths keep surrogates for the filesystem; diagnostics must not raise when writing last-error.

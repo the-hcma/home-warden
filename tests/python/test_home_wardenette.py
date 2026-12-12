@@ -412,8 +412,8 @@ class Check(GateCase):
         module = self.load_module()
         real_snap = module.snapshot
 
-        def snap_with_plant(cfg, head, areas, into):
-            bad, unsafe = real_snap(cfg, head, areas, into)
+        def snap_with_plant(cfg, head, areas, into, previous=""):
+            bad, unsafe = real_snap(cfg, head, areas, into, previous=previous)
             self.write(os.path.join(into, "dns", "scripts", "shadow.py"), "raise SystemExit('planted')\n")
             return bad, unsafe
 
@@ -750,17 +750,12 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
         self.assertIn("extra-zone.yml", out)
 
-    def test_an_untracked_file_in_the_mirror_blocks_until_removed(self):
-        # #328 finding 5 (was: "never staged for postfix" — staging still ignores it; confirmation now refuses).
+    def test_an_untracked_file_in_the_mirror_is_never_staged_for_postfix(self):
+        # Untracked leftovers are not finding 5 (only base→HEAD deletions); staging still ignores junk.cf.
         self.gate()
         self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         self.sync()
         self.write(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "junk.cf"), "x\n")
-        code, out = self.gate(HOME_WARDENETTE_MIRROR_GRACE="0")
-        self.assertEqual(code, 1, out)
-        self.assertIn("HOME_WARDENETTE_MIRROR_STALE", out)
-        self.assertIn("junk.cf", out)
-        os.unlink(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "junk.cf"))
         code, out = self.gate()
         self.assertEqual(code, 0, out)
 
@@ -1568,6 +1563,13 @@ class Apply(GateCase):
         }
         code, out = self.gate("--apply", **self.apply_env)  # the baseline run
         self.assertIn("HOME_WARDENETTE_BASELINE", out)
+        self.deploy_postfix_etc()  # live etc matches the verified tree for later --apply --force / postfix steps
+
+    def gate(self, *args, **overrides):
+        # An --apply under a non-default Postfix directory needs live etc to match that layout first.
+        if args and args[0] == "--apply" and overrides.get("HOME_WARDENETTE_POSTFIX_DIR"):
+            self.deploy_postfix_etc(overrides["HOME_WARDENETTE_POSTFIX_DIR"])
+        return super().gate(*args, **overrides)
 
     def apply(self, **extra):
         env = dict(self.apply_env)
@@ -1581,9 +1583,29 @@ class Apply(GateCase):
         except OSError:
             return []
 
+    def deploy_postfix_etc(self, postfix_dir="postfix/gatehost"):
+        """Copy tracked Postfix files from the mirror into the live etc dir (what a host deploy does before --apply)."""
+        src = os.path.join(self.mirror, *postfix_dir.strip("/").split("/"), "etc", "postfix")
+        if not os.path.isdir(src):
+            return
+        for dirpath, _dirnames, filenames in os.walk(src):
+            for name in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, name), src)
+                dest = os.path.join(self.etc, rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if os.path.lexists(dest):
+                    os.unlink(dest)
+                shutil.copy2(os.path.join(dirpath, name), dest)
+
     def change(self, files):
         self.commit(files)
         self.sync()
+        hosts = {path.split("/")[1] for path in files if path.startswith("postfix/") and len(path.split("/")) >= 2}
+        # Live etc can only hold one layout at a time; prefer the default host when several are written.
+        if "gatehost" in hosts:
+            self.deploy_postfix_etc("postfix/gatehost")
+        elif hosts:
+            self.deploy_postfix_etc("postfix/" + sorted(hosts)[0])
 
     def fail_tool(self, name):
         self.write(self.log + ".fail." + name, "")
@@ -2076,6 +2098,7 @@ class Apply(GateCase):
         self.assertIn("dhcp", applied)
         self.assertNotIn("postfix", applied)
         before_dhcp = len([c for c in self.calls() if "restart isc-dhcp-server" in c])
+        self.deploy_postfix_etc("postfix/elsewhere")
         code, out = self.gate(
             "--apply",
             HOME_WARDENETTE_POSTFIX_DIR="postfix/elsewhere",
@@ -2471,9 +2494,18 @@ class Apply(GateCase):
         )
         self.assertEqual(calls[1:], ["systemctl reload postfix", "postfix-cmd status", "postfix-cmd status"])
         self.assertIn("HOME_WARDENETTE_APPLIED", out)
-        # #328 finding 16: the staged check's tracked files are deployed before reload.
-        with open(os.path.join(self.etc, "main.cf")) as handle:
-            self.assertEqual(handle.read(), "ok 2\n")
+
+    def test_postfix_apply_refuses_when_live_etc_diverges_from_the_verified_tree(self) -> None:
+        # #328 finding 16: staged check passed, but live postfix_etc still has the old tracked file.
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        with open(os.path.join(self.etc, "main.cf"), "w") as handle:
+            handle.write("ok stale-live\n")
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_FAILED", out)
+        self.assertIn("does not match the verified tree", out)
+        self.assertIn("main.cf", out)
+        self.assertEqual([c for c in self.calls() if "reload" in c], [])
 
     def test_several_areas_apply_in_the_order_dns_dhcp_postfix(self):
         self.change(
@@ -2637,6 +2669,33 @@ class Apply(GateCase):
         self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
         self.assertNotIn("CONFIRMED", err)
         self.assertEqual([c for c in self.calls() if "restart" in c], [])
+
+    def test_a_mirror_that_moves_after_recheck_does_not_reload_dns(self) -> None:
+        # #328 finding 1 (DNS): same post-recheck window before pdns_control reload.
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live})
+        real_matches = module.mirror_matches
+        calls = {"n": 0}
+
+        def matches_then_move(cfg, head, area):
+            calls["n"] += 1
+            ok = real_matches(cfg, head, area)
+            if calls["n"] == 1 and area == "dns":
+                self.write(os.path.join(self.mirror, "dns", "zones.yml"), "ok 3\nMARK=%s\n" % self.live)
+            return ok
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "mirror_matches", matches_then_move),
+            ("--apply",),
+            self.apply_env,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLY_PENDING", err)
+        self.assertNotIn("CONFIRMED", err)
+        self.assertEqual([c for c in self.calls() if "reload" in c or "purge" in c], [])
 
     def test_dns_that_slipped_back_after_it_was_applied_is_applied_again_before_confirming(self):
         self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live, "dhcp/dhcpd.conf": "ok 2\n"})
