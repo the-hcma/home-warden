@@ -658,6 +658,52 @@ def test_the_mail_of_a_file_with_uncommitted_changes_names_no_commit(monkeypatch
     assert sent[0].notes[0].startswith("The declared file has uncommitted changes")
 
 
+def test_cli_require_committed_refuses_an_uncommitted_file(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("a" * 40, "declare the records (#7)", False)
+    )
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    err = capsys.readouterr().err
+    assert "--require-committed" in err and "uncommitted" in err
+
+
+def test_cli_require_committed_refuses_a_never_committed_file(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", lambda path: ("", "", False))
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    assert "never committed" in capsys.readouterr().err
+
+
+def test_cli_require_committed_refuses_a_file_outside_a_checkout(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", lambda path: None)
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    assert "not in a git checkout" in capsys.readouterr().err
+
+
+def test_cli_require_committed_still_reconciles_a_clean_commit(monkeypatch, tmp_path, declared_file) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("b" * 40, "declare the records (#7)", True)
+    )
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
+
+
+def test_cli_without_require_committed_still_writes_a_dirty_file(monkeypatch, tmp_path, declared_file) -> None:
+    # Manual apply keeps today's warn-and-write; only the unattended flag refuses.
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, [])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("a" * 40, "declare the records (#7)", False)
+    )
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
+
+
 def test_the_mail_of_a_clean_file_links_its_commit_and_pull_request(monkeypatch, tmp_path, declared_file) -> None:
     sent, _, _ = _cli(monkeypatch, tmp_path, declared_file, [])
     monkeypatch.setattr(

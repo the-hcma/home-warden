@@ -2,15 +2,20 @@
 
 The public Cloudflare records of a zone that point at hosts (A, AAAA and CNAME) can be declared in the served-config repository's `dns/external.yml` (issue 83 there). A change to one is a pull request in that repository, and `dns-sync --declared` applies the merged file to Cloudflare. That repository's `dns/scripts/validate-external` is the pull-request check; this side re-checks what a write depends on.
 
+On the pinned Cloudflare writer, `scripts/setup-service` installs a path unit on `dns/external.yml` plus a 15-minute timer that run `dns-sync --declared … --require-committed` automatically after checkout (issue [#331](https://github.com/the-hcma/home-warden/issues/331)). That is the safe unattended write path (file is the wanted state, snapshots, no undeclared deletes, host-guarded). Catalog-heal's timer stays without `--apply-dns`: heal's external-DNS repair can point a live domain at the wrong place if its drift logic is wrong, so it remains operator-only.
+
 ## Commands
 
 ```bash
 ./scripts/dns-sync --declared <served-config>/dns/external.yml --dry-run   # what would change, as a diff; writes and mails nothing
 ./scripts/dns-sync --declared <served-config>/dns/external.yml             # snapshot, reconcile, read back, mail the change
+./scripts/dns-sync --declared <served-config>/dns/external.yml --require-committed  # refuse unless FILE matches a commit (unattended)
 ./scripts/dns-sync --export example.com > external.yml                     # read-only: a zone in the declared-file shape
 ```
 
 `--declared` and `--export` do not take `--target`, `--service`, `--dns-only`, `--old-target` or `--proxied`: the file carries each record's own addresses, TTL and proxied flag (`ttl` defaults to automatic, `proxied` to off; a proxied record must have an automatic `ttl`, because Cloudflare reports automatic for it and any other value would show as a change on every run). The `DNS_SYNC_TARGET` environment variable is not a conflict. Flags must be spelled in full: an abbreviation such as `--targ` is refused, so it can never slip past that check.
+
+`--require-committed` exits 2 without writing when the file is missing from a git checkout, never committed, or has uncommitted changes. The path and timer always pass it. A manual apply without the flag still warns in the mail and applies (today's behaviour).
 
 ## What it touches
 
@@ -43,7 +48,15 @@ A real run that changed or failed to change a record mails `$DNS_SYNC_MAIL_TO` (
 
 - 0: nothing failed.
 - 1: a record failed or was left for a human (`failed` or `manual`); the mail could not be handed over; the zone could not be listed, or, for `--export`, a record set holds records that differ in TTL or proxied flag (the file holds one of each per set, so it cannot be written); or the snapshot could not be taken or written, in which case nothing is written.
-- 2: a usage, file or host error: a conflicting or abbreviated flag, an unreadable or invalid file, no credentials, or a run on a host that is not the one `setup-service --confirm-host` pinned.
+- 2: a usage, file or host error: a conflicting or abbreviated flag, an unreadable or invalid file, no credentials, a run on a host that is not the one `setup-service --confirm-host` pinned, or `--require-committed` when the file is not exactly what a commit holds.
+
+## After checkout (path + timer)
+
+`scripts/setup-service` installs and enables `home-warden-declared-dns.path`, `.timer`, and `.service` when `HOME_REPO_DIR` (default `~/home`) holds `dns/external.yml`, or when `DECLARED_DNS_FILE` points at that file — skipped, not an error, when absent (same opt-in family as infra-health / pdns). The path unit watches the file and its directory (in-place edits and rename-based saves). The timer fires every 15 minutes (`Persistent=true`) as a backstop for Cloudflare-side drift and a missed path event. Cadence matches catalog-heal, not dynamic-dns's two-minute loop.
+
+The oneshot runs `scripts/dns-sync --declared <file> --require-committed` as the operator account, with Cloudflare credentials from `~/.config/home-warden-certbot.env` (same pattern as dynamic-dns). Set `DNS_SYNC_MAIL_TO` in `~/.config/home-warden-declared-dns.env` (see `etc/home-warden-declared-dns.env.example`) for change and failure mail. A dirty working tree during an edit makes the unit fail closed until the file is committed again; that is intentional for unattended writes.
+
+Host guard already makes `dns-sync` exit 2 on a non-pinned host, so enabling the units elsewhere is harmless.
 
 ## Before the first real apply
 

@@ -4,6 +4,7 @@
 #
 # Placeholders: @@OWNER@@ @@SCRATCH_DIR@@ @@CONF_DIR@@ @@HOME_NGINX_CONF@@ @@HOME_DIR@@
 #               @@PDNS_ZONES_YAML@@ @@PDNS_ZONES_YAML_DIR@@ @@SERVICES_JSON_PATH@@ @@HOME_REPO_DIR@@
+#               @@DECLARED_DNS_FILE@@ @@DECLARED_DNS_FILE_DIR@@
 #               @@NGINX_EXTRA_READ_PATHS@@ @@SERVICE_USER@@ @@SERVICE_GROUP@@ @@CLIENT_PKI_STORE@@
 # Injects ConditionHost=|<machine-id> and ConditionHost=|<hostname> (OR).
 #
@@ -22,6 +23,7 @@
 #   HOME_NGINX_CONF=/path/to/home/nginx/conf/nginx.conf ./scripts/setup-service
 #   PDNS_ZONES_YAML=/path/to/home/dns/zones.yml ./scripts/setup-service
 #   SERVICES_JSON_PATH=/path/to/services.json ./scripts/setup-service
+#   DECLARED_DNS_FILE=/path/to/home/dns/external.yml ./scripts/setup-service
 #
 # Env overrides:
 #   HOME_NGINX_CONF     Absolute path to the configuration repository's nginx.conf
@@ -37,7 +39,13 @@
 #                       enables the infrastructure-services check timer (see
 #                       AGENTS.md's Infrastructure Services section, #276)
 #                       when it holds dns/zones.yml or dhcp/dhcpd.conf;
-#                       skipped otherwise
+#                       skipped otherwise. Also enables the declared public
+#                       DNS path+timer (#331) when it holds dns/external.yml
+#                       (or when DECLARED_DNS_FILE is set); skipped otherwise
+#   DECLARED_DNS_FILE   Absolute path to dns/external.yml — opt-in override for
+#                       the declared public DNS sync units (docs/declared-public-dns.md,
+#                       #331); when unset, HOME_REPO_DIR/dns/external.yml is used
+#                       if that file exists
 #   HOME_WARDEN_PKI_STORE  Client CA store (default: <repo>/conf/pki) — enables
 #                       the daily CRL refresh timer (docs/client-pki.md, #160)
 #                       once the store has a CA; skipped otherwise
@@ -132,6 +140,11 @@ infra_health_enabled=0
 # What the unit templates get for @@HOME_REPO_DIR@@: the checkout only when the wiring is on and validated, so an odd
 # value of an unused HOME_REPO_DIR cannot break the sed expression that renders every other unit.
 infra_unit_home_repo_dir=""
+declared_dns_file="${DECLARED_DNS_FILE:-}"
+declared_dns_enabled=0
+# What the declared-dns units get for @@DECLARED_DNS_FILE@@: only when that wiring is on, same reason as
+# infra_unit_home_repo_dir above.
+declared_unit_dns_file=""
 web_ui_enabled=0
 client_pki_store="$(realpath --canonicalize-missing "${HOME_WARDEN_PKI_STORE:-${repo_dir}/conf/pki}")"
 readonly client_pki_store
@@ -178,7 +191,10 @@ its default path exists) — skipped otherwise; see #108. Also installs the
 catalog-heal timer when SERVICES_JSON_PATH is set (or its default path
 exists) — skipped otherwise; see #57. Also installs the infrastructure-services
 check timer when HOME_REPO_DIR (default ~/home) holds dns/zones.yml or
-dhcp/dhcpd.conf — skipped otherwise; see #276. Also installs the client CA CRL
+dhcp/dhcpd.conf — skipped otherwise; see #276. Also installs the declared
+public DNS path+timer when HOME_REPO_DIR holds dns/external.yml (or
+DECLARED_DNS_FILE is set) — skipped otherwise; see #331 and
+docs/declared-public-dns.md. Also installs the client CA CRL
 refresh timer once HOME_WARDEN_PKI_STORE (default conf/pki) has a CA; see
 #160. With pdns wiring on, PDNS_HOST_RESOLVER=1
 routes every zones.yml zone to the local recursor via a systemd-resolved
@@ -435,6 +451,20 @@ resolve_pdns_zones_yaml() {
 resolve_home_repo_dir() {
   if [[ -f "${home_repo_dir}/dns/zones.yml" || -f "${home_repo_dir}/dhcp/dhcpd.conf" ]]; then
     printf '%s\n' "${home_repo_dir}"
+    return 0
+  fi
+  return 1
+}
+
+# Opt-in: declared public DNS sync (#331) needs dns/external.yml in the served-config checkout (or an explicit
+# DECLARED_DNS_FILE). Callers treat return 1 as "skip declared-dns wiring".
+resolve_declared_dns_file() {
+  if [[ -n "${declared_dns_file}" ]]; then
+    printf '%s\n' "${declared_dns_file}"
+    return 0
+  fi
+  if [[ -f "${home_repo_dir}/dns/external.yml" ]]; then
+    printf '%s\n' "${home_repo_dir}/dns/external.yml"
     return 0
   fi
   return 1
@@ -770,6 +800,40 @@ check_prerequisites() {
       fi
     done
   fi
+  if ((declared_dns_enabled)); then
+    if [[ ! -f "${declared_dns_file}" ]]; then
+      echo "ERROR: DECLARED_DNS_FILE not found: ${declared_dns_file}" >&2
+      missing=1
+    fi
+    if [[ ! -f "${unit_template_dir}/home-warden-declared-dns.service" ||
+      ! -f "${unit_template_dir}/home-warden-declared-dns.path" ||
+      ! -f "${unit_template_dir}/home-warden-declared-dns.timer" ]]; then
+      echo "ERROR: missing declared-dns unit templates under ${unit_template_dir}" >&2
+      missing=1
+    fi
+    if [[ ! -x "${repo_dir}/scripts/dns-sync" ]]; then
+      echo "ERROR: scripts/dns-sync missing or not executable" >&2
+      missing=1
+    fi
+    # The unit runs the wrapper through uv, with the unit's PATH.
+    if [[ ! -x "${HOME}/.local/bin/uv" ]] && ! PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" command -v uv >/dev/null 2>&1; then
+      echo "ERROR: uv not found in ${HOME}/.local/bin or the system PATH; the declared-dns unit runs scripts/dns-sync through uv" \
+        "(install it: https://docs.astral.sh/uv/)" >&2
+      missing=1
+    fi
+    local declared_label declared_value declared_problem
+    for declared_label in declared_dns_file XDG_CONFIG_HOME; do
+      case "${declared_label}" in
+        XDG_CONFIG_HOME) declared_value="${XDG_CONFIG_HOME:-${HOME}/.config}" ;;
+        *) declared_value="${!declared_label}" ;;
+      esac
+      if declared_problem="$(unit_path_problem "${declared_value}")"; then
+        echo "ERROR: ${declared_label} (${declared_value@Q}) ${declared_problem};" \
+          "the declared-dns units cannot be installed with it" >&2
+        missing=1
+      fi
+    done
+  fi
   if ((web_ui_enabled)); then
     if [[ ! -f "${unit_template_dir}/home-warden.service" ]]; then
       echo "ERROR: missing web UI unit template under ${unit_template_dir}" >&2
@@ -867,7 +931,7 @@ prepare_scratch() {
     run ln -sfn /usr/lib/nginx/modules "${scratch_dir}/modules"
   fi
   if ((dry_run)); then
-    echo "DRY-RUN: would touch ${scratch_dir}/{home-warden,cert-renewer,nginx-test-and-reload,healthcheck,catalog-heal,dynamic-dns,infra-health,client-pki-crl,web}.log and logs/{error,access}.log"
+    echo "DRY-RUN: would touch ${scratch_dir}/{home-warden,cert-renewer,nginx-test-and-reload,healthcheck,catalog-heal,dynamic-dns,infra-health,declared-dns,client-pki-crl,web}.log and logs/{error,access}.log"
   else
     local log
     for log in \
@@ -878,6 +942,7 @@ prepare_scratch() {
       "${scratch_dir}/catalog-heal.log" \
       "${scratch_dir}/dynamic-dns.log" \
       "${scratch_dir}/infra-health.log" \
+      "${scratch_dir}/declared-dns.log" \
       "${scratch_dir}/client-pki-crl.log" \
       "${scratch_dir}/web.log" \
       "${scratch_dir}/logs/error.log" \
@@ -921,10 +986,12 @@ expand_unit() {
   local tmp
   local home_nginx_conf_dir
   local pdns_zones_yaml_dir
+  local declared_dns_file_dir
 
   rendered_units+=("${dest}")
   home_nginx_conf_dir="$(dirname "${home_nginx_conf}")"
   pdns_zones_yaml_dir="$(dirname "${pdns_zones_yaml}")"
+  declared_dns_file_dir="$(dirname "${declared_unit_dns_file}")"
   host_name="$(hw_first_line "${hw_pinned_host_file}")"
   machine_id="$(hw_first_line "${hw_pinned_machine_id_file}")"
 
@@ -944,6 +1011,8 @@ expand_unit() {
       -e "s|@@WEB_SERVICES_JSON_PATH@@|${services_json:-${default_services_json}}|g" \
       -e "s|@@WEB_PDNS_ZONES_YAML@@|${pdns_zones_yaml:-${default_pdns_zones_yaml}}|g" \
       -e "s|@@HOME_REPO_DIR@@|${infra_unit_home_repo_dir}|g" \
+      -e "s|@@DECLARED_DNS_FILE@@|${declared_unit_dns_file}|g" \
+      -e "s|@@DECLARED_DNS_FILE_DIR@@|${declared_dns_file_dir}|g" \
       -e "s|@@CLIENT_PKI_STORE@@|${client_pki_store}|g" \
       -e "s|@@CLIENT_PKI_KEY_CREDENTIAL@@|${key_credential}|g" \
       -e "s|@@REPO_DIR@@|${repo_dir}|g" \
@@ -1381,6 +1450,13 @@ print_status() {
   else
     echo "  home checkout:   <${home_repo_dir} has no dns/zones.yml or dhcp/dhcpd.conf, infra-health wiring skipped>"
   fi
+  if [[ -n "${declared_dns_file}" ]]; then
+    echo "  declared DNS:    ${declared_dns_file}"
+  elif [[ -f "${home_repo_dir}/dns/external.yml" ]]; then
+    echo "  declared DNS:    ${home_repo_dir}/dns/external.yml"
+  else
+    echo "  declared DNS:    <no dns/external.yml under ${home_repo_dir}, declared-dns wiring skipped>"
+  fi
   if client_pki_store_has_ca; then
     echo "  client CA store: ${client_pki_store}"
     if client_pki_key_is_encrypted; then
@@ -1423,6 +1499,8 @@ print_status() {
       "dynamic_dns_timer:home-warden-dynamic-dns.timer" \
       "catalog_heal_timer:home-warden-catalog-heal.timer" \
       "infra_health_timer:home-warden-infra-health.timer" \
+      "declared_dns_path:home-warden-declared-dns.path" \
+      "declared_dns_timer:home-warden-declared-dns.timer" \
       "client_pki_crl_timer:home-warden-client-pki-crl.timer" \
       "web_ui:home-warden.service"; do
       label="${pair%%:*}"
@@ -1576,6 +1654,14 @@ main() {
     echo "home checkout not found at ${home_repo_dir} — skipping infra-health wiring (set HOME_REPO_DIR to enable, see #276)"
   fi
 
+  if resolved="$(resolve_declared_dns_file)"; then
+    declared_dns_file="$(realpath --canonicalize-missing "${resolved}")"
+    declared_dns_enabled=1
+    declared_unit_dns_file="${declared_dns_file}"
+  else
+    echo "dns/external.yml not found under ${home_repo_dir} — skipping declared-dns wiring (set DECLARED_DNS_FILE or HOME_REPO_DIR, see #331)"
+  fi
+
   if client_pki_store_has_ca; then
     client_pki_crl_enabled=1
     if client_pki_key_is_encrypted && ! client_pki_key_secret_exists; then
@@ -1660,6 +1746,11 @@ main() {
     expand_unit "${unit_template_dir}/home-warden-infra-health.service" "${system_unit_dir}/home-warden-infra-health.service"
     expand_unit "${unit_template_dir}/home-warden-infra-health.timer" "${system_unit_dir}/home-warden-infra-health.timer"
   fi
+  if ((declared_dns_enabled)); then
+    expand_unit "${unit_template_dir}/home-warden-declared-dns.service" "${system_unit_dir}/home-warden-declared-dns.service"
+    expand_unit "${unit_template_dir}/home-warden-declared-dns.path" "${system_unit_dir}/home-warden-declared-dns.path"
+    expand_unit "${unit_template_dir}/home-warden-declared-dns.timer" "${system_unit_dir}/home-warden-declared-dns.timer"
+  fi
   if ((client_pki_crl_enabled)); then
     expand_unit "${unit_template_dir}/home-warden-client-pki-crl.service" \
       "${system_unit_dir}/home-warden-client-pki-crl.service"
@@ -1714,6 +1805,10 @@ main() {
   fi
   if ((infra_health_enabled)); then
     run sudo systemctl enable --now home-warden-infra-health.timer
+  fi
+  if ((declared_dns_enabled)); then
+    run sudo systemctl enable --now home-warden-declared-dns.path
+    run sudo systemctl enable --now home-warden-declared-dns.timer
   fi
   if ((client_pki_crl_enabled)); then
     run sudo systemctl enable --now home-warden-client-pki-crl.timer
@@ -1772,6 +1867,9 @@ main() {
   if ((infra_health_enabled)); then
     echo "  tail --follow=name --retry ${scratch_dir}/infra-health.log"
   fi
+  if ((declared_dns_enabled)); then
+    echo "  tail --follow=name --retry ${scratch_dir}/declared-dns.log"
+  fi
   if ((client_pki_crl_enabled)); then
     echo "  tail --follow=name --retry ${scratch_dir}/client-pki-crl.log"
   fi
@@ -1792,6 +1890,11 @@ main() {
   if ((infra_health_enabled)); then
     echo "Infra health timer: systemctl list-timers home-warden-infra-health.timer"
     echo "Infra health mail:  ~/.config/home-warden-infra-health.env (see etc/home-warden-infra-health.env.example)"
+  fi
+  if ((declared_dns_enabled)); then
+    echo "Declared DNS watch: systemctl status home-warden-declared-dns.path"
+    echo "Declared DNS timer: systemctl list-timers home-warden-declared-dns.timer"
+    echo "Declared DNS mail:  ~/.config/home-warden-declared-dns.env (see etc/home-warden-declared-dns.env.example)"
   fi
   if ((client_pki_crl_enabled)); then
     echo "CRL refresh timer: systemctl list-timers home-warden-client-pki-crl.timer"

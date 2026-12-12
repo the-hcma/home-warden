@@ -128,6 +128,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --declared: do not mail the change (the mail goes to $DNS_SYNC_MAIL_TO, default root)",
     )
+    parser.add_argument(
+        "--require-committed",
+        action="store_true",
+        help=(
+            "With --declared: refuse to write (exit 2) unless FILE is exactly what a commit holds "
+            "(unattended runs; a manual apply without this flag still warns and writes)"
+        ),
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
     return parser
 
@@ -147,6 +155,10 @@ def main() -> int:
     # catalog sync that DNS_SYNC_TARGET would otherwise enable.
     if not args.target and not args.restore and args.declared is None and args.export is None:
         print("catalog-dns-sync: --target is required (or set DNS_SYNC_TARGET)", file=sys.stderr)
+        return 2
+
+    if args.require_committed and args.declared is None:
+        print("catalog-dns-sync: --require-committed needs --declared", file=sys.stderr)
         return 2
 
     if not enforce_host_guard("catalog-dns-sync"):
@@ -313,6 +325,10 @@ def _declared(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError) as e:
         print(f"catalog-dns-sync: {e}", file=sys.stderr)
         return 2
+    if args.require_committed:
+        refused = _refuse_uncommitted_declared(args.declared)
+        if refused is not None:
+            return refused
     code, protected = _protected_names()
     if code:
         return code
@@ -496,7 +512,30 @@ def _mode_conflicts(args: argparse.Namespace) -> list[str]:
     conflicts = [flag for flag in flags if given(flag)]
     if args.declared is not None and args.export is not None:
         conflicts.append("--export" if given("--export") else "--declared")
+    # --require-committed is declared-only; with --export alone it would be a silent no-op.
+    if args.export is not None and args.require_committed and args.declared is None:
+        conflicts.append("--require-committed")
     return conflicts
+
+
+def _refuse_uncommitted_declared(path: Path) -> int | None:
+    """Exit 2 when --require-committed and FILE is not exactly what a commit holds; else None."""
+    found = declared_file_commit(path)
+    if found is None:
+        print(
+            f"catalog-dns-sync: --require-committed: {path} is not in a git checkout; refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    commit, _subject, clean = found
+    if not clean or not commit:
+        print(
+            f"catalog-dns-sync: --require-committed: {path} has uncommitted changes "
+            "(or was never committed); refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    return None
 
 
 def _protected_names() -> tuple[int, frozenset[str]]:
