@@ -435,21 +435,36 @@ class Check(GateCase):
 
     def test_send_mail_timeout_ends_the_process_group(self):
         # A hung sendmail (or a child that keeps a pipe open) must not hold the lock past the timeout.
+        import signal
         import time
 
         module = self.load_module()
         sticky = os.path.join(self.tmp, "sticky-mail")
+        descendant_pid_path = os.path.join(self.tmp, "sticky-descendant.pid")
         self.write(
             sticky,
-            "#!/bin/sh\nsleep 120 &\nexec sleep 120\n",
+            "#!/bin/sh\nsleep 120 &\necho $! >%s\nexec sleep 120\n" % descendant_pid_path,
             mode=0o755,
         )
         cfg = {"mail_to": "root", "mail_cmd": sticky}
+        descendant = None
         started = time.monotonic()
-        ok = module.send_mail(cfg, "subj", "body", timeout=1.0)
-        elapsed = time.monotonic() - started
-        self.assertFalse(ok)
-        self.assertLess(elapsed, 25.0, "process-group kill must return well before the sleeper finishes")
+        try:
+            ok = module.send_mail(cfg, "subj", "body", timeout=1.0)
+            elapsed = time.monotonic() - started
+            self.assertFalse(ok)
+            self.assertLess(elapsed, 25.0, "process-group kill must return well before the sleeper finishes")
+            with open(descendant_pid_path) as handle:
+                descendant = int(handle.read().strip())
+            # A leader-only kill leaves this background sleep alive; the group kill must reap it too.
+            with self.assertRaises(OSError):
+                os.kill(descendant, 0)
+        finally:
+            if descendant is not None:
+                try:
+                    os.kill(descendant, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def test_a_busy_state_lock_on_a_missing_git_directory_is_busy(self):
         # Contention must stay exit 0; falling through to GIT_FAILED would fail the unit while another run holds state.
