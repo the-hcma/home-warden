@@ -333,7 +333,7 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
-    def test_mail_flush_stops_when_the_budget_is_exhausted(self):
+    def test_mail_flush_stops_when_the_budget_is_exhausted(self) -> None:
         # #328 finding 2: a long queue must not hold the lock for minutes; leftover mails stay for the next run.
         # Drive the clock in-process: no sleep stubs (those race CI load and orphan pipe holders on timeout).
         import io
@@ -354,10 +354,12 @@ class Check(GateCase):
         }
         clock = [0.0]
 
-        def fake_mono():
+        def fake_mono() -> float:
             return clock[0]
 
-        def fake_send(cfg, subject, body, rich=None, timeout=60.0):
+        def fake_send(
+            cfg: dict[str, Any], subject: str, body: str, rich: str | None = None, timeout: float = 60.0
+        ) -> bool:
             clock[0] += float(timeout)
             return True
 
@@ -379,8 +381,9 @@ class Check(GateCase):
         module.flush_mail(cfg)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
-    def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self):
+    def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self) -> None:
         # Equal to the reserve (or below) every queued mail would defer forever (or a timeout would overrun).
+        # This suite stays unittest.TestCase (ported with the gate); new cases match that shape rather than a one-file pytest migration.
         for value in ("65", "70"):
             with self.subTest(budget=value):
                 code, out = self.gate(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC=value)
@@ -388,7 +391,7 @@ class Check(GateCase):
                 self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
                 self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
 
-    def test_mail_flush_keeps_deferred_ahead_of_failed(self):
+    def test_mail_flush_keeps_deferred_ahead_of_failed(self) -> None:
         # A sticky timeout must not starve later alerts: rewrite unattempted mails ahead of attempted failures.
         import io
         import json
@@ -409,10 +412,12 @@ class Check(GateCase):
         }
         clock = [0.0]
 
-        def fake_mono():
+        def fake_mono() -> float:
             return clock[0]
 
-        def fake_send(cfg, subject, body, rich=None, timeout=60.0):
+        def fake_send(
+            cfg: dict[str, Any], subject: str, body: str, rich: str | None = None, timeout: float = 60.0
+        ) -> bool:
             clock[0] += float(timeout)
             return False
 
@@ -433,7 +438,7 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_ALERT_FAILED", logged)
         self.assertIn("HOME_WARDENETTE_MAIL_FLUSH_BUDGET", logged)
 
-    def test_send_mail_timeout_ends_the_process_group(self):
+    def test_send_mail_timeout_ends_the_process_group(self) -> None:
         # A hung sendmail (or a child that keeps a pipe open) must not hold the lock past the timeout.
         import signal
         import time
@@ -441,33 +446,59 @@ class Check(GateCase):
         module = self.load_module()
         sticky = os.path.join(self.tmp, "sticky-mail")
         descendant_pid_path = os.path.join(self.tmp, "sticky-descendant.pid")
+        leader_pid_path = os.path.join(self.tmp, "sticky-leader.pid")
         self.write(
             sticky,
-            "#!/bin/sh\nsleep 120 &\necho $! >%s\nexec sleep 120\n" % descendant_pid_path,
+            "#!/bin/sh\nsleep 120 &\necho $! >%s\necho $$ >%s\nexec sleep 120\n"
+            % (descendant_pid_path, leader_pid_path),
             mode=0o755,
         )
         cfg = {"mail_to": "root", "mail_cmd": sticky}
-        started = time.monotonic()
-        ok = module.send_mail(cfg, "subj", "body", timeout=1.0)
-        elapsed = time.monotonic() - started
-        self.assertFalse(ok)
-        self.assertLess(elapsed, 25.0, "process-group kill must return well before the sleeper finishes")
-        with open(descendant_pid_path) as handle:
-            descendant = int(handle.read().strip())
-        # Not kill(pid, 0): a zombie still answers that, and init may not have reaped yet (same as the pull timeout test).
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+
+        def _pid_from(path: str) -> int | None:
+            try:
+                with open(path) as handle:
+                    return int(handle.read().strip())
+            except (OSError, ValueError):
+                return None
+
+        def _gone_or_zombie(pid: int) -> bool:
             state = subprocess.run(
-                ["ps", "-o", "stat=", "-p", str(descendant)],
+                ["ps", "-o", "stat=", "-p", str(pid)],
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
-            if state.stdout.strip()[:1] in ("", "Z"):
-                return
-            time.sleep(0.05)
-        os.kill(descendant, signal.SIGKILL)
-        self.fail("the descendant outlived the process-group kill")
+            return state.stdout.strip()[:1] in ("", "Z")
+
+        def _kill_fixture_pids() -> None:
+            for path in (descendant_pid_path, leader_pid_path):
+                pid = _pid_from(path)
+                if pid is None:
+                    continue
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        started = time.monotonic()
+        try:
+            ok = module.send_mail(cfg, "subj", "body", timeout=1.0)
+            elapsed = time.monotonic() - started
+            self.assertFalse(ok)
+            self.assertLess(elapsed, 25.0, "process-group kill must return well before the sleeper finishes")
+            descendant = _pid_from(descendant_pid_path)
+            self.assertIsNotNone(descendant)
+            assert descendant is not None
+            # Not kill(pid, 0): a zombie still answers that, and init may not have reaped yet (same as the pull timeout test).
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if _gone_or_zombie(descendant):
+                    return
+                time.sleep(0.05)
+            self.fail("the descendant outlived the process-group kill")
+        finally:
+            _kill_fixture_pids()
 
     def test_a_busy_state_lock_on_a_missing_git_directory_is_busy(self):
         # Contention must stay exit 0; falling through to GIT_FAILED would fail the unit while another run holds state.
@@ -2999,7 +3030,7 @@ class Apply(GateCase):
         self.assertNotIn("CONFIRMED", err)
         self.assertEqual(self.calls(), [])
 
-    def test_a_mirror_that_moves_during_apply_is_not_stamped_applied(self):
+    def test_a_mirror_that_moves_during_apply_is_not_stamped_applied(self) -> None:
         # #328 finding 1: after a successful restart the mirror must still match HEAD before applied-areas is written.
         from unittest import mock
 
@@ -3008,7 +3039,7 @@ class Apply(GateCase):
         calls = {"n": 0}
         real_matches = module.mirror_matches
 
-        def matches_then_moves(cfg, head, area):
+        def matches_then_moves(cfg: dict[str, Any], head: str, area: str) -> bool:
             calls["n"] += 1
             if calls["n"] == 1:
                 return real_matches(cfg, head, area)  # pre-apply: still HEAD
@@ -3026,7 +3057,7 @@ class Apply(GateCase):
         self.assertNotIn("HOME_WARDENETTE_APPLIED", err)
         self.assertFalse(os.path.exists(os.path.join(self.state, "applied-areas")))
 
-    def test_postfix_apply_stamps_even_if_the_mirror_moves_after_reload(self):
+    def test_postfix_apply_stamps_even_if_the_mirror_moves_after_reload(self) -> None:
         # Postfix reloads from live /etc/postfix; a mirror sync after a verified reload must not unstamp.
         from unittest import mock
 
@@ -3034,7 +3065,7 @@ class Apply(GateCase):
         self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
         real_systemctl = module.systemctl
 
-        def systemctl_and_move(cfg, *args):
+        def systemctl_and_move(cfg: dict[str, Any], *args: str) -> tuple[int, str]:
             result = real_systemctl(cfg, *args)
             if len(args) >= 2 and args[0] == "reload" and args[1] == "postfix":
                 self.write(

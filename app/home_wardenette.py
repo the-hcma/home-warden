@@ -795,7 +795,13 @@ def live_dns(cfg):
     return (2 if status == 1 else status), out
 
 
-def send_mail(cfg, subject, body, rich=None, timeout: float = _MAIL_SEND_TIMEOUT_SEC):
+def send_mail(
+    cfg: dict[str, Any],
+    subject: str,
+    body: str,
+    rich: str | None = None,
+    timeout: float = _MAIL_SEND_TIMEOUT_SEC,
+) -> bool:
     """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first.
     `timeout` is the per-message sendmail wait. On expiry the whole process group is ended (same as pull git), so a forked
     helper that keeps a pipe open cannot outlive the send; flush_mail reserves `_MAIL_SEND_CLEANUP_SEC` for that kill."""
