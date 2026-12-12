@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,8 @@ def test_the_service_runs_declared_dns_sync_wrapper() -> None:
     wrapper = (REPO / "scripts" / "declared-dns-sync").read_text()
     assert "--require-committed" in wrapper
     assert "--no-optional-locks" in wrapper and "status --porcelain" in wrapper
+    assert "index.lock" in wrapper
+    assert "DECLARED_DNS_SETTLE_STABLE" in wrapper
 
 
 def test_the_path_unit_comment_does_not_claim_systemd_debounces_bursts() -> None:
@@ -61,14 +64,7 @@ def _run_wrapper(
     )
 
 
-def test_the_wrapper_usage_and_missing_file_exit_2(tmp_path: Path) -> None:
-    assert _run_wrapper(tmp_path).returncode == 2
-    assert "usage:" in _run_wrapper(tmp_path).stderr
-    missing = _run_wrapper(tmp_path, str(tmp_path / "nope.yml"))
-    assert missing.returncode == 2 and "not a file" in missing.stderr
-
-
-def test_the_wrapper_settles_until_clean_then_runs_the_sync_bin(tmp_path: Path) -> None:
+def _init_declared_repo(tmp_path: Path) -> tuple[Path, Path]:
     repo = tmp_path / "home"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
@@ -80,37 +76,99 @@ def test_the_wrapper_settles_until_clean_then_runs_the_sync_bin(tmp_path: Path) 
     target.write_text("zone: example.com\nrecords: {}\n")
     subprocess.run(["git", "add", "dns/external.yml"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-    # Dirty first so settle has something to wait for; a stub clears it immediately via a side script.
+    return repo, target
+
+
+def test_the_wrapper_usage_and_missing_file_exit_2(tmp_path: Path) -> None:
+    assert _run_wrapper(tmp_path).returncode == 2
+    assert "usage:" in _run_wrapper(tmp_path).stderr
+    # Zero settle so a missing path fails immediately instead of waiting the window.
+    missing = _run_wrapper(
+        tmp_path,
+        str(tmp_path / "nope.yml"),
+        env={"DECLARED_DNS_SETTLE_SEC": "0"},
+    )
+    assert missing.returncode == 2 and "not a file" in missing.stderr
+
+
+def test_the_wrapper_settles_until_clean_then_runs_the_sync_bin(tmp_path: Path) -> None:
+    repo, target = _init_declared_repo(tmp_path)
+    # Dirty first so settle has something to wait for.
     target.write_text("zone: example.com\nrecords: {}\n# dirty\n")
+
+    stub = tmp_path / "stub-sync"
+    seen = tmp_path / "seen"
+    seen_content = tmp_path / "seen-content"
+    # Copy the file's content at sync time so we can prove settle waited for clean.
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\ncp -- {target} {seen_content}\nexit 0\n")
+    stub.chmod(0o755)
+
+    cleaner = tmp_path / "cleaner"
+    cleaner.write_text(f"#!/usr/bin/env bash\nsleep 1\ngit -C {repo} checkout -- dns/external.yml\n")
+    cleaner.chmod(0o755)
+    cleaner_proc = subprocess.Popen([str(cleaner)], cwd=tmp_path)
+    started = time.monotonic()
+    try:
+        result = _run_wrapper(
+            tmp_path,
+            str(target),
+            env={
+                "DECLARED_DNS_SYNC_BIN": str(stub),
+                "DECLARED_DNS_SETTLE_SEC": "15",
+                "DECLARED_DNS_SETTLE_STABLE": "1",
+            },
+            timeout=30,
+        )
+    finally:
+        cleaner_proc.wait(timeout=10)
+
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0
+    assert seen.read_text().strip() == f"--declared {target} --require-committed"
+    # Stub ran after the cleaner restored the committed file, not on the dirty tree.
+    assert "# dirty" not in seen_content.read_text()
+    assert "zone: example.com" in seen_content.read_text()
+    # Without settle the wrapper would finish in well under a second on a dirty→immediate run;
+    # the cleaner sleeps 1s first, so a real wait must clear that floor.
+    assert elapsed >= 1.0
+    assert cleaner_proc.returncode == 0
+
+
+def test_the_wrapper_waits_out_a_missing_file_during_settle(tmp_path: Path) -> None:
+    """Path on dns/ can fire while git has deleted external.yml before rewrite."""
+    repo, target = _init_declared_repo(tmp_path)
+    target.unlink()
 
     stub = tmp_path / "stub-sync"
     seen = tmp_path / "seen"
     stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
     stub.chmod(0o755)
 
-    # Background: after 1s, make the file clean again so settle exits early.
-    cleaner = tmp_path / "cleaner"
-    cleaner.write_text(f"#!/usr/bin/env bash\nsleep 1\ngit -C {repo} checkout -- dns/external.yml\n")
-    cleaner.chmod(0o755)
-    subprocess.Popen([str(cleaner)], cwd=tmp_path)  # noqa: S603
+    restorer = tmp_path / "restorer"
+    restorer.write_text(f"#!/usr/bin/env bash\nsleep 1\ngit -C {repo} checkout -- dns/external.yml\n")
+    restorer.chmod(0o755)
+    restorer_proc = subprocess.Popen([str(restorer)], cwd=tmp_path)
+    try:
+        result = _run_wrapper(
+            tmp_path,
+            str(target),
+            env={
+                "DECLARED_DNS_SYNC_BIN": str(stub),
+                "DECLARED_DNS_SETTLE_SEC": "15",
+                "DECLARED_DNS_SETTLE_STABLE": "1",
+            },
+            timeout=30,
+        )
+    finally:
+        restorer_proc.wait(timeout=15)
 
-    result = _run_wrapper(tmp_path, str(target), env={"DECLARED_DNS_SYNC_BIN": str(stub)}, timeout=30)
     assert result.returncode == 0
     assert seen.read_text().strip() == f"--declared {target} --require-committed"
+    assert restorer_proc.returncode == 0
 
 
 def test_the_wrapper_still_runs_after_the_settle_deadline(tmp_path: Path) -> None:
-    repo = tmp_path / "home"
-    repo.mkdir()
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
-    dns = repo / "dns"
-    dns.mkdir()
-    target = dns / "external.yml"
-    target.write_text("zone: example.com\nrecords: {}\n")
-    subprocess.run(["git", "add", "dns/external.yml"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    _repo, target = _init_declared_repo(tmp_path)
     target.write_text("zone: example.com\nrecords: {}\n# stays dirty\n")
 
     stub = tmp_path / "stub-sync"
@@ -118,19 +176,15 @@ def test_the_wrapper_still_runs_after_the_settle_deadline(tmp_path: Path) -> Non
     stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 7\n")
     stub.chmod(0o755)
 
-    # Shrink settle by wrapping: run a copy of the script with SECONDS pre-set near the deadline via env is hard;
-    # instead patch a temp copy with a 2s deadline.
-    script = (REPO / "scripts" / "declared-dns-sync").read_text().replace("SECONDS + 20", "SECONDS + 2")
-    short = tmp_path / "declared-dns-sync-short"
-    short.write_text(script)
-    short.chmod(0o755)
-    result = subprocess.run(
-        [str(short), str(target)],
-        capture_output=True,
-        text=True,
+    result = _run_wrapper(
+        tmp_path,
+        str(target),
+        env={
+            "DECLARED_DNS_SYNC_BIN": str(stub),
+            "DECLARED_DNS_SETTLE_SEC": "2",
+            "DECLARED_DNS_SETTLE_STABLE": "3",
+        },
         timeout=15,
-        env={**os.environ, "DECLARED_DNS_SYNC_BIN": str(stub)},
-        check=False,
     )
     assert result.returncode == 7
     assert seen.read_text().strip() == f"--declared {target} --require-committed"
