@@ -50,7 +50,7 @@ def test_a_weak_csr_key_is_refused_on_every_signing_path(tmp_path: Path, verb: s
 
 
 @pytest.mark.parametrize("verb", ["enroll", "sign"])
-def test_a_p256_csr_is_signed_only_with_the_opt_in(tmp_path: Path, verb: str) -> None:
+def test_a_p256_csr_is_refused_even_with_the_retired_opt_in(tmp_path: Path, verb: str) -> None:
     store = _init_store(tmp_path)
     csr, key = _device_csr(tmp_path, "old-token", key=_weak_key("p256"))
     out = str(tmp_path / "old-token.crt")
@@ -60,14 +60,14 @@ def test_a_p256_csr_is_signed_only_with_the_opt_in(tmp_path: Path, verb: str) ->
         else ["enroll", "old-token", "--csr", str(csr), "--fingerprint", _fingerprint(key), "--out", out]
     )
     result = _client_pki(tmp_path, store, *args, "--allow-deprecated-key-type")
-    _ok(result)
-    assert "WARNING" in result.stderr and "P-256" in result.stderr
-    assert len(_active_serials(tmp_path, store, "old-token")) == 1
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert _active_serials(tmp_path, store, "old-token") == []
+    assert not Path(out).exists()
 
 
-def test_the_p256_opt_in_does_not_let_a_2048_bit_key_through(tmp_path: Path) -> None:
+def test_the_retired_opt_in_flag_is_not_accepted_for_a_p384_csr_either(tmp_path: Path) -> None:
     store = _init_store(tmp_path)
-    csr, key = _device_csr(tmp_path, "bob-laptop", key=_weak_key("rsa2048"))
+    csr, key = _device_csr(tmp_path, "bob-laptop", key=ec.generate_private_key(ec.SECP384R1()))
     result = _client_pki(
         tmp_path,
         store,
@@ -81,7 +81,7 @@ def test_the_p256_opt_in_does_not_let_a_2048_bit_key_through(tmp_path: Path) -> 
         str(tmp_path / "bob-laptop.crt"),
         "--allow-deprecated-key-type",
     )
-    assert result.returncode != 0 and "3072" in result.stderr
+    assert result.returncode != 0
     assert _active_serials(tmp_path, store, "bob-laptop") == []
 
 
@@ -106,7 +106,7 @@ def test_a_weak_key_cannot_be_asked_for_on_the_command_line(tmp_path: Path, flag
     assert not (other / "public" / "ca.crt").exists()
 
 
-def test_a_p384_csr_is_signed_without_any_opt_in(tmp_path: Path) -> None:
+def test_a_p384_csr_is_signed(tmp_path: Path) -> None:
     store = _init_store(tmp_path)
     csr, _ = _device_csr(tmp_path, "new-token", key=ec.generate_private_key(ec.SECP384R1()))
     out = tmp_path / "new-token.crt"
@@ -114,7 +114,7 @@ def test_a_p384_csr_is_signed_without_any_opt_in(tmp_path: Path) -> None:
     assert out.is_file()
 
 
-def test_the_tiny_pki_variable_opts_in_to_p256_too(tmp_path: Path) -> None:
+def test_the_old_tiny_pki_variable_no_longer_lets_p256_through(tmp_path: Path) -> None:
     store = _init_store(tmp_path)
     result = _client_pki(
         tmp_path,
@@ -126,8 +126,8 @@ def test_the_tiny_pki_variable_opts_in_to_p256_too(tmp_path: Path) -> None:
         "EC-P256",
         extra_env={"TINY_PKI_ALLOW_DEPRECATED_KEY_TYPE": "1"},
     )
-    _ok(result)
-    assert "WARNING" in result.stderr
+    assert result.returncode != 0 and "nothing issued" in result.stderr, result.stdout + result.stderr
+    assert _active_serials(tmp_path, store, "old-token") == []
 
 
 @pytest.mark.parametrize("verb", ["create", "sign"])
@@ -507,7 +507,7 @@ def _client_pki(
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env = {**os.environ, "HOME": str(home), "HOME_WARDEN_PKI_STORE": str(store)}
-    # The refusal tests must not depend on the developer's shell opting in to P-256.
+    # A developer's shell may still carry the retired opt-in; start from a clean one.
     env.pop("TINY_PKI_ALLOW_DEPRECATED_KEY_TYPE", None)
     if path is not None:
         env["PATH"] = path
