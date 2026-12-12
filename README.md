@@ -16,7 +16,7 @@ The longer-term goal: a one-stop front door for all home services, local and rem
 
 - **Socket-activated nginx** (`home-warden-nginx.socket` + `home-warden-nginx.service`) — binds 80/443 as root, runs workers as an unprivileged user; distro nginx masked so nothing else competes for the ports.
 - **Automatic config-watch reload** (`home-warden-reload.path`) — edits to the home nginx conf trigger `nginx -t` then a reload; bad syntax never reaches live workers.
-- **Cert renewal** (`home-warden-certbot.timer`, daily) — DNS-01 via Cloudflare, `scripts/cert-renewer`, reloads nginx after a successful renew.
+- **Cert renewal** (`home-warden-certbot.timer`, daily) — DNS-01 via Cloudflare, `scripts/cert-renewer`, reloads nginx after a successful renew. It asks certbot for an ECDSA P-384 key (or RSA 3072+), never certbot's P-256 default; see [docs/cert-key-type.md](docs/cert-key-type.md).
 - **Healthcheck email alarms** (`home-warden-healthcheck.timer`, every minute) — probes the live service and HTTPS endpoint; emails on failure and recovery.
 - **Dynamic public DNS** (`home-warden-dynamic-dns.timer`, every 2 minutes) — keeps the names configured in the admin UI pointed at this host. See [docs/dynamic-dns.md](./docs/dynamic-dns.md).
 - **Host-pinned by design** — every mutating script refuses to run anywhere but the one host it's been explicitly confirmed on (`scripts/lib/host-guard`); see [Designated host](./docs/host-prerequisites.md#designated-host).

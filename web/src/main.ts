@@ -185,6 +185,7 @@ type CertificateEntry = {
   days_left: null | number;
   detail: string;
   findings: string[];
+  key_type: null | string;
   name: string;
   not_after: null | string;
   sans: string[];
@@ -2061,7 +2062,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
     const headerRow = document.createElement("tr");
 
     styleTable(table);
-    for (const title of ["Certificate", "Status", "Expires", "Days left", "Services", "Known to", "Detail"]) {
+    for (const title of ["Certificate", "Status", "Key", "Expires", "Days left", "Services", "Known to", "Detail"]) {
       const cell = document.createElement("th");
       cell.textContent = title;
       styleTableCell(cell, true);
@@ -2079,8 +2080,9 @@ function mountHealthDashboard(root: HTMLElement): () => void {
         document.createElement("td"),
         document.createElement("td"),
         document.createElement("td"),
+        document.createElement("td"),
       ] as const;
-      const [nameCell, statusCell, expiresCell, daysCell, servicesCell, sourcesCell, detailCell] = cells;
+      const [nameCell, statusCell, keyCell, expiresCell, daysCell, servicesCell, sourcesCell, detailCell] = cells;
 
       // A lineage name on disk need not be a hostname (the inventory lists whatever is there): only link one that is.
       nameCell.append(
@@ -2089,6 +2091,7 @@ function mountHealthDashboard(root: HTMLElement): () => void {
           : document.createTextNode(certificate.name),
       );
       statusCell.append(buildStatusBadge(certificate.status));
+      keyCell.textContent = certificate.key_type ?? "—";
       expiresCell.textContent = certificate.not_after ? formatTimestamp(certificate.not_after) : "—";
       daysCell.textContent = certificate.days_left === null ? "—" : String(certificate.days_left);
       servicesCell.textContent = certificate.services.join(", ") || "—";
