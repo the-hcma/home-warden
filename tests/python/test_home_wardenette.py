@@ -2581,28 +2581,98 @@ class Apply(GateCase):
         self.assertEqual([c for c in self.calls() if "reload" in c], [])
 
     def test_postfix_apply_refuses_when_live_etc_keeps_a_file_head_deleted(self) -> None:
-        # Base tracked master.cf; HEAD deletes it; live still has it — staging would reload the undeployed deletion.
+        # Base tracked extra.cf; HEAD deletes it; live still has it — staging would reload the undeployed deletion.
         self.change(
             {
                 "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
-                "postfix/gatehost/etc/postfix/master.cf": "smtp inet n - n - - smtpd\n",
+                "postfix/gatehost/etc/postfix/extra.cf": "tracked-extra\n",
             }
         )
         self.apply()
-        sh("git", "rm", "-q", "postfix/gatehost/etc/postfix/master.cf", cwd=self.clone)
+        sh("git", "rm", "-q", "postfix/gatehost/etc/postfix/extra.cf", cwd=self.clone)
         self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 3\n"})
         self.sync()
         # Mirror pruned (as with --delete); live still holds the deleted tracked file.
-        os.unlink(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "master.cf"))
-        self.deploy_postfix_etc()  # updates main.cf only; does not remove live master.cf
-        self.assertTrue(os.path.exists(os.path.join(self.etc, "master.cf")))
+        os.unlink(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "extra.cf"))
+        self.deploy_postfix_etc()  # updates main.cf only; does not remove live extra.cf
+        self.assertTrue(os.path.exists(os.path.join(self.etc, "extra.cf")))
         before_reloads = len([c for c in self.calls() if "reload" in c])
         code, out = self.apply()
         self.assertEqual(code, 1, out)
         self.assertIn("HOME_WARDENETTE_APPLY_FAILED", out)
         self.assertIn("still has", out)
-        self.assertIn("master.cf", out)
+        self.assertIn("extra.cf", out)
         self.assertEqual(len([c for c in self.calls() if "reload" in c]), before_reloads)
+
+    def test_postfix_apply_proceeds_when_a_deleted_tracked_file_is_already_gone_from_live(self) -> None:
+        # Same deletion as above, but live was pruned too — apply must reload, not refuse.
+        self.change(
+            {
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
+                "postfix/gatehost/etc/postfix/extra.cf": "tracked-extra\n",
+            }
+        )
+        self.apply()
+        sh("git", "rm", "-q", "postfix/gatehost/etc/postfix/extra.cf", cwd=self.clone)
+        self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 3\n"})
+        self.sync()
+        os.unlink(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "extra.cf"))
+        os.unlink(os.path.join(self.etc, "extra.cf"))
+        self.deploy_postfix_etc()
+        self.assertFalse(os.path.exists(os.path.join(self.etc, "extra.cf")))
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLIED", out)
+        self.assertIn("systemctl reload postfix", "\n".join(self.calls()))
+
+    def test_postfix_apply_skips_deleted_check_when_evaluation_base_is_unreadable(self) -> None:
+        # An unreadable base must not raise; apply proceeds once live matches HEAD's remaining files.
+        self.change(
+            {
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
+                "postfix/gatehost/etc/postfix/extra.cf": "tracked-extra\n",
+            }
+        )
+        self.apply()
+        sh("git", "rm", "-q", "postfix/gatehost/etc/postfix/extra.cf", cwd=self.clone)
+        self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 3\n"})
+        self.sync()
+        os.unlink(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "extra.cf"))
+        self.deploy_postfix_etc()
+        # Live still has extra.cf, but base is unreadable — deletion check is skipped.
+        with open(os.path.join(self.state, "confirmed"), "w") as handle:
+            handle.write("0" * 40)
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLIED", out)
+        self.assertNotIn("still has", out)
+
+    def test_postfix_apply_allows_a_blob_replaced_by_a_tree_on_live(self) -> None:
+        # Base had blob foo; HEAD has foo/bar; live has directory foo — not an undeployed deletion.
+        self.change(
+            {
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
+                "postfix/gatehost/etc/postfix/foo": "was-a-file\n",
+            }
+        )
+        self.apply()
+        os.unlink(os.path.join(self.clone, "postfix", "gatehost", "etc", "postfix", "foo"))
+        self.write(os.path.join(self.clone, "postfix", "gatehost", "etc", "postfix", "foo", "bar"), "now-a-tree\n")
+        sh("git", "add", "-A", cwd=self.clone)
+        sh("git", "commit", "-q", "-m", "foo-to-tree", cwd=self.clone)
+        sh("git", "push", "-q", cwd=self.clone)
+        os.unlink(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "foo"))
+        self.sync()
+        os.unlink(os.path.join(self.etc, "foo"))
+        os.makedirs(os.path.join(self.etc, "foo"), exist_ok=True)
+        self.write(os.path.join(self.etc, "foo", "bar"), "now-a-tree\n")
+        with open(os.path.join(self.etc, "main.cf"), "w") as handle:
+            handle.write("ok 2\n")  # deploy_postfix_etc would also write main from mirror
+        self.deploy_postfix_etc()
+        code, out = self.apply()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_APPLIED", out)
+        self.assertNotIn("still has", out)
 
     def test_postfix_diverge_detail_escapes_a_non_utf8_path(self) -> None:
         # apply-error is strict text; a surrogate in the diverge path must not raise before the attempt is recorded.

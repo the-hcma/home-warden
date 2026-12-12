@@ -974,7 +974,9 @@ def live_postfix_diverges(cfg, source):
 
 def live_postfix_keeps_deleted(cfg, previous, head):
     """Return the first base-tracked Postfix path HEAD deleted that is still under postfix_etc, or ''.
-    Untracked live files are allowed; only an undeployed deletion of a previously tracked file blocks apply."""
+    Untracked live files are allowed; only an undeployed deletion of a previously tracked file blocks apply.
+    A blob HEAD replaced with a tree (or a tracked symlink covering the old path) is not that signal — same skips as
+    `deleted_paths_still_on_mirror`. An unreadable `previous` skips the check entirely."""
     if not previous or previous == head:
         return ""
     prefix = cfg["postfix_dir"].strip("/") + "/etc/postfix/"
@@ -986,10 +988,17 @@ def live_postfix_keeps_deleted(cfg, previous, head):
     for path in sorted(previous_paths - head_paths):
         if not path.startswith(prefix):
             continue
-        if any(hp == path or path.startswith(hp + "/") for hp in head_paths):
-            continue  # covered by a HEAD blob (e.g. tracked symlink) — not an undeployed deletion
+        # HEAD tree under old blob, or HEAD blob covering old tree (symlink) — not an undeployed deletion.
+        if any(hp == path or hp.startswith(path + "/") or path.startswith(hp + "/") for hp in head_paths):
+            continue
         rel = path[len(prefix) :]
-        if os.path.lexists(os.path.join(cfg["postfix_etc"], rel)):
+        live = os.path.join(cfg["postfix_etc"], rel)
+        try:
+            if os.path.isdir(live) and not os.path.islink(live):
+                continue  # live already has HEAD's directory where the blob used to be
+        except OSError:
+            pass
+        if os.path.lexists(live):
             return rel
     return ""
 
