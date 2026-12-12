@@ -12,6 +12,10 @@
 
 Let's Encrypt issues RSA and ECDSA on P-256 or P-384 only, not Ed25519. P-384 is still a NIST curve. If you want no NIST curve at all, set `CERTBOT_KEY_TYPE=rsa`: that is the one-line change, and the next steps are the same.
 
+## Where the settings go
+
+Two units run `scripts/cert-renewer`, and each reads its own environment file: `~/.config/home-warden-certbot.env` for the certbot timer and `~/.config/home-warden-catalog-heal.env` for `catalog-heal --apply-cert`. Set the key variables in both, to the same values (the `.env.example` files list them). If only one has `CERTBOT_KEY_TYPE=rsa`, the other keeps asking for ECDSA and writes that back on its next renewal, so the two disagree. The files are read by systemd, which does not expand `$HOME` or `%h`.
+
 Every `certbot renew` and `certbot certonly` the script runs carries the flags. certbot lets command-line values override a lineage's saved renewal profile and writes them back after a successful renewal, so an existing P-256 lineage moves to the configured key at its next due renewal. To move it now instead of waiting, force it (below). One caveat: a lineage whose renewal profile has `reuse_key = True` cannot change its key, and certbot then fails that renewal; clear `reuse_key` in `renewal/<name>.conf` first.
 
 ## See which certificates drift
@@ -30,9 +34,10 @@ done
 
 ## Re-issue an affected lineage
 
-Use the renewer itself, not a hand-typed `certbot` line: it already has the timer's config, work and log directories, the Cloudflare credentials and the propagation wait, so it works on the lineage nginx serves. Try it first (a dry run changes nothing), then run it for real, one domain at a time:
+Use the renewer itself, not a hand-typed `certbot` line: it knows the work and log directories, the Cloudflare credentials and the propagation wait. A shell run does not get the unit's environment, though, so load it first: the settings in `~/.config/home-warden-certbot.env` (a moved `CERTBOT_CONFIG_DIR`, `CERTBOT_EMAIL`, `CERTBOT_KEY_TYPE=rsa`) would otherwise be ignored and you could re-issue the wrong key or look at the wrong directory. Also export any `CONF_DIR`, `CERTBOT_CONFIG_DIR`, `SCRATCH_DIR` and `SERVICE_GROUP` that `systemctl cat home-warden-certbot.service` shows with a non-default value. Try it first (a dry run changes nothing), then run it for real, one domain at a time:
 
 ```bash
+set -a; . ~/.config/home-warden-certbot.env; set +a   # the same environment the timer has
 ./scripts/cert-renewer --dry-run --force-renewal --only app.example.com
 ./scripts/cert-renewer --force-renewal --only app.example.com
 ```
