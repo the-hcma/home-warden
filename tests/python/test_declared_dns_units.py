@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -115,11 +116,16 @@ def test_the_wrapper_settles_until_clean_then_runs_the_sync_bin(tmp_path: Path) 
     seen = tmp_path / "seen"
     seen_content = tmp_path / "seen-content"
     # Copy the file's content at sync time so we can prove settle waited for clean.
-    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\ncp -- {target} {seen_content}\nexit 0\n")
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\n"
+        f"cp -- {shlex.quote(str(target))} {shlex.quote(str(seen_content))}\n"
+        "exit 0\n"
+    )
     stub.chmod(0o755)
 
     cleaner = tmp_path / "cleaner"
-    cleaner.write_text(f"#!/usr/bin/env bash\nsleep 1\ngit -C {repo} checkout -- dns/external.yml\n")
+    cleaner.write_text(f"#!/usr/bin/env bash\nsleep 1\ngit -C {shlex.quote(str(repo))} checkout -- dns/external.yml\n")
     cleaner.chmod(0o755)
     cleaner_proc = subprocess.Popen([str(cleaner)], cwd=tmp_path)
     started = time.monotonic()
@@ -156,11 +162,11 @@ def test_the_wrapper_waits_out_a_missing_file_during_settle(tmp_path: Path) -> N
 
     stub = tmp_path / "stub-sync"
     seen = tmp_path / "seen"
-    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\nexit 0\n")
     stub.chmod(0o755)
 
     restorer = tmp_path / "restorer"
-    restorer.write_text(f"#!/usr/bin/env bash\nsleep 1\ngit -C {repo} checkout -- dns/external.yml\n")
+    restorer.write_text(f"#!/usr/bin/env bash\nsleep 1\ngit -C {shlex.quote(str(repo))} checkout -- dns/external.yml\n")
     restorer.chmod(0o755)
     restorer_proc = subprocess.Popen([str(restorer)], cwd=tmp_path)
     try:
@@ -190,12 +196,14 @@ def test_the_wrapper_waits_out_a_missing_parent_dir_during_settle(tmp_path: Path
 
     stub = tmp_path / "stub-sync"
     seen = tmp_path / "seen"
-    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\nexit 0\n")
     stub.chmod(0o755)
 
     restorer = tmp_path / "restorer"
     restorer.write_text(
-        f"#!/usr/bin/env bash\nsleep 1\nmkdir -p {repo / 'dns'}\ngit -C {repo} checkout -- dns/external.yml\n"
+        "#!/usr/bin/env bash\n"
+        f"sleep 1\nmkdir -p {shlex.quote(str(repo / 'dns'))}\n"
+        f"git -C {shlex.quote(str(repo))} checkout -- dns/external.yml\n"
     )
     restorer.chmod(0o755)
     restorer_proc = subprocess.Popen([str(restorer)], cwd=tmp_path)
@@ -225,7 +233,7 @@ def test_the_wrapper_survives_parent_dir_vanishing_between_stat_and_cd(tmp_path:
 
     stub = tmp_path / "stub-sync"
     seen = tmp_path / "seen"
-    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\nexit 0\n")
     stub.chmod(0o755)
 
     # Flap dns/ so the settle loop's cd can fail after -d succeeded; then leave it restored.
@@ -233,10 +241,10 @@ def test_the_wrapper_survives_parent_dir_vanishing_between_stat_and_cd(tmp_path:
     flapper.write_text(
         "#!/usr/bin/env bash\n"
         f"for _ in 1 2 3 4 5 6 7 8; do\n"
-        f"  rm -rf -- {dns}\n"
+        f"  rm -rf -- {shlex.quote(str(dns))}\n"
         f"  sleep 0.05\n"
-        f"  mkdir -p -- {dns}\n"
-        f"  git -C {repo} checkout -- dns/external.yml\n"
+        f"  mkdir -p -- {shlex.quote(str(dns))}\n"
+        f"  git -C {shlex.quote(str(repo))} checkout -- dns/external.yml\n"
         f"  sleep 0.05\n"
         f"done\n"
     )
@@ -276,11 +284,11 @@ def test_the_wrapper_waits_while_index_lock_exists(tmp_path: Path) -> None:
 
     stub = tmp_path / "stub-sync"
     seen = tmp_path / "seen"
-    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\nexit 0\n")
     stub.chmod(0o755)
 
     unlocker = tmp_path / "unlocker"
-    unlocker.write_text(f"#!/usr/bin/env bash\nsleep 1\nrm -f -- {lock}\n")
+    unlocker.write_text(f"#!/usr/bin/env bash\nsleep 1\nrm -f -- {shlex.quote(str(lock))}\n")
     unlocker.chmod(0o755)
     unlocker_proc = subprocess.Popen([str(unlocker)], cwd=tmp_path)
     started = time.monotonic()
@@ -311,7 +319,7 @@ def test_the_wrapper_resets_the_clean_streak_when_the_file_goes_dirty_again(tmp_
 
     stub = tmp_path / "stub-sync"
     seen = tmp_path / "seen"
-    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\nexit 0\n")
     stub.chmod(0o755)
 
     # Polls sleep 1s. With STABLE=2 and no reset: clean@0 (1) → dirty@0.3 → clean@1.5 keeps
@@ -321,9 +329,9 @@ def test_the_wrapper_resets_the_clean_streak_when_the_file_goes_dirty_again(tmp_
     flapper.write_text(
         "#!/usr/bin/env bash\n"
         f"sleep 0.3\n"
-        f"printf '%s\\n' 'zone: example.com' 'records: {{}}' '# mid-dirty' >{target}\n"
+        f"printf '%s\\n' 'zone: example.com' 'records: {{}}' '# mid-dirty' >{shlex.quote(str(target))}\n"
         f"sleep 1.2\n"
-        f"git -C {repo} checkout -- dns/external.yml\n"
+        f"git -C {shlex.quote(str(repo))} checkout -- dns/external.yml\n"
     )
     flapper.chmod(0o755)
     flapper_proc = subprocess.Popen([str(flapper)], cwd=tmp_path)
@@ -355,7 +363,7 @@ def test_the_wrapper_still_runs_after_the_settle_deadline(tmp_path: Path) -> Non
 
     stub = tmp_path / "stub-sync"
     seen = tmp_path / "seen"
-    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 7\n")
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\nexit 7\n")
     stub.chmod(0o755)
 
     result = _run_wrapper(
@@ -401,6 +409,7 @@ def test_setup_service_installs_path_and_timer_when_external_yml_exists() -> Non
     assert "systemctl enable --now home-warden-declared-dns.path" in SETUP
     assert "systemctl enable --now home-warden-declared-dns.timer" in SETUP
     assert "DECLARED_DNS_ACTIVATE=0: declared-dns units installed but left inactive" in SETUP
+    assert "DECLARED_DNS_ACTIVATE=0: stopping leftover declared-dns writers" in SETUP
     assert "timeout --signal=TERM" in (REPO / "scripts" / "declared-dns-sync").read_text()
     for name in ("service", "path", "timer"):
         assert f'expand_unit "${{unit_template_dir}}/home-warden-declared-dns.{name}"' in SETUP

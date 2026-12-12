@@ -48,6 +48,22 @@ DIFF_STYLE = {
 }
 
 
+# Inherited GIT_* location vars make `git -C` use another repository; strip them so -C selects the checkout.
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+)
+
+
+def _git_env() -> dict[str, str]:
+    """Process environment without Git repository-location variables, so `-C` selects the repository."""
+    return {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_VARS}
+
+
 def commit_links(repo_url: str, commit: str, subject: str) -> list[tuple[str, str, str]]:
     """(label, text, url) for the commit, the pull request and the issues a commit subject names. A squash-merge subject
     ends with " (#<pull request>)"; any other #N in it is an issue. Empty without a repository URL."""
@@ -77,7 +93,14 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
     directory = str(resolved.parent)
 
     def git(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True, timeout=10, check=False)
+        return subprocess.run(
+            ["git", "-C", directory, *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=_git_env(),
+        )
 
     try:
         inside = git("rev-parse", "--is-inside-work-tree")
@@ -116,7 +139,13 @@ def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool |
     resolved = path.resolve()
 
     def git_near(*args: str) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(["git", "-C", str(resolved.parent), *args], capture_output=True, timeout=10, check=False)
+        return subprocess.run(
+            ["git", "-C", str(resolved.parent), *args],
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env=_git_env(),
+        )
 
     try:
         inside = git_near("rev-parse", "--is-inside-work-tree")
@@ -135,6 +164,7 @@ def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool |
             capture_output=True,
             timeout=10,
             check=False,
+            env=_git_env(),
         )
     except subprocess.TimeoutExpired:
         raise

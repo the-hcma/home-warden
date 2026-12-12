@@ -1829,6 +1829,15 @@ main() {
       run sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
       run sudo systemctl stop home-warden-declared-dns.service
     fi
+  elif [[ "${declared_dns_activate}" == "0" ]]; then
+    # A prior DECLARED_DNS_FILE override may have left writers enabled; stop them even when
+    # this run finds no declared file and skips unit install (skip units that are not installed).
+    if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 ||
+      systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then
+      echo "DECLARED_DNS_ACTIVATE=0: stopping leftover declared-dns writers (no declared file this run)"
+      run sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+      run sudo systemctl stop home-warden-declared-dns.service
+    fi
   fi
   if ((client_pki_crl_enabled)); then
     run sudo systemctl enable --now home-warden-client-pki-crl.timer

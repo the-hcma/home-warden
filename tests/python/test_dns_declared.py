@@ -356,6 +356,41 @@ def test_the_commit_of_the_declared_file_is_read_from_its_checkout(tmp_path: Pat
     assert declared_file_commit(repo / "external.yml") == (commit, subject, False)
 
 
+def test_declared_file_commit_ignores_inherited_git_location_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GIT_DIR must not make a dirty file look clean via another repository."""
+    other = tmp_path / "other"
+    other.mkdir()
+    env = ["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (other / "external.yml").write_text("zone: example.com\n")
+    subprocess.run(["git", "-C", str(other), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(other), *env, "commit", "-q", "-m", "clean other"], check=True)
+    other_git = subprocess.run(
+        ["git", "-C", str(other), "rev-parse", "--absolute-git-dir"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    path = repo / "external.yml"
+    path.write_text("zone: example.com\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), *env, "commit", "-q", "-m", "declare (#7)"], check=True)
+    path.write_text("zone: example.com\n# dirty\n")
+    commit, subject, _ = declared_file_commit(path) or ("", "", False)
+
+    monkeypatch.setenv("GIT_DIR", other_git)
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    assert declared_file_commit(path) == (commit, subject, False)
+    assert committed_blob_matches(path, path.read_bytes(), commit=commit) is False
+    assert committed_blob_matches(path, b"zone: example.com\n", commit=commit) is True
+
+
 def _stub_sendmail(tmp_path: Path, exit_code: int = 0) -> tuple[str, Path]:
     out = tmp_path / "sent.eml"
     script = tmp_path / "sendmail"
