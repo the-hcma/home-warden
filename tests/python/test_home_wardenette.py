@@ -812,6 +812,17 @@ class Check(GateCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("HOME_WARDENETTE_MIRROR_STALE", out)
 
+    def test_a_missing_postconf_is_a_validation_failure_not_state_unwritable(self) -> None:
+        # OSError from launching postconf must stay on the validation alert path (not main's STATE_UNWRITABLE).
+        self.gate()
+        self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        self.sync()
+        code, out = self.gate(HOME_WARDENETTE_POSTCONF="/nonexistent/postconf-for-test")
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_VALIDATION_FAILED", out)
+        self.assertIn("cannot run postconf", out)
+        self.assertNotIn("HOME_WARDENETTE_STATE_UNWRITABLE", out)
+
     def test_an_untracked_file_in_the_mirror_is_never_staged_for_postfix(self):
         # Untracked leftovers are not finding 5 (only base→HEAD deletions); staging still ignores junk.cf.
         self.gate()
@@ -2568,6 +2579,30 @@ class Apply(GateCase):
         self.assertIn("does not match the verified tree", out)
         self.assertIn("main.cf", out)
         self.assertEqual([c for c in self.calls() if "reload" in c], [])
+
+    def test_postfix_apply_refuses_when_live_etc_keeps_a_file_head_deleted(self) -> None:
+        # Base tracked master.cf; HEAD deletes it; live still has it — staging would reload the undeployed deletion.
+        self.change(
+            {
+                "postfix/gatehost/etc/postfix/main.cf": "ok 2\n",
+                "postfix/gatehost/etc/postfix/master.cf": "smtp inet n - n - - smtpd\n",
+            }
+        )
+        self.apply()
+        sh("git", "rm", "-q", "postfix/gatehost/etc/postfix/master.cf", cwd=self.clone)
+        self.commit({"postfix/gatehost/etc/postfix/main.cf": "ok 3\n"})
+        self.sync()
+        # Mirror pruned (as with --delete); live still holds the deleted tracked file.
+        os.unlink(os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "master.cf"))
+        self.deploy_postfix_etc()  # updates main.cf only; does not remove live master.cf
+        self.assertTrue(os.path.exists(os.path.join(self.etc, "master.cf")))
+        before_reloads = len([c for c in self.calls() if "reload" in c])
+        code, out = self.apply()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOME_WARDENETTE_APPLY_FAILED", out)
+        self.assertIn("still has", out)
+        self.assertIn("master.cf", out)
+        self.assertEqual(len([c for c in self.calls() if "reload" in c]), before_reloads)
 
     def test_postfix_diverge_detail_escapes_a_non_utf8_path(self) -> None:
         # apply-error is strict text; a surrogate in the diverge path must not raise before the attempt is recorded.

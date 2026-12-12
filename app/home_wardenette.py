@@ -697,6 +697,9 @@ def validate_postfix(cfg):
         return 0, ""
     except subprocess.TimeoutExpired:
         return 124, "postconf timed out"
+    except OSError as exc:
+        # Missing/non-executable postconf must stay a validation failure (alert + last-error), not STATE_UNWRITABLE.
+        return 1, "cannot run postconf: %s" % exc
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -969,6 +972,28 @@ def live_postfix_diverges(cfg, source):
     return ""
 
 
+def live_postfix_keeps_deleted(cfg, previous, head):
+    """Return the first base-tracked Postfix path HEAD deleted that is still under postfix_etc, or ''.
+    Untracked live files are allowed; only an undeployed deletion of a previously tracked file blocks apply."""
+    if not previous or previous == head:
+        return ""
+    prefix = cfg["postfix_dir"].strip("/") + "/etc/postfix/"
+    try:
+        previous_paths = {path for _mode, _sha, path in tree_entries(cfg, previous, ["postfix"])}
+        head_paths = {path for _mode, _sha, path in tree_entries(cfg, head, ["postfix"])}
+    except Gate:
+        return ""
+    for path in sorted(previous_paths - head_paths):
+        if not path.startswith(prefix):
+            continue
+        if any(hp == path or path.startswith(hp + "/") for hp in head_paths):
+            continue  # covered by a HEAD blob (e.g. tracked symlink) — not an undeployed deletion
+        rel = path[len(prefix) :]
+        if os.path.lexists(os.path.join(cfg["postfix_etc"], rel)):
+            return rel
+    return ""
+
+
 def apply_postfix(cfg):
     """Stage the same overlay validate_postfix checked, run `postfix -c` against it, require the live postfix_etc tracked
     files to already match that overlay, then reload (#328 finding 16). The gate does not rewrite /etc/postfix."""
@@ -989,6 +1014,12 @@ def apply_postfix(cfg):
                 1,
                 "live %s does not match the verified tree (first %s); deploy the mirror files before apply"
                 % (cfg["postfix_etc"], diag_path(diverged)),
+            )
+        kept = live_postfix_keeps_deleted(cfg, cfg.get("base") or "", cfg["head"])
+        if kept:
+            return (
+                1,
+                "live %s still has %s deleted by HEAD; remove it before apply" % (cfg["postfix_etc"], diag_path(kept)),
             )
         if not mirror_matches(
             cfg, cfg["head"], "postfix"
