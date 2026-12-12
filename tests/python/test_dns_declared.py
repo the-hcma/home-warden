@@ -20,7 +20,7 @@ import yaml
 from app import catalog_checks, catalog_dns_sync_cli, dns_address_set, dns_change_mail, dns_declared
 from app.catalog_checks import SyncResult
 from app.dns_address_set import sync_dns_address_set
-from app.dns_change_mail import ChangeMail, commit_links, declared_file_commit, render, send
+from app.dns_change_mail import ChangeMail, commit_links, committed_blob_matches, declared_file_commit, render, send
 from app.dns_declared import (
     AUTO_TTL,
     DeclaredRecord,
@@ -356,6 +356,41 @@ def test_the_commit_of_the_declared_file_is_read_from_its_checkout(tmp_path: Pat
     assert declared_file_commit(repo / "external.yml") == (commit, subject, False)
 
 
+def test_declared_file_commit_ignores_inherited_git_location_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GIT_DIR must not make a dirty file look clean via another repository."""
+    other = tmp_path / "other"
+    other.mkdir()
+    env = ["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (other / "external.yml").write_text("zone: example.com\n")
+    subprocess.run(["git", "-C", str(other), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(other), *env, "commit", "-q", "-m", "clean other"], check=True)
+    other_git = subprocess.run(
+        ["git", "-C", str(other), "rev-parse", "--absolute-git-dir"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    path = repo / "external.yml"
+    path.write_text("zone: example.com\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), *env, "commit", "-q", "-m", "declare (#7)"], check=True)
+    path.write_text("zone: example.com\n# dirty\n")
+    commit, subject, _ = declared_file_commit(path) or ("", "", False)
+
+    monkeypatch.setenv("GIT_DIR", other_git)
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    assert declared_file_commit(path) == (commit, subject, False)
+    assert committed_blob_matches(path, path.read_bytes(), commit=commit) is False
+    assert committed_blob_matches(path, b"zone: example.com\n", commit=commit) is True
+
+
 def _stub_sendmail(tmp_path: Path, exit_code: int = 0) -> tuple[str, Path]:
     out = tmp_path / "sent.eml"
     script = tmp_path / "sendmail"
@@ -464,10 +499,20 @@ def test_cli_a_real_run_snapshots_reconciles_and_mails_the_change(monkeypatch, t
     assert len(sent) == 1
     facts = {label: text for label, text, _ in sent[0].facts}
     assert facts["Zone"] == "example.com" and facts["Result"] == "1 updated"
-    assert facts["Put back"] == (
-        f"catalog-dns-sync --restore {snaps[0]} --cloudflare-credentials {tmp_path / 'cloudflare.ini'}"
+    put_back = facts["Put back"]
+    assert "systemctl cat home-warden-declared-dns.path" in put_back
+    assert "home-warden-declared-dns.timer" in put_back
+    assert "fi &&" in put_back
+    assert f"--restore {snaps[0]}" in put_back or f"--restore '{snaps[0]}'" in put_back
+    assert f"--cloudflare-credentials {tmp_path / 'cloudflare.ini'}" in put_back or (
+        f"--cloudflare-credentials '{tmp_path / 'cloudflare.ini'}'" in put_back
     )
+    assert "stop home-warden-declared-dns.service" in put_back
+    assert "catalog-dns-sync --restore" in put_back
+    assert "then revert" not in put_back
     assert any("NOT DECLARED (left alone): A old.example.com" in n for n in sent[0].notes)
+    assert any("stops the declared-dns path/timer" in n for n in sent[0].notes)
+    assert any("committed declaration is reverted" in n for n in sent[0].notes)
     assert "reconciled example.com" in sent[0].subject
     err = capsys.readouterr().err
     assert "snapshot written to" in err and "NOT DECLARED: A old.example.com 192.0.2.77" in err
@@ -656,6 +701,230 @@ def test_the_mail_of_a_file_with_uncommitted_changes_names_no_commit(monkeypatch
     assert facts["Declared file state"] == "has uncommitted changes; no commit is named"
     assert not {"Commit", "Pull request", "Subject"} & set(facts)
     assert sent[0].notes[0].startswith("The declared file has uncommitted changes")
+
+
+def test_the_mail_still_sends_when_git_times_out_after_the_write(monkeypatch, tmp_path, declared_file) -> None:
+    # Writes already landed: a timeout must not traceback; mail goes out without naming a commit.
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, [])
+
+    def boom(_path: Path) -> None:
+        raise subprocess.TimeoutExpired(cmd="git", timeout=10)
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", boom)
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
+    facts = {label: text for label, text, _ in sent[0].facts}
+    assert "Commit" not in facts and "Declared file state" not in facts
+
+
+def test_declared_file_commit_raises_when_git_times_out(monkeypatch, tmp_path: Path) -> None:
+    path = _git_repo(tmp_path, None)
+    real_run = subprocess.run
+
+    def slow(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd = args[0] if args else None
+        if isinstance(cmd, list) and "status" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return real_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    with pytest.raises(subprocess.TimeoutExpired):
+        declared_file_commit(path)
+
+
+def test_cli_require_committed_refuses_an_uncommitted_file(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("a" * 40, "declare the records (#7)", False)
+    )
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    err = capsys.readouterr().err
+    assert "--require-committed" in err and "uncommitted" in err
+
+
+def test_cli_require_committed_refuses_a_never_committed_file(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", lambda path: ("", "", False))
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    assert "never committed" in capsys.readouterr().err
+
+
+def test_cli_require_committed_refuses_a_file_outside_a_checkout(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", lambda path: None)
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    err = capsys.readouterr().err
+    assert "not in a git checkout" in err and "refusing" in err
+
+
+def test_cli_require_committed_refuses_when_git_times_out(monkeypatch, tmp_path, declared_file, capsys) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+
+    def boom(_path: Path) -> None:
+        raise subprocess.TimeoutExpired(cmd="git", timeout=10)
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", boom)
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    assert "git timed out" in capsys.readouterr().err
+
+
+def test_cli_require_committed_alone_is_a_usage_error(monkeypatch, tmp_path, capsys) -> None:
+    monkeypatch.setattr(sys, "argv", ["catalog-dns-sync", "--require-committed"])
+    monkeypatch.setattr(catalog_dns_sync_cli, "enforce_host_guard", lambda _label: True)
+    assert catalog_dns_sync_cli.main() == 2
+    assert "--require-committed needs --declared" in capsys.readouterr().err
+
+
+def test_cli_require_committed_with_export_alone_is_a_usage_error(monkeypatch, tmp_path, capsys) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["catalog-dns-sync", "--export", "example.com", "--require-committed", "--cloudflare-credentials", "c"],
+    )
+    monkeypatch.setattr(catalog_dns_sync_cli, "enforce_host_guard", lambda _label: True)
+    assert catalog_dns_sync_cli.main() == 2
+    assert "--require-committed needs --declared" in capsys.readouterr().err
+
+
+def test_cli_require_committed_still_reconciles_a_clean_commit(monkeypatch, tmp_path, declared_file) -> None:
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("b" * 40, "declare the records (#7)", True)
+    )
+    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", lambda path, content, *, commit: True)
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
+
+
+def test_cli_require_committed_refuses_when_read_bytes_are_not_the_pinned_commit(
+    monkeypatch, tmp_path, declared_file, capsys
+) -> None:
+    """Bytes must match the pinned commit, not whatever HEAD is after a mid-flight pull."""
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    pinned = "b" * 40
+    seen: dict[str, str] = {}
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: (pinned, "declare the records (#7)", True)
+    )
+
+    def capture(path: Path, content: bytes, *, commit: str) -> bool:
+        seen["commit"] = commit
+        return False
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", capture)
+    assert catalog_dns_sync_cli.main() == 2
+    assert reconciled == [] and snaps == [] and sent == []
+    assert seen["commit"] == pinned
+    assert "changed underfoot" in capsys.readouterr().err
+
+
+def test_cli_require_committed_mail_keeps_the_commit_pinned_at_check_time(monkeypatch, tmp_path, declared_file) -> None:
+    """A pull after the apply must not rename the source commit in the change mail."""
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    calls = {"n": 0}
+    first = ("a" * 40, "declare the records (#1)", True)
+    later = ("b" * 40, "declare the records (#2)", True)
+
+    def moving_head(_path: Path) -> tuple[str, str, bool]:
+        calls["n"] += 1
+        return first if calls["n"] == 1 else later
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", moving_head)
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "committed_blob_matches", lambda path, content, *, commit: commit == first[0]
+    )
+    monkeypatch.setenv("DNS_SYNC_REPO_URL", "https://example.net/x")
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
+    facts = {label: text for label, text, _ in sent[0].facts}
+    assert facts["Pull request"] == "#1 https://example.net/x/pull/1"
+    assert facts["Commit"].endswith(f"/commit/{'a' * 40}")
+    assert "b" * 40 not in facts["Commit"]
+    # If mail had re-queried git it would have seen the second commit; it must not.
+    assert calls["n"] == 1
+
+
+def _unsigned_git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Disposable git that ignores the developer's global signing config."""
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_committed_blob_matches_the_pinned_commit_bytes_of_a_tracked_file(tmp_path: Path) -> None:
+    repo = tmp_path / "home"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    path = repo / "external.yml"
+    body = b"zone: example.com\nrecords: {}\n"
+    path.write_bytes(body)
+    _unsigned_git(repo, "add", "external.yml")
+    _unsigned_git(repo, "commit", "-m", "init")
+    commit = _unsigned_git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+    assert committed_blob_matches(path, body, commit=commit) is True
+    assert committed_blob_matches(path, body + b"# stale\n", commit=commit) is False
+    path.write_bytes(body + b"# dirty\n")
+    assert committed_blob_matches(path, body, commit=commit) is True  # compare the bytes, not the dirty tree
+    assert committed_blob_matches(path, body, commit="c" * 40) is False
+
+
+def test_committed_blob_matches_none_outside_a_checkout(tmp_path: Path) -> None:
+    path = tmp_path / "external.yml"
+    path.write_bytes(b"zone: example.com\nrecords: {}\n")
+    assert committed_blob_matches(path, path.read_bytes(), commit="a" * 40) is None
+
+
+def test_committed_blob_matches_through_directory_anchored_eol_crlf_filters(tmp_path: Path) -> None:
+    """A dns/*.yml eol=crlf rule must apply via cat-file --filters from the repo root."""
+    repo = tmp_path / "home"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    _unsigned_git(repo, "config", "core.autocrlf", "false")
+    # Directory-anchored rule: must be resolved from the repo root, not from dns/.
+    (repo / ".gitattributes").write_text("dns/*.yml text eol=crlf\n")
+    _unsigned_git(repo, "add", ".gitattributes")
+    _unsigned_git(repo, "commit", "-m", "attrs")
+    dns = repo / "dns"
+    dns.mkdir()
+    path = dns / "external.yml"
+    path.write_bytes(b"zone: example.com\nrecords: {}\n")
+    _unsigned_git(repo, "add", "dns/external.yml")
+    _unsigned_git(repo, "commit", "-m", "file")
+    path.unlink()
+    _unsigned_git(repo, "checkout", "HEAD", "--", "dns/external.yml")
+    commit = _unsigned_git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+    working = path.read_bytes()
+    assert b"\r\n" in working, working  # smudged by eol=crlf
+    blob = _unsigned_git(repo, "show", f"{commit}:dns/external.yml").stdout
+    assert blob != working  # raw blob compare would false-negative
+    assert committed_blob_matches(path, working, commit=commit) is True
+
+
+def test_cli_without_require_committed_still_writes_a_dirty_file(monkeypatch, tmp_path, declared_file) -> None:
+    # Manual apply keeps today's warn-and-write; only the unattended flag refuses.
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, [])
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("a" * 40, "declare the records (#7)", False)
+    )
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
 
 
 def test_the_mail_of_a_clean_file_links_its_commit_and_pull_request(monkeypatch, tmp_path, declared_file) -> None:
@@ -856,8 +1125,13 @@ def test_cli_the_mailed_put_back_command_quotes_both_paths(monkeypatch, tmp_path
     monkeypatch.setattr(sys, "argv", [a if a != str(tmp_path / "cloudflare.ini") else str(creds) for a in sys.argv])
     assert catalog_dns_sync_cli.main() == 0
     put_back = next(text for label, text, _ in sent[0].facts if label == "Put back")
+    assert "systemctl cat home-warden-declared-dns.path" in put_back
+    assert "disable --now home-warden-declared-dns.path" in put_back
+    assert "stop home-warden-declared-dns.service" in put_back
+    assert "fi &&" in put_back
     assert f"--cloudflare-credentials '{creds}'" in put_back
     assert f"--restore '{snaps[0]}'" in put_back
+    assert "then revert" not in put_back
 
 
 def test_a_commit_is_named_without_a_link_when_no_repository_url_is_known(monkeypatch, tmp_path, declared_file) -> None:

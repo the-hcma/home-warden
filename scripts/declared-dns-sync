@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Unattended wrapper for dns-sync --declared --require-committed (#331).
+# Settles after a path-unit trigger so a mid-`git pull`/`checkout` does not
+# refuse or apply a half-written tree:
+#   - PathModified on dns/ can fire on another file (or on git deleting
+#     external.yml before rewrite) while the real write is still ahead.
+#   - Git updates the work-tree before the index, so status can look dirty
+#     until the index catches up; an early refuse would not re-trigger.
+# Wait while the parent dir or file is missing, while index.lock exists, or
+# while status is dirty; then require a short streak of consecutive clean
+# polls so a rewrite that starts after a clean-old read still resets settle.
+# After the window, runs once (or exits 2 if the file never appeared).
+#
+# Usage (systemd): scripts/declared-dns-sync <declared-file>
+# Extra args are not accepted — the unit always passes --require-committed.
+# Tests may set DECLARED_DNS_SETTLE_SEC / DECLARED_DNS_SETTLE_STABLE (defaults 20 / 3).
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+if [[ $# -ne 1 ]]; then
+  echo "declared-dns-sync: usage: declared-dns-sync <declared-file>" >&2
+  exit 2
+fi
+
+declared_file="$1"
+# Absolute path so a missing parent during settle still has a stable dirname.
+if [[ "${declared_file}" != /* ]]; then
+  declared_file="$(pwd)/${declared_file}"
+fi
+readonly declared_file
+declared_parent="$(dirname -- "${declared_file}")"
+readonly declared_parent
+declared_base="$(basename -- "${declared_file}")"
+readonly declared_base
+
+settle_sec="${DECLARED_DNS_SETTLE_SEC:-20}"
+readonly settle_sec
+stable_needed="${DECLARED_DNS_SETTLE_STABLE:-3}"
+readonly stable_needed
+settle_deadline=$((SECONDS + settle_sec))
+readonly settle_deadline
+
+clean_streak=0
+declared_dir=""
+git_dir=""
+index_lock=""
+status=""
+while ((SECONDS < settle_deadline)); do
+  # Parent may vanish briefly when git removes an empty dns/ mid-checkout.
+  # The -d check and cd are not atomic: wrap cd so a vanish in the gap does not
+  # abort the script under set -e (exit 1) before the settle window ends.
+  if [[ ! -d "${declared_parent}" ]]; then
+    clean_streak=0
+    sleep 1
+    continue
+  fi
+  if ! declared_dir="$(cd "${declared_parent}" && pwd)"; then
+    clean_streak=0
+    sleep 1
+    continue
+  fi
+
+  # Wait out a concurrent pull/checkout holding the index (delete-before-rewrite
+  # and other-file-under-dns/ triggers often land in this window).
+  if git_dir="$(git -C "${declared_dir}" rev-parse --git-dir 2>/dev/null)"; then
+    if [[ "${git_dir}" != /* ]]; then
+      git_dir="${declared_dir}/${git_dir}"
+    fi
+    index_lock="${git_dir}/index.lock"
+    if [[ -e "${index_lock}" ]]; then
+      clean_streak=0
+      sleep 1
+      continue
+    fi
+  fi
+
+  # Tolerate a missing file while git rewrites it; refuse only after the window.
+  if [[ ! -f "${declared_file}" ]]; then
+    clean_streak=0
+    sleep 1
+    continue
+  fi
+
+  status=""
+  # Bound each git status by the remaining settle budget: a stalled clean filter must not
+  # block the loop past settle_deadline (the CLI's own git timeout is not in play here).
+  remaining=$((settle_deadline - SECONDS))
+  if ((remaining < 1)); then
+    break
+  fi
+  # --no-optional-locks: do not contend for index.lock with a concurrent pull/checkout.
+  if status="$(
+    timeout --signal=TERM "${remaining}s" \
+      git -C "${declared_dir}" --no-optional-locks status --porcelain -- "${declared_base}" 2>/dev/null
+  )"; then
+    if [[ -z "${status}" ]]; then
+      clean_streak=$((clean_streak + 1))
+      if ((clean_streak >= stable_needed)); then
+        break
+      fi
+    else
+      clean_streak=0
+    fi
+  else
+    clean_streak=0
+  fi
+  sleep 1
+done
+
+if [[ ! -f "${declared_file}" ]]; then
+  echo "declared-dns-sync: not a file: ${declared_file}" >&2
+  exit 2
+fi
+
+cd "${repo_dir}"
+# Tests set DECLARED_DNS_SYNC_BIN to a stub; production uses uv-backed catalog-dns-sync.
+if [[ -n "${DECLARED_DNS_SYNC_BIN:-}" ]]; then
+  exec "${DECLARED_DNS_SYNC_BIN}" --declared "${declared_file}" --require-committed
+fi
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "declared-dns-sync: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
+  exit 1
+fi
+
+exec uv run catalog-dns-sync --declared "${declared_file}" --require-committed

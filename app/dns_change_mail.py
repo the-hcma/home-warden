@@ -48,6 +48,22 @@ DIFF_STYLE = {
 }
 
 
+# Inherited GIT_* location vars make `git -C` use another repository; strip them so -C selects the checkout.
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+)
+
+
+def _git_env() -> dict[str, str]:
+    """Process environment without Git repository-location variables, so `-C` selects the repository."""
+    return {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_VARS}
+
+
 def commit_links(repo_url: str, commit: str, subject: str) -> list[tuple[str, str, str]]:
     """(label, text, url) for the commit, the pull request and the issues a commit subject names. A squash-merge subject
     ends with " (#<pull request>)"; any other #N in it is an issue. Empty without a repository URL."""
@@ -70,26 +86,93 @@ def commit_links(repo_url: str, commit: str, subject: str) -> list[tuple[str, st
 def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
     """(commit, subject, clean) for the git checkout holding `path`: the last commit that changed it, and whether the
     file on disk is exactly what that commit holds. A file that was never committed (untracked, or only staged) gives
-    an empty commit and subject and `clean` False. None when `path` is not in a checkout (or git is missing or slow):
-    the mail then says nothing about a commit."""
+    an empty commit and subject and `clean` False. None when `path` is not in a checkout (or git is missing or fails):
+    the mail then says nothing about a commit. Raises `subprocess.TimeoutExpired` when git itself times out, so
+    `--require-committed` can refuse with a timeout message instead of "not in a checkout"."""
     resolved = path.resolve()  # git is asked about the file itself, not about the symlink that led here
     directory = str(resolved.parent)
 
     def git(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True, timeout=10, check=False)
+        return subprocess.run(
+            ["git", "-C", directory, *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=_git_env(),
+        )
 
     try:
         inside = git("rev-parse", "--is-inside-work-tree")
         if inside.returncode != 0 or inside.stdout.strip() != "true":
             return None
         log = git("log", "-1", "--format=%H%x00%s", "--", resolved.name)
-        status = git("status", "--porcelain", "--", resolved.name)
+        # --no-optional-locks: do not take index.lock while a concurrent pull/checkout may hold it
+        # (path-unit settle and mail both run in that window).
+        status = git("--no-optional-locks", "status", "--porcelain", "--", resolved.name)
+    except subprocess.TimeoutExpired:
+        # Re-raise so --require-committed can say "git timed out" instead of "not in a checkout".
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     commit, _, subject = log.stdout.strip().partition("\x00")
-    if log.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", commit):
+    # SHA-1 (40) or SHA-256 (64) object ids.
+    if log.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         return "", "", False
     return commit, subject, status.returncode == 0 and not status.stdout.strip()
+
+
+def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool | None:
+    """True when `content` is exactly the working-tree form of `commit`'s blob for `path`.
+
+    Uses `git cat-file --filters <commit>:<path>` from the repo root (so directory-anchored `.gitattributes`
+    apply) and compares those bytes to `content`. That keeps `eol=` / smudge checkouts matching, and refuses a
+    clean-filter collision that would make `hash-object --path` agree while the unfiltered file (what
+    `load_declared` parses) still differs. Pass the commit pinned at the `--require-committed` check (not a
+    floating `HEAD`) so a pull between that check and the read cannot pair new bytes with an older mail
+    subject. None when `path` is not in a checkout (or git is missing or fails). Raises
+    `subprocess.TimeoutExpired` when git times out. `commit` must be a full object id (40-char SHA-1 or
+    64-char SHA-256 hex).
+    """
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        return False
+    resolved = path.resolve()
+
+    def git_near(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", str(resolved.parent), *args],
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env=_git_env(),
+        )
+
+    try:
+        inside = git_near("rev-parse", "--is-inside-work-tree")
+        if inside.returncode != 0 or inside.stdout.strip() != b"true":
+            return None
+        top = git_near("rev-parse", "--show-toplevel")
+        if top.returncode != 0 or not top.stdout.strip():
+            return None
+        root = Path(top.stdout.decode().strip())
+        try:
+            rel = resolved.relative_to(root).as_posix()
+        except ValueError:
+            return None
+        filtered = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--filters", f"{commit}:{rel}"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env=_git_env(),
+        )
+    except subprocess.TimeoutExpired:
+        raise
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if filtered.returncode != 0:
+        return False
+    return filtered.stdout == content
 
 
 def mail_settings() -> tuple[str, str]:

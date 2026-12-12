@@ -42,6 +42,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -57,7 +58,15 @@ from app.catalog_health_settings import (
     timeout_seconds,
 )
 from app.dns_address_set import parse_address_set, sync_dns_address_set
-from app.dns_change_mail import ChangeMail, commit_links, declared_file_commit, mail_settings, repo_url_for, send
+from app.dns_change_mail import (
+    ChangeMail,
+    commit_links,
+    committed_blob_matches,
+    declared_file_commit,
+    mail_settings,
+    repo_url_for,
+    send,
+)
 from app.dns_cutover import find_stragglers, load_snapshot, restore_snapshot, take_snapshot, write_snapshot
 from app.dns_declared import (
     Declared,
@@ -128,6 +137,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --declared: do not mail the change (the mail goes to $DNS_SYNC_MAIL_TO, default root)",
     )
+    parser.add_argument(
+        "--require-committed",
+        action="store_true",
+        help=(
+            "With --declared: refuse to write (exit 2) unless FILE is exactly what a commit holds "
+            "(unattended runs; a manual apply without this flag still warns and writes)"
+        ),
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
     return parser
 
@@ -141,6 +158,12 @@ def main() -> int:
         args = build_arg_parser().parse_args()
     except ValueError as e:
         print(f"catalog-dns-sync: {e}", file=sys.stderr)
+        return 2
+
+    # --require-committed is declared-only: check before the generic --target requirement so
+    # `--require-committed` alone (or with --export) names the real problem instead of "need --target".
+    if args.require_committed and args.declared is None:
+        print("catalog-dns-sync: --require-committed needs --declared", file=sys.stderr)
         return 2
 
     # `is not None`: an empty --export "" is a (bad) zone name, not "no mode", and must never fall through to the
@@ -307,12 +330,31 @@ def _normalize_name(name: str) -> str:
 
 def _declared(args: argparse.Namespace) -> int:
     """Reconcile to the declared file, then name the live records it does not list."""
-    try:
-        declared = load_declared(args.declared)
-        cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
-    except (FileNotFoundError, ValueError) as e:
-        print(f"catalog-dns-sync: {e}", file=sys.stderr)
-        return 2
+    # When --require-committed, pin (commit, subject) first, then require the read bytes to match that
+    # commit's blob (not a floating HEAD) so mail and apply stay on the same revision.
+    applied_commit: tuple[str, str] | None = None
+    if args.require_committed:
+        meta = _require_committed_meta(args.declared)
+        if isinstance(meta, int):
+            return meta
+        applied_commit = meta
+        try:
+            raw = args.declared.read_bytes()
+            declared = load_declared(args.declared, content=raw)
+            cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
+        except (FileNotFoundError, OSError, ValueError) as e:
+            print(f"catalog-dns-sync: {e}", file=sys.stderr)
+            return 2
+        refused = _refuse_if_bytes_not_commit(args.declared, raw, applied_commit[0])
+        if refused is not None:
+            return refused
+    else:
+        try:
+            declared = load_declared(args.declared)
+            cf_headers = parse_cloudflare_credentials(args.cloudflare_credentials)
+        except (FileNotFoundError, ValueError) as e:
+            print(f"catalog-dns-sync: {e}", file=sys.stderr)
+            return 2
     code, protected = _protected_names()
     if code:
         return code
@@ -398,7 +440,7 @@ def _declared(args: argparse.Namespace) -> int:
     changed = [r for r in results if r.status in ("created", "updated")]
     problems = [r for r in results if r.status in ("failed", "manual")]
     if (changed or problems) and not args.no_mail:
-        mail = _change_mail(args, declared, results, extra, diff, snapshot_path)
+        mail = _change_mail(args, declared, results, extra, diff, snapshot_path, applied_commit=applied_commit)
         recipient, mail_cmd = mail_settings()
         if send(mail, recipient, mail_cmd):
             print(f"catalog-dns-sync: change mail sent to {recipient}", file=sys.stderr)
@@ -419,8 +461,14 @@ def _change_mail(
     extra: list[dict],
     diff: str,
     snapshot_path: Path | None,
+    *,
+    applied_commit: tuple[str, str] | None = None,
 ) -> ChangeMail:
-    """The mail for a real `--declared` run, laid out like home-wardenette's apply mail."""
+    """The mail for a real `--declared` run, laid out like home-wardenette's apply mail.
+
+    `applied_commit` is (hash, subject) pinned at `--require-committed` check time so a later pull cannot
+    rename the source of the change in the mail.
+    """
     host = os.uname().nodename
     repo_url = repo_url_for(args.declared)
     counts = {s: sum(1 for r in results if r.status == s) for s in ("created", "updated", "noop", "failed", "manual")}
@@ -431,7 +479,14 @@ def _change_mail(
         ("Declared file", str(args.declared), None),
         ("Result", summary, f"<b>{html.escape(summary)}</b>"),
     ]
-    found = declared_file_commit(args.declared)
+    if applied_commit is not None:
+        found: tuple[str, str, bool] | None = (applied_commit[0], applied_commit[1], True)
+    else:
+        try:
+            found = declared_file_commit(args.declared)
+        except subprocess.TimeoutExpired:
+            # Writes already happened: mail without a commit name rather than traceback after the fact.
+            found = None
     unfinished = [r for r in results if r.status in ("failed", "manual")]
     notes = [f"{r.status.upper()}: {r.service}: {r.detail}" for r in unfinished]
     if unfinished:
@@ -456,11 +511,25 @@ def _change_mail(
             facts.append(("Commit", commit[:12], None))
     if snapshot_path is not None:
         facts.append(("Snapshot", str(snapshot_path), None))
+        # Skip shutdown when the units were never installed (manual --declared only); still
+        # fail closed if an installed writer cannot be stopped. Revert prose stays in the note —
+        # Put back must remain valid Bash (no trailing "then …" after a semicolon).
         put_back = (
+            "if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 || "
+            "systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then "
+            "sudo systemctl disable --now home-warden-declared-dns.path "
+            "home-warden-declared-dns.timer && "
+            "sudo systemctl stop home-warden-declared-dns.service; "
+            "fi && "
             f"catalog-dns-sync --restore {shlex.quote(str(snapshot_path))} "
             f"--cloudflare-credentials {shlex.quote(str(args.cloudflare_credentials))}"
         )
         facts.append(("Put back", put_back, None))
+        notes.append(
+            "Put back stops the declared-dns path/timer and oneshot when those units exist: a "
+            "restore that only rewrites Cloudflare is undone by the next reconcile unless the "
+            "committed declaration is reverted before automation resumes (see docs/declared-public-dns.md)."
+        )
     notes += [f"NOT DECLARED (left alone): {r['type']} {r['name']} {r.get('content')}" for r in extra]
     subject_line = f"dns-sync on {host}: reconciled {declared.zone} to the declared records ({summary})"
     nothing = "No change is confirmed." if unfinished else "No record changed."
@@ -497,6 +566,61 @@ def _mode_conflicts(args: argparse.Namespace) -> list[str]:
     if args.declared is not None and args.export is not None:
         conflicts.append("--export" if given("--export") else "--declared")
     return conflicts
+
+
+def _require_committed_meta(path: Path) -> tuple[str, str] | int:
+    """(commit, subject) when FILE matches a commit; else exit code 2 (message already printed)."""
+    try:
+        found = declared_file_commit(path)
+    except subprocess.TimeoutExpired:
+        print(
+            f"catalog-dns-sync: --require-committed: git timed out checking {path}; refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    if found is None:
+        print(
+            f"catalog-dns-sync: --require-committed: {path} is not in a git checkout "
+            "(or git is missing or failed); refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    commit, subject, clean = found
+    if not clean or not commit:
+        print(
+            f"catalog-dns-sync: --require-committed: {path} has uncommitted changes "
+            "(or was never committed); refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    return commit, subject
+
+
+def _refuse_if_bytes_not_commit(path: Path, content: bytes, commit: str) -> int | None:
+    """Exit 2 when the bytes about to be applied are not exactly `commit`'s blob for `path`."""
+    try:
+        matched = committed_blob_matches(path, content, commit=commit)
+    except subprocess.TimeoutExpired:
+        print(
+            f"catalog-dns-sync: --require-committed: git timed out checking {path}; refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    if matched is None:
+        print(
+            f"catalog-dns-sync: --require-committed: {path} is not in a git checkout "
+            "(or git is missing or failed); refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    if not matched:
+        print(
+            f"catalog-dns-sync: --require-committed: {path} changed underfoot "
+            f"(read bytes are not {commit[:12]}); refusing to reconcile",
+            file=sys.stderr,
+        )
+        return 2
+    return None
 
 
 def _protected_names() -> tuple[int, frozenset[str]]:

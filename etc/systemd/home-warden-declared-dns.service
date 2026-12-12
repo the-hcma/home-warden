@@ -1,0 +1,53 @@
+# Oneshot: reconcile Cloudflare to the served-config repository's dns/external.yml
+# (home-warden#331). Auto-apply when setup-service installs these units on the
+# designated host and dns/external.yml exists: the file is the wanted state,
+# snapshots, no undeclared deletes, host-guarded — the opposite of catalog-heal
+# --apply-dns, which stays operator-only. During cutover, disable the path and
+# timer on the retiring host so two writers do not race.
+# Template: etc/systemd/home-warden-declared-dns.service — expanded by
+# scripts/setup-service.
+#
+# No [Install] — activated by home-warden-declared-dns.path (file change) or
+# home-warden-declared-dns.timer (15-minute backstop), or a manual start.
+#
+# scripts/declared-dns-sync settles for a path trigger that races git
+# pull/checkout (missing file, index.lock, dirty→clean streak), then runs
+# dns-sync --declared --require-committed. A refuse
+# (dirty/untracked/timeout) exits 2 with no mail — check the unit log /
+# systemctl --failed. Change and reconcile-failure mail still use DNS_SYNC_MAIL_TO.
+#
+# Optional env: ~/.config/home-warden-declared-dns.env (see
+# etc/home-warden-declared-dns.env.example). Credentials come from
+# home-warden-certbot.env first (same pattern as dynamic-dns), then this file.
+
+[Unit]
+Description=home-warden declared public DNS sync (oneshot)
+Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/declared-public-dns.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@@OWNER@@
+# No Group=: systemd then uses the owner's own primary group, whatever it is called on this host.
+WorkingDirectory=@@REPO_DIR@@
+Environment="PATH=@@HOME_DIR@@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# %h resolves to the service *manager's* home (root, in system scope) not
+# @@OWNER@@'s — set it explicitly so scripts/lib/host-guard finds the pin
+# under the operator's ~/.config, not /root/.config.
+Environment="HOME=@@HOME_DIR@@"
+Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"
+Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"
+Environment="CONF_DIR=@@CONF_DIR@@"
+# certbot.env first so CLOUDFLARE_CREDENTIALS (and related) match cert-renewer
+# and dynamic-dns. declared-dns.env last so its own variables win.
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-declared-dns.env
+ExecStart="@@REPO_DIR@@/scripts/declared-dns-sync" "@@DECLARED_DNS_FILE@@"
+# Settle (up to ~20s) + snapshot + zone list + per-record Cloudflare writes;
+# 15 minutes covers a large zone with retries without letting a hung API stall
+# the timer forever.
+TimeoutStartSec=15min
+TimeoutStopSec=30s
+StandardOutput=append:@@SCRATCH_DIR@@/declared-dns.log
+StandardError=append:@@SCRATCH_DIR@@/declared-dns.log

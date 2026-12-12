@@ -1,0 +1,16 @@
+# Quarter-hourly backstop for home-warden-declared-dns.service (Cloudflare-side
+# drift and missed path events). Cadence matches catalog-heal, not dynamic-dns.
+# Template: etc/systemd/home-warden-declared-dns.timer — expanded by
+# scripts/setup-service.
+
+[Unit]
+Description=home-warden declared public DNS sync — every 15 minutes
+Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/declared-public-dns.md
+
+[Timer]
+OnCalendar=*-*-* *:0/15:00
+Persistent=true
+Unit=home-warden-declared-dns.service
+
+[Install]
+WantedBy=timers.target

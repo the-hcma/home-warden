@@ -1,0 +1,29 @@
+# Watch the configuration repository's dns/external.yml; trigger declared DNS
+# sync oneshot (home-warden#331).
+# Template: etc/systemd/home-warden-declared-dns.path — placeholders below
+# use the same @@PLACEHOLDER@@ convention as this repo's other unit
+# templates. Installed/enabled by scripts/setup-service, opt-in when
+# HOME_REPO_DIR holds dns/external.yml — see docs/declared-public-dns.md.
+#
+# Watches both the file and its directory:
+#   - PathModified on the file catches in-place edits (e.g. sed -i)
+#   - PathModified on the directory catches rename-based editor saves of the
+#     file (and also any other change under dns/, which starts a sync of
+#     external.yml — usually a no-op when that file is unchanged)
+# While the oneshot is already active, another trigger does nothing; a change
+# after it exits starts it again. A burst can still hit TriggerLimitBurst and
+# leave the path unit failed — the 15-minute timer is the backstop.
+# Fail-closed: --require-committed (via scripts/declared-dns-sync) still
+# refuses a dirty or never-committed file before any Cloudflare write.
+
+[Unit]
+Description=home-warden — watch dns/external.yml for declared public DNS sync
+Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/declared-public-dns.md
+
+[Path]
+PathModified=@@DECLARED_DNS_FILE@@
+PathModified=@@DECLARED_DNS_FILE_DIR@@
+Unit=home-warden-declared-dns.service
+
+[Install]
+WantedBy=paths.target
