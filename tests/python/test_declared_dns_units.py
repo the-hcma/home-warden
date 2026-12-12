@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -33,7 +34,106 @@ def test_the_service_runs_declared_dns_sync_wrapper() -> None:
     assert "--apply-dns" not in exec_start
     assert "Type=oneshot" in SERVICE and not re.search(r"^\[Install\]$", SERVICE, re.M)
     wrapper = (REPO / "scripts" / "declared-dns-sync").read_text()
-    assert "--require-committed" in wrapper and "status --porcelain" in wrapper
+    assert "--require-committed" in wrapper
+    assert "--no-optional-locks" in wrapper and "status --porcelain" in wrapper
+
+
+def test_the_path_unit_comment_does_not_claim_systemd_debounces_bursts() -> None:
+    assert "Debounce: systemd coalesces" not in PATH
+    assert "TriggerLimitBurst" in PATH
+    assert "any other change under dns/" in PATH
+
+
+WRAPPER = REPO / "scripts" / "declared-dns-sync"
+
+
+def _run_wrapper(
+    tmp_path: Path, *args: str, env: dict[str, str] | None = None, timeout: float = 25
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(WRAPPER), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        cwd=tmp_path,
+        env={**os.environ, **(env or {})},
+        check=False,
+    )
+
+
+def test_the_wrapper_usage_and_missing_file_exit_2(tmp_path: Path) -> None:
+    assert _run_wrapper(tmp_path).returncode == 2
+    assert "usage:" in _run_wrapper(tmp_path).stderr
+    missing = _run_wrapper(tmp_path, str(tmp_path / "nope.yml"))
+    assert missing.returncode == 2 and "not a file" in missing.stderr
+
+
+def test_the_wrapper_settles_until_clean_then_runs_the_sync_bin(tmp_path: Path) -> None:
+    repo = tmp_path / "home"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
+    dns = repo / "dns"
+    dns.mkdir()
+    target = dns / "external.yml"
+    target.write_text("zone: example.com\nrecords: {}\n")
+    subprocess.run(["git", "add", "dns/external.yml"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    # Dirty first so settle has something to wait for; a stub clears it immediately via a side script.
+    target.write_text("zone: example.com\nrecords: {}\n# dirty\n")
+
+    stub = tmp_path / "stub-sync"
+    seen = tmp_path / "seen"
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 0\n")
+    stub.chmod(0o755)
+
+    # Background: after 1s, make the file clean again so settle exits early.
+    cleaner = tmp_path / "cleaner"
+    cleaner.write_text(f"#!/usr/bin/env bash\nsleep 1\ngit -C {repo} checkout -- dns/external.yml\n")
+    cleaner.chmod(0o755)
+    subprocess.Popen([str(cleaner)], cwd=tmp_path)  # noqa: S603
+
+    result = _run_wrapper(tmp_path, str(target), env={"DECLARED_DNS_SYNC_BIN": str(stub)}, timeout=30)
+    assert result.returncode == 0
+    assert seen.read_text().strip() == f"--declared {target} --require-committed"
+
+
+def test_the_wrapper_still_runs_after_the_settle_deadline(tmp_path: Path) -> None:
+    repo = tmp_path / "home"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
+    dns = repo / "dns"
+    dns.mkdir()
+    target = dns / "external.yml"
+    target.write_text("zone: example.com\nrecords: {}\n")
+    subprocess.run(["git", "add", "dns/external.yml"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    target.write_text("zone: example.com\nrecords: {}\n# stays dirty\n")
+
+    stub = tmp_path / "stub-sync"
+    seen = tmp_path / "seen"
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{seen}\nexit 7\n")
+    stub.chmod(0o755)
+
+    # Shrink settle by wrapping: run a copy of the script with SECONDS pre-set near the deadline via env is hard;
+    # instead patch a temp copy with a 2s deadline.
+    script = (REPO / "scripts" / "declared-dns-sync").read_text().replace("SECONDS + 20", "SECONDS + 2")
+    short = tmp_path / "declared-dns-sync-short"
+    short.write_text(script)
+    short.chmod(0o755)
+    result = subprocess.run(
+        [str(short), str(target)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={**os.environ, "DECLARED_DNS_SYNC_BIN": str(stub)},
+        check=False,
+    )
+    assert result.returncode == 7
+    assert seen.read_text().strip() == f"--declared {target} --require-committed"
 
 
 def test_the_service_loads_certbot_credentials_then_its_own_env() -> None:

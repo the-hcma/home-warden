@@ -84,7 +84,9 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
         if inside.returncode != 0 or inside.stdout.strip() != "true":
             return None
         log = git("log", "-1", "--format=%H%x00%s", "--", resolved.name)
-        status = git("status", "--porcelain", "--", resolved.name)
+        # --no-optional-locks: do not take index.lock while a concurrent pull/checkout may hold it
+        # (path-unit settle and mail both run in that window).
+        status = git("--no-optional-locks", "status", "--porcelain", "--", resolved.name)
     except subprocess.TimeoutExpired:
         # Re-raise so --require-committed can say "git timed out" instead of "not in a checkout".
         raise

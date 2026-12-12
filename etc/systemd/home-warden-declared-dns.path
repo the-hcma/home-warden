@@ -7,9 +7,13 @@
 #
 # Watches both the file and its directory:
 #   - PathModified on the file catches in-place edits (e.g. sed -i)
-#   - PathModified on the directory catches rename-based editor saves
-# Debounce: systemd coalesces bursts into one activation.
-# Fail-closed: --require-committed in home-warden-declared-dns.service still
+#   - PathModified on the directory catches rename-based editor saves of the
+#     file (and also any other change under dns/, which starts a sync of
+#     external.yml — usually a no-op when that file is unchanged)
+# While the oneshot is already active, another trigger does nothing; a change
+# after it exits starts it again. A burst can still hit TriggerLimitBurst and
+# leave the path unit failed — the 15-minute timer is the backstop.
+# Fail-closed: --require-committed (via scripts/declared-dns-sync) still
 # refuses a dirty or never-committed file before any Cloudflare write.
 
 [Unit]

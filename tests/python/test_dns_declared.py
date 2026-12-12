@@ -658,6 +658,35 @@ def test_the_mail_of_a_file_with_uncommitted_changes_names_no_commit(monkeypatch
     assert sent[0].notes[0].startswith("The declared file has uncommitted changes")
 
 
+def test_the_mail_still_sends_when_git_times_out_after_the_write(monkeypatch, tmp_path, declared_file) -> None:
+    # Writes already landed: a timeout must not traceback; mail goes out without naming a commit.
+    sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, [])
+
+    def boom(_path: Path) -> None:
+        raise subprocess.TimeoutExpired(cmd="git", timeout=10)
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", boom)
+    assert catalog_dns_sync_cli.main() == 0
+    assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
+    facts = {label: text for label, text, _ in sent[0].facts}
+    assert "Commit" not in facts and "Declared file state" not in facts
+
+
+def test_declared_file_commit_raises_when_git_times_out(monkeypatch, tmp_path: Path) -> None:
+    path = _git_repo(tmp_path, None)
+    real_run = subprocess.run
+
+    def slow(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd = args[0] if args else None
+        if isinstance(cmd, list) and "status" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return real_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    with pytest.raises(subprocess.TimeoutExpired):
+        declared_file_commit(path)
+
+
 def test_cli_require_committed_refuses_an_uncommitted_file(monkeypatch, tmp_path, declared_file, capsys) -> None:
     sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
     monkeypatch.setattr(

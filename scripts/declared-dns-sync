@@ -40,7 +40,10 @@ readonly settle_deadline
 status=""
 while ((SECONDS < settle_deadline)); do
   status=""
-  if status="$(git -C "${declared_dir}" status --porcelain -- "${declared_base}" 2>/dev/null)"; then
+  # --no-optional-locks: do not contend for index.lock with a concurrent pull/checkout.
+  if status="$(
+    git -C "${declared_dir}" --no-optional-locks status --porcelain -- "${declared_base}" 2>/dev/null
+  )"; then
     if [[ -z "${status}" ]]; then
       break
     fi
@@ -48,10 +51,15 @@ while ((SECONDS < settle_deadline)); do
   sleep 1
 done
 
+cd "${repo_dir}"
+# Tests set DECLARED_DNS_SYNC_BIN to a stub; production uses uv-backed catalog-dns-sync.
+if [[ -n "${DECLARED_DNS_SYNC_BIN:-}" ]]; then
+  exec "${DECLARED_DNS_SYNC_BIN}" --declared "${declared_file}" --require-committed
+fi
+
 if ! command -v uv >/dev/null 2>&1; then
   echo "declared-dns-sync: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
   exit 1
 fi
 
-cd "${repo_dir}"
 exec uv run catalog-dns-sync --declared "${declared_file}" --require-committed

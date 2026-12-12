@@ -450,7 +450,11 @@ def _change_mail(
         ("Declared file", str(args.declared), None),
         ("Result", summary, f"<b>{html.escape(summary)}</b>"),
     ]
-    found = declared_file_commit(args.declared)
+    try:
+        found = declared_file_commit(args.declared)
+    except subprocess.TimeoutExpired:
+        # Writes already happened: mail without a commit name rather than traceback after the fact.
+        found = None
     unfinished = [r for r in results if r.status in ("failed", "manual")]
     notes = [f"{r.status.upper()}: {r.service}: {r.detail}" for r in unfinished]
     if unfinished:
