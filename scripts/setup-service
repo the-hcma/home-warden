@@ -24,6 +24,7 @@
 #   PDNS_ZONES_YAML=/path/to/home/dns/zones.yml ./scripts/setup-service
 #   SERVICES_JSON_PATH=/path/to/services.json ./scripts/setup-service
 #   DECLARED_DNS_FILE=/path/to/home/dns/external.yml ./scripts/setup-service
+#   DECLARED_DNS_ACTIVATE=0 ./scripts/setup-service --confirm-host  # install units, leave inactive
 #
 # Env overrides:
 #   HOME_NGINX_CONF     Absolute path to the configuration repository's nginx.conf
@@ -46,6 +47,10 @@
 #                       the declared public DNS sync units (docs/declared-public-dns.md,
 #                       #331); when unset, HOME_REPO_DIR/dns/external.yml is used
 #                       if that file exists
+#   DECLARED_DNS_ACTIVATE  1 (default) enable --now the declared-dns path+timer after
+#                       install; 0 installs the units but leaves them inactive (cutover
+#                       replacement until stage 5d — avoids a dual-writer window during
+#                       setup-service's confirm_running wait; see docs/host-migration.md)
 #   HOME_WARDEN_PKI_STORE  Client CA store (default: <repo>/conf/pki) — enables
 #                       the daily CRL refresh timer (docs/client-pki.md, #160)
 #                       once the store has a CA; skipped otherwise
@@ -142,6 +147,7 @@ infra_health_enabled=0
 infra_unit_home_repo_dir=""
 declared_dns_file="${DECLARED_DNS_FILE:-}"
 declared_dns_enabled=0
+declared_dns_activate="${DECLARED_DNS_ACTIVATE:-1}"
 # What the declared-dns units get for @@DECLARED_DNS_FILE@@: only when that wiring is on, same reason as
 # infra_unit_home_repo_dir above.
 declared_unit_dns_file=""
@@ -232,6 +238,10 @@ done
 
 if [[ -n "${host_resolver_mode}" && "${host_resolver_mode}" != "0" && "${host_resolver_mode}" != "1" ]]; then
   echo "ERROR: PDNS_HOST_RESOLVER must be 1, 0 or unset (got '${host_resolver_mode}')" >&2
+  exit 2
+fi
+if [[ "${declared_dns_activate}" != "0" && "${declared_dns_activate}" != "1" ]]; then
+  echo "ERROR: DECLARED_DNS_ACTIVATE must be 1, 0 or unset (got '${declared_dns_activate}')" >&2
   exit 2
 fi
 # Written verbatim into host-wide DNS= for PDNS_HOST_RESOLVER=1; same rule as
@@ -1807,8 +1817,16 @@ main() {
     run sudo systemctl enable --now home-warden-infra-health.timer
   fi
   if ((declared_dns_enabled)); then
-    run sudo systemctl enable --now home-warden-declared-dns.path
-    run sudo systemctl enable --now home-warden-declared-dns.timer
+    if ((declared_dns_activate)); then
+      run sudo systemctl enable --now home-warden-declared-dns.path
+      run sudo systemctl enable --now home-warden-declared-dns.timer
+    else
+      # Install-without-activation: cutover replacement until stage 5d. disable --now
+      # clears a prior enable so a re-run cannot leave a dual writer during confirm_running.
+      echo "DECLARED_DNS_ACTIVATE=0: declared-dns units installed but left inactive (enable at cutover stage 5d)"
+      run sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer 2>/dev/null || true
+      run sudo systemctl stop home-warden-declared-dns.service 2>/dev/null || true
+    fi
   fi
   if ((client_pki_crl_enabled)); then
     run sudo systemctl enable --now home-warden-client-pki-crl.timer

@@ -2,7 +2,7 @@
 
 The public Cloudflare records of a zone that point at hosts (A, AAAA and CNAME) can be declared in the served-config repository's `dns/external.yml` (issue 83 there). A change to one is a pull request in that repository, and `dns-sync --declared` applies the merged file to Cloudflare. That repository's `dns/scripts/validate-external` is the pull-request check; this side re-checks what a write depends on.
 
-When `scripts/setup-service` runs on the designated host and `HOME_REPO_DIR` holds `dns/external.yml` (or `DECLARED_DNS_FILE` is set), it installs a path unit on that file plus a 15-minute timer that run `scripts/declared-dns-sync` (settle, then `dns-sync --declared … --require-committed`) after checkout (issue [#331](https://github.com/the-hcma/home-warden/issues/331)). That is the safe unattended write path (file is the wanted state, snapshots, no undeclared deletes). Units get `ConditionHost` for the host setup expanded them on, and each run also host-guards against that host's pin. During cutover, keep only one writer: disable the path and timer on the replacement after every `setup-service` until cutover, then disable them on the retiring host before enabling the replacement (see [host-migration.md](host-migration.md)). Catalog-heal's timer stays without `--apply-dns`: heal's external-DNS repair can point a live domain at the wrong place if its drift logic is wrong, so it remains operator-only.
+When `scripts/setup-service` runs on the designated host and `HOME_REPO_DIR` holds `dns/external.yml` (or `DECLARED_DNS_FILE` is set), it installs a path unit on that file plus a 15-minute timer that run `scripts/declared-dns-sync` (settle, then `dns-sync --declared … --require-committed`) after checkout (issue [#331](https://github.com/the-hcma/home-warden/issues/331)). That is the safe unattended write path (file is the wanted state, snapshots, no undeclared deletes). Units get `ConditionHost` for the host setup expanded them on, and each run also host-guards against that host's pin. During cutover, keep only one writer: `DECLARED_DNS_ACTIVATE=0` on the replacement until stage 5d, then disable path/timer on the retiring host before enabling the replacement (see [host-migration.md](host-migration.md)). Catalog-heal's timer stays without `--apply-dns`: heal's external-DNS repair can point a live domain at the wrong place if its drift logic is wrong, so it remains operator-only.
 
 ## Commands
 
@@ -56,15 +56,19 @@ A real run that changed or failed to change a record mails `$DNS_SYNC_MAIL_TO` (
 
 The oneshot runs `scripts/declared-dns-sync <file>` as the operator account: it settles up to about 20 seconds for a path trigger mid-`git pull`/`checkout` (waits while the file is missing, while `index.lock` exists, or while `git status` is dirty, then requires a short streak of clean polls so a rewrite that starts after a clean-old read still resets), then runs `dns-sync --declared … --require-committed`. Cloudflare credentials come from `~/.config/home-warden-certbot.env` (same pattern as dynamic-dns). Set `DNS_SYNC_MAIL_TO` in `~/.config/home-warden-declared-dns.env` (see `etc/home-warden-declared-dns.env.example`) for change and reconcile-failure mail — a `--require-committed` refuse (dirty tree, never committed, git timeout) exits 2 with no mail; watch `declared-dns.log` / `systemctl --failed` for those. A lasting dirty working tree during an edit is intentional fail-closed until the file is committed again.
 
-Units carry `ConditionHost` for the host `setup-service` expanded them on, and `dns-sync` also host-guards against that host's pin. `setup-service` itself only installs on the host you confirm or repin. During a host cutover, keep only one declared-dns writer live: after every `setup-service` on the replacement, disable its path and timer until cutover (same posture as catalog-heal in [host-migration.md](host-migration.md)); before enabling the replacement, disable the path and timer on the retiring host and wait for any active oneshot to finish.
+Units carry `ConditionHost` for the host `setup-service` expanded them on, and `dns-sync` also host-guards against that host's pin. `setup-service` itself only installs on the host you confirm or repin. During a host cutover, keep only one declared-dns writer live: run `DECLARED_DNS_ACTIVATE=0 ./scripts/setup-service` on the replacement so units install but stay inactive until stage 5d (see [host-migration.md](host-migration.md)); before enabling the replacement, disable the path and timer on the retiring host and wait for any active oneshot to finish.
 
 ## Emergency restore (snapshot)
 
 `dns-sync --restore <snapshot>` only rewrites Cloudflare. With the path and timer enabled, the next reconcile reapplies the committed `dns/external.yml` and undoes that restore within about 15 minutes. The change mail's **Put back** line therefore stops automation first. Manual sequence:
 
 ```bash
-sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer &&
-sudo systemctl stop home-warden-declared-dns.service &&   # fails closed if a oneshot is still wedged
+# Skip the if-body when the units were never installed (manual --declared only).
+if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 ||
+   systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then
+  sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer &&
+  sudo systemctl stop home-warden-declared-dns.service   # fails closed if stop fails
+fi
 ./scripts/dns-sync --restore <snapshot>
 # revert the committed dns/external.yml to the pre-change revision (PR revert or checkout), then:
 sudo systemctl enable --now home-warden-declared-dns.path home-warden-declared-dns.timer

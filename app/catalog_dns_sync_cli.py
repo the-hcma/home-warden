@@ -511,19 +511,24 @@ def _change_mail(
             facts.append(("Commit", commit[:12], None))
     if snapshot_path is not None:
         facts.append(("Snapshot", str(snapshot_path), None))
+        # Skip shutdown when the units were never installed (manual --declared only); still
+        # fail closed if an installed writer cannot be stopped. Revert prose stays in the note —
+        # Put back must remain valid Bash (no trailing "then …" after a semicolon).
         put_back = (
+            "if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 || "
+            "systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then "
             "sudo systemctl disable --now home-warden-declared-dns.path "
             "home-warden-declared-dns.timer && "
-            "sudo systemctl stop home-warden-declared-dns.service && "
+            "sudo systemctl stop home-warden-declared-dns.service; "
+            "fi && "
             f"catalog-dns-sync --restore {shlex.quote(str(snapshot_path))} "
-            f"--cloudflare-credentials {shlex.quote(str(args.cloudflare_credentials))}; "
-            "then revert the committed dns/external.yml before re-enabling the path and timer"
+            f"--cloudflare-credentials {shlex.quote(str(args.cloudflare_credentials))}"
         )
         facts.append(("Put back", put_back, None))
         notes.append(
-            "Put back stops the declared-dns path/timer and oneshot first: a restore that only "
-            "rewrites Cloudflare is undone by the next reconcile unless the committed declaration "
-            "is reverted before automation resumes (see docs/declared-public-dns.md)."
+            "Put back stops the declared-dns path/timer and oneshot when those units exist: a "
+            "restore that only rewrites Cloudflare is undone by the next reconcile unless the "
+            "committed declaration is reverted before automation resumes (see docs/declared-public-dns.md)."
         )
     notes += [f"NOT DECLARED (left alone): {r['type']} {r['name']} {r.get('content')}" for r in extra]
     subject_line = f"dns-sync on {host}: reconciled {declared.zone} to the declared records ({summary})"

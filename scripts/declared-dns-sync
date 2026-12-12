@@ -87,9 +87,16 @@ while ((SECONDS < settle_deadline)); do
   fi
 
   status=""
+  # Bound each git status by the remaining settle budget: a stalled clean filter must not
+  # block the loop past settle_deadline (the CLI's own git timeout is not in play here).
+  remaining=$((settle_deadline - SECONDS))
+  if ((remaining < 1)); then
+    break
+  fi
   # --no-optional-locks: do not contend for index.lock with a concurrent pull/checkout.
   if status="$(
-    git -C "${declared_dir}" --no-optional-locks status --porcelain -- "${declared_base}" 2>/dev/null
+    timeout --signal=TERM "${remaining}s" \
+      git -C "${declared_dir}" --no-optional-locks status --porcelain -- "${declared_base}" 2>/dev/null
   )"; then
     if [[ -z "${status}" ]]; then
       clean_streak=$((clean_streak + 1))

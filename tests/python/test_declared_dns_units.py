@@ -397,8 +397,11 @@ def test_the_timer_matches_catalog_heal_cadence() -> None:
 def test_setup_service_installs_path_and_timer_when_external_yml_exists() -> None:
     assert "resolve_declared_dns_file()" in SETUP
     assert "declared_dns_enabled=1" in SETUP
+    assert "DECLARED_DNS_ACTIVATE" in SETUP
     assert "systemctl enable --now home-warden-declared-dns.path" in SETUP
     assert "systemctl enable --now home-warden-declared-dns.timer" in SETUP
+    assert "DECLARED_DNS_ACTIVATE=0: declared-dns units installed but left inactive" in SETUP
+    assert "timeout --signal=TERM" in (REPO / "scripts" / "declared-dns-sync").read_text()
     for name in ("service", "path", "timer"):
         assert f'expand_unit "${{unit_template_dir}}/home-warden-declared-dns.{name}"' in SETUP
 
