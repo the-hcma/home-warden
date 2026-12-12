@@ -98,13 +98,17 @@ def declared_file_commit(path: Path) -> tuple[str, str, bool] | None:
     return commit, subject, status.returncode == 0 and not status.stdout.strip()
 
 
-def committed_blob_matches(path: Path, content: bytes) -> bool | None:
-    """True when `content` is exactly the blob HEAD holds for `path`.
+def committed_blob_matches(path: Path, content: bytes, *, commit: str) -> bool | None:
+    """True when `content` is what `commit` holds for `path` (after path filters).
 
-    Used with `--require-committed` after a read so a `git pull` that rewrites the file between the read and a
-    porcelain check cannot apply stale bytes while the check passes on the new file. None when `path` is not in a
-    checkout (or git is missing or fails). Raises `subprocess.TimeoutExpired` when git times out.
+    Compares `git hash-object --path=` of `content` to `git rev-parse <commit>:<path>`, so a checkout with
+    `eol=` / `ident` / smudge filters still matches when `git status` is clean. Pass the commit pinned at the
+    `--require-committed` check (not a floating `HEAD`) so a pull between that check and the read cannot pair
+    new bytes with an older mail subject. None when `path` is not in a checkout (or git is missing or fails).
+    Raises `subprocess.TimeoutExpired` when git times out. `commit` must be a full 40-char lowercase hex hash.
     """
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return False
     resolved = path.resolve()
     directory = str(resolved.parent)
 
@@ -123,14 +127,21 @@ def committed_blob_matches(path: Path, content: bytes) -> bool | None:
             rel = resolved.relative_to(root).as_posix()
         except ValueError:
             return None
-        head = git("show", f"HEAD:{rel}")
+        oid = git("rev-parse", "--verify", f"{commit}:{rel}")
+        hashed = subprocess.run(
+            ["git", "-C", directory, "hash-object", f"--path={rel}", "--stdin"],
+            input=content,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
     except subprocess.TimeoutExpired:
         raise
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
-    if head.returncode != 0:
+    if oid.returncode != 0 or hashed.returncode != 0:
         return False
-    return head.stdout == content
+    return oid.stdout.strip() == hashed.stdout.strip()
 
 
 def mail_settings() -> tuple[str, str]:

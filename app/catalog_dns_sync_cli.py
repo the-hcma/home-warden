@@ -330,12 +330,10 @@ def _normalize_name(name: str) -> str:
 
 def _declared(args: argparse.Namespace) -> int:
     """Reconcile to the declared file, then name the live records it does not list."""
-    # When --require-committed, pin the (commit, subject) that matches the applied bytes so mail
-    # cannot name a later HEAD if a pull lands between reconcile and send.
+    # When --require-committed, pin (commit, subject) first, then require the read bytes to match that
+    # commit's blob (not a floating HEAD) so mail and apply stay on the same revision.
     applied_commit: tuple[str, str] | None = None
     if args.require_committed:
-        # Check → read those bytes → parse them → confirm they are still HEAD's blob, so a pull that rewrites
-        # the file after the read cannot apply stale contents while porcelain looks clean on the new file.
         meta = _require_committed_meta(args.declared)
         if isinstance(meta, int):
             return meta
@@ -347,7 +345,7 @@ def _declared(args: argparse.Namespace) -> int:
         except (FileNotFoundError, OSError, ValueError) as e:
             print(f"catalog-dns-sync: {e}", file=sys.stderr)
             return 2
-        refused = _refuse_if_bytes_not_head(args.declared, raw)
+        refused = _refuse_if_bytes_not_commit(args.declared, raw, applied_commit[0])
         if refused is not None:
             return refused
     else:
@@ -584,10 +582,10 @@ def _require_committed_meta(path: Path) -> tuple[str, str] | int:
     return commit, subject
 
 
-def _refuse_if_bytes_not_head(path: Path, content: bytes) -> int | None:
-    """Exit 2 when the bytes about to be applied are not exactly HEAD's blob for `path`."""
+def _refuse_if_bytes_not_commit(path: Path, content: bytes, commit: str) -> int | None:
+    """Exit 2 when the bytes about to be applied are not exactly `commit`'s blob for `path`."""
     try:
-        matched = committed_blob_matches(path, content)
+        matched = committed_blob_matches(path, content, commit=commit)
     except subprocess.TimeoutExpired:
         print(
             f"catalog-dns-sync: --require-committed: git timed out checking {path}; refusing to reconcile",
@@ -604,7 +602,7 @@ def _refuse_if_bytes_not_head(path: Path, content: bytes) -> int | None:
     if not matched:
         print(
             f"catalog-dns-sync: --require-committed: {path} changed underfoot "
-            "(read bytes are not HEAD); refusing to reconcile",
+            f"(read bytes are not {commit[:12]}); refusing to reconcile",
             file=sys.stderr,
         )
         return 2

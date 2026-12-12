@@ -750,22 +750,30 @@ def test_cli_require_committed_still_reconciles_a_clean_commit(monkeypatch, tmp_
     monkeypatch.setattr(
         catalog_dns_sync_cli, "declared_file_commit", lambda path: ("b" * 40, "declare the records (#7)", True)
     )
-    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", lambda path, content: True)
+    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", lambda path, content, *, commit: True)
     assert catalog_dns_sync_cli.main() == 0
     assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
 
 
-def test_cli_require_committed_refuses_when_read_bytes_are_not_head(
+def test_cli_require_committed_refuses_when_read_bytes_are_not_the_pinned_commit(
     monkeypatch, tmp_path, declared_file, capsys
 ) -> None:
-    """A pull that rewrites the file after the read must not apply the stale bytes."""
+    """Bytes must match the pinned commit, not whatever HEAD is after a mid-flight pull."""
     sent, reconciled, snaps = _cli(monkeypatch, tmp_path, declared_file, ["--require-committed"])
+    pinned = "b" * 40
+    seen: dict[str, str] = {}
     monkeypatch.setattr(
-        catalog_dns_sync_cli, "declared_file_commit", lambda path: ("b" * 40, "declare the records (#7)", True)
+        catalog_dns_sync_cli, "declared_file_commit", lambda path: (pinned, "declare the records (#7)", True)
     )
-    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", lambda path, content: False)
+
+    def capture(path: Path, content: bytes, *, commit: str) -> bool:
+        seen["commit"] = commit
+        return False
+
+    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", capture)
     assert catalog_dns_sync_cli.main() == 2
     assert reconciled == [] and snaps == [] and sent == []
+    assert seen["commit"] == pinned
     assert "changed underfoot" in capsys.readouterr().err
 
 
@@ -781,7 +789,9 @@ def test_cli_require_committed_mail_keeps_the_commit_pinned_at_check_time(monkey
         return first if calls["n"] == 1 else later
 
     monkeypatch.setattr(catalog_dns_sync_cli, "declared_file_commit", moving_head)
-    monkeypatch.setattr(catalog_dns_sync_cli, "committed_blob_matches", lambda path, content: True)
+    monkeypatch.setattr(
+        catalog_dns_sync_cli, "committed_blob_matches", lambda path, content, *, commit: commit == first[0]
+    )
     monkeypatch.setenv("DNS_SYNC_REPO_URL", "https://example.net/x")
     assert catalog_dns_sync_cli.main() == 0
     assert reconciled == [False] and len(snaps) == 1 and len(sent) == 1
@@ -793,7 +803,7 @@ def test_cli_require_committed_mail_keeps_the_commit_pinned_at_check_time(monkey
     assert calls["n"] == 1
 
 
-def test_committed_blob_matches_the_head_bytes_of_a_tracked_file(tmp_path: Path) -> None:
+def test_committed_blob_matches_the_pinned_commit_bytes_of_a_tracked_file(tmp_path: Path) -> None:
     repo = tmp_path / "home"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
@@ -804,10 +814,49 @@ def test_committed_blob_matches_the_head_bytes_of_a_tracked_file(tmp_path: Path)
     path.write_bytes(body)
     subprocess.run(["git", "add", "external.yml"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-    assert committed_blob_matches(path, body) is True
-    assert committed_blob_matches(path, body + b"# stale\n") is False
+    commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert committed_blob_matches(path, body, commit=commit) is True
+    assert committed_blob_matches(path, body + b"# stale\n", commit=commit) is False
     path.write_bytes(body + b"# dirty\n")
-    assert committed_blob_matches(path, body) is True  # compare the bytes, not the dirty tree
+    assert committed_blob_matches(path, body, commit=commit) is True  # compare the bytes, not the dirty tree
+    assert committed_blob_matches(path, body, commit="c" * 40) is False
+
+
+def test_committed_blob_matches_none_outside_a_checkout(tmp_path: Path) -> None:
+    path = tmp_path / "external.yml"
+    path.write_bytes(b"zone: example.com\nrecords: {}\n")
+    assert committed_blob_matches(path, path.read_bytes(), commit="a" * 40) is None
+
+
+def test_committed_blob_matches_through_eol_crlf_filters(tmp_path: Path) -> None:
+    """Working-tree CRLF with eol=crlf must still match the committed blob via --path hashing."""
+    repo = tmp_path / "home"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True, capture_output=True)
+    (repo / ".gitattributes").write_text("*.yml text eol=crlf\n")
+    subprocess.run(["git", "add", ".gitattributes"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "attrs"], cwd=repo, check=True, capture_output=True)
+    path = repo / "external.yml"
+    path.write_bytes(b"zone: example.com\nrecords: {}\n")
+    subprocess.run(["git", "add", "external.yml"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "file"], cwd=repo, check=True, capture_output=True)
+    path.unlink()
+    subprocess.run(["git", "-C", str(repo), "checkout", "HEAD", "--", "external.yml"], check=True, capture_output=True)
+    commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    working = path.read_bytes()
+    assert b"\r\n" in working, working  # smudged by eol=crlf
+    blob = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{commit}:external.yml"], check=True, capture_output=True
+    ).stdout
+    assert blob != working  # raw blob compare would false-negative
+    assert committed_blob_matches(path, working, commit=commit) is True
 
 
 def test_cli_without_require_committed_still_writes_a_dirty_file(monkeypatch, tmp_path, declared_file) -> None:
