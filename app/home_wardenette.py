@@ -38,8 +38,10 @@ Per run, under the shared repo lock then the mode's state lock, every external c
   6. --apply only: apply the changed areas, one at a time, in the order DNS, DHCP, Postfix, and verify each:
        dns      pdns_control reload, rediscover, purge (through the wrapper in HOME_WARDENETTE_CHROOT_EXEC when one is set), then check-live-dns must report 0 mismatches
        dhcp     systemctl restart isc-dhcp-server, then the unit must stay active
-       postfix  postfix check, systemctl reload postfix (a reload, not a restart: inet_interfaces and inet_protocols
-                        changes need a restart by hand), then `postfix status` must report the master running
+       postfix  stage live /etc/postfix overlaid with the verified tree, `postfix -c` check that stage, deploy the
+                        overlay onto the live config directory, systemctl reload postfix (a reload, not a restart:
+                        inet_interfaces and inet_protocols changes need a restart by hand), then `postfix status` must
+                        report the master running
      DNS is also applied when its files did not change but the running server is behind them. An area that was applied stays
      applied for this commit, so a retry only repeats what failed; after HOME_WARDENETTE_APPLY_TRIES attempts it stops and mails.
      The first --apply run on a host with no confirmed commit only records HEAD (HOME_WARDENETTE_BASELINE): it never restarts
@@ -490,15 +492,52 @@ def tree_entries(cfg, head, areas):
     return entries
 
 
+def mirror_orphans(cfg, areas, expected):
+    """Paths still on the mirror under these areas (or their INPUTS) that HEAD no longer tracks (#328 finding 5)."""
+    root = os.path.realpath(cfg["mirror"])
+    orphans: list[str] = []
+    for area in areas:
+        for prefix in area_prefixes(cfg)[area]:
+            base = os.path.join(cfg["mirror"], prefix.rstrip("/"))
+            if not os.path.isdir(base):
+                continue
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                # Do not descend through a directory that is itself a symlink (walk followlinks=False still lists it).
+                dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+                try:
+                    if os.path.realpath(dirpath) != os.path.join(root, os.path.relpath(dirpath, cfg["mirror"])):
+                        dirnames[:] = []
+                        continue
+                except OSError:
+                    dirnames[:] = []
+                    continue
+                for name in filenames:
+                    full = os.path.join(dirpath, name)
+                    rel = os.path.relpath(full, cfg["mirror"])
+                    if os.sep != "/":
+                        rel = rel.replace(os.sep, "/")
+                    if rel not in expected:
+                        orphans.append(rel)
+        for inp in INPUTS.get(area, ()):
+            if inp in expected:
+                continue
+            target = os.path.join(cfg["mirror"], inp)
+            if os.path.lexists(target):
+                orphans.append(inp)
+    return orphans
+
+
 def snapshot(cfg, head, areas, into):
     """Copy the files of HEAD's tree for these areas from the mirror into `into`, verifying the very bytes that are copied.
-    Returns (paths whose mirror file is missing, is reached through a symlink, or is not the blob HEAD has; tracked
-    symlinks that lead out of the snapshot). What is
-    executed later comes from `into` only: a file the mirror gains afterwards, an untracked leftover or a file swapped
-    by the next rsync cannot reach a validator."""
+    Returns (paths whose mirror file is missing, is reached through a symlink, is not the blob HEAD has, or is an orphan
+    left after HEAD deleted it; tracked symlinks that lead out of the snapshot). What is executed later comes from `into`
+    only: a file the mirror gains afterwards, an untracked leftover or a file swapped by the next rsync cannot reach a
+    validator."""
     root = os.path.realpath(cfg["mirror"])
     bad, links = [], []
-    for mode, sha, path in tree_entries(cfg, head, areas):
+    entries = tree_entries(cfg, head, areas)
+    expected = {path for _mode, _sha, path in entries}
+    for mode, sha, path in entries:
         target = os.path.join(cfg["mirror"], path)
         dest = os.path.join(into, path)
         try:  # reading the mirror: any failure here means the mirror is not what HEAD has
@@ -529,6 +568,7 @@ def snapshot(cfg, head, areas, into):
                 os.chmod(dest, 0o755 if mode == "100755" else 0o644)
         except OSError as exc:
             raise Gate("HOME_WARDENETTE_SNAPSHOT_FAILED", "cannot write %s into the snapshot: %s" % (path, exc))
+    bad.extend(mirror_orphans(cfg, areas, expected))
     # A tracked link must lead to another verified file of the snapshot, never out of it: python would run its target as root.
     inside = os.path.realpath(into) + os.sep
     unsafe = [
@@ -597,10 +637,31 @@ def overlay(source, target):
         shutil.copy2(src, dst)
 
 
-def validate_postfix(cfg):
+def postfix_tracked_source(cfg):
+    """Verified Postfix tree under the snapshot (cfg['tree']), or None when HEAD has no such directory."""
     where = cfg["postfix_dir"].strip("/")
     source = script(cfg, *where.split("/"), "etc", "postfix")
-    if not os.path.isdir(source):
+    return source if os.path.isdir(source) else None
+
+
+def stage_postfix_config(cfg, source):
+    """Copy live postfix_etc and overlay the verified tracked tree. Returns (stage_root, target_dir).
+    Caller must shutil.rmtree(stage_root). Raises OSError when the live tree cannot be copied."""
+    stage = tempfile.mkdtemp(prefix="home-wardenette-postfix-")
+    try:
+        target = os.path.join(stage, "postfix")
+        shutil.copytree(cfg["postfix_etc"], target, symlinks=False, ignore_dangling_symlinks=True)
+        overlay(source, target)
+        return stage, target
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def validate_postfix(cfg):
+    where = cfg["postfix_dir"].strip("/")
+    source = postfix_tracked_source(cfg)
+    if source is None:
         return 1, "HEAD has no files under %s/etc/postfix/, so there is nothing to check" % where
     if not os.path.isfile(
         os.path.join(source, "main.cf")
@@ -614,11 +675,11 @@ def validate_postfix(cfg):
                 "%s/etc/postfix holds a tracked symlink (%s); the gate cannot check it"
                 % (where, os.path.join(folder, links[0])[len(source) + 1 :]),
             )
-    stage = tempfile.mkdtemp(prefix="home-wardenette-postfix-")
     try:
-        target = os.path.join(stage, "postfix")
-        shutil.copytree(cfg["postfix_etc"], target, symlinks=False, ignore_dangling_symlinks=True)
-        overlay(source, target)  # the snapshot holds tracked, verified files only
+        stage, target = stage_postfix_config(cfg, source)
+    except OSError as exc:
+        return 1, "cannot stage a copy of %s: %s" % (cfg["postfix_etc"], exc)
+    try:
         # postconf only reads: unlike `postfix check` it cannot create queue or data directories as root on the host.
         proc = subprocess.run(
             [cfg["postconf"], "-c", target, "-n"],
@@ -640,8 +701,6 @@ def validate_postfix(cfg):
         return 0, ""
     except subprocess.TimeoutExpired:
         return 124, "postconf timed out"
-    except OSError as exc:
-        return 1, "cannot stage a copy of %s: %s" % (cfg["postfix_etc"], exc)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -861,6 +920,10 @@ def stays_active(cfg, unit):
 
 
 def apply_dns(cfg):
+    # Recheck immediately before pdns_control: a mirror sync after apply_all's recheck must not load unvalidated files
+    # (#328 finding 1).
+    if not mirror_matches(cfg, cfg["head"], "dns"):
+        return MOVED, "the mirror changed before the DNS reload"
     for command in ("reload", "rediscover", "purge"):
         status, out = run(
             [
@@ -881,6 +944,8 @@ def apply_dns(cfg):
 
 
 def apply_dhcp(cfg):
+    if not mirror_matches(cfg, cfg["head"], "dhcp"):
+        return MOVED, "the mirror changed before the DHCP restart"
     status, out = systemctl(cfg, "restart", "isc-dhcp-server")
     if status != 0:
         return status, "restart isc-dhcp-server: %s" % out
@@ -888,23 +953,40 @@ def apply_dhcp(cfg):
 
 
 def apply_postfix(cfg):
-    status, out = run([cfg["postfix"], "check"], cfg["step_timeout"])
-    if status != 0 or "fatal:" in out or "error:" in out:
-        return status or 1, "postfix check: %s" % out
-    if not mirror_matches(
-        cfg, cfg["head"], "postfix"
-    ):  # the check can take a while: look again right before the reload
-        return MOVED, "the mirror changed during postfix check"
-    status, out = systemctl(cfg, "reload", "postfix")
-    if status != 0:
-        return status, "reload postfix: %s" % out
-    # postfix.service is a oneshot that stays "active" whatever the master process does, so ask postfix itself.
-    for turn in range(2):
-        time.sleep(cfg["settle"])
-        status, out = run([cfg["postfix"], "status"], cfg["step_timeout"])
+    """Stage the same overlay validate_postfix checked, run `postfix -c` against it, deploy that overlay onto the live
+    postfix_etc so the reload reads those bytes, then reload (#328 finding 16)."""
+    source = postfix_tracked_source(cfg)
+    if source is None:
+        return 1, "HEAD has no files under %s/etc/postfix/" % cfg["postfix_dir"].strip("/")
+    try:
+        stage, target = stage_postfix_config(cfg, source)
+    except OSError as exc:
+        return 1, "cannot stage a copy of %s: %s" % (cfg["postfix_etc"], exc)
+    try:
+        status, out = run([cfg["postfix"], "-c", target, "check"], cfg["step_timeout"])
+        if status != 0 or "fatal:" in out or "error:" in out:
+            return status or 1, "postfix check: %s" % out
+        if not mirror_matches(
+            cfg, cfg["head"], "postfix"
+        ):  # the check can take a while: look again right before deploying/reloading
+            return MOVED, "the mirror changed during postfix check"
+        # Deploy the verified tracked files onto the live config directory so reload reads what the staged check passed.
+        try:
+            overlay(source, cfg["postfix_etc"])
+        except OSError as exc:
+            return 1, "cannot deploy verified Postfix files into %s: %s" % (cfg["postfix_etc"], exc)
+        status, out = systemctl(cfg, "reload", "postfix")
         if status != 0:
-            return status, "postfix status after the reload: %s" % out
-    return 0, ""
+            return status, "reload postfix: %s" % out
+        # postfix.service is a oneshot that stays "active" whatever the master process does, so ask postfix itself.
+        for turn in range(2):
+            time.sleep(cfg["settle"])
+            status, out = run([cfg["postfix"], "status"], cfg["step_timeout"])
+            if status != 0:
+                return status, "postfix status after the reload: %s" % out
+        return 0, ""
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def applied_areas(cfg, head):
