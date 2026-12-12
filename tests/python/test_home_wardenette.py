@@ -460,24 +460,34 @@ class Check(GateCase):
         self.assertIn("HOME_WARDENETTE_CONFIRMED", err)
 
     def test_a_sibling_helper_loaded_by_absolute_path_works_under_isolated_mode(self):
-        # #328 finding 18: check-live-dns loads validate-zones via importlib + absolute path; that must work with -I.
-        helper = os.path.join(self.tmp, "sibling_helper.py")
-        self.write(helper, "VALUE = 42\n")
-        loader = os.path.join(self.tmp, "sibling_loader.py")
-        self.write(
-            loader,
-            "import importlib.machinery, importlib.util, os, sys\n"
-            "path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sibling_helper.py')\n"
-            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('sibling_helper', importlib.machinery.SourceFileLoader('sibling_helper', path)))\n"
-            "importlib.machinery.SourceFileLoader('sibling_helper', path).exec_module(mod)\n"
-            "sys.exit(0 if mod.VALUE == 42 else 1)\n",
+        # #328 finding 18: the gate runs check-live-dns via sys.executable -I + _LAUNCHER. A sibling helper
+        # loaded by absolute path (importlib), as real check-live-dns does for validate-zones, must succeed
+        # on that path. Implicit same-dir imports stay refused (planted-module test).
+        self.gate()
+        live_with_sibling = (
+            "import importlib.machinery\n"
+            "import importlib.util\n"
+            "import os\n"
+            "import sys\n"
+            "here = os.path.dirname(os.path.abspath(__file__))\n"
+            "path = os.path.join(here, 'zones_helper.py')\n"
+            "loader = importlib.machinery.SourceFileLoader('zones_helper', path)\n"
+            "spec = importlib.util.spec_from_loader('zones_helper', loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            "sys.exit(0 if mod.VALUE == 42 else 1)\n"
         )
-        module = self.load_module()
-        status, out = module.run(
-            [sys.executable, "-I", "-B", "-c", module._LAUNCHER, loader],
-            30,
+        self.commit(
+            {
+                "dns/zones.yml": "ok sibling\n",
+                "dns/scripts/zones_helper.py": "VALUE = 42\n",
+                "dns/scripts/check-live-dns": live_with_sibling,
+            }
         )
-        self.assertEqual(status, 0, out)
+        self.sync()
+        code, out = self.gate()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", out)
 
     def test_a_symlink_in_the_mirror_must_point_where_the_tree_says(self):
         self.gate()

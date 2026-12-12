@@ -771,9 +771,13 @@ def live_dns(cfg):
     return (2 if status == 1 else status), out
 
 
-def send_mail(cfg, subject, body, rich=None, timeout=60):
+# Do not start sendmail with a sub-second leftover: a healthy hand-off can still be killed and leave a duplicate or a false ALERT_FAILED.
+_MAIL_SEND_MIN_SEC = 1.0
+
+
+def send_mail(cfg, subject, body, rich=None, timeout: float = 60.0):
     """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first.
-    `timeout` is the per-message sendmail wait (flush_mail may pass a shorter remaining budget)."""
+    `timeout` is the per-message sendmail wait (flush_mail may pass a shorter remaining budget, never below `_MAIL_SEND_MIN_SEC`)."""
     msg = email.message.EmailMessage()
     msg["To"], msg["Subject"] = cfg["mail_to"], subject
     if rich:
@@ -818,7 +822,7 @@ def flush_mail(cfg):
     budget_hit = False
     for line in lines:
         remaining = budget - (time.monotonic() - started)
-        if remaining <= 0:
+        if remaining < _MAIL_SEND_MIN_SEC:
             budget_hit = True
             kept.append(line)
             continue
