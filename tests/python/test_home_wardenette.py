@@ -379,6 +379,31 @@ class Check(GateCase):
         module.flush_mail(cfg)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
+    def test_a_mail_flush_budget_below_one_send_is_a_bad_setting(self):
+        # Below 60s every queued mail would defer forever; refuse that as a configuration error.
+        code, out = self.gate(HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC="30")
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_BAD_SETTING", out)
+        self.assertIn("MAIL_FLUSH_BUDGET_SEC", out)
+
+    def test_send_mail_timeout_ends_the_process_group(self):
+        # A hung sendmail (or a child that keeps a pipe open) must not hold the lock past the timeout.
+        import time
+
+        module = self.load_module()
+        sticky = os.path.join(self.tmp, "sticky-mail")
+        self.write(
+            sticky,
+            "#!/bin/sh\nsleep 120 &\nexec sleep 120\n",
+            mode=0o755,
+        )
+        cfg = {"mail_to": "root", "mail_cmd": sticky}
+        started = time.monotonic()
+        ok = module.send_mail(cfg, "subj", "body", timeout=1.0)
+        elapsed = time.monotonic() - started
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 25.0, "process-group kill must return well before the sleeper finishes")
+
     def test_a_busy_state_lock_on_a_missing_git_directory_is_busy(self):
         # Contention must stay exit 0; falling through to GIT_FAILED would fail the unit while another run holds state.
         import fcntl
