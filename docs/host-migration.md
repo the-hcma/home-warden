@@ -40,10 +40,11 @@ During the overlap, both hosts have the units installed. Decide per unit:
 | `home-warden-certbot.timer` | on | on (each renews its own lineages; both add DNS-01 challenge TXT records, which is fine) |
 | `home-warden-healthcheck.timer` | on | on, so both mail on their own failure |
 | `home-warden-catalog-heal.timer` | on | **off** until stage 5d; it never applies DNS, but two alert senders are noise. `setup-service` enables it whenever `services.json` exists, so run `sudo systemctl disable --now home-warden-catalog-heal.timer` after every `setup-service` run on the replacement |
+| `home-warden-declared-dns.path` / `.timer` | on when `dns/external.yml` exists | **off** until stage 5d; unattended Cloudflare writes. `setup-service` enables both whenever that file exists, so run `sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer` after every `setup-service` run on the replacement, and stop any active `home-warden-declared-dns.service` oneshot |
 | `home-warden-client-pki-crl.timer` | on (CA lives here) | off until the CA is restored there |
 | `catalog-heal --apply-dns` by hand | never during the overlap | only after stage 5 |
 
-Only one host may write the **A/AAAA/CNAME records** at a time (the `dns-sync` and `catalog-heal --apply-dns` writers). The certbot challenge records don't count.
+Only one host may write the **A/AAAA/CNAME records** at a time (the `dns-sync`, declared-dns path/timer, and `catalog-heal --apply-dns` writers). The certbot challenge records don't count.
 
 ## Stage 0: CI green on main
 
@@ -52,7 +53,7 @@ Exit: green.
 ## Stage 1: readiness on the replacement (no traffic)
 
 1. Install the prerequisites in [host-prerequisites.md](./host-prerequisites.md) and put the items from the table above in place, except the client CA. Follow that doc's certificates section for the order of first issuance and `setup-service`: the validation in `setup-service` needs the certificates the served conf names.
-2. `./scripts/setup-service --confirm-host` pins the replacement. Then disable `home-warden-catalog-heal.timer` (see the overlap table).
+2. `./scripts/setup-service --confirm-host` pins the replacement. Then disable `home-warden-catalog-heal.timer` and, when installed, `home-warden-declared-dns.path` / `.timer` (see the overlap table).
 3. `./scripts/cutover-preflight`. Its certbot check looks where `cert-renewer` runs it (`$CERTBOT`, default `/usr/bin/certbot`), not on `PATH`: a snap install at `/snap/bin/certbot` needs the symlink or `CERTBOT` set.
 4. Fix every `FAIL`. A `FAIL` on an upstream means the app isn't reachable from this host: either the app moves too, or the served conf points at an address that is routable from both hosts. A `WARN` for a vhost missing from the catalog is informational: the catalog-driven checks won't cover it.
 5. Optional, once the host is pinned: `./scripts/cutover-preflight --certbot-dry-run`. It runs `cert-renewer --dry-run`, which talks to Let's Encrypt staging. It changes nothing on the host: a lineage whose certificates were copied in without a renewal config is reported and skipped, not moved aside ([#199](https://github.com/the-hcma/home-warden/issues/199)).
@@ -110,9 +111,9 @@ After each step, check what the public names now resolve to (`dig +short <vhost>
 | Step | Action | Rollback |
 | --- | --- | --- |
 | a | If the CA host changes: `client-pki backup` on the current host, `restore` on the replacement, `client-pki check`, rerun `setup-service`. Enable `home-warden-client-pki-crl.timer` there. | The current host keeps its store untouched until stage 6. Revocations made on the replacement after this step must be replayed on the current host before pointing back. |
-| b | Move Cloudflare records: `./scripts/dns-sync --target <new> --old-target <old>` (writes a snapshot first; see the limits in stage 4), or the router's 80/443 forwards. Move by hand any name the tool can't. | `./scripts/dns-sync --restore <snapshot>`, plus whatever you moved by hand, or restore the forwards. |
+| b | Move Cloudflare records: `./scripts/dns-sync --target <new> --old-target <old>` (writes a snapshot first; see the limits in stage 4), or the router's 80/443 forwards. Move by hand any name the tool can't. | Stop declared-dns path/timer (and any active oneshot) on the writer host first, then `./scripts/dns-sync --restore <snapshot>` (and revert a committed `dns/external.yml` change before re-enabling; see [declared-public-dns.md](declared-public-dns.md)), plus whatever you moved by hand, or restore the forwards. |
 | c | Point clients' resolver address at the replacement DNS server (DHCP or the router). | Point it back. The current server still serves. |
-| d | Stop the state-writing timers on the current host: `catalog-heal`, `home-warden-certbot`, `home-warden-client-pki-crl`. Enable `catalog-heal` on the replacement. | Re-enable them on the current host. |
+| d | Stop the state-writing timers on the current host: `catalog-heal`, `home-warden-declared-dns.path`/`.timer` (wait for any active oneshot), `home-warden-certbot`, `home-warden-client-pki-crl`. Enable `catalog-heal` and `home-warden-declared-dns.path`/`.timer` on the replacement. | Re-enable them on the current host. |
 
 ## Stage 6: soak and decommission
 

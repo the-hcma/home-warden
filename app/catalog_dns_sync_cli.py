@@ -512,10 +512,19 @@ def _change_mail(
     if snapshot_path is not None:
         facts.append(("Snapshot", str(snapshot_path), None))
         put_back = (
+            "sudo systemctl disable --now home-warden-declared-dns.path "
+            "home-warden-declared-dns.timer && "
+            "sudo systemctl stop home-warden-declared-dns.service; "
             f"catalog-dns-sync --restore {shlex.quote(str(snapshot_path))} "
-            f"--cloudflare-credentials {shlex.quote(str(args.cloudflare_credentials))}"
+            f"--cloudflare-credentials {shlex.quote(str(args.cloudflare_credentials))}; "
+            "revert the committed dns/external.yml before re-enabling the path and timer"
         )
         facts.append(("Put back", put_back, None))
+        notes.append(
+            "Put back stops the declared-dns path/timer and oneshot first: a restore that only "
+            "rewrites Cloudflare is undone by the next reconcile unless the committed declaration "
+            "is reverted before automation resumes (see docs/declared-public-dns.md)."
+        )
     notes += [f"NOT DECLARED (left alone): {r['type']} {r['name']} {r.get('content')}" for r in extra]
     subject_line = f"dns-sync on {host}: reconciled {declared.zone} to the declared records ({summary})"
     nothing = "No change is confirmed." if unfinished else "No record changed."

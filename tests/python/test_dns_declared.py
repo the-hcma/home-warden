@@ -464,10 +464,16 @@ def test_cli_a_real_run_snapshots_reconciles_and_mails_the_change(monkeypatch, t
     assert len(sent) == 1
     facts = {label: text for label, text, _ in sent[0].facts}
     assert facts["Zone"] == "example.com" and facts["Result"] == "1 updated"
-    assert facts["Put back"] == (
-        f"catalog-dns-sync --restore {snaps[0]} --cloudflare-credentials {tmp_path / 'cloudflare.ini'}"
+    put_back = facts["Put back"]
+    assert "home-warden-declared-dns.path" in put_back
+    assert "home-warden-declared-dns.timer" in put_back
+    assert f"--restore {snaps[0]}" in put_back or f"--restore '{snaps[0]}'" in put_back
+    assert f"--cloudflare-credentials {tmp_path / 'cloudflare.ini'}" in put_back or (
+        f"--cloudflare-credentials '{tmp_path / 'cloudflare.ini'}'" in put_back
     )
+    assert "revert the committed dns/external.yml" in put_back
     assert any("NOT DECLARED (left alone): A old.example.com" in n for n in sent[0].notes)
+    assert any("stops the declared-dns path/timer" in n for n in sent[0].notes)
     assert "reconciled example.com" in sent[0].subject
     err = capsys.readouterr().err
     assert "snapshot written to" in err and "NOT DECLARED: A old.example.com 192.0.2.77" in err
@@ -1080,8 +1086,10 @@ def test_cli_the_mailed_put_back_command_quotes_both_paths(monkeypatch, tmp_path
     monkeypatch.setattr(sys, "argv", [a if a != str(tmp_path / "cloudflare.ini") else str(creds) for a in sys.argv])
     assert catalog_dns_sync_cli.main() == 0
     put_back = next(text for label, text, _ in sent[0].facts if label == "Put back")
+    assert "disable --now home-warden-declared-dns.path" in put_back
     assert f"--cloudflare-credentials '{creds}'" in put_back
     assert f"--restore '{snaps[0]}'" in put_back
+    assert "revert the committed dns/external.yml" in put_back
 
 
 def test_a_commit_is_named_without_a_link_when_no_repository_url_is_known(monkeypatch, tmp_path, declared_file) -> None:
