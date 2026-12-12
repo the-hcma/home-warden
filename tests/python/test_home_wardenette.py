@@ -2961,6 +2961,35 @@ class Apply(GateCase):
         self.assertNotIn("HOME_WARDENETTE_APPLIED", err)
         self.assertFalse(os.path.exists(os.path.join(self.state, "applied-areas")))
 
+    def test_postfix_apply_stamps_even_if_the_mirror_moves_after_reload(self):
+        # Postfix reloads from live /etc/postfix; a mirror sync after a verified reload must not unstamp.
+        from unittest import mock
+
+        module = self.load_module()
+        self.change({"postfix/gatehost/etc/postfix/main.cf": "ok 2\n"})
+        real_systemctl = module.systemctl
+
+        def systemctl_and_move(cfg, *args):
+            result = real_systemctl(cfg, *args)
+            if len(args) >= 2 and args[0] == "reload" and args[1] == "postfix":
+                self.write(
+                    os.path.join(self.mirror, "postfix", "gatehost", "etc", "postfix", "main.cf"),
+                    "ok 3 from a later sync\n",
+                )
+            return result
+
+        code, err = self.run_in_process(
+            module,
+            mock.patch.object(module, "systemctl", systemctl_and_move),
+            ("--apply",),
+            dict(self.apply_env, HOME_WARDENETTE_POSTCONF=self.fake_postfix, HOME_WARDENETTE_POSTFIX_ETC=self.etc),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("HOME_WARDENETTE_APPLIED", err)
+        self.assertIn("HOME_WARDENETTE_CONFIRMED", err)
+        self.assertNotIn("HOME_WARDENETTE_APPLY_PENDING", err)
+        # Confirm retires applied-areas; the APPLIED note is the stamp signal for this run.
+
     def test_dns_that_slipped_back_after_it_was_applied_is_applied_again_before_confirming(self):
         self.change({"dns/zones.yml": "ok 2\nMARK=%s\n" % self.live, "dhcp/dhcpd.conf": "ok 2\n"})
         self.write(os.path.join(self.live, "LIVE_BEHIND"), "")

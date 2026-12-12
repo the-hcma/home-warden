@@ -45,10 +45,12 @@ Per run, under the shared repo lock then the mode's state lock, every external c
                         unless each tracked file already matches under the live config directory, systemctl reload postfix
                         (a reload, not a restart: inet_interfaces and inet_protocols changes need a restart by hand), then
                         `postfix status` must report the master running
-     DNS is also applied when its files did not change but the running server is behind them. After each successful apply the
-     area is hashed against HEAD again before it is stamped applied: a mirror that moved during the reload leaves the commit
-     pending so HEAD cannot be confirmed for a revision the service did not keep (#328 finding 1). An area that was applied stays
-     applied for this commit, so a retry only repeats what failed; after HOME_WARDENETTE_APPLY_TRIES attempts it stops and mails.
+     DNS is also applied when its files did not change but the running server is behind them. After each successful DNS/DHCP
+     apply the area is hashed against HEAD again before it is stamped applied: a mirror that moved during the reload leaves the
+     commit pending so HEAD cannot be confirmed for B after C was what the restart may have loaded (#328 finding 1 — narrowed:
+     the service can still have read C during the reload with only a pending NOTE; Postfix is not re-hashed against the mirror
+     because it reloads from the already-verified live /etc/postfix). An area that was applied stays applied for this commit, so
+     a retry only repeats what failed; after HOME_WARDENETTE_APPLY_TRIES attempts it stops and mails.
      The first --apply run on a host with no confirmed commit only records HEAD (HOME_WARDENETTE_BASELINE): it never restarts
      services to catch up with history. Only the dns/, dhcp/ and Postfix areas are applied: nothing under hosts/ or elsewhere is.
   7. Everything passed (and, with --apply, was applied and verified): HEAD is recorded as confirmed.
@@ -250,18 +252,23 @@ def postfix_dir():
     return "/".join(parts)
 
 
+def mail_flush_budget_setting() -> int:
+    """HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC for gate and pull flush_mail; shared so --pull cannot ignore a low value."""
+    budget = number("HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC", "90")
+    # Below one full wait plus kill cleanup every queued mail would defer forever (or a timeout would overrun the budget).
+    if budget < _MAIL_FLUSH_MIN_SEC:
+        raise Gate(
+            "HOME_WARDENETTE_BAD_SETTING",
+            "HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC must be at least %d (one sendmail wait plus kill cleanup), not %d"
+            % (_MAIL_FLUSH_MIN_SEC, budget),
+        )
+    return budget
+
+
 def settings(*, require_repo_lock: bool = True) -> dict[str, Any]:
     env = os.environ.get
     git_dir = required("HOME_WARDENETTE_GIT_DIR")
     state = env("HOME_WARDENETTE_STATE", "/var/lib/home-wardenette")
-    mail_flush_budget = number("HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC", "90")
-    # Below one full wait plus kill cleanup every queued mail would defer forever (or a timeout would overrun the budget).
-    if mail_flush_budget < _MAIL_FLUSH_MIN_SEC:
-        raise Gate(
-            "HOME_WARDENETTE_BAD_SETTING",
-            "HOME_WARDENETTE_MAIL_FLUSH_BUDGET_SEC must be at least %d (one sendmail wait plus kill cleanup), not %d"
-            % (_MAIL_FLUSH_MIN_SEC, mail_flush_budget),
-        )
     return {
         "git_dir": git_dir,
         "mirror": required("HOME_WARDENETTE_MIRROR"),
@@ -274,7 +281,7 @@ def settings(*, require_repo_lock: bool = True) -> dict[str, Any]:
         "repo_lock": repo_lock_setting(git_dir, state) if require_repo_lock else "",
         "repo_url": env("HOME_WARDENETTE_REPO_URL", "").rstrip("/"),
         "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
-        "mail_flush_budget": mail_flush_budget,
+        "mail_flush_budget": mail_flush_budget_setting(),
         "postconf": env("HOME_WARDENETTE_POSTCONF", "/usr/sbin/postconf"),
         "postfix_etc": env("HOME_WARDENETTE_POSTFIX_ETC", "/etc/postfix"),
         "step_timeout": number("HOME_WARDENETTE_STEP_TIMEOUT", "120"),
@@ -1123,10 +1130,10 @@ def mirror_matches(cfg, head, area):
 
 def apply_all(cfg, head, areas):
     """Apply the areas in order, skipping what already took effect for this commit. ("ok" | "failed" | "pending", applied this run)
-    The services read the live mirror, not the snapshot: the area is hashed against HEAD once before its reload and again
-    before stamping applied (#328 finding 1). A mirror that moved on leaves the commit pending so HEAD is not confirmed for
-    a revision the service did not keep. A residual race after the post-check (another sync while the service is still
-    reading) is the same class the host README already acknowledges."""
+    DNS/DHCP read the live mirror: each is hashed against HEAD before its reload and again before stamping applied (#328
+    finding 1). A mirror that moved on leaves the commit pending so HEAD cannot be confirmed for B after C may already have
+    been what the restart loaded (pending NOTE only — finding 1 narrowed, not closed). Postfix reloads from the verified
+    live /etc/postfix, so it is not re-hashed against the mirror after reload."""
     applier = {"dns": apply_dns, "dhcp": apply_dhcp, "postfix": apply_postfix}
     done = applied_areas(cfg, head)
     fresh = []
@@ -1149,8 +1156,9 @@ def apply_all(cfg, head, areas):
         if status != 0:
             write_state(cfg, "apply-error", ("%s: exit %d: %s" % (area, status, out))[:300])
             return "failed", fresh
-        # Do not stamp applied for B if the mirror moved to C during the reload (finding 1).
-        if not mirror_matches(cfg, head, area):
+        # DNS/DHCP: do not stamp applied for B if the mirror moved to C during the reload (finding 1).
+        # Postfix: the service already reloaded from live /etc/postfix; a later mirror sync is not that signal.
+        if area != "postfix" and not mirror_matches(cfg, head, area):
             note(
                 "HOME_WARDENETTE_APPLY_PENDING",
                 head=head[:7],
@@ -1862,6 +1870,7 @@ def pull_settings(*, require_repo_lock: bool = True) -> dict[str, Any]:
         "stale_lock_after": number("HOME_WARDENETTE_PULL_STALE_LOCK_AFTER", "600"),
         "mail_to": env("HOME_WARDENETTE_MAIL_TO", "root"),
         "mail_cmd": env("HOME_WARDENETTE_MAIL_CMD", "/usr/sbin/sendmail -t"),
+        "mail_flush_budget": mail_flush_budget_setting(),
     }
 
 
