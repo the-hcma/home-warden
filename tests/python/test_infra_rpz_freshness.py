@@ -88,3 +88,71 @@ def test_falls_back_to_mtime_when_no_stamp(tmp_path: Path, monkeypatch: pytest.M
     result = _by_role(probe_rpz_feeds(now=1_000_000.0))[ROLE_RPZ_ADS]
     assert result.status == "ok"
     assert "mtime" in result.detail
+
+
+def test_non_object_state_json_falls_back_to_mtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "ads.rpz"
+    path.write_text("zone\n", encoding="utf-8")
+    os.utime(path, (999_900.0, 999_900.0))
+    state = tmp_path / ".ads-fetch-state.json"
+    state.write_text("[]\n", encoding="utf-8")
+    monkeypatch.setenv("RPZ_ADS_PATH", str(path))
+    monkeypatch.setenv("RPZ_ADS_STATE_FILE", str(state))
+    monkeypatch.delenv("RPZ_TIF_PATH", raising=False)
+    monkeypatch.setenv("RPZ_FEED_MAX_AGE_SEC", "3600")
+    result = _by_role(probe_rpz_feeds(now=1_000_000.0))[ROLE_RPZ_ADS]
+    assert result.status == "ok"
+    assert "mtime" in result.detail
+
+
+def test_stat_permission_error_is_not_reported_as_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "ads.rpz"
+    path.write_text("zone\n", encoding="utf-8")
+    monkeypatch.setenv("RPZ_ADS_PATH", str(path))
+    monkeypatch.delenv("RPZ_TIF_PATH", raising=False)
+
+    def boom(_self: Path) -> None:
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr(Path, "stat", boom)
+    result = _by_role(probe_rpz_feeds(now=1_000_000.0))[ROLE_RPZ_ADS]
+    assert result.status == "fail"
+    assert "could not stat" in result.detail
+    assert "missing" not in result.detail
+
+
+def test_run_infra_health_includes_rpz_rows_and_mails_on_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import patch
+
+    from app.infra_health import run_infra_health
+    from tests.python.infra_fixtures import make_home
+
+    path = tmp_path / "ads.rpz"
+    path.write_text("zone\n", encoding="utf-8")
+    state = tmp_path / ".ads-fetch-state.json"
+    state.write_text(json.dumps({"last_ok_epoch": 1.0}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("RPZ_ADS_PATH", str(path))
+    monkeypatch.setenv("RPZ_ADS_STATE_FILE", str(state))
+    monkeypatch.delenv("RPZ_TIF_PATH", raising=False)
+    monkeypatch.setenv("RPZ_FEED_MAX_AGE_SEC", "3600")
+    home = make_home(tmp_path / "home")
+    alert_state = tmp_path / "infra-health.state.json"
+    with (
+        patch("app.infra_health.probe_catalog", return_value=[]),
+        patch("app.infra_health._send_alert") as send,
+    ):
+        results = run_infra_health(
+            home,
+            alert=True,
+            alert_to="ops@example.test",
+            now=100_000.0,
+            resend_seconds=3600.0,
+            smtp_config=None,
+            state_path=alert_state,
+            timeout=1.0,
+        )
+    by_role = {r.role: r for r in results}
+    assert by_role[ROLE_RPZ_ADS].status == "fail"
+    assert by_role[ROLE_RPZ_TIF].status == "skip"
+    assert send.call_count == 1
+    assert "rpz-ads" in send.call_args.kwargs["subject"]

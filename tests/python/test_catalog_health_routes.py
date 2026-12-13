@@ -294,6 +294,7 @@ def test_health_infrastructure_reports_checks_and_problems(tmp_path: Path) -> No
         patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
         patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path, zones=None)),
         patch("app.api.catalog_health_routes.probe_catalog", return_value=results),
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
     ):
         resp = client.get("/health/infrastructure")
     assert resp.status_code == 200
@@ -317,6 +318,7 @@ def test_health_infrastructure_healthy_when_every_probe_is_ok(tmp_path: Path) ->
             "app.api.catalog_health_routes.probe_catalog",
             return_value=[InfraResult("192.0.2.10", "x", "ntp", "ok"), InfraResult("", "n", "dhcp4", "skip")],
         ),
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
     ):
         body = client.get("/health/infrastructure").json()
     assert body["healthy"] is True and body["problems"] == []
@@ -331,10 +333,32 @@ def test_infrastructure_health_probes_the_services_concurrently(tmp_path) -> Non
         patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
         patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
         patch("app.api.catalog_health_routes.probe_catalog", return_value=[]) as probe,
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
     ):
         resp = client.get("/health/infrastructure")
     assert resp.status_code == 200
     assert probe.call_args.kwargs["workers"] == INFRA_PROBE_WORKERS > 1
+
+
+def test_health_infrastructure_appends_rpz_feed_checks(tmp_path: Path) -> None:
+    from app.infra_probes import InfraResult
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    rpz = [
+        InfraResult("/var/lib/pdns-recursor/rpz/ads.rpz", "fresh", "rpz-ads", "ok"),
+        InfraResult("/var/lib/pdns-recursor/rpz/tif.rpz", "fresh", "rpz-tif", "ok"),
+    ]
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
+        patch("app.api.catalog_health_routes.probe_catalog", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=rpz),
+    ):
+        body = client.get("/health/infrastructure").json()
+    roles = [c["role"] for c in body["checks"]]
+    assert roles == ["rpz-ads", "rpz-tif"]
+    assert body["healthy"] is True
 
 
 def test_infrastructure_agreement_reports_the_checks_and_whether_any_failed(tmp_path) -> None:

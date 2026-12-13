@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 from pathlib import Path
 
@@ -62,18 +63,21 @@ def _check_feed(
     if not path_raw:
         return InfraResult("", f"{path_env} unset (feed not checked on this host)", role, "skip")
     path = Path(path_raw)
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except FileNotFoundError:
         return InfraResult(str(path), f"live file missing ({path_env})", role, "fail")
+    except OSError as exc:
+        return InfraResult(str(path), f"could not stat live file: {exc}", role, "fail")
+    if not stat.S_ISREG(st.st_mode):
+        return InfraResult(str(path), f"live path is not a regular file ({path_env})", role, "fail")
 
     state_raw = os.environ.get(state_env, "").strip()
     state_path = Path(state_raw) if state_raw else path.parent / default_state_name
     ok_epoch = _last_ok_epoch(state_path)
     source = "last_ok_epoch"
     if ok_epoch is None:
-        try:
-            ok_epoch = path.stat().st_mtime
-        except OSError as exc:
-            return InfraResult(str(path), f"could not stat live file: {exc}", role, "fail")
+        ok_epoch = st.st_mtime
         source = "mtime"
 
     age = now - ok_epoch
@@ -97,6 +101,8 @@ def _last_ok_epoch(state_path: Path) -> float | None:
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
         return None
     raw = data.get("last_ok_epoch")
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
