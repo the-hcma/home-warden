@@ -476,10 +476,20 @@ def _send_mail(config: FetchConfig, subject: str, body: str) -> bool:
         return False
 
 
+def _outage_mail_marker(config: FetchConfig) -> Path:
+    """Sidecar beside the live feed when the configured state path cannot record mailed=true."""
+    return config.path.parent / f".{config.path.name}.outage-mailed"
+
+
 def _handle_outage(config: FetchConfig, result: FetchResult, mail_fn: Callable[[str, str], bool]) -> None:
     state = _load_state(config.state_file)
     # Retry mail when a prior attempt failed (mailed=false); only skip once a successful send is recorded.
     if state.get("outage") and state.get("mailed"):
+        return
+    marker = _outage_mail_marker(config)
+    # STATE_FAILED (and any outage while state is unwritable) cannot persist mailed=true in
+    # state_file; the sidecar next to the live path covers once-per-outage in that case.
+    if marker.is_file():
         return
     subject = f"home-warden: {config.feed_label} RPZ fetch failing"
     body = f"{result.code}: {result.detail}\nurl={config.url}\npath={config.path}\n"
@@ -487,7 +497,15 @@ def _handle_outage(config: FetchConfig, result: FetchResult, mail_fn: Callable[[
     payload: dict = {"outage": True, "mailed": mailed, "code": result.code}
     if "last_ok_epoch" in state:
         payload["last_ok_epoch"] = state["last_ok_epoch"]
-    _save_state(config.state_file, payload)
+    if _save_state(config.state_file, payload):
+        marker.unlink(missing_ok=True)
+        return
+    if mailed:
+        try:
+            marker.write_text(f"{result.code}\n", encoding="utf-8")
+            os.chmod(marker, 0o644)
+        except OSError:
+            pass
 
 
 def _clear_outage(config: FetchConfig, *, now: float | None = None) -> bool:
@@ -500,7 +518,10 @@ def _clear_outage(config: FetchConfig, *, now: float | None = None) -> bool:
     payload: dict = {"outage": False, "last_ok_epoch": epoch}
     if state.get("outage"):
         payload["recovered"] = True
-    return _save_state(config.state_file, payload)
+    if not _save_state(config.state_file, payload):
+        return False
+    _outage_mail_marker(config).unlink(missing_ok=True)
+    return True
 
 
 def _load_state(path: Path) -> dict:

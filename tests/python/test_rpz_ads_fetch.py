@@ -151,6 +151,16 @@ def test_run_fetch_fails_when_last_ok_epoch_cannot_be_written(tmp_path: Path, mo
     assert not result.ok and result.code == "STATE_FAILED"
     assert config.path.read_bytes() == GOOD_ZONE
     assert len(mails) == 1 and "STATE_FAILED" in mails[0][1]
+    marker = config.path.parent / f".{config.path.name}.outage-mailed"
+    assert marker.is_file()
+    # Once-per-outage must not depend on the unwritable state file.
+    again = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+    )
+    assert again.code == "STATE_FAILED"
+    assert len(mails) == 1
 
 
 def test_run_fetch_preserves_last_ok_epoch_across_outage(tmp_path: Path) -> None:
@@ -319,7 +329,7 @@ def test_save_state_unlinks_temp_when_replace_fails(tmp_path: Path, monkeypatch:
 
     real_mkstemp = __import__("tempfile").mkstemp
 
-    def tracking_mkstemp(*args: object, **kwargs: object):
+    def tracking_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
         fd, name = real_mkstemp(*args, **kwargs)
         leftover.append(Path(name))
         return fd, name
