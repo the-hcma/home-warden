@@ -58,14 +58,16 @@ def test_hardened_oneshots_use_the_baseline_set() -> None:
         families = set(directives.get("RestrictAddressFamilies", "").split())
         assert families == expected_families, f"{name}: {families} != {expected_families}"
         # ProtectSystem=full makes /etc read-only; SCRATCH_DIR (state/logs) must stay writable.
-        assert "@@scratch_dir@@" in directives.get("ReadWritePaths", ""), name
+        # Each path is its own double-quoted word so a value with spaces is not split by systemd.
+        rw = directives.get("ReadWritePaths", "")
+        assert '"@@scratch_dir@@"' in rw, name
         if name in (
             "home-warden-catalog-heal.service",
             "home-warden-certbot.service",
         ):
-            assert "@@conf_dir@@" in directives.get("ReadWritePaths", ""), name
+            assert '"@@conf_dir@@"' in rw, name
         if name == "home-warden-client-pki-crl.service":
-            assert "@@client_pki_store@@" in directives.get("ReadWritePaths", ""), name
+            assert '"@@client_pki_store@@"' in rw, name
 
 
 def test_sendmail_units_carry_the_exempt_marker() -> None:
