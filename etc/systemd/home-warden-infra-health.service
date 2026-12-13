@@ -34,6 +34,8 @@ EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-rpz-feeds.env
 ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert
 # Baseline hardening (home-warden#225). dig/NTP/SMTP probes + Python SMTP; not setgid sendmail.
 # ReadWritePaths covers SCRATCH_DIR when an operator places it under /etc (ProtectSystem=full).
+# An INFRA_HEALTH_STATE_FILE override outside SCRATCH_DIR (e.g. under /etc) needs a drop-in
+# ReadWritePaths= of its parent — see etc/home-warden-infra-health.env.example.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
