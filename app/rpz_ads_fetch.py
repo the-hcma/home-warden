@@ -508,13 +508,18 @@ def _load_state(path: Path) -> dict:
 
 
 def _save_state(path: Path, data: dict) -> bool:
-    """Atomically replace the state file so concurrent readers never see a truncated write."""
+    """Atomically replace the state file so concurrent readers never see a truncated write.
+
+    Mode is 0644 so the operator-run infra-health / web UI can read `last_ok_epoch` after a
+    root-owned fetcher write (mkstemp defaults to 0600).
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = (json.dumps(data) + "\n").encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
         tmp = Path(tmp_name)
         try:
+            os.fchmod(fd, 0o644)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
                 handle.flush()

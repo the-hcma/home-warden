@@ -292,6 +292,51 @@ def test_permanent_http_error_does_not_retry(tmp_path: Path, monkeypatch: pytest
     assert sleeps == []
 
 
+def test_save_state_returns_false_on_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.rpz_ads_fetch import _save_state
+
+    path = tmp_path / "state.json"
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("app.rpz_ads_fetch.tempfile.mkstemp", boom)
+    assert _save_state(path, {"outage": False}) is False
+    assert not path.exists()
+
+
+def test_save_state_unlinks_temp_when_replace_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.rpz_ads_fetch import _save_state
+
+    path = tmp_path / "state.json"
+    leftover: list[Path] = []
+
+    real_mkstemp = __import__("tempfile").mkstemp
+
+    def tracking_mkstemp(*args: object, **kwargs: object):
+        fd, name = real_mkstemp(*args, **kwargs)
+        leftover.append(Path(name))
+        return fd, name
+
+    def boom(_src: object, _dst: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("app.rpz_ads_fetch.tempfile.mkstemp", tracking_mkstemp)
+    monkeypatch.setattr("app.rpz_ads_fetch.os.replace", boom)
+    assert _save_state(path, {"outage": False}) is False
+    assert not path.exists()
+    assert leftover and not leftover[0].exists()
+
+
+def test_save_state_writes_0644_atomically(tmp_path: Path) -> None:
+    from app.rpz_ads_fetch import _save_state
+
+    path = tmp_path / "state.json"
+    assert _save_state(path, {"outage": False, "last_ok_epoch": 12.0}) is True
+    assert path.stat().st_mode & 0o777 == 0o644
+    assert json.loads(path.read_text(encoding="utf-8")) == {"outage": False, "last_ok_epoch": 12.0}
+
+
 def test_transient_http_408_and_429_are_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = {"n": 0}
     sleeps: list[float] = []
