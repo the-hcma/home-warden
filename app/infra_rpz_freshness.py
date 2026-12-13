@@ -6,7 +6,8 @@ it never downloads a feed. Prefer `last_ok_epoch` in the fetcher state file (sta
 install); fall back to the live file's mtime when the stamp is absent (older installs).
 
 Skip when the path env is unset (feed not adopted on this host). Fail when the path is set but the file is
-missing or older than `RPZ_FEED_MAX_AGE_SEC` (default 36 hours).
+missing or older than `RPZ_FEED_MAX_AGE_SEC` (default 36 hours). A missing, non-finite, or non-positive
+`RPZ_FEED_MAX_AGE_SEC` falls back to that default rather than failing the check.
 """
 
 from __future__ import annotations
