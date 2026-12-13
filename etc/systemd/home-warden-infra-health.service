@@ -29,6 +29,8 @@ Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"
 Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"
 Environment="HOME_REPO_DIR=@@HOME_REPO_DIR@@"
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env
+# RPZ_* paths in a dedicated file shared with the web unit (see etc/home-warden-rpz-feeds.env.example).
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-rpz-feeds.env
 ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert
 # No SuccessExitStatus: a failed probe makes the unit fail (like catalog-heal), after this pass has mailed or logged
 # it, so `systemctl --failed` shows a check that found a problem, and no other exit can pass for a clean run.

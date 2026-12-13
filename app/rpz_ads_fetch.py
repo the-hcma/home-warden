@@ -15,7 +15,8 @@ Environment (all optional except the live path when not passed as a flag):
 - `RPZ_ADS_RELOAD_CMD` — optional shell-split command after a successful install (`rec_control reload-lua-config`).
 - `RPZ_ADS_MAIL_CMD` — `sendmail -t` argv for outage mail (default `/usr/sbin/sendmail -t`); empty disables mail.
 - `RPZ_ADS_ALERT_TO` — recipient for fetch-outage mail; unset skips mail.
-- `RPZ_ADS_STATE_FILE` — JSON state for once-per-outage mail (default next to the live file as `.ads-fetch-state.json`).
+- `RPZ_ADS_STATE_FILE` — JSON state for once-per-outage mail and `last_ok_epoch` (infra-health freshness; default
+  next to the live file as `.ads-fetch-state.json`).
 """
 
 from __future__ import annotations
@@ -72,6 +73,9 @@ class FetchConfig:
     mail_cmd: tuple[str, ...]
     alert_to: str
     state_file: Path
+    feed_label: str = "ads"
+    user_agent: str = "home-warden-rpz-ads-fetch/1"
+    tmp_prefix: str = ".ads-rpz-"
 
 
 @dataclass(frozen=True)
@@ -91,23 +95,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def config_from_env(args: argparse.Namespace) -> FetchConfig:
-    path_raw = args.path or os.environ.get("RPZ_ADS_PATH")
-    if not path_raw:
-        raise ValueError("RPZ_ADS_PATH or --path is required")
-    path = Path(path_raw)
-    timeout = _positive_float(os.environ.get("RPZ_ADS_TIMEOUT_SEC", str(DEFAULT_TIMEOUT)), "RPZ_ADS_TIMEOUT_SEC")
-    connect = _positive_float(
-        os.environ.get("RPZ_ADS_CONNECT_TIMEOUT_SEC", str(DEFAULT_CONNECT_TIMEOUT)),
-        "RPZ_ADS_CONNECT_TIMEOUT_SEC",
+    return config_from_env_prefix(
+        args,
+        env_prefix="RPZ_ADS",
+        default_url=DEFAULT_URL,
+        default_state_name=".ads-fetch-state.json",
+        path_required="RPZ_ADS_PATH or --path is required",
+        feed_label="ads",
+        user_agent="home-warden-rpz-ads-fetch/1",
+        tmp_prefix=".ads-rpz-",
     )
-    retries = _non_negative_int(os.environ.get("RPZ_ADS_RETRIES", str(DEFAULT_RETRIES)), "RPZ_ADS_RETRIES")
-    min_ratio = _ratio(os.environ.get("RPZ_ADS_MIN_RATIO", str(DEFAULT_MIN_RATIO)), "RPZ_ADS_MIN_RATIO")
-    reload_raw = os.environ.get("RPZ_ADS_RELOAD_CMD", "").strip()
-    mail_raw = os.environ.get("RPZ_ADS_MAIL_CMD", DEFAULT_MAIL_CMD).strip()
-    alert_to = os.environ.get("RPZ_ADS_ALERT_TO", "").strip()
-    state_raw = os.environ.get("RPZ_ADS_STATE_FILE", "").strip()
-    state_file = Path(state_raw) if state_raw else path.parent / ".ads-fetch-state.json"
-    url = args.url or os.environ.get("RPZ_ADS_URL", DEFAULT_URL)
+
+
+def config_from_env_prefix(
+    args: argparse.Namespace,
+    *,
+    env_prefix: str,
+    default_url: str,
+    default_state_name: str,
+    path_required: str,
+    feed_label: str,
+    user_agent: str,
+    tmp_prefix: str,
+) -> FetchConfig:
+    """Build a FetchConfig from `RPZ_<PREFIX>_*` env vars (ads and threat feeds share this shape)."""
+    path_raw = args.path or os.environ.get(f"{env_prefix}_PATH")
+    if not path_raw:
+        raise ValueError(path_required)
+    path = Path(path_raw)
+    timeout = _positive_float(
+        os.environ.get(f"{env_prefix}_TIMEOUT_SEC", str(DEFAULT_TIMEOUT)), f"{env_prefix}_TIMEOUT_SEC"
+    )
+    connect = _positive_float(
+        os.environ.get(f"{env_prefix}_CONNECT_TIMEOUT_SEC", str(DEFAULT_CONNECT_TIMEOUT)),
+        f"{env_prefix}_CONNECT_TIMEOUT_SEC",
+    )
+    retries = _non_negative_int(os.environ.get(f"{env_prefix}_RETRIES", str(DEFAULT_RETRIES)), f"{env_prefix}_RETRIES")
+    min_ratio = _ratio(os.environ.get(f"{env_prefix}_MIN_RATIO", str(DEFAULT_MIN_RATIO)), f"{env_prefix}_MIN_RATIO")
+    reload_raw = os.environ.get(f"{env_prefix}_RELOAD_CMD", "").strip()
+    mail_raw = os.environ.get(f"{env_prefix}_MAIL_CMD", DEFAULT_MAIL_CMD).strip()
+    alert_to = os.environ.get(f"{env_prefix}_ALERT_TO", "").strip()
+    state_raw = os.environ.get(f"{env_prefix}_STATE_FILE", "").strip()
+    state_file = Path(state_raw) if state_raw else path.parent / default_state_name
+    url = args.url or os.environ.get(f"{env_prefix}_URL", default_url)
     _require_http_url(url)
     return FetchConfig(
         url=url,
@@ -120,6 +150,9 @@ def config_from_env(args: argparse.Namespace) -> FetchConfig:
         mail_cmd=tuple(shlex.split(mail_raw)) if mail_raw else (),
         alert_to=alert_to,
         state_file=state_file,
+        feed_label=feed_label,
+        user_agent=user_agent,
+        tmp_prefix=tmp_prefix,
     )
 
 
@@ -132,7 +165,9 @@ def run_fetch(
     mail: Callable[[str, str], bool] | None = None,
 ) -> FetchResult:
     """Download, validate, install. `fetch`/`reload`/`mail` are injectable for offline tests."""
-    fetch_fn = fetch or (lambda url, timeout: _http_get(url, timeout, config.connect_timeout_sec))
+    fetch_fn = fetch or (
+        lambda url, timeout: _http_get(url, timeout, config.connect_timeout_sec, user_agent=config.user_agent)
+    )
     reload_fn = reload or _run_reload
     mail_fn = mail or (lambda subject, body: _send_mail(config, subject, body))
 
@@ -185,7 +220,7 @@ def run_fetch(
         return FetchResult(True, "DRY_RUN_OK", f"validated bytes={len(body)}", bytes_written=len(body))
 
     try:
-        _atomic_install(config.path, body)
+        _atomic_install(config.path, body, tmp_prefix=config.tmp_prefix)
     except OSError as exc:
         result = FetchResult(False, "INSTALL_FAILED", f"could not install {config.path}: {exc}")
         _handle_outage(config, result, mail_fn)
@@ -200,7 +235,18 @@ def run_fetch(
             _handle_outage(config, result, mail_fn)
             return result
 
-    _clear_outage(config)
+    if not _clear_outage(config):
+        # Live file is already replaced; fail closed so a missing last_ok_epoch stamp is not silent.
+        # Route through outage mail like other post-install failures — freshness can still look
+        # healthy via the new file's mtime when no readable stamp exists.
+        result = FetchResult(
+            False,
+            "STATE_FAILED",
+            f"installed but could not write last_ok_epoch to {config.state_file}",
+            bytes_written=len(body),
+        )
+        _handle_outage(config, result, mail_fn)
+        return result
     return FetchResult(True, "UPDATED", f"path={config.path} bytes={len(body)}", bytes_written=len(body))
 
 
@@ -329,10 +375,10 @@ def main() -> int:
     return 1
 
 
-def _atomic_install(path: Path, body: bytes) -> None:
+def _atomic_install(path: Path, body: bytes, *, tmp_prefix: str = ".ads-rpz-") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Temp file in the same directory so rename is atomic on the same filesystem.
-    fd, tmp_name = tempfile.mkstemp(prefix=".ads-rpz-", suffix=".tmp", dir=str(path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".tmp", dir=str(path.parent))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -346,11 +392,18 @@ def _atomic_install(path: Path, body: bytes) -> None:
         raise
 
 
-def _http_get(url: str, timeout: float, connect_timeout: float, max_bytes: int = DEFAULT_MAX_BYTES) -> bytes:
+def _http_get(
+    url: str,
+    timeout: float,
+    connect_timeout: float,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    *,
+    user_agent: str = "home-warden-rpz-ads-fetch/1",
+) -> bytes:
     # urllib takes one timeout for connect+read; enforce a byte cap and re-bind the socket timeout each
     # chunk so a slow trickle cannot keep one blocking read alive past the overall deadline.
     effective = max(timeout, connect_timeout)
-    request = urllib.request.Request(url, method="GET", headers={"User-Agent": "home-warden-rpz-ads-fetch/1"})
+    request = urllib.request.Request(url, method="GET", headers={"User-Agent": user_agent})
     with urllib.request.urlopen(request, timeout=effective) as response:
         chunks: list[bytes] = []
         total = 0
@@ -423,38 +476,86 @@ def _send_mail(config: FetchConfig, subject: str, body: str) -> bool:
         return False
 
 
+def _outage_mail_marker(config: FetchConfig) -> Path:
+    """Sidecar beside the live feed when the configured state path cannot record mailed=true."""
+    return config.path.parent / f".{config.path.name}.outage-mailed"
+
+
 def _handle_outage(config: FetchConfig, result: FetchResult, mail_fn: Callable[[str, str], bool]) -> None:
     state = _load_state(config.state_file)
     # Retry mail when a prior attempt failed (mailed=false); only skip once a successful send is recorded.
     if state.get("outage") and state.get("mailed"):
         return
-    subject = "home-warden: ads RPZ fetch failing"
+    marker = _outage_mail_marker(config)
+    # STATE_FAILED (and any outage while state is unwritable) cannot persist mailed=true in
+    # state_file; the sidecar next to the live path covers once-per-outage in that case.
+    if marker.is_file():
+        return
+    subject = f"home-warden: {config.feed_label} RPZ fetch failing"
     body = f"{result.code}: {result.detail}\nurl={config.url}\npath={config.path}\n"
     mailed = mail_fn(subject, body)
-    _save_state(config.state_file, {"outage": True, "mailed": mailed, "code": result.code})
-
-
-def _clear_outage(config: FetchConfig) -> None:
-    state = _load_state(config.state_file)
-    if not state.get("outage"):
-        _save_state(config.state_file, {"outage": False})
+    payload: dict = {"outage": True, "mailed": mailed, "code": result.code}
+    if "last_ok_epoch" in state:
+        payload["last_ok_epoch"] = state["last_ok_epoch"]
+    if _save_state(config.state_file, payload):
+        marker.unlink(missing_ok=True)
         return
-    _save_state(config.state_file, {"outage": False, "recovered": True})
+    if mailed:
+        try:
+            marker.write_text(f"{result.code}\n", encoding="utf-8")
+            os.chmod(marker, 0o644)
+        except OSError:
+            pass
+
+
+def _clear_outage(config: FetchConfig, *, now: float | None = None) -> bool:
+    """Clear the outage flag and stamp `last_ok_epoch` so infra-health can see a successful install.
+
+    Returns False when the state file could not be written.
+    """
+    state = _load_state(config.state_file)
+    epoch = time.time() if now is None else now
+    payload: dict = {"outage": False, "last_ok_epoch": epoch}
+    if state.get("outage"):
+        payload["recovered"] = True
+    if not _save_state(config.state_file, payload):
+        return False
+    _outage_mail_marker(config).unlink(missing_ok=True)
+    return True
 
 
 def _load_state(path: Path) -> dict:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
-def _save_state(path: Path, data: dict) -> None:
+def _save_state(path: Path, data: dict) -> bool:
+    """Atomically replace the state file so concurrent readers never see a truncated write.
+
+    Mode is 0644 so the operator-run infra-health / web UI can read `last_ok_epoch` after a
+    root-owned fetcher write (mkstemp defaults to 0600).
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        payload = (json.dumps(data) + "\n").encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o644)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _positive_float(raw: str, name: str) -> float:

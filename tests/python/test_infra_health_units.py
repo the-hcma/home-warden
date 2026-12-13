@@ -35,6 +35,7 @@ def test_the_service_gets_the_home_checkout_and_the_smtp_settings_home() -> None
     assert 'Environment="HOME_REPO_DIR=@@HOME_REPO_DIR@@"' in SERVICE
     assert 'Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"' in SERVICE
     assert "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env" in SERVICE
+    assert "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-rpz-feeds.env" in SERVICE
 
 
 def test_the_service_quotes_the_scratch_dir_and_leaves_the_probes_time_to_finish() -> None:

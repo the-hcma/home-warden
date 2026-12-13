@@ -406,6 +406,16 @@ def test_unit_loads_the_certbot_env_file_so_the_inventory_agrees_with_cert_renew
     assert line in UNIT.read_text().splitlines()
 
 
+def test_unit_loads_the_rpz_feeds_env_file_so_freshness_matches_the_timer() -> None:
+    # RPZ_ADS_PATH / RPZ_TIF_PATH live in a dedicated file both the web unit and infra-health load (#154).
+    line = "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-rpz-feeds.env"
+    infra_unit = (REPO / "etc" / "systemd" / "home-warden-infra-health.service").read_text().splitlines()
+
+    assert line in infra_unit
+    assert line in UNIT.read_text().splitlines()
+    assert "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env" not in UNIT.read_text().splitlines()
+
+
 def _bash_function(name: str) -> str:
     match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", LIB.read_text(), re.S | re.M)
     assert match, f"{name} not found in scripts/lib/web-ui-config"

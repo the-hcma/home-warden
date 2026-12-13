@@ -134,6 +134,48 @@ def test_run_fetch_installs_atomically_and_is_mode_0644(tmp_path: Path) -> None:
     assert result.ok and result.code == "UPDATED"
     assert config.path.read_bytes() == GOOD_ZONE
     assert config.path.stat().st_mode & 0o777 == 0o644
+    state = json.loads(config.state_file.read_text(encoding="utf-8"))
+    assert state["outage"] is False
+    assert isinstance(state["last_ok_epoch"], float) and state["last_ok_epoch"] > 0
+
+
+def test_run_fetch_fails_when_last_ok_epoch_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setattr("app.rpz_ads_fetch._save_state", lambda path, data: False)
+    mails: list[tuple[str, str]] = []
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+    )
+    assert not result.ok and result.code == "STATE_FAILED"
+    assert config.path.read_bytes() == GOOD_ZONE
+    assert len(mails) == 1 and "STATE_FAILED" in mails[0][1]
+    marker = config.path.parent / f".{config.path.name}.outage-mailed"
+    assert marker.is_file()
+    # Once-per-outage must not depend on the unwritable state file.
+    again = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+    )
+    assert again.code == "STATE_FAILED"
+    assert len(mails) == 1
+
+
+def test_run_fetch_preserves_last_ok_epoch_across_outage(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    run_fetch(config, fetch=lambda url, timeout: GOOD_ZONE)
+    first_ok = json.loads(config.state_file.read_text(encoding="utf-8"))["last_ok_epoch"]
+
+    def boom(url: str, timeout: float) -> bytes:
+        raise TimeoutError("slow")
+
+    bad = run_fetch(config, fetch=boom, mail=lambda subject, body: True)
+    assert not bad.ok
+    state = json.loads(config.state_file.read_text(encoding="utf-8"))
+    assert state["outage"] is True
+    assert state["last_ok_epoch"] == first_ok
 
 
 def test_run_fetch_keeps_the_last_good_file_on_a_bad_download(tmp_path: Path) -> None:
@@ -264,6 +306,51 @@ def test_permanent_http_error_does_not_retry(tmp_path: Path, monkeypatch: pytest
     assert not result.ok and result.code == "FETCH_FAILED" and calls["n"] == 1
     assert "HTTP 404" in result.detail
     assert sleeps == []
+
+
+def test_save_state_returns_false_on_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.rpz_ads_fetch import _save_state
+
+    path = tmp_path / "state.json"
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("app.rpz_ads_fetch.tempfile.mkstemp", boom)
+    assert _save_state(path, {"outage": False}) is False
+    assert not path.exists()
+
+
+def test_save_state_unlinks_temp_when_replace_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.rpz_ads_fetch import _save_state
+
+    path = tmp_path / "state.json"
+    leftover: list[Path] = []
+
+    real_mkstemp = __import__("tempfile").mkstemp
+
+    def tracking_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+        fd, name = real_mkstemp(*args, **kwargs)
+        leftover.append(Path(name))
+        return fd, name
+
+    def boom(_src: object, _dst: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("app.rpz_ads_fetch.tempfile.mkstemp", tracking_mkstemp)
+    monkeypatch.setattr("app.rpz_ads_fetch.os.replace", boom)
+    assert _save_state(path, {"outage": False}) is False
+    assert not path.exists()
+    assert leftover and not leftover[0].exists()
+
+
+def test_save_state_writes_0644_atomically(tmp_path: Path) -> None:
+    from app.rpz_ads_fetch import _save_state
+
+    path = tmp_path / "state.json"
+    assert _save_state(path, {"outage": False, "last_ok_epoch": 12.0}) is True
+    assert path.stat().st_mode & 0o777 == 0o644
+    assert json.loads(path.read_text(encoding="utf-8")) == {"outage": False, "last_ok_epoch": 12.0}
 
 
 def test_transient_http_408_and_429_are_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
