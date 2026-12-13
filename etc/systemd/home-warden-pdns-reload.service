@@ -29,6 +29,13 @@ Environment=PDNS_ZONES_YAML=@@PDNS_ZONES_YAML@@
 Environment=PATH=@@HOME_DIR@@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WorkingDirectory=@@REPO_DIR@@
 ExecStart=@@REPO_DIR@@/scripts/pdns-test-and-reload
+# Baseline hardening (home-warden#225). Root oneshot: pdns_control / dig / runuser.
+# ReadWritePaths covers SCRATCH_DIR when an operator places it under /etc (ProtectSystem=full).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths="@@SCRATCH_DIR@@"
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/pdns-test-and-reload.log
 StandardError=append:@@SCRATCH_DIR@@/pdns-test-and-reload.log

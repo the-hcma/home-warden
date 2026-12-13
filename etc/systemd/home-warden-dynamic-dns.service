@@ -32,6 +32,13 @@ Environment="CONF_DIR=@@CONF_DIR@@"
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns.env
 ExecStart="@@REPO_DIR@@/scripts/dynamic-dns"
+# Baseline hardening (home-warden#225). Cloudflare + Python SMTP; not setgid sendmail.
+# ReadWritePaths covers SCRATCH_DIR when an operator places it under /etc (ProtectSystem=full).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths="@@SCRATCH_DIR@@"
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # Each name can wait on the authoritative nameserver after the A write and again after the AAAA write.
 # At the defaults that wait is 32 names x 2 families x 5 tries x 2 seconds, about 11 minutes, before API
 # retries. 45 minutes covers that budget, so systemd does not kill the process before the state file is

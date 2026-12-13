@@ -30,6 +30,14 @@ Environment=HOME_WARDEN_PKI_STORE=@@CLIENT_PKI_STORE@@
 # $CREDENTIALS_DIRECTORY/tiny-pki-key, so it never sits in a file the operator can read.
 @@CLIENT_PKI_KEY_CREDENTIAL@@
 ExecStart=@@REPO_DIR@@/scripts/client-pki crl
+# Baseline hardening (home-warden#225). openssl + LoadCredential are local; keep
+# AF_INET/AF_INET6 so `uv run` can still fetch after a lockfile bump.
+# ReadWritePaths covers a PKI store / SCRATCH_DIR under /etc (ProtectSystem=full).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths="@@CLIENT_PKI_STORE@@" "@@SCRATCH_DIR@@"
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=10min
 TimeoutStopSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/client-pki-crl.log

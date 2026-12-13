@@ -44,6 +44,10 @@ Environment="CONF_DIR=@@CONF_DIR@@"
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-declared-dns.env
 ExecStart="@@REPO_DIR@@/scripts/declared-dns-sync" "@@DECLARED_DNS_FILE@@"
+# mails-via-sendmail
+# Change/failure mail uses setgid sendmail(1) (DNS_SYNC_MAIL_CMD). NoNewPrivileges=
+# and RestrictAddressFamilies= force no_new_privs, which makes sendmail hang — leave
+# this unit unhardened (repository-helpers#765 / home-warden#225).
 # Settle (up to ~20s) + snapshot + zone list + per-record Cloudflare writes;
 # 15 minutes covers a large zone with retries without letting a hung API stall
 # the timer forever.

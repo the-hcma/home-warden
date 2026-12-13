@@ -34,6 +34,15 @@ EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 # Script does the renew; reload runs privileged so the timer needs no passwordless sudo.
 ExecStart=@@REPO_DIR@@/scripts/cert-renewer
 ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service
+# Baseline hardening (home-warden#225). DNS-01 talks to Cloudflare; writes under CONF_DIR.
+# ReadWritePaths covers CONF_DIR (default CERTBOT_CONFIG_DIR=$CONF_DIR/certs) and SCRATCH_DIR
+# when either is under /etc (ProtectSystem=full). A CERTBOT_CONFIG_DIR override outside CONF_DIR
+# needs a drop-in ReadWritePaths= of its own.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths="@@CONF_DIR@@" "@@SCRATCH_DIR@@"
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=1h
 TimeoutStopSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/cert-renewer.log

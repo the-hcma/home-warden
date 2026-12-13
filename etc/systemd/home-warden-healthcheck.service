@@ -26,6 +26,10 @@ Environment=HOME=@@HOME_DIR@@
 Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-healthcheck.env
 ExecStart=@@REPO_DIR@@/scripts/healthcheck
+# mails-via-sendmail
+# Alert mail uses setgid sendmail(1)/mail(1). NoNewPrivileges= and seccomp-style
+# RestrictAddressFamilies= force no_new_privs, which makes sendmail hang — leave
+# this unit unhardened (repository-helpers#765 / home-warden#225).
 TimeoutStartSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/healthcheck.log
 StandardError=append:@@SCRATCH_DIR@@/healthcheck.log
