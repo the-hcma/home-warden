@@ -50,7 +50,7 @@ The timer reloads nginx in its unit's `ExecStartPost`, and the unit sets `HOME_W
 sudo systemctl reload home-warden-nginx
 ```
 
-A forced re-issue takes about four minutes per name, mostly the DNS propagation wait, so a loop over many names needs a wrapper that is not cut off by a short timeout.
+A forced re-issue took about four minutes per name on the live host (the 60 second DNS propagation wait is only part of that; the rest is certbot and Let's Encrypt), so a loop over many names needs a wrapper that is not cut off by a short timeout.
 
 Let's Encrypt limits duplicate certificates (five a week per name set), so do not loop over every lineage repeatedly. Afterwards check that `renewal/app.example.com.conf` names the key you chose (`key_type = ecdsa` and `elliptic_curve = secp384r1` by default; `key_type = rsa` and `rsa_key_size = 3072` or `4096` with `CERTBOT_KEY_TYPE=rsa`), that nginx reloaded, that the certificate it serves has the same serial as the file on disk, and that the Certificates panel no longer shows the finding:
 
