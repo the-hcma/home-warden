@@ -146,6 +146,24 @@ def test_non_object_state_json_falls_back_to_mtime(tmp_path: Path, monkeypatch: 
     assert "mtime" in result.detail
 
 
+def test_oversized_json_integer_last_ok_epoch_falls_back_to_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """json.loads raises ValueError past Python's int digit limit (~4300)."""
+    path = tmp_path / "ads.rpz"
+    path.write_text("zone\n", encoding="utf-8")
+    os.utime(path, (999_900.0, 999_900.0))
+    state = tmp_path / ".ads-fetch-state.json"
+    state.write_text('{"last_ok_epoch": ' + ("9" * 5000) + "}\n", encoding="utf-8")
+    monkeypatch.setenv("RPZ_ADS_PATH", str(path))
+    monkeypatch.setenv("RPZ_ADS_STATE_FILE", str(state))
+    monkeypatch.delenv("RPZ_TIF_PATH", raising=False)
+    monkeypatch.setenv("RPZ_FEED_MAX_AGE_SEC", "3600")
+    result = _by_role(probe_rpz_feeds(now=1_000_000.0))[ROLE_RPZ_ADS]
+    assert result.status == "ok"
+    assert "mtime" in result.detail
+
+
 def test_prefers_last_ok_epoch_over_mtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "ads.rpz"
     path.write_text("zone\n", encoding="utf-8")

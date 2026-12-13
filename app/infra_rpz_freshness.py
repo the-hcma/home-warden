@@ -110,7 +110,8 @@ def _check_feed(
 def _last_ok_epoch(state_path: Path) -> float | None:
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        # ValueError: Python's int digit limit (e.g. a 5000-digit JSON integer).
         return None
     if not isinstance(data, dict):
         return None
