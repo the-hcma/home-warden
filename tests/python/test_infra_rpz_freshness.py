@@ -150,6 +150,19 @@ def test_nan_last_ok_epoch_falls_back_to_mtime(tmp_path: Path, monkeypatch: pyte
     assert "mtime" in result.detail
 
 
+def test_future_mtime_without_stamp_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "ads.rpz"
+    path.write_text("zone\n", encoding="utf-8")
+    os.utime(path, (2_000_000.0, 2_000_000.0))
+    monkeypatch.setenv("RPZ_ADS_PATH", str(path))
+    monkeypatch.delenv("RPZ_ADS_STATE_FILE", raising=False)
+    monkeypatch.delenv("RPZ_TIF_PATH", raising=False)
+    monkeypatch.setenv("RPZ_FEED_MAX_AGE_SEC", "3600")
+    result = _by_role(probe_rpz_feeds(now=1_000_000.0))[ROLE_RPZ_ADS]
+    assert result.status == "fail"
+    assert "in the future" in result.detail
+
+
 def test_future_last_ok_epoch_falls_back_to_mtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "ads.rpz"
     path.write_text("zone\n", encoding="utf-8")

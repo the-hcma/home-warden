@@ -29,7 +29,7 @@ DEFAULT_MAX_AGE_SEC = 36 * 3600
 
 
 def probe_rpz_feeds(*, now: float | None = None) -> list[InfraResult]:
-    """One result per configured feed (ads then threat), in a fixed order."""
+    """One result per feed (ads then threat), in a fixed order; `skip` when that feed's path env is unset."""
     moment = time.time() if now is None else now
     max_age = _max_age_sec()
     return [
