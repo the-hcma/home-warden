@@ -72,6 +72,9 @@ class FetchConfig:
     mail_cmd: tuple[str, ...]
     alert_to: str
     state_file: Path
+    feed_label: str = "ads"
+    user_agent: str = "home-warden-rpz-ads-fetch/1"
+    tmp_prefix: str = ".ads-rpz-"
 
 
 @dataclass(frozen=True)
@@ -91,23 +94,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def config_from_env(args: argparse.Namespace) -> FetchConfig:
-    path_raw = args.path or os.environ.get("RPZ_ADS_PATH")
-    if not path_raw:
-        raise ValueError("RPZ_ADS_PATH or --path is required")
-    path = Path(path_raw)
-    timeout = _positive_float(os.environ.get("RPZ_ADS_TIMEOUT_SEC", str(DEFAULT_TIMEOUT)), "RPZ_ADS_TIMEOUT_SEC")
-    connect = _positive_float(
-        os.environ.get("RPZ_ADS_CONNECT_TIMEOUT_SEC", str(DEFAULT_CONNECT_TIMEOUT)),
-        "RPZ_ADS_CONNECT_TIMEOUT_SEC",
+    return config_from_env_prefix(
+        args,
+        env_prefix="RPZ_ADS",
+        default_url=DEFAULT_URL,
+        default_state_name=".ads-fetch-state.json",
+        path_required="RPZ_ADS_PATH or --path is required",
+        feed_label="ads",
+        user_agent="home-warden-rpz-ads-fetch/1",
+        tmp_prefix=".ads-rpz-",
     )
-    retries = _non_negative_int(os.environ.get("RPZ_ADS_RETRIES", str(DEFAULT_RETRIES)), "RPZ_ADS_RETRIES")
-    min_ratio = _ratio(os.environ.get("RPZ_ADS_MIN_RATIO", str(DEFAULT_MIN_RATIO)), "RPZ_ADS_MIN_RATIO")
-    reload_raw = os.environ.get("RPZ_ADS_RELOAD_CMD", "").strip()
-    mail_raw = os.environ.get("RPZ_ADS_MAIL_CMD", DEFAULT_MAIL_CMD).strip()
-    alert_to = os.environ.get("RPZ_ADS_ALERT_TO", "").strip()
-    state_raw = os.environ.get("RPZ_ADS_STATE_FILE", "").strip()
-    state_file = Path(state_raw) if state_raw else path.parent / ".ads-fetch-state.json"
-    url = args.url or os.environ.get("RPZ_ADS_URL", DEFAULT_URL)
+
+
+def config_from_env_prefix(
+    args: argparse.Namespace,
+    *,
+    env_prefix: str,
+    default_url: str,
+    default_state_name: str,
+    path_required: str,
+    feed_label: str,
+    user_agent: str,
+    tmp_prefix: str,
+) -> FetchConfig:
+    """Build a FetchConfig from `RPZ_<PREFIX>_*` env vars (ads and threat feeds share this shape)."""
+    path_raw = args.path or os.environ.get(f"{env_prefix}_PATH")
+    if not path_raw:
+        raise ValueError(path_required)
+    path = Path(path_raw)
+    timeout = _positive_float(
+        os.environ.get(f"{env_prefix}_TIMEOUT_SEC", str(DEFAULT_TIMEOUT)), f"{env_prefix}_TIMEOUT_SEC"
+    )
+    connect = _positive_float(
+        os.environ.get(f"{env_prefix}_CONNECT_TIMEOUT_SEC", str(DEFAULT_CONNECT_TIMEOUT)),
+        f"{env_prefix}_CONNECT_TIMEOUT_SEC",
+    )
+    retries = _non_negative_int(os.environ.get(f"{env_prefix}_RETRIES", str(DEFAULT_RETRIES)), f"{env_prefix}_RETRIES")
+    min_ratio = _ratio(os.environ.get(f"{env_prefix}_MIN_RATIO", str(DEFAULT_MIN_RATIO)), f"{env_prefix}_MIN_RATIO")
+    reload_raw = os.environ.get(f"{env_prefix}_RELOAD_CMD", "").strip()
+    mail_raw = os.environ.get(f"{env_prefix}_MAIL_CMD", DEFAULT_MAIL_CMD).strip()
+    alert_to = os.environ.get(f"{env_prefix}_ALERT_TO", "").strip()
+    state_raw = os.environ.get(f"{env_prefix}_STATE_FILE", "").strip()
+    state_file = Path(state_raw) if state_raw else path.parent / default_state_name
+    url = args.url or os.environ.get(f"{env_prefix}_URL", default_url)
     _require_http_url(url)
     return FetchConfig(
         url=url,
@@ -120,6 +149,9 @@ def config_from_env(args: argparse.Namespace) -> FetchConfig:
         mail_cmd=tuple(shlex.split(mail_raw)) if mail_raw else (),
         alert_to=alert_to,
         state_file=state_file,
+        feed_label=feed_label,
+        user_agent=user_agent,
+        tmp_prefix=tmp_prefix,
     )
 
 
@@ -132,7 +164,9 @@ def run_fetch(
     mail: Callable[[str, str], bool] | None = None,
 ) -> FetchResult:
     """Download, validate, install. `fetch`/`reload`/`mail` are injectable for offline tests."""
-    fetch_fn = fetch or (lambda url, timeout: _http_get(url, timeout, config.connect_timeout_sec))
+    fetch_fn = fetch or (
+        lambda url, timeout: _http_get(url, timeout, config.connect_timeout_sec, user_agent=config.user_agent)
+    )
     reload_fn = reload or _run_reload
     mail_fn = mail or (lambda subject, body: _send_mail(config, subject, body))
 
@@ -185,7 +219,7 @@ def run_fetch(
         return FetchResult(True, "DRY_RUN_OK", f"validated bytes={len(body)}", bytes_written=len(body))
 
     try:
-        _atomic_install(config.path, body)
+        _atomic_install(config.path, body, tmp_prefix=config.tmp_prefix)
     except OSError as exc:
         result = FetchResult(False, "INSTALL_FAILED", f"could not install {config.path}: {exc}")
         _handle_outage(config, result, mail_fn)
@@ -329,10 +363,10 @@ def main() -> int:
     return 1
 
 
-def _atomic_install(path: Path, body: bytes) -> None:
+def _atomic_install(path: Path, body: bytes, *, tmp_prefix: str = ".ads-rpz-") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Temp file in the same directory so rename is atomic on the same filesystem.
-    fd, tmp_name = tempfile.mkstemp(prefix=".ads-rpz-", suffix=".tmp", dir=str(path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".tmp", dir=str(path.parent))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -346,11 +380,18 @@ def _atomic_install(path: Path, body: bytes) -> None:
         raise
 
 
-def _http_get(url: str, timeout: float, connect_timeout: float, max_bytes: int = DEFAULT_MAX_BYTES) -> bytes:
+def _http_get(
+    url: str,
+    timeout: float,
+    connect_timeout: float,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    *,
+    user_agent: str = "home-warden-rpz-ads-fetch/1",
+) -> bytes:
     # urllib takes one timeout for connect+read; enforce a byte cap and re-bind the socket timeout each
     # chunk so a slow trickle cannot keep one blocking read alive past the overall deadline.
     effective = max(timeout, connect_timeout)
-    request = urllib.request.Request(url, method="GET", headers={"User-Agent": "home-warden-rpz-ads-fetch/1"})
+    request = urllib.request.Request(url, method="GET", headers={"User-Agent": user_agent})
     with urllib.request.urlopen(request, timeout=effective) as response:
         chunks: list[bytes] = []
         total = 0
@@ -428,18 +469,23 @@ def _handle_outage(config: FetchConfig, result: FetchResult, mail_fn: Callable[[
     # Retry mail when a prior attempt failed (mailed=false); only skip once a successful send is recorded.
     if state.get("outage") and state.get("mailed"):
         return
-    subject = "home-warden: ads RPZ fetch failing"
+    subject = f"home-warden: {config.feed_label} RPZ fetch failing"
     body = f"{result.code}: {result.detail}\nurl={config.url}\npath={config.path}\n"
     mailed = mail_fn(subject, body)
-    _save_state(config.state_file, {"outage": True, "mailed": mailed, "code": result.code})
+    payload: dict = {"outage": True, "mailed": mailed, "code": result.code}
+    if "last_ok_epoch" in state:
+        payload["last_ok_epoch"] = state["last_ok_epoch"]
+    _save_state(config.state_file, payload)
 
 
-def _clear_outage(config: FetchConfig) -> None:
+def _clear_outage(config: FetchConfig, *, now: float | None = None) -> None:
+    """Clear the outage flag and stamp `last_ok_epoch` so infra-health can see a successful install."""
     state = _load_state(config.state_file)
-    if not state.get("outage"):
-        _save_state(config.state_file, {"outage": False})
-        return
-    _save_state(config.state_file, {"outage": False, "recovered": True})
+    epoch = time.time() if now is None else now
+    payload: dict = {"outage": False, "last_ok_epoch": epoch}
+    if state.get("outage"):
+        payload["recovered"] = True
+    _save_state(config.state_file, payload)
 
 
 def _load_state(path: Path) -> dict:

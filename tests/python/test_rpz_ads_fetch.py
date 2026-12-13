@@ -134,6 +134,24 @@ def test_run_fetch_installs_atomically_and_is_mode_0644(tmp_path: Path) -> None:
     assert result.ok and result.code == "UPDATED"
     assert config.path.read_bytes() == GOOD_ZONE
     assert config.path.stat().st_mode & 0o777 == 0o644
+    state = json.loads(config.state_file.read_text(encoding="utf-8"))
+    assert state["outage"] is False
+    assert isinstance(state["last_ok_epoch"], float) and state["last_ok_epoch"] > 0
+
+
+def test_run_fetch_preserves_last_ok_epoch_across_outage(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    run_fetch(config, fetch=lambda url, timeout: GOOD_ZONE)
+    first_ok = json.loads(config.state_file.read_text(encoding="utf-8"))["last_ok_epoch"]
+
+    def boom(url: str, timeout: float) -> bytes:
+        raise TimeoutError("slow")
+
+    bad = run_fetch(config, fetch=boom, mail=lambda subject, body: True)
+    assert not bad.ok
+    state = json.loads(config.state_file.read_text(encoding="utf-8"))
+    assert state["outage"] is True
+    assert state["last_ok_epoch"] == first_ok
 
 
 def test_run_fetch_keeps_the_last_good_file_on_a_bad_download(tmp_path: Path) -> None:

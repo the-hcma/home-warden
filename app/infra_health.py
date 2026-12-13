@@ -20,6 +20,7 @@ from pathlib import Path
 
 from app.infra_catalog import read_infra_catalog
 from app.infra_probes import InfraResult, probe_catalog
+from app.infra_rpz_freshness import probe_rpz_feeds
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 from app.timefmt import format_timestamp
@@ -46,8 +47,9 @@ def run_infra_health(
         catalog = read_infra_catalog(home_dir)
         results = [InfraResult("", problem, ROLE_CATALOG, "fail") for problem in catalog.problems]
         results.extend(probe_catalog(catalog, timeout=timeout))
+        moment = time.time() if now is None else now
+        results.extend(probe_rpz_feeds(now=moment))
         if alert:
-            moment = time.time() if now is None else now
             state = _load_state(state_path)
             _alert_on_changes(
                 results, state, alert_to=alert_to, now=moment, resend_seconds=resend_seconds, smtp_config=smtp_config

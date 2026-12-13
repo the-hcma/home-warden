@@ -1,8 +1,9 @@
 """Agreement checks for the Recursor RPZ zone files in the served-config repository (thehcma/home#143).
 
-The house loads three RPZ files into PowerDNS Recursor (`allow` → ads feed → `block`). The two small files live in
-the configuration repository (`dns/rpz-allow.zone`, `dns/rpz-block.zone`); the ads feed is written by a fetcher and is
-not checked here. These checks are read-only and offline:
+The house loads RPZ files into PowerDNS Recursor (`allow` → ads feed → optional threat feed → `block`). The two small
+files live in the configuration repository (`dns/rpz-allow.zone`, `dns/rpz-block.zone`); the ads and threat feeds are
+written by fetchers and are not checked here (live freshness is `app.infra_rpz_freshness` via infra-health). These
+checks are read-only and offline:
 
 - `rpz-allow-covers-forward-zones`: every zone in `recursor.forward_zones` has both an apex and a wildcard
   `CNAME rpz-passthru.` in `dns/rpz-allow.zone`, so a public feed cannot shadow a house name.
