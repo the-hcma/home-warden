@@ -57,6 +57,8 @@ def test_hardened_oneshots_use_the_baseline_set() -> None:
         assert directives.get("ProtectSystem") == "full", name
         families = set(directives.get("RestrictAddressFamilies", "").split())
         assert families == expected_families, f"{name}: {families} != {expected_families}"
+        # ProtectSystem=full makes /etc read-only; SCRATCH_DIR (state/logs) must stay writable.
+        assert "@@scratch_dir@@" in directives.get("ReadWritePaths", ""), name
         if name in (
             "home-warden-catalog-heal.service",
             "home-warden-certbot.service",

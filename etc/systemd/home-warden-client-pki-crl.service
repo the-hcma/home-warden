@@ -32,11 +32,11 @@ Environment=HOME_WARDEN_PKI_STORE=@@CLIENT_PKI_STORE@@
 ExecStart=@@REPO_DIR@@/scripts/client-pki crl
 # Baseline hardening (home-warden#225). openssl + LoadCredential are local; keep
 # AF_INET/AF_INET6 so `uv run` can still fetch after a lockfile bump.
-# ReadWritePaths covers a PKI store under /etc (ProtectSystem=full).
+# ReadWritePaths covers a PKI store / SCRATCH_DIR under /etc (ProtectSystem=full).
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=@@CLIENT_PKI_STORE@@
+ReadWritePaths=@@CLIENT_PKI_STORE@@ @@SCRATCH_DIR@@
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=10min
 TimeoutStopSec=2min
