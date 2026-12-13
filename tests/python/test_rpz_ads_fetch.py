@@ -142,9 +142,15 @@ def test_run_fetch_installs_atomically_and_is_mode_0644(tmp_path: Path) -> None:
 def test_run_fetch_fails_when_last_ok_epoch_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config(tmp_path)
     monkeypatch.setattr("app.rpz_ads_fetch._save_state", lambda path, data: False)
-    result = run_fetch(config, fetch=lambda url, timeout: GOOD_ZONE)
+    mails: list[tuple[str, str]] = []
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+    )
     assert not result.ok and result.code == "STATE_FAILED"
     assert config.path.read_bytes() == GOOD_ZONE
+    assert len(mails) == 1 and "STATE_FAILED" in mails[0][1]
 
 
 def test_run_fetch_preserves_last_ok_epoch_across_outage(tmp_path: Path) -> None:

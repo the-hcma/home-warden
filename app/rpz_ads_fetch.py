@@ -237,12 +237,16 @@ def run_fetch(
 
     if not _clear_outage(config):
         # Live file is already replaced; fail closed so a missing last_ok_epoch stamp is not silent.
-        return FetchResult(
+        # Route through outage mail like other post-install failures — freshness can still look
+        # healthy via the new file's mtime when no readable stamp exists.
+        result = FetchResult(
             False,
             "STATE_FAILED",
             f"installed but could not write last_ok_epoch to {config.state_file}",
             bytes_written=len(body),
         )
+        _handle_outage(config, result, mail_fn)
+        return result
     return FetchResult(True, "UPDATED", f"path={config.path} bytes={len(body)}", bytes_written=len(body))
 
 
