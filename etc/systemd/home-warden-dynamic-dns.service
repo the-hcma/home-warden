@@ -37,7 +37,7 @@ ExecStart="@@REPO_DIR@@/scripts/dynamic-dns"
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=@@SCRATCH_DIR@@
+ReadWritePaths="@@SCRATCH_DIR@@"
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # Each name can wait on the authoritative nameserver after the A write and again after the AAAA write.
 # At the defaults that wait is 32 names x 2 families x 5 tries x 2 seconds, about 11 minutes, before API
