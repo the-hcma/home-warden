@@ -88,6 +88,9 @@ def test_sendmail_units_carry_the_exempt_marker() -> None:
 
 def test_hardened_oneshots_use_the_baseline_set() -> None:
     """The #225 oneshots share ProtectSystem=full + PrivateTmp (not nginx's strict bind mount)."""
+    # Every hardened oneshot needs AF_INET/AF_INET6: nginx -t resolves upstreams,
+    # uv run may fetch after a lockfile bump, and the others talk to the network.
+    expected_families = {"af_unix", "af_inet", "af_inet6"}
     for name in (
         "home-warden-catalog-heal.service",
         "home-warden-certbot.service",
@@ -101,4 +104,5 @@ def test_hardened_oneshots_use_the_baseline_set() -> None:
         assert directives.get("NoNewPrivileges") == "true", name
         assert directives.get("PrivateTmp") == "true", name
         assert directives.get("ProtectSystem") == "full", name
-        assert "RestrictAddressFamilies" in directives, name
+        families = set(directives.get("RestrictAddressFamilies", "").split())
+        assert families == expected_families, f"{name}: {families} != {expected_families}"

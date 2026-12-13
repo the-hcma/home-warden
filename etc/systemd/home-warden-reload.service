@@ -24,11 +24,12 @@ Environment=SERVICE_GROUP=@@SERVICE_GROUP@@
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WorkingDirectory=@@REPO_DIR@@
 ExecStart=@@REPO_DIR@@/scripts/nginx-test-and-reload
-# Baseline hardening (home-warden#225). Root oneshot: nginx -t / systemctl (AF_UNIX).
+# Baseline hardening (home-warden#225). Root oneshot: nginx -t resolves upstream
+# hostnames via the system resolver (needs AF_INET/AF_INET6), plus systemctl AF_UNIX.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/nginx-test-and-reload.log
 StandardError=append:@@SCRATCH_DIR@@/nginx-test-and-reload.log
