@@ -37,6 +37,8 @@ ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert
 # An INFRA_HEALTH_STATE_FILE under a ProtectSystem=full read-only tree (/etc, /usr, /boot, /efi)
 # needs a drop-in ReadWritePaths= of its parent — see etc/home-warden-infra-health.env.example.
 # Paths under the operator home, /var, /srv, … stay writable without a drop-in.
+# PrivateTmp=true replaces /tmp and /var/tmp for this unit: a HOME_REPO_DIR under either needs a
+# BindReadOnlyPaths= drop-in (setup still accepts such a checkout) — same env.example section.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
