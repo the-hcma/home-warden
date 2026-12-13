@@ -117,7 +117,11 @@ def _last_ok_epoch(state_path: Path) -> float | None:
     raw = data.get("last_ok_epoch")
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    value = float(raw)
+    try:
+        value = float(raw)
+    except OverflowError:
+        # Valid JSON can hold an integer too large for float (e.g. 10**400).
+        return None
     if not math.isfinite(value) or value <= 0:
         return None
     return value

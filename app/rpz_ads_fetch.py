@@ -508,9 +508,21 @@ def _load_state(path: Path) -> dict:
 
 
 def _save_state(path: Path, data: dict) -> bool:
+    """Atomically replace the state file so concurrent readers never see a truncated write."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        payload = (json.dumps(data) + "\n").encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         return True
     except OSError:
         return False
