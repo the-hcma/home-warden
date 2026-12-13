@@ -12,6 +12,7 @@ missing or older than `RPZ_FEED_MAX_AGE_SEC` (default 36 hours).
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import time
@@ -76,9 +77,17 @@ def _check_feed(
     state_path = Path(state_raw) if state_raw else path.parent / default_state_name
     ok_epoch = _last_ok_epoch(state_path)
     source = "last_ok_epoch"
-    if ok_epoch is None:
+    # A stamp ahead of the clock is not trustworthy (bad write or skew); fall back to mtime.
+    if ok_epoch is None or ok_epoch > now + 300:
         ok_epoch = st.st_mtime
         source = "mtime"
+    if ok_epoch > now + 300:
+        return InfraResult(
+            str(path),
+            f"last ok timestamp is in the future ({format_timestamp(ok_epoch)} via {source})",
+            role,
+            "fail",
+        )
 
     age = now - ok_epoch
     stamp = format_timestamp(ok_epoch)
@@ -118,6 +127,6 @@ def _max_age_sec() -> float:
         value = float(raw)
     except ValueError:
         return float(DEFAULT_MAX_AGE_SEC)
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         return float(DEFAULT_MAX_AGE_SEC)
     return value

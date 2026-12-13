@@ -21,7 +21,7 @@ def _results(*pairs: tuple[str, str]) -> list[InfraResult]:
 def _run(
     home: Path, state: Path, results: list[InfraResult], *, now: float, alert: bool = True, alert_to="ops@example.test"
 ):
-    # Isolate catalog-probe mail tests from live RPZ env on the host (paths may be set on tron).
+    # Isolate catalog-probe mail tests from live RPZ env on the designated host.
     with (
         patch("app.infra_health.probe_catalog", return_value=results),
         patch("app.infra_health.probe_rpz_feeds", return_value=[]),

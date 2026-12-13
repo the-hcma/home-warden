@@ -139,6 +139,14 @@ def test_run_fetch_installs_atomically_and_is_mode_0644(tmp_path: Path) -> None:
     assert isinstance(state["last_ok_epoch"], float) and state["last_ok_epoch"] > 0
 
 
+def test_run_fetch_fails_when_last_ok_epoch_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setattr("app.rpz_ads_fetch._save_state", lambda path, data: False)
+    result = run_fetch(config, fetch=lambda url, timeout: GOOD_ZONE)
+    assert not result.ok and result.code == "STATE_FAILED"
+    assert config.path.read_bytes() == GOOD_ZONE
+
+
 def test_run_fetch_preserves_last_ok_epoch_across_outage(tmp_path: Path) -> None:
     config = _config(tmp_path)
     run_fetch(config, fetch=lambda url, timeout: GOOD_ZONE)

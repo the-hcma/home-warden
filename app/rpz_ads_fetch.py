@@ -15,7 +15,8 @@ Environment (all optional except the live path when not passed as a flag):
 - `RPZ_ADS_RELOAD_CMD` — optional shell-split command after a successful install (`rec_control reload-lua-config`).
 - `RPZ_ADS_MAIL_CMD` — `sendmail -t` argv for outage mail (default `/usr/sbin/sendmail -t`); empty disables mail.
 - `RPZ_ADS_ALERT_TO` — recipient for fetch-outage mail; unset skips mail.
-- `RPZ_ADS_STATE_FILE` — JSON state for once-per-outage mail (default next to the live file as `.ads-fetch-state.json`).
+- `RPZ_ADS_STATE_FILE` — JSON state for once-per-outage mail and `last_ok_epoch` (infra-health freshness; default
+  next to the live file as `.ads-fetch-state.json`).
 """
 
 from __future__ import annotations
@@ -234,7 +235,14 @@ def run_fetch(
             _handle_outage(config, result, mail_fn)
             return result
 
-    _clear_outage(config)
+    if not _clear_outage(config):
+        # Live file is already replaced; fail closed so a missing last_ok_epoch stamp is not silent.
+        return FetchResult(
+            False,
+            "STATE_FAILED",
+            f"installed but could not write last_ok_epoch to {config.state_file}",
+            bytes_written=len(body),
+        )
     return FetchResult(True, "UPDATED", f"path={config.path} bytes={len(body)}", bytes_written=len(body))
 
 
@@ -478,29 +486,34 @@ def _handle_outage(config: FetchConfig, result: FetchResult, mail_fn: Callable[[
     _save_state(config.state_file, payload)
 
 
-def _clear_outage(config: FetchConfig, *, now: float | None = None) -> None:
-    """Clear the outage flag and stamp `last_ok_epoch` so infra-health can see a successful install."""
+def _clear_outage(config: FetchConfig, *, now: float | None = None) -> bool:
+    """Clear the outage flag and stamp `last_ok_epoch` so infra-health can see a successful install.
+
+    Returns False when the state file could not be written.
+    """
     state = _load_state(config.state_file)
     epoch = time.time() if now is None else now
     payload: dict = {"outage": False, "last_ok_epoch": epoch}
     if state.get("outage"):
         payload["recovered"] = True
-    _save_state(config.state_file, payload)
+    return _save_state(config.state_file, payload)
 
 
 def _load_state(path: Path) -> dict:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
-def _save_state(path: Path, data: dict) -> None:
+def _save_state(path: Path, data: dict) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _positive_float(raw: str, name: str) -> float:

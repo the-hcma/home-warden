@@ -121,6 +121,35 @@ def test_stat_permission_error_is_not_reported_as_missing(tmp_path: Path, monkey
     assert "missing" not in result.detail
 
 
+def test_non_finite_max_age_falls_back_to_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "ads.rpz"
+    path.write_text("zone\n", encoding="utf-8")
+    state = tmp_path / ".ads-fetch-state.json"
+    state.write_text(json.dumps({"last_ok_epoch": 1_000_000.0 - 200_000}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("RPZ_ADS_PATH", str(path))
+    monkeypatch.setenv("RPZ_ADS_STATE_FILE", str(state))
+    monkeypatch.delenv("RPZ_TIF_PATH", raising=False)
+    monkeypatch.setenv("RPZ_FEED_MAX_AGE_SEC", "nan")
+    result = _by_role(probe_rpz_feeds(now=1_000_000.0))[ROLE_RPZ_ADS]
+    assert result.status == "fail"
+    assert "stale" in result.detail
+
+
+def test_future_last_ok_epoch_falls_back_to_mtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "ads.rpz"
+    path.write_text("zone\n", encoding="utf-8")
+    os.utime(path, (999_900.0, 999_900.0))
+    state = tmp_path / ".ads-fetch-state.json"
+    state.write_text(json.dumps({"last_ok_epoch": 9_999_999.0}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("RPZ_ADS_PATH", str(path))
+    monkeypatch.setenv("RPZ_ADS_STATE_FILE", str(state))
+    monkeypatch.delenv("RPZ_TIF_PATH", raising=False)
+    monkeypatch.setenv("RPZ_FEED_MAX_AGE_SEC", "3600")
+    result = _by_role(probe_rpz_feeds(now=1_000_000.0))[ROLE_RPZ_ADS]
+    assert result.status == "ok"
+    assert "mtime" in result.detail
+
+
 def test_run_infra_health_includes_rpz_rows_and_mails_on_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import patch
 
