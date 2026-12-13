@@ -34,6 +34,11 @@ EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 # Script does the renew; reload runs privileged so the timer needs no passwordless sudo.
 ExecStart=@@REPO_DIR@@/scripts/cert-renewer
 ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service
+# Baseline hardening (home-warden#225). DNS-01 talks to Cloudflare; writes under CONF_DIR.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=1h
 TimeoutStopSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/cert-renewer.log

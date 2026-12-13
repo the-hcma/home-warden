@@ -30,6 +30,11 @@ Environment=HOME_WARDEN_PKI_STORE=@@CLIENT_PKI_STORE@@
 # $CREDENTIALS_DIRECTORY/tiny-pki-key, so it never sits in a file the operator can read.
 @@CLIENT_PKI_KEY_CREDENTIAL@@
 ExecStart=@@REPO_DIR@@/scripts/client-pki crl
+# Baseline hardening (home-warden#225). Local openssl + LoadCredential only.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX
 TimeoutStartSec=10min
 TimeoutStopSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/client-pki-crl.log

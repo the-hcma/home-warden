@@ -58,6 +58,11 @@ ExecStart=@@REPO_DIR@@/scripts/catalog-heal --apply-cert
 # it would skip reloading a genuinely renewed cert whenever anything else
 # in the catalog also needed attention. ExecStopPost always runs.
 ExecStopPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service
+# Baseline hardening (home-warden#225). Alerts use Python SMTP, not setgid sendmail.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=1h
 TimeoutStopSec=2min
 StandardOutput=append:@@SCRATCH_DIR@@/catalog-heal.log
