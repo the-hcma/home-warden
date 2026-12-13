@@ -10,7 +10,7 @@
 | `CERTBOT_ELLIPTIC_CURVE` | `secp384r1` | the only curve accepted; P-256 is refused |
 | `CERTBOT_RSA_KEY_SIZE` | `3072` | `3072` or `4096`; used only with `CERTBOT_KEY_TYPE=rsa` |
 
-Let's Encrypt issues RSA (2048, 3072, 4096) and ECDSA on P-256 or P-384 only, not Ed25519. Its [Cryptographic Algorithm Plans and Recommendations](https://letsencrypt.org/2026/12/03/crypto-algorithms) (3 December 2026) recommends that ACME clients requesting ECDSA default to 384 bit keys and those requesting RSA default to 3072 bit keys, which is what the defaults above do. P-384 is still a NIST curve. If you want no NIST curve at all, set `CERTBOT_KEY_TYPE=rsa`: that is the one-line change, and the next steps are the same.
+Let's Encrypt issues RSA (2048, 3072, 4096) and ECDSA on P-256 or P-384 only, not Ed25519. Its [Cryptographic Algorithm Plans and Recommendations](https://letsencrypt.org/2026/12/03/crypto-algorithms) (3 December 2026) recommends that ACME clients requesting ECDSA default to 384 bit keys and those requesting RSA default to 3072 bit keys, which is what the defaults above do. P-384 is still a NIST curve. If you want no NIST curve in the certificate's own key, set `CERTBOT_KEY_TYPE=rsa`: that is the one-line change, and the next steps are the same. It says nothing about the TLS key exchange, which nginx and the client negotiate separately and which can still use a NIST curve.
 
 ## Where the settings go
 
