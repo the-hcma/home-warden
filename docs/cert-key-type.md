@@ -10,7 +10,7 @@
 | `CERTBOT_ELLIPTIC_CURVE` | `secp384r1` | the only curve accepted; P-256 is refused |
 | `CERTBOT_RSA_KEY_SIZE` | `3072` | `3072` or `4096`; used only with `CERTBOT_KEY_TYPE=rsa` |
 
-Let's Encrypt issues RSA and ECDSA on P-256 or P-384 only, not Ed25519. P-384 is still a NIST curve. If you want no NIST curve at all, set `CERTBOT_KEY_TYPE=rsa`: that is the one-line change, and the next steps are the same.
+Let's Encrypt issues RSA (2048, 3072, 4096) and ECDSA on P-256 or P-384 only, not Ed25519. Its [Cryptographic Algorithm Plans and Recommendations](https://letsencrypt.org/2026/12/03/crypto-algorithms) (3 December 2026) recommends that ACME clients requesting ECDSA default to 384 bit keys and those requesting RSA default to 3072 bit keys, which is what the defaults above do. P-384 is still a NIST curve. If you want no NIST curve at all, set `CERTBOT_KEY_TYPE=rsa`: that is the one-line change, and the next steps are the same.
 
 ## Where the settings go
 
@@ -42,6 +42,19 @@ set -a; . ~/.config/home-warden-certbot.env; set +a   # the same environment the
 HOME_WARDEN_RELOAD=1 ./scripts/cert-renewer --force-renewal --only app.example.com
 ```
 
-The timer reloads nginx in its unit's `ExecStartPost`, and the unit sets `HOME_WARDEN_RELOAD=0`, which the env file you just loaded may carry too. A hand run has no such step, so `HOME_WARDEN_RELOAD=1` makes the renewer reload nginx itself; without it nginx keeps serving the old certificate.
+`--only` takes a name from `conf/certbot-domains` and refuses any other (`not listed in .../certbot-domains`), before it contacts Let's Encrypt. That list also decides what the timer renews, so a lineage under `certs/live` that is not on it is never renewed: it keeps its key and expires. Add the name to the list, or retire the lineage.
 
-Let's Encrypt limits duplicate certificates (five a week per name set), so do not loop over every lineage repeatedly. Afterwards check that `renewal/app.example.com.conf` names the new key (`key_type = ecdsa`, `elliptic_curve = secp384r1`), that nginx reloaded (the renewer does it), and that the Certificates panel no longer shows the finding.
+The timer reloads nginx in its unit's `ExecStartPost`, and the unit sets `HOME_WARDEN_RELOAD=0`, which the env file you just loaded may carry too. A hand run has no such step. `HOME_WARDEN_RELOAD=1` makes the renewer run `sudo systemctl reload home-warden-nginx` itself, which works only where that account has passwordless sudo: over ssh with no terminal it fails with `sudo: A terminal is required to authenticate`, tries a restart, fails the same way and exits 1, after the certificate was already issued and with nginx still serving the old one. Where sudo needs a password, run with `HOME_WARDEN_RELOAD=0` and reload once yourself, from a terminal, after the last lineage:
+
+```bash
+sudo systemctl reload home-warden-nginx
+```
+
+A forced re-issue takes about four minutes per name, mostly the DNS propagation wait, so a loop over many names needs a wrapper that is not cut off by a short timeout.
+
+Let's Encrypt limits duplicate certificates (five a week per name set), so do not loop over every lineage repeatedly. Afterwards check that `renewal/app.example.com.conf` names the new key (`key_type = ecdsa`, `elliptic_curve = secp384r1`), that nginx reloaded, that the certificate it serves has the same serial as the file on disk, and that the Certificates panel no longer shows the finding:
+
+```bash
+echo | openssl s_client -connect app.example.com:443 -servername app.example.com 2>/dev/null | openssl x509 -noout -serial -text | grep -E 'serial|ASN1 OID'
+openssl x509 -in "${CERTBOT_CONFIG_DIR:-$HOME/conf/home-warden/certs}/live/app.example.com/cert.pem" -noout -serial
+```
