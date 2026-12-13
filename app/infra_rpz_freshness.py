@@ -117,9 +117,10 @@ def _last_ok_epoch(state_path: Path) -> float | None:
     raw = data.get("last_ok_epoch")
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    if raw <= 0:
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
         return None
-    return float(raw)
+    return value
 
 
 def _max_age_sec() -> float:
