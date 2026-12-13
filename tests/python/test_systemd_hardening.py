@@ -5,57 +5,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
-UNITS_DIR = REPO / "etc" / "systemd"
-
 # PAM login needs setgid unix_chkpwd; NoNewPrivileges= would break every login.
 PAM_WEB_UI = "home-warden.service"
-
-_TRUE = re.compile(r"^(true|yes|y|t|on|1)$", re.I)
-_PROTECT_SYSTEM = re.compile(r"^(true|yes|y|t|on|1|full|strict)$", re.I)
-_PROTECT_HOME = re.compile(r"^(true|yes|y|t|on|1|read-only|tmpfs)$", re.I)
-_PRIVATE_TMP = re.compile(r"^(true|yes|y|t|on|1|disconnected)$", re.I)
-
-
-def _service_directives(text: str) -> dict[str, str]:
-    """Last-wins [Service] key=value map (comment lines ignored; case folded values)."""
-    values: dict[str, str] = {}
-    in_service = False
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
-            continue
-        if line.startswith("["):
-            in_service = line.startswith("[Service]")
-            continue
-        if not in_service or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        values[key.strip()] = val.strip().lower()
-    return values
-
-
-def _has_sandbox(directives: dict[str, str]) -> bool:
-    if _PROTECT_SYSTEM.match(directives.get("ProtectSystem", "")):
-        return True
-    if _PROTECT_HOME.match(directives.get("ProtectHome", "")):
-        return True
-    if _PRIVATE_TMP.match(directives.get("PrivateTmp", "")):
-        return True
-    raf = directives.get("RestrictAddressFamilies", "")
-    if raf and raf != "~":
-        return True
-    if "CapabilityBoundingSet" in directives and directives["CapabilityBoundingSet"] != "~":
-        return True
-    return False
-
-
-def _mails_via_sendmail(text: str) -> bool:
-    for raw in text.splitlines():
-        line = raw.strip()
-        if (line.startswith("#") or line.startswith(";")) and "mails-via-sendmail" in line.lower():
-            return True
-    return False
+REPO = Path(__file__).resolve().parents[2]
+UNITS_DIR = REPO / "etc" / "systemd"
 
 
 def test_every_service_template_is_hardened_or_exempt() -> None:
@@ -82,12 +35,6 @@ def test_every_service_template_is_hardened_or_exempt() -> None:
             f"{name}: missing NoNewPrivileges=true (or a mails-via-sendmail comment)"
         )
         assert _has_sandbox(directives), f"{name}: NoNewPrivileges=true but no sandboxing directive"
-
-
-def test_sendmail_units_carry_the_exempt_marker() -> None:
-    for name in ("home-warden-healthcheck.service", "home-warden-declared-dns.service"):
-        text = (UNITS_DIR / name).read_text()
-        assert _mails_via_sendmail(text), f"{name}: expected a mails-via-sendmail comment"
 
 
 def test_hardened_oneshots_use_the_baseline_set() -> None:
@@ -117,3 +64,56 @@ def test_hardened_oneshots_use_the_baseline_set() -> None:
             assert "@@conf_dir@@" in directives.get("ReadWritePaths", ""), name
         if name == "home-warden-client-pki-crl.service":
             assert "@@client_pki_store@@" in directives.get("ReadWritePaths", ""), name
+
+
+def test_sendmail_units_carry_the_exempt_marker() -> None:
+    for name in ("home-warden-declared-dns.service", "home-warden-healthcheck.service"):
+        text = (UNITS_DIR / name).read_text()
+        assert _mails_via_sendmail(text), f"{name}: expected a mails-via-sendmail comment"
+
+
+_PRIVATE_TMP = re.compile(r"^(true|yes|y|t|on|1|disconnected)$", re.I)
+_PROTECT_HOME = re.compile(r"^(true|yes|y|t|on|1|read-only|tmpfs)$", re.I)
+_PROTECT_SYSTEM = re.compile(r"^(true|yes|y|t|on|1|full|strict)$", re.I)
+_TRUE = re.compile(r"^(true|yes|y|t|on|1)$", re.I)
+
+
+def _has_sandbox(directives: dict[str, str]) -> bool:
+    if _PROTECT_SYSTEM.match(directives.get("ProtectSystem", "")):
+        return True
+    if _PROTECT_HOME.match(directives.get("ProtectHome", "")):
+        return True
+    if _PRIVATE_TMP.match(directives.get("PrivateTmp", "")):
+        return True
+    raf = directives.get("RestrictAddressFamilies", "")
+    if raf and raf != "~":
+        return True
+    if "CapabilityBoundingSet" in directives and directives["CapabilityBoundingSet"] != "~":
+        return True
+    return False
+
+
+def _mails_via_sendmail(text: str) -> bool:
+    for raw in text.splitlines():
+        line = raw.strip()
+        if (line.startswith("#") or line.startswith(";")) and "mails-via-sendmail" in line.lower():
+            return True
+    return False
+
+
+def _service_directives(text: str) -> dict[str, str]:
+    """Last-wins [Service] key=value map (comment lines ignored; case folded values)."""
+    values: dict[str, str] = {}
+    in_service = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("["):
+            in_service = line.startswith("[Service]")
+            continue
+        if not in_service or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        values[key.strip()] = val.strip().lower()
+    return values
