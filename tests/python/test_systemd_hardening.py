@@ -73,6 +73,10 @@ def test_every_service_template_is_hardened_or_exempt() -> None:
             assert not _TRUE.match(directives.get("NoNewPrivileges", "")), (
                 f"{name}: mails-via-sendmail units must not set NoNewPrivileges=true"
             )
+            raf = directives.get("RestrictAddressFamilies", "")
+            assert not raf or raf == "~", (
+                f"{name}: mails-via-sendmail units must not set RestrictAddressFamilies= ({raf!r})"
+            )
             continue
         assert _TRUE.match(directives.get("NoNewPrivileges", "")), (
             f"{name}: missing NoNewPrivileges=true (or a mails-via-sendmail comment)"
@@ -106,3 +110,10 @@ def test_hardened_oneshots_use_the_baseline_set() -> None:
         assert directives.get("ProtectSystem") == "full", name
         families = set(directives.get("RestrictAddressFamilies", "").split())
         assert families == expected_families, f"{name}: {families} != {expected_families}"
+        if name in (
+            "home-warden-catalog-heal.service",
+            "home-warden-certbot.service",
+        ):
+            assert "@@conf_dir@@" in directives.get("ReadWritePaths", ""), name
+        if name == "home-warden-client-pki-crl.service":
+            assert "@@client_pki_store@@" in directives.get("ReadWritePaths", ""), name
