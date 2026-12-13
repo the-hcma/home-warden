@@ -1,7 +1,8 @@
 """One-shot CLI for `infra-health-check` (pyproject.toml [project.scripts]) / `python -m app.infra_health_cli`.
 
 Reads the infrastructure services from the served-config repository (`HOME_REPO_DIR`, default `~/home`), probes each
-one (DNS, NTP, SMTP; DHCP is listed, not probed) and prints the results as JSON.
+one (DNS, NTP, SMTP; DHCP is listed, not probed), checks live ads/threat RPZ feed freshness when `RPZ_ADS_PATH` /
+`RPZ_TIF_PATH` are set, and prints the results as JSON.
 
 Usage:
   infra-health-check              # report only: nothing is mailed, nothing is written
@@ -41,7 +42,9 @@ from app.smtp_config import load_smtp_config
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Probe the house's DNS, NTP and mail-relay services.")
+    parser = argparse.ArgumentParser(
+        description="Probe the house's DNS, NTP and mail-relay services, and live RPZ feed freshness."
+    )
     parser.add_argument("--alert", action="store_true", help="mail on a new failure, on recovery and on resend")
     parser.add_argument("--home-dir", type=Path, default=home_repo_dir())
     parser.add_argument(
