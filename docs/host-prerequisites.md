@@ -239,7 +239,7 @@ sudo systemctl start home-warden-certbot.service   # oneshot trial
 `conf/certbot-domains` decides what the certbot timer renews, and `certs/live` is what nginx can serve. A name that is on one and not the other is reported by the Certificates panel (`GET /health/certificates`): a lineage not in the list as `on disk but not in certbot-domains` (it keeps its key and expires), and a listed name nothing serves as `in certbot-domains but no catalog service serves it`. When a name is gone for good, remove it from both places, in this order:
 
 1. Take the name out of the catalog and the served nginx config first, and reload nginx, so nothing still loads `live/<name>/fullchain.pem`. Check the config repository's DNS as well, because a leftover record keeps pointing clients at a name that no longer answers.
-2. Delete the line from `conf/certbot-domains`. Keep a copy of the file first: it is local and untracked, so git cannot restore it. In a linked worktree the file can be a symlink to the primary clone's copy, and an in-place edit (`sed -i`) replaces the symlink instead of changing its target, leaving the timer reading the old list: edit the file `readlink -f conf/certbot-domains` names.
+2. Delete the line from the domains list: `conf/certbot-domains`, or the file `CERTBOT_DOMAINS_FILE` names if the timer's environment sets it (`systemctl cat home-warden-certbot.service`, `~/.config/home-warden-certbot.env`). Keep a copy of the file first: it is local and untracked, so git cannot restore it. In a linked worktree the file can be a symlink to the primary clone's copy, and an in-place edit (`sed -i`) replaces the symlink instead of changing its target, leaving the timer reading the old list: edit the file `readlink -f` names for that path.
 3. Set the directories the timer uses (load the env file and any non-default `CERTBOT_CONFIG_DIR` as in [cert-key-type.md](cert-key-type.md)); every certbot call below runs under a time limit like the one `cert-renewer` uses:
 
    ```bash
@@ -255,10 +255,10 @@ sudo systemctl start home-warden-certbot.service   # oneshot trial
    for cert in "$certs"/archive/app.example.com/cert*.pem; do
      openssl x509 -in "$cert" -noout -enddate >/dev/null || { echo "unreadable: $cert" >&2; failed=1; continue; }
      openssl x509 -in "$cert" -noout -checkend 0 >/dev/null || continue   # already expired: nothing to revoke
-     timeout --kill-after=30s 600 certbot revoke --cert-path "$cert" --no-delete-after-revoke "${dirs[@]}" ||
-       { echo "revoke failed: $cert" >&2; failed=1; }
+     out="$(timeout --kill-after=30s 600 certbot revoke --cert-path "$cert" --no-delete-after-revoke "${dirs[@]}" 2>&1)" ||
+       grep -qi 'already revoked' <<<"$out" || { echo "revoke failed: $cert" >&2; echo "$out" >&2; failed=1; }
    done
-   [[ "$failed" == 0 ]] || echo "do not delete yet: fix the failure above and run the loop again" >&2
+   [[ "$failed" == 0 ]] || echo "do not delete yet: fix the failure above and run the loop again (a certificate revoked on an earlier run is reported as already revoked and counts as done)" >&2
    ```
 
    Do not go on to step 5 while that last line has printed. Revoking by `--cert-path` also works after the delete if you kept a copy of the certificate, with the same `"${dirs[@]}"` so certbot finds the account that issued it.
