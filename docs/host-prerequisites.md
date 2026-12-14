@@ -234,6 +234,25 @@ systemctl list-timers home-warden-certbot.timer
 sudo systemctl start home-warden-certbot.service   # oneshot trial
 ```
 
+### Retire a certificate
+
+`conf/certbot-domains` decides what the certbot timer renews, and `certs/live` is what nginx can serve. A name that is on one and not the other is reported by the Certificates panel (`GET /health/certificates`): a lineage not in the list as `on disk but not in certbot-domains` (it keeps its key and expires), and a listed name nothing serves as `in certbot-domains but no catalog service serves it`. When a name is gone for good, remove it from both places, in this order:
+
+1. Take the name out of the catalog and the served nginx config first, and reload nginx, so nothing still loads `live/<name>/fullchain.pem`. Check the config repository's DNS as well, because a leftover record keeps pointing clients at a name that no longer answers.
+2. Delete the line from `conf/certbot-domains`. Keep a copy of the file first: it is local and untracked, so git cannot restore it.
+3. Delete the lineage with certbot, using the same directories the timer uses (load the env file and any non-default `CERTBOT_CONFIG_DIR` as in [cert-key-type.md](cert-key-type.md)):
+
+   ```bash
+   certbot delete --cert-name app.example.com \
+     --config-dir "${CERTBOT_CONFIG_DIR:-${CONF_DIR:-$HOME/conf/home-warden}/certs}" \
+     --work-dir "$SCRATCH_DIR/certbot-work" --logs-dir "$SCRATCH_DIR/logs/certbot"
+   ```
+
+   This removes the `live`, `archive` and `renewal` files and revokes nothing. Run `certbot revoke --cert-name app.example.com` (same directories) before the delete only if the private key may have been exposed: revoking needs the lineage on disk, so it cannot be done afterwards.
+4. Check that the panel no longer lists the name and that `systemctl is-active home-warden-nginx` is still `active`.
+
+`cert-renewer --only` refuses a name that is not in `certbot-domains`, so retire the lineage with the steps above and do not force a renewal for it.
+
 ## Healthcheck email alarms
 
 Minute timer probes `home-warden-nginx.service` and a local HTTPS request (`curl` to `127.0.0.1:443` with `HEALTHCHECK_HOST` as SNI/Host). Emails on first failure, re-alerts at most every `HEALTHCHECK_RESEND_SEC` (default 1800) while still down, and sends a recovery message when healthy again.
