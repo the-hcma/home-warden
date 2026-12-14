@@ -240,26 +240,31 @@ sudo systemctl start home-warden-certbot.service   # oneshot trial
 
 1. Take the name out of the catalog and the served nginx config first, and reload nginx, so nothing still loads `live/<name>/fullchain.pem`. Check the config repository's DNS as well, because a leftover record keeps pointing clients at a name that no longer answers.
 2. Delete the line from `conf/certbot-domains`. Keep a copy of the file first: it is local and untracked, so git cannot restore it.
-3. Delete the lineage with certbot, using the same directories the timer uses (load the env file and any non-default `CERTBOT_CONFIG_DIR` as in [cert-key-type.md](cert-key-type.md)), under a time limit like the one `cert-renewer` puts on every certbot call:
+3. Set the directories the timer uses (load the env file and any non-default `CERTBOT_CONFIG_DIR` as in [cert-key-type.md](cert-key-type.md)); every certbot call below runs under a time limit like the one `cert-renewer` uses:
 
    ```bash
    scratch="${SCRATCH_DIR:-$HOME/scratch/home-warden}"
-   dirs=(--config-dir "${CERTBOT_CONFIG_DIR:-${CONF_DIR:-$HOME/conf/home-warden}/certs}"
-         --work-dir "$scratch/certbot-work" --logs-dir "$scratch/logs/certbot")
-   timeout --kill-after=30s 600 certbot delete --cert-name app.example.com "${dirs[@]}"
+   certs="${CERTBOT_CONFIG_DIR:-${CONF_DIR:-$HOME/conf/home-warden}/certs}"
+   dirs=(--config-dir "$certs" --work-dir "$scratch/certbot-work" --logs-dir "$scratch/logs/certbot")
    ```
 
-   This removes the `live`, `archive` and `renewal` files and revokes nothing. If the private key may have been exposed, revoke before the delete, while the files are still on disk. The previous certificate is usually still valid (certbot renews about 30 days early) and its key sits in the same `archive` directory, so revoke every certificate there that has not expired, not only the current one. Pass `--no-delete-after-revoke` so certbot does not offer to delete the lineage, which would make the delete fail:
+4. Only if the private key may have been exposed, revoke before deleting, while the files are still on disk. The previous certificate is usually still valid (certbot renews about 30 days early) and its key sits in the same `archive` directory, so revoke every certificate there that has not expired, not only the current one. `--no-delete-after-revoke` stops certbot from offering to delete the lineage, which would make step 5 fail:
 
    ```bash
-   for cert in "${CERTBOT_CONFIG_DIR:-${CONF_DIR:-$HOME/conf/home-warden}/certs}"/archive/app.example.com/cert*.pem; do
+   for cert in "$certs"/archive/app.example.com/cert*.pem; do
      openssl x509 -in "$cert" -noout -checkend 0 >/dev/null &&
        timeout --kill-after=30s 600 certbot revoke --cert-path "$cert" --no-delete-after-revoke "${dirs[@]}"
    done
    ```
 
-   Revoking by `--cert-path` also works after a delete if you kept a copy of the certificate, with the same `"${dirs[@]}"` so certbot finds the account that issued it.
-4. Check that the panel no longer lists the name and that `systemctl is-active home-warden-nginx` is still `active`.
+   Revoking by `--cert-path` also works after the delete if you kept a copy of the certificate, with the same `"${dirs[@]}"` so certbot finds the account that issued it.
+5. Delete the lineage. This removes the `live`, `archive` and `renewal` files and revokes nothing:
+
+   ```bash
+   timeout --kill-after=30s 600 certbot delete --cert-name app.example.com "${dirs[@]}"
+   ```
+
+6. Check that the panel no longer lists the name and that `systemctl is-active home-warden-nginx` is still `active`.
 
 `cert-renewer --only` refuses a name that is not in `certbot-domains`, so retire the lineage with the steps above and do not force a renewal for it.
 
