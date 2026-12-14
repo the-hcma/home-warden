@@ -249,7 +249,16 @@ sudo systemctl start home-warden-certbot.service   # oneshot trial
    timeout --kill-after=30s 600 certbot delete --cert-name app.example.com "${dirs[@]}"
    ```
 
-   This removes the `live`, `archive` and `renewal` files and revokes nothing. If the private key may have been exposed, revoke before the delete, while the certificates are still on disk: `timeout --kill-after=30s 600 certbot revoke --cert-name app.example.com --no-delete-after-revoke "${dirs[@]}"` revokes the current certificate, and `--no-delete-after-revoke` stops certbot from offering to delete the lineage, which would make the delete fail. Older unexpired certificates in `archive/app.example.com/` share the key when `reuse_key` was set, and `--cert-name` does not revoke them: revoke each with `--cert-path` before deleting. Certbot can still revoke from a saved copy of a certificate with `--cert-path` after a delete, so keep one if you are unsure.
+   This removes the `live`, `archive` and `renewal` files and revokes nothing. If the private key may have been exposed, revoke before the delete, while the files are still on disk. The previous certificate is usually still valid (certbot renews about 30 days early) and its key sits in the same `archive` directory, so revoke every certificate there that has not expired, not only the current one. Pass `--no-delete-after-revoke` so certbot does not offer to delete the lineage, which would make the delete fail:
+
+   ```bash
+   for cert in "${CERTBOT_CONFIG_DIR:-${CONF_DIR:-$HOME/conf/home-warden}/certs}"/archive/app.example.com/cert*.pem; do
+     openssl x509 -in "$cert" -noout -checkend 0 >/dev/null &&
+       timeout --kill-after=30s 600 certbot revoke --cert-path "$cert" --no-delete-after-revoke "${dirs[@]}"
+   done
+   ```
+
+   Revoking by `--cert-path` also works after a delete if you kept a copy of the certificate, with the same `"${dirs[@]}"` so certbot finds the account that issued it.
 4. Check that the panel no longer lists the name and that `systemctl is-active home-warden-nginx` is still `active`.
 
 `cert-renewer --only` refuses a name that is not in `certbot-domains`, so retire the lineage with the steps above and do not force a renewal for it.
