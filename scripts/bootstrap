@@ -114,7 +114,9 @@ resolve_home_nginx_conf() {
 
 version_ge() {
   # True if $1 >= $2 (dotted numeric versions).
-  printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1 | grep -qx "$2"
+  local lowest
+  lowest="$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)"
+  [[ "${lowest}" == "$2" ]]
 }
 
 extract_server_names() {
@@ -208,7 +210,9 @@ check_nginx_binary() {
 
 package_installed() {
   local -r pkg="$1"
-  dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q 'install ok installed'
+  local status
+  status="$(dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null || true)"
+  [[ "${status}" == *'install ok installed'* ]]
 }
 
 check_packages() {
@@ -537,7 +541,7 @@ check_service_account() {
     fi
   fi
   if getent group "${SERVICE_GROUP}" >/dev/null &&
-    id -nG "${OWNER}" | tr ' ' '\n' | grep -qx "${SERVICE_GROUP}"; then
+    [[ " $(id -nG "${OWNER}" 2>/dev/null) " == *" ${SERVICE_GROUP} "* ]]; then
     record pass service_group "${OWNER} is in ${SERVICE_GROUP} (cert-renewer can hand it renewed keys)"
   else
     record warn service_group "${OWNER} not in ${SERVICE_GROUP} yet — setup-service adds it"

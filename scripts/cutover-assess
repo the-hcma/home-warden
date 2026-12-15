@@ -96,7 +96,7 @@ preflight() {
   if [[ -r conf/certbot-domains ]]; then
     while read -r dom; do
       [[ -z "$dom" || "$dom" == \#* ]] && continue
-      if served_names <<<"$dump" | grep --quiet --fixed-strings --line-regexp "$dom"; then
+      if grep --quiet --fixed-strings --line-regexp "$dom" < <(served_names <<<"$dump"); then
         ok "domain served: $dom"
       else
         warn "in certbot-domains, not served: $dom"
