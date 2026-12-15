@@ -338,7 +338,7 @@ ensure_service_account() {
     run sudo useradd --system --gid "${service_group}" --no-create-home \
       --home-dir /nonexistent --shell /usr/sbin/nologin "${service_user}"
   fi
-  if ! id -nG "${owner}" | tr ' ' '\n' | grep -qx "${service_group}"; then
+  if [[ " $(id -nG "${owner}" 2>/dev/null) " != *" ${service_group} "* ]]; then
     echo "Adding ${owner} to group ${service_group}..."
     run sudo usermod --append --groups "${service_group}" "${owner}"
   fi
@@ -644,7 +644,9 @@ require_sudo() {
 
 package_installed() {
   local -r pkg="$1"
-  dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q 'install ok installed'
+  local status
+  status="$(dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null || true)"
+  [[ "${status}" == *'install ok installed'* ]]
 }
 
 # unit_path_problem <path> — prints why a path cannot be written into a systemd unit through sed and returns 0;
