@@ -73,9 +73,8 @@ def test_the_check_runs_in_a_script_that_declares_repo_dir_readonly(tmp_path: Pa
     """setup-service and on-deploy both declare `readonly repo_dir` before they source the library. A `local repo_dir`
     inside the function then fails with `local: repo_dir: readonly variable` and the deploy hook dies."""
     _web_tree(tmp_path)
-    script = (
-        f'readonly repo_dir="{tmp_path}"\n{_bash_function("hw_web_ui_bundle_stale")}\nhw_web_ui_bundle_stale "${{repo_dir}}"\n'
-    )
+    function = _bash_function("hw_web_ui_bundle_stale")
+    script = f'readonly repo_dir="{tmp_path}"\n{function}\nhw_web_ui_bundle_stale "${{repo_dir}}"\n'
     bash = shutil.which("bash")
     assert bash
     result = subprocess.run(
