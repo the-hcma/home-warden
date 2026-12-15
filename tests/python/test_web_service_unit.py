@@ -69,6 +69,22 @@ def test_a_bundle_newer_than_every_input_is_current(tmp_path: Path) -> None:
     assert not _stale(tmp_path)
 
 
+def test_the_check_runs_in_a_script_that_declares_repo_dir_readonly(tmp_path: Path) -> None:
+    """setup-service and on-deploy both declare `readonly repo_dir` before they source the library. A `local repo_dir`
+    inside the function then fails with `local: repo_dir: readonly variable` and the deploy hook dies."""
+    _web_tree(tmp_path)
+    script = (
+        f'readonly repo_dir="{tmp_path}"\n{_bash_function("hw_web_ui_bundle_stale")}\nhw_web_ui_bundle_stale "${{repo_dir}}"\n'
+    )
+    bash = shutil.which("bash")
+    assert bash
+    result = subprocess.run(
+        [bash, "-c", script], capture_output=True, text=True, timeout=20, env=_isolated_git_env(tmp_path), check=False
+    )
+    assert "readonly variable" not in result.stderr, result.stderr
+    assert result.returncode == 1, result.stderr  # a current bundle: not stale
+
+
 @pytest.mark.parametrize("changed", ["web/src/app.ts", "web/build.mjs", "web/package.json", "web/pnpm-lock.yaml"])
 def test_a_bundle_older_than_any_input_is_stale(tmp_path: Path, changed: str) -> None:
     _web_tree(tmp_path)
