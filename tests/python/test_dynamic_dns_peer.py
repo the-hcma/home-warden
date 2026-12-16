@@ -239,6 +239,7 @@ class _FakeSocket:
     def __init__(self, replies: list[tuple[int, str]]) -> None:
         self.replies = list(replies)
         self.sent: list[tuple[bytes, tuple]] = []
+        self.timeouts: list[float] = []
 
     def __enter__(self) -> _FakeSocket:
         return self
@@ -255,8 +256,8 @@ class _FakeSocket:
     def sendto(self, packet: bytes, address: tuple) -> None:
         self.sent.append((packet, address))
 
-    def settimeout(self, _value: float) -> None:
-        return None
+    def settimeout(self, value: float) -> None:
+        self.timeouts.append(value)
 
 
 def test_an_echo_reply_from_the_target_counts_and_one_from_elsewhere_does_not() -> None:
@@ -967,3 +968,110 @@ def test_a_peer_name_with_no_prefix_here_fails_but_a_silent_peer_with_a_prefix_d
     assert quiet.ok is True and quiet.error == ""
     assert calls == [("vpn.example.com", [IPV4])]
     assert quiet.names[0].detail == "peer did not answer"
+
+
+def test_the_probe_socket_has_a_timeout_before_the_first_send() -> None:
+    order: list[str] = []
+
+    class Recording(_FakeSocket):
+        def settimeout(self, value: float) -> None:
+            order.append("timeout")
+            super().settimeout(value)
+
+        def sendto(self, packet: bytes, address: tuple) -> None:
+            order.append("send")
+            super().sendto(packet, address)
+
+    with patch("app.dynamic_dns_peer.socket.socket", return_value=Recording([(129, PEER_V6)])):
+        assert icmp6_echo(PEER_V6, 1, attempts=1) is True
+    assert order[:2] == ["timeout", "send"]
+
+
+def test_a_run_that_publishes_nothing_does_not_keep_the_old_snapshot_coverage(tmp_path: Path) -> None:
+    mac_a, mac_b = "52:54:00:00:00:0a", "52:54:00:00:00:0b"
+    both = _config(
+        "a.example.com",
+        "b.example.com",
+        **{
+            "a": NameOptions(name="a.example.com", families="aaaa", ipv6_peer=mac_a),
+            "b": NameOptions(name="b.example.com", families="aaaa", ipv6_peer=mac_b),
+        },
+    )
+    only_b = _config("b.example.com", **{"b": NameOptions(name="b.example.com", families="aaaa", ipv6_peer=mac_b)})
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(HOST_V6))
+    state_path = tmp_path / "state.json"
+
+    def resolve(peer: str, **_kwargs: object) -> PeerResult:
+        return PeerResult(PEER_V6, "") if peer == mac_a else PeerResult("", "peer did not answer")
+
+    def run(config: DynamicDnsConfig, snapshot: object):
+        with (
+            patch("app.dynamic_dns.sync_dns_address_set", return_value=SyncResult("x", "updated", "set")),
+            patch("app.dynamic_dns._snapshot", snapshot),
+        ):
+            return run_dynamic_dns(
+                config,
+                cf_headers={"Authorization": "Bearer t"},
+                timeout=1,
+                max_retries=1,
+                state_path=state_path,
+                fetch=_agree,
+                proc_if_inet6=proc,
+                alerter=lambda _message: True,
+                resolve_peer=resolve,
+            )
+
+    first: list[int] = []
+    assert run(both, lambda *_a, **_k: first.append(1)).ok
+    assert len(first) == 1
+    quiet = run(only_b, lambda *_a, **_k: pytest.fail("a run that writes nothing must not snapshot"))
+    assert quiet.ok and quiet.error == ""
+    assert json.loads(state_path.read_text())["snapshot_key"] == ""
+    again: list[int] = []
+    assert run(both, lambda *_a, **_k: again.append(1)).ok
+    assert len(again) == 1
+
+
+def _publish_then(tmp_path: Path, first: DynamicDnsConfig, second: DynamicDnsConfig) -> tuple[str, str]:
+    """Publish `first`, then run `second` with no Cloudflare credentials (a run that writes nothing, whether it is
+    skipped as unchanged or fails for the missing credentials). Returns the snapshot key saved after each."""
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(HOST_V6))
+    state_path = tmp_path / "state.json"
+
+    def run(config: DynamicDnsConfig, headers: dict[str, str] | None):
+        with (
+            patch("app.dynamic_dns.sync_dns_address_set", return_value=SyncResult("x", "updated", "set")),
+            patch("app.dynamic_dns._snapshot"),
+        ):
+            return run_dynamic_dns(
+                config,
+                cf_headers=headers,
+                timeout=1,
+                max_retries=1,
+                state_path=state_path,
+                fetch=_agree,
+                proc_if_inet6=proc,
+                alerter=lambda _message: True,
+                resolve_peer=lambda *_a, **_k: PeerResult("", ""),
+            )
+
+    assert run(first, {"Authorization": "Bearer t"}).ok
+    published = json.loads(state_path.read_text())["snapshot_key"]
+    assert published
+    run(second, None)
+    return published, json.loads(state_path.read_text())["snapshot_key"]
+
+
+def test_a_failed_run_with_the_same_names_keeps_the_snapshot_coverage(tmp_path: Path) -> None:
+    config = _config("a.example.com", "b.example.com")
+    published, after = _publish_then(tmp_path, config, config)
+    assert after == published
+
+
+def test_a_failed_run_after_a_name_was_released_drops_the_snapshot_coverage(tmp_path: Path) -> None:
+    both = _config("a.example.com", "b.example.com")
+    only_b = _config("b.example.com")
+    published, after = _publish_then(tmp_path, both, only_b)
+    assert published and after == ""

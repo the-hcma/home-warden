@@ -73,6 +73,8 @@ def icmp6_echo(address: str, timeout: float, *, attempts: int = ECHO_ATTEMPTS) -
     except OSError as exc:
         raise PeerProbeError(f"could not open an unprivileged ICMPv6 socket: {exc}") from exc
     with sock:
+        # Bound the very first send too, not only the waits for a reply.
+        sock.settimeout(wait)
         for sequence in range(attempts):
             packet = struct.pack("!BBHHH", _ECHO_REQUEST, 0, 0, 0, sequence) + b"home-warden"
             try:

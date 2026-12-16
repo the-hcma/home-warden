@@ -833,7 +833,14 @@ def _finish(
             pending_recovery = False
     elif message == "recovered":
         pending_recovery = False
-    kept_key = snapshot_key if snapshot_key is not None else (previous.snapshot_key if previous is not None else "")
+    if snapshot_key is not None:
+        kept_key = snapshot_key
+    elif previous is not None and _key_names(previous.snapshot_key) == config.names:
+        kept_key = previous.snapshot_key
+    else:
+        # The names this job owns changed since that snapshot was taken (or there was none), so a run that wrote
+        # nothing must not let it count as covering a later publish: the next publish takes a fresh snapshot.
+        kept_key = ""
     state = _state(
         config,
         alert_epoch=epoch,
@@ -886,6 +893,16 @@ def _names_from(value: object) -> tuple[str, ...]:
         if name not in names:
             names.append(name)
     return tuple(names)
+
+
+def _key_names(key: str) -> tuple[str, ...]:
+    """The names a publish key was made for: the lines after the addresses and TTL, up to the per-name options."""
+    names: list[str] = []
+    for line in key.split("\n")[3:]:
+        if "=" in line:
+            break
+        names.append(line)
+    return tuple(name for name in names if name)
 
 
 def _needs_snapshot(previous: DynamicDnsState | None, key: str) -> bool:
