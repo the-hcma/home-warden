@@ -536,6 +536,7 @@ def test_a_run_that_failed_before_any_name_does_not_add_a_configuration_alert(tm
         now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
     )
     assert _failures(results) == ["last check the last check failed: no IPv4 address discovered"]
+    assert next(r for r in results if r.address == "configuration").status == "skip"
 
 
 def test_a_disabled_job_with_a_corrupt_state_file_is_skipped(tmp_path: Path) -> None:

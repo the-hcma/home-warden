@@ -167,7 +167,10 @@ def _configuration(config: DynamicDnsConfig, state: DynamicDnsState, now: float,
     if state.enabled and not state.ok and not listed:
         # A run that failed before it reached any name (discovery, credentials, snapshot) records none; the
         # `last check` row carries that error, so comparing names would only add a false second alert.
-        return InfraResult("configuration", "the last check failed before any name was handled", ROLE_DYNAMIC_DNS, "ok")
+        # A skip, not ok: an ok would read as a recovery of a configuration alert that was never resolved.
+        return InfraResult(
+            "configuration", "the last check failed before any name was handled", ROLE_DYNAMIC_DNS, "skip"
+        )
     if state.enabled and set(listed) == set(config.names):
         return InfraResult(
             "configuration", f"dynamic DNS is on for {len(config.names)} name(s)", ROLE_DYNAMIC_DNS, "ok"
