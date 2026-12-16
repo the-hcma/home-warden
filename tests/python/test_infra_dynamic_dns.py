@@ -536,3 +536,33 @@ def test_a_run_that_failed_before_any_name_does_not_add_a_configuration_alert(tm
         now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
     )
     assert _failures(results) == ["last check the last check failed: no IPv4 address discovered"]
+
+
+def test_a_disabled_job_with_a_corrupt_state_file_is_skipped(tmp_path: Path) -> None:
+    bad = tmp_path / "state.json"
+    bad.write_text("{not json", encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW,
+        resolver=_answers(GOOD),
+        drift_path=tmp_path / "d",
+        state_path=bad,
+        config_path=_config(tmp_path, enabled=False),
+    )
+    assert _failures(results) == []
+
+
+def test_current_settings_beat_a_previous_aaaa_result(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(config.read_text(encoding="utf-8").replace("ipv6 = true", "ipv6 = false"), encoding="utf-8")
+    table = {**GOOD, ("ny.example.com", "AAAA"): [PEER_V6]}
+    # The state still says ny.example.com published PEER_V6 (a publisher on older settings).
+    for moment in (NOW, NOW + 2400):
+        results = probe_dynamic_dns(
+            now=moment,
+            record=True,
+            resolver=_answers(table),
+            drift_path=tmp_path / "d",
+            state_path=_write(tmp_path, json.loads(_state(tmp_path, now=moment).read_text(encoding="utf-8")), moment),
+            config_path=config,
+        )
+    assert any("ny.example.com AAAA" in f and "remove it in Cloudflare" in f for f in _failures(results))

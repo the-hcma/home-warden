@@ -3311,9 +3311,9 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
           parts.push("AAAA none (IPv6 is off)");
         } else if (options?.ipv6_peer) {
           const port = options.ipv6_peer_port ? `, port ${String(options.ipv6_peer_port)} open` : "";
-          const known = live?.names.find((item) => item.name === name)?.ipv6;
+          // The last check's address may come from another source, so only the placeholder is shown here.
           parts.push(
-            `AAAA ${known || "peer's stable address"} (host ${options.ipv6_peer}, only while it answers${port})`,
+            `AAAA the peer's stable address (host ${options.ipv6_peer}, only while it answers${port})`,
           );
         } else {
           parts.push(`AAAA ${live?.ipv6 || "this host's stable IPv6"} (this host)`);
@@ -3340,7 +3340,7 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
       return `${item.name}: A ${published ? live?.ipv4 || "?" : `none (${item.a || "n/a"})`}; AAAA ${aaaa}${item.detail ? ` [${item.detail}]` : ""}`;
     });
     currentBox.value = [
-      `Last check ${live.checked_at_display || live.checked_at}: ${live.ok ? "ok" : `failed (${live.error})`}`,
+      `Last check ${formatTimestamp(live.checked_at)}: ${live.ok ? "ok" : `failed (${live.error})`}`,
       `Public IPv4 of this LAN: ${live.ipv4 || "unknown"}`,
       ...rows,
     ].join("\n");

@@ -96,6 +96,8 @@ def probe_dynamic_dns(
         state = load_dynamic_dns_state(state_path)
     except DynamicDnsStorageError as exc:
         problems.append(str(exc))
+    if config is not None and not config.enabled:
+        problems = []  # a job that is switched off is not judged by its state file, readable or not
     if problems:
         # Hold the records of whichever file could still be read, so their alert state is kept.
         # The names of whichever input could still be read: settings first, else the last check's own list.
@@ -200,10 +202,11 @@ def _wanted(config: DynamicDnsConfig, state: DynamicDnsState) -> list[tuple[str,
         checks: list[tuple[str, set[str]]] = []
         if item.a in ("updated", "unchanged") and state.ipv4:
             checks.append(("A", {state.ipv4}))
-        if item.ipv6 and item.aaaa in ("updated", "unchanged"):
-            checks.append(("AAAA", {_ip(item.ipv6)}))
-        elif options.families == FAMILIES_A or not config.ipv6:
+        if options.families == FAMILIES_A or not config.ipv6:
+            # The current settings decide first: a publisher still on older settings must not keep an unwanted AAAA.
             checks.append(("AAAA", set()))
+        elif item.ipv6 and item.aaaa in ("updated", "unchanged"):
+            checks.append(("AAAA", {_ip(item.ipv6)}))
         if options.families == FAMILIES_AAAA:
             checks = [check for check in checks if check[0] == "AAAA"]
         wanted.extend((item.name, kind, expected) for kind, expected in checks)
