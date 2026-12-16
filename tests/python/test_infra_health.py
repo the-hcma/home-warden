@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -342,3 +343,62 @@ def test_dynamic_dns_rows_alert_once_and_do_not_flip_between_passes(tmp_path: Pa
     assert "last check" in first.call_args.kwargs["subject"]
     assert run(1300.0).call_count == 0
     assert run(1600.0).call_count == 0
+
+
+def test_a_stale_dynamic_dns_check_mails_failing_and_then_recovered(tmp_path: Path) -> None:
+    from app.infra_dynamic_dns import probe_dynamic_dns
+
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    config = tmp_path / "config.toml"
+    config.write_text('[dynamic_dns]\nenabled = true\nnames = ["a.example.com"]\nipv6 = false\n', encoding="utf-8")
+    ddns_state = tmp_path / "ddns.json"
+
+    def write(checked_at: str) -> None:
+        ddns_state.write_text(
+            json.dumps(
+                {
+                    "checked_at": checked_at,
+                    "enabled": True,
+                    "ipv4": "203.0.113.7",
+                    "names": [{"a": "unchanged", "aaaa": "skipped", "name": "a.example.com"}],
+                    "ok": True,
+                    "ttl": 120,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def run(now: float):
+        probe = lambda **kw: probe_dynamic_dns(  # noqa: E731
+            **kw,
+            resolver=lambda name, kind: ["203.0.113.7"] if kind == "A" else [],
+            state_path=ddns_state,
+            config_path=config,
+            drift_path=tmp_path / "drift.json",
+        )
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", side_effect=probe),
+            patch("app.infra_health._send_alert") as send,
+        ):
+            run_infra_health(
+                home,
+                alert=True,
+                alert_to="ops@example.test",
+                now=now,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        return send
+
+    moment = 1_800_000_000.0
+    write("2027-01-15T00:00:00Z")  # eight hours before `moment`: stale
+    assert "freshness" in run(moment).call_args.kwargs["subject"]
+    write("2027-01-15T08:00:00Z")
+    fresh = datetime.datetime(2027, 1, 15, 8, 1, 0, tzinfo=datetime.timezone.utc).timestamp()
+    sent = run(fresh)
+    assert sent.call_count == 1
+    assert "recovered" in sent.call_args.kwargs["subject"]

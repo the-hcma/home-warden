@@ -267,3 +267,27 @@ def _write(tmp_path: Path, state: dict, now: float) -> Path:
     path = tmp_path / "state.json"
     path.write_text(json.dumps(state), encoding="utf-8")
     return path
+
+
+def test_stale_check_keeps_record_rows_as_skips(tmp_path: Path) -> None:
+    results = _run(tmp_path, age=3 * 3600)
+    assert {r.address for r in results if r.status == "skip"} == {
+        "ny.example.com A",
+        "ny.example.com AAAA",
+        "vpn.example.com A",
+        "vpn.example.com AAAA",
+    }
+
+
+def test_an_unsaveable_drift_clock_fails_when_recording(tmp_path: Path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("x", encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW,
+        record=True,
+        resolver=_answers(GOOD),
+        drift_path=blocker / "drift.json",
+        state_path=_state(tmp_path),
+        config_path=_config(tmp_path),
+    )
+    assert any(r.address == "drift clock" and r.status == "fail" for r in results)

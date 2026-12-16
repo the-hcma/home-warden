@@ -79,22 +79,56 @@ def probe_dynamic_dns(
             InfraResult("configuration", f"dynamic DNS settings or state unreadable: {exc}", ROLE_DYNAMIC_DNS, "fail")
         ]
     if not config.enabled and state is None:
-        return [InfraResult("", "dynamic DNS is not enabled on this host (not checked)", ROLE_DYNAMIC_DNS, "skip")]
+        return [
+            InfraResult(
+                "configuration", "dynamic DNS is not enabled on this host (not checked)", ROLE_DYNAMIC_DNS, "skip"
+            )
+        ]
     if not config.enabled:
-        return [InfraResult("", "dynamic DNS is turned off (not checked)", ROLE_DYNAMIC_DNS, "skip")]
+        return [InfraResult("configuration", "dynamic DNS is turned off (not checked)", ROLE_DYNAMIC_DNS, "skip")]
     if not config.names:
         return [InfraResult("configuration", "dynamic DNS is on but lists no names", ROLE_DYNAMIC_DNS, "fail")]
     if state is None:
         return [
             InfraResult(
-                "", "dynamic DNS is on but has never recorded a check (is the timer running?)", ROLE_DYNAMIC_DNS, "fail"
+                "configuration",
+                "dynamic DNS is on but has never recorded a check (is the timer running?)",
+                ROLE_DYNAMIC_DNS,
+                "fail",
             )
         ]
 
-    results = [_freshness(state, moment), _last_result(state)]
-    if results[0].status == "ok":
+    results = [
+        InfraResult("configuration", f"dynamic DNS is on for {len(config.names)} name(s)", ROLE_DYNAMIC_DNS, "ok"),
+        _freshness(state, moment),
+        _last_result(state),
+    ]
+    if results[1].status == "ok":
         results.extend(_published(config, state, moment, resolver or _dig_resolver, drift_path, record))
+    else:
+        # Not looked at, which is not the same as fine: a skip keeps the alert state of each record.
+        results.extend(
+            InfraResult(f"{name} {kind}", "not checked while the last check is stale", ROLE_DYNAMIC_DNS, "skip")
+            for name, kind, _ in _wanted(config, state)
+        )
     return results
+
+
+def _wanted(config: DynamicDnsConfig, state: DynamicDnsState) -> list[tuple[str, str, set[str]]]:
+    wanted: list[tuple[str, str, set[str]]] = []
+    for item in state.names:
+        options = config.options_for(item.name)
+        checks: list[tuple[str, set[str]]] = []
+        if item.a in ("updated", "unchanged") and state.ipv4:
+            checks.append(("A", {state.ipv4}))
+        if item.ipv6 and item.aaaa in ("updated", "unchanged"):
+            checks.append(("AAAA", {_ip(item.ipv6)}))
+        elif options.families == FAMILIES_A or not config.ipv6:
+            checks.append(("AAAA", set()))
+        if options.families == FAMILIES_AAAA:
+            checks = [check for check in checks if check[0] == "AAAA"]
+        wanted.extend((item.name, kind, expected) for kind, expected in checks)
+    return wanted
 
 
 def _freshness(state: DynamicDnsState, now: float) -> InfraResult:
@@ -107,7 +141,7 @@ def _freshness(state: DynamicDnsState, now: float) -> InfraResult:
     age = now - epoch
     if age > limit:
         return InfraResult(
-            "",
+            "freshness",
             f"stale: the last check ran {_ago(age)} ago (limit {int(limit)}s); the timer may have stopped",
             ROLE_DYNAMIC_DNS,
             "fail",
@@ -136,19 +170,7 @@ def _published(
     seen = _load_drift(path)
     next_seen: dict[str, float] = {}
     rows: list[InfraResult] = []
-    wanted: list[tuple[str, str, set[str]]] = []
-    for item in state.names:
-        options = config.options_for(item.name)
-        checks: list[tuple[str, set[str]]] = []
-        if item.a in ("updated", "unchanged") and state.ipv4:
-            checks.append(("A", {state.ipv4}))
-        if item.ipv6 and item.aaaa in ("updated", "unchanged"):
-            checks.append(("AAAA", {_ip(item.ipv6)}))
-        elif options.families == FAMILIES_A or not config.ipv6:
-            checks.append(("AAAA", set()))
-        if options.families == FAMILIES_AAAA:
-            checks = [check for check in checks if check[0] == "AAAA"]
-        wanted.extend((item.name, kind, expected) for kind, expected in checks)
+    wanted = _wanted(config, state)
     # Asked together, so a blocked resolver costs one timeout and not one per name and type.
     with ThreadPoolExecutor(max_workers=max(1, min(len(wanted), RESOLVE_WORKERS))) as pool:
         answers = list(pool.map(lambda query: resolver(query[0], query[1]), wanted))
@@ -195,7 +217,11 @@ def _published(
                 )
             )
     if record:
-        _store_drift(path, next_seen)
+        problem = _store_drift(path, next_seen)
+        if problem:
+            rows.append(InfraResult("drift clock", problem, ROLE_DYNAMIC_DNS, "fail"))
+        else:
+            rows.append(InfraResult("drift clock", "the grace clock is saved", ROLE_DYNAMIC_DNS, "ok"))
     return rows
 
 
@@ -216,14 +242,16 @@ def _load_drift(path: Path) -> dict[str, float]:
     return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
 
-def _store_drift(path: Path, seen: dict[str, float]) -> None:
+def _store_drift(path: Path, seen: dict[str, float]) -> str:
+    """ "" when saved, else why not: a clock that cannot be saved would keep every mismatch inside its grace."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(seen, sort_keys=True), encoding="utf-8")
         temp.replace(path)
-    except OSError:
-        return  # losing the first-seen time only restarts the grace period
+    except OSError as exc:
+        return f"could not save the drift clock to {path}: {exc}"
+    return ""
 
 
 def _ip(text: str) -> str:

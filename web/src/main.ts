@@ -3290,6 +3290,8 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
     const lines: string[] = [];
     if (!enabledInput.checked) {
       lines.push("Dynamic DNS is off: nothing will be published.");
+      previewBox.value = lines.join("\n");
+      return;
     }
     lines.push(`Public IPv4 of this LAN: ${live?.ipv4 || "(not known yet; the first run learns it)"}`);
     for (const name of names) {
