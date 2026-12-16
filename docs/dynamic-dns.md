@@ -8,6 +8,33 @@ It publishes the WAN IPv4 (an optional router status URL, then `https://checkip.
 
 Credentials are `conf/cloudflare.ini`, the same file certbot and `dns-sync` use. The timer loads `~/.config/home-warden-certbot.env` (so a moved `CLOUDFLARE_CREDENTIALS` matches cert-renewer) and then `~/.config/home-warden-dynamic-dns.env`. A new failure emails `DYNAMIC_DNS_ALERT_TO` from the dynamic-dns env file (see `etc/home-warden-dynamic-dns.env.example`), or `CATALOG_HEAL_ALERT_TO` when that is unset — from the environment, or by reading `~/.config/home-warden-catalog-heal.env` in Python (the unit does not `EnvironmentFile` that file, so a `SCRATCH_DIR` there cannot move the state file away from the web UI). Mail goes through the saved SMTP settings. The same failure emails again after `DYNAMIC_DNS_RESEND_SEC` (default 6 hours), and one email goes out when the check succeeds again. An unchanged check does not send mail. A snapshot of the current records is taken before a write, and again only when the addresses or the settings to publish have changed, so retrying one failure does not fill the snapshot directory.
 
+## Per-name options
+
+By default every name gets an A and an AAAA from this host. Two options change that, set per name under `[dynamic_dns.records."<name>"]` in `config.toml` (the name must also be in `names`):
+
+```toml
+[dynamic_dns]
+enabled = true
+names = ["home.example.com", "vpn.example.com"]
+
+[dynamic_dns.records."home.example.com"]
+ipv6_peer = "192.0.2.32"
+ipv6_peer_port = 22
+
+[dynamic_dns.records."vpn.example.com"]
+families = "a"
+```
+
+- `families` is `"both"` (the default), `"a"` or `"aaaa"`. A name set to `"a"` publishes no AAAA and one set to `"aaaa"` publishes no A. Records the job does not publish are never created or removed, so a leftover record of the other type stays until you delete it by hand. A CNAME that is replaced by an A has to be deleted first, because Cloudflare does not allow both, and the job never deletes anything.
+- `ipv6_peer` makes the AAAA follow another host on the same link instead of this one, for example the host people SSH into from outside while the job runs elsewhere. It is the peer's IPv4 address (read from the kernel's neighbor table, with one datagram sent to provoke the lookup when the entry is missing) or its MAC.
+- `ipv6_peer_port` is optional. When set, the peer must also accept a TCP connection on that port before its address is published, so the record only follows a peer whose service is up.
+
+The peer's address is built, not read from a neighbor table: this host's current stable global /64 prefix plus the peer's EUI-64 interface identifier, which comes from its MAC and never changes. A deprecated prefix after an ISP renumbering is not used, and temporary or stable-privacy addresses are never published, so the address follows a prefix change on its own. It is published only when the peer answers an ICMPv6 echo at exactly that address, sent from an unprivileged ICMPv6 socket (this needs the user's group inside `net.ipv4.ping_group_range`, which Ubuntu sets by default). Because the identifier is derived from the MAC, duplicate address detection makes it unique on the link, so an answer means the peer. The peer must keep MAC-based addresses (`addr-gen-mode=eui64` in NetworkManager, or the equivalent), which is a prerequisite on the peer and not something this job changes.
+
+A peer that does not answer is not a failed check: its record is left alone, nothing is mailed, and the reason is shown as the name's detail on the DNS records page and on the command line. The DNS records page shows the reason as the name's detail. `GET /settings/dynamic-dns/state` and the state file also say, per name, which address was published and whether it came from this host or a peer (the page does not show those two fields yet). `scripts/dynamic-dns --dry-run` prints the derived address and the planned change without writing anything.
+
+The settings page keeps the per-name options of the names that remain when it saves. `PUT /settings/dynamic-dns` takes an optional `records` list, which replaces them, and an empty list clears them. While any name is AAAA only or follows a peer, turning IPv6 off is refused with a message saying so (the settings page cannot edit these options, so clear them with `records: []` or in `config.toml` first).
+
 A name this job owns (the job is enabled and the name is in the list) is refused by `dns-sync` (a catalog sync, `--declared`, and `--restore`), by `catalog-heal --apply-dns`, and by `catalog-register`. `catalog-heal` still reports that failed check as alert-only, and the refusal does not spend a heal attempt, so a later run still says the name is owned instead of reporting a cooldown. Writing it from one of those would put a different address back, and the next check would not notice until the address this host discovered had changed. See [declared-public-dns.md](declared-public-dns.md).
 
 Leave the job disabled while an existing crontab publisher is still installed. The timer may run in that state: it logs that it has nothing to publish. After `systemctl list-timers home-warden-dynamic-dns.timer` shows the timer and `dynamic-dns.log` shows a clean run, remove the crontab entry and the pipx install, then enable the job in Settings. Enabling both at once can alternate a temporary IPv6 address and the stable one. `scripts/dynamic-dns --dry-run` prints what the next run would do without writing.

@@ -8,6 +8,7 @@ owns must not also be declared in `dns/external.yml` (`conflicting_owned_names`)
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime
 import http.client
 import ipaddress
@@ -21,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app.catalog_checks import SyncResult
@@ -29,6 +30,7 @@ from app.catalog_health_settings import scratch_dir
 from app.dns_address_set import sync_dns_address_set
 from app.dns_cutover import take_snapshot, write_snapshot
 from app.dns_declared import AUTO_TTL, TTL_MAX, TTL_MIN
+from app.dynamic_dns_peer import PeerResult, parse_peer, resolve_peer_ipv6
 from app.home_warden_config import config_path
 from app.smtp_config import (
     SmtpConfigStorageError,
@@ -44,6 +46,11 @@ from app.timefmt import format_timestamp, to_utc_iso
 
 DEFAULT_TTL = 120
 DYNAMIC_DNS_TABLE = "dynamic_dns"
+FAMILIES_A = "a"
+FAMILIES_AAAA = "aaaa"
+FAMILIES_BOTH = "both"
+SOURCE_HOST = "host"
+SOURCE_PEER = "peer"
 IPV4_FALLBACK_URL = "https://checkip.amazonaws.com"
 
 _DADFAILED = 0x08
@@ -51,6 +58,8 @@ _DEPRECATED = 0x20
 _HOSTNAME = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 _MAX_FETCH_BYTES = 1_048_576
 _MAX_NAMES = 32
+_MAX_PORT = 65535
+_PEER_WORKERS = 8
 _PROC_IF_INET6 = Path("/proc/net/if_inet6")
 _QUIET_SYNC = frozenset({"created", "updated", "noop", "would-create", "would-update"})
 _TEMPORARY = 0x01
@@ -73,6 +82,30 @@ class DiscoveredAddresses:
     ipv6_note: str
     ipv4_error: str = ""
     ipv6_error: str = ""
+    prefixes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NameOptions:
+    """Per-name choices that differ from the default of publishing A and AAAA from this host."""
+
+    name: str
+    families: str = FAMILIES_BOTH
+    ipv6_peer: str = ""
+    ipv6_peer_port: int = 0
+
+
+@dataclass(frozen=True)
+class _Target:
+    """What one name publishes in one run."""
+
+    name: str
+    wants_a: bool
+    wants_aaaa: bool
+    ipv6: str = ""
+    note: str = ""
+    peer: bool = False
+    source: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,8 +113,15 @@ class DynamicDnsConfig:
     enabled: bool = False
     ipv6: bool = True
     names: tuple[str, ...] = ()
+    records: tuple[NameOptions, ...] = ()
     router_status_url: str = ""
     ttl: int = DEFAULT_TTL
+
+    def options_for(self, name: str) -> NameOptions:
+        for item in self.records:
+            if item.name == name:
+                return item
+        return NameOptions(name=name)
 
 
 @dataclass(frozen=True)
@@ -90,6 +130,9 @@ class DynamicDnsNameResult:
     aaaa: str
     detail: str
     name: str
+    # Added with #377; defaults keep state files written before it readable.
+    ipv6: str = ""
+    ipv6_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,6 +159,8 @@ class DynamicDnsUpdate:
     names: tuple[str, ...]
     router_status_url: str
     ttl: int
+    # None keeps the per-name options already saved for the names that remain.
+    records: tuple[NameOptions, ...] | None = None
 
 
 def conflicting_owned_names(names: tuple[str, ...] | list[str], owned: frozenset[str]) -> list[str]:
@@ -150,13 +195,22 @@ def discover_addresses(
     ipv6: str | None = None
     ipv6_note = ""
     ipv6_error = ""
+    prefixes: tuple[str, ...] = ()
     try:
         text = _read_if_inet6(proc_if_inet6 or _PROC_IF_INET6)
         ipv6 = select_stable_ipv6(text)
+        prefixes = select_stable_prefixes(text)
         ipv6_note = "" if ipv6 else "no stable global IPv6 address; temporary addresses are not published"
     except DiscoveryError as exc:
         ipv6_error = str(exc)
-    return DiscoveredAddresses(ipv4=ipv4, ipv6=ipv6, ipv6_note=ipv6_note, ipv4_error=ipv4_error, ipv6_error=ipv6_error)
+    return DiscoveredAddresses(
+        ipv4=ipv4,
+        ipv6=ipv6,
+        ipv6_note=ipv6_note,
+        ipv4_error=ipv4_error,
+        ipv6_error=ipv6_error,
+        prefixes=prefixes,
+    )
 
 
 def discover_ipv4(
@@ -257,6 +311,8 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
                     aaaa=_json_str(item, "aaaa"),
                     detail=_json_str(item, "detail"),
                     name=_json_str(item, "name"),
+                    ipv6=_json_str(item, "ipv6"),
+                    ipv6_source=_json_str(item, "ipv6_source"),
                 )
             )
     return DynamicDnsState(
@@ -315,6 +371,7 @@ def run_dynamic_dns(
     alerter: Callable[[str], bool] | None = None,
     now: float | None = None,
     resend_seconds: float = 6 * 3600,
+    resolve_peer: Callable[..., PeerResult] | None = None,
 ) -> DynamicDnsState:
     """Discover, and update Cloudflare only when an address or the settings changed since the last ok check.
 
@@ -323,6 +380,10 @@ def run_dynamic_dns(
     `resend_seconds` while it continues, and once when a later check succeeds. A snapshot is taken only when
     this run would publish something the last snapshot did not already cover. A dry run writes neither
     Cloudflare nor the state file, and sends no mail.
+
+    A name publishes this host's address by default. A name with an `ipv6_peer` publishes that peer's address
+    instead (`app.dynamic_dns_peer`), and a name's `families` limits it to A or AAAA. A peer that does not answer
+    is not a failed check: its record is left alone and the reason is the name's detail.
     """
     _require_positive_timeout(timeout)
     if not math.isfinite(resend_seconds) or resend_seconds < 0:
@@ -368,24 +429,50 @@ def run_dynamic_dns(
         # snapshotting an intervening change. Retries that still own names pass None to keep it.
         return finish(ipv4="", ipv6="", ipv6_note="", names=(), error="", ok=True, snapshot_key="")
     found = discover_addresses(config, timeout=timeout, fetch=fetch, proc_if_inet6=proc_if_inet6)
-    discovery_errors = [text for text in (found.ipv4_error, found.ipv6_error if config.ipv6 else "") if text]
-    usable = bool(found.ipv4) or (config.ipv6 and bool(found.ipv6))
+    targets = _targets(config, found, resolve_peer=resolve_peer or resolve_peer_ipv6, timeout=timeout)
+    wants_ipv4 = any(target.wants_a for target in targets)
+    wants_ipv6 = any(target.wants_aaaa for target in targets)
+    discovery_errors = [
+        text for text in (found.ipv4_error if wants_ipv4 else "", found.ipv6_error if wants_ipv6 else "") if text
+    ]
+    # Names that only follow a peer that is not answering have nothing to publish, which is not a failed check. It
+    # is one only while this host has a prefix to derive from and every AAAA name is a peer name: a missing prefix
+    # or a host-sourced name with no address is a fault on this host, and stays a failure.
+    only_quiet_peers = (
+        not wants_ipv4
+        and not discovery_errors
+        and bool(found.prefixes)
+        and any(target.peer for target in targets)
+        and all(target.peer for target in targets if target.wants_aaaa)
+    )
+    usable = (wants_ipv4 and bool(found.ipv4)) or any(target.ipv6 for target in targets) or only_quiet_peers
     if not usable:
         return finish(
             ipv4=found.ipv4,
             ipv6=found.ipv6 or "",
             ipv6_note=found.ipv6_note,
             names=(),
-            error="; ".join(discovery_errors) or found.ipv6_note or "no public address discovered",
+            error="; ".join(discovery_errors)
+            or found.ipv6_note
+            or next((target.note for target in targets if target.note), "")
+            or "no public address discovered",
             ok=False,
             snapshot_key=None,
         )
 
-    if not discovery_errors and _can_skip(previous, found, config):
-        unchanged = tuple(
-            DynamicDnsNameResult(a="unchanged", aaaa=_aaaa_skip(config, found), detail="", name=name)
-            for name in config.names
+    if not discovery_errors and not any(target.wants_a or target.ipv6 for target in targets):
+        return finish(
+            ipv4=found.ipv4,
+            ipv6=found.ipv6 or "",
+            ipv6_note=found.ipv6_note,
+            names=tuple(_unchanged_result(target) for target in targets),
+            error="",
+            ok=True,
+            snapshot_key=None,
         )
+
+    if not discovery_errors and _can_skip(previous, found, config, targets):
+        unchanged = tuple(_unchanged_result(target) for target in targets)
         return finish(
             ipv4=found.ipv4,
             ipv6=found.ipv6 or "",
@@ -407,7 +494,7 @@ def run_dynamic_dns(
             snapshot_key=None,
         )
 
-    key = _publish_key(config, found)
+    key = _publish_key(config, found, targets)
     if not dry_run and _needs_snapshot(previous, key):
         try:
             _snapshot(config.names, cf_headers, timeout, max_retries, snapshot_dir)
@@ -423,7 +510,7 @@ def run_dynamic_dns(
             )
 
     results = [
-        _sync_name(name, found, config, cf_headers, timeout, max_retries, dry_run=dry_run) for name in config.names
+        _sync_name(target, found, config, cf_headers, timeout, max_retries, dry_run=dry_run) for target in targets
     ]
     failed = [item for item in results if item.a == "failed" or item.aaaa == "failed"]
     error_parts = list(discovery_errors)
@@ -488,22 +575,47 @@ def save_dynamic_dns_config(update: DynamicDnsUpdate, path: Path | None = None) 
         router_status_url=_normalize_router_url(update.router_status_url),
         ttl=_normalize_ttl(update.ttl),
     )
+    explicit = _normalize_records(update.records, config.names) if update.records is not None else None
+    saved: list[tuple[NameOptions, ...]] = [()]
 
     def upsert(data: dict[str, object]) -> bool:
-        data[DYNAMIC_DNS_TABLE] = {
+        existing = data.get(DYNAMIC_DNS_TABLE)
+        # A save that does not mention the per-name options (the settings page) keeps those of the names that remain.
+        kept = (
+            explicit
+            if explicit is not None
+            else _records_from(existing.get("records") if isinstance(existing, dict) else None, config.names)
+        )
+        _check_records_need_ipv6(config.ipv6, kept)
+        saved[0] = kept
+        table: dict[str, object] = {
             "enabled": config.enabled,
             "ipv6": config.ipv6,
             "names": list(config.names),
             "router_status_url": config.router_status_url,
             "ttl": config.ttl,
         }
+        if kept:
+            table["records"] = {item.name: _record_table(item) for item in kept}
+        data[DYNAMIC_DNS_TABLE] = table
         return True
 
     try:
         _update_config(config_path(path), upsert)
     except SmtpConfigStorageError as exc:
         raise DynamicDnsStorageError(str(exc)) from exc
-    return config
+    return replace(config, records=saved[0])
+
+
+def select_stable_prefixes(proc_text: str) -> tuple[str, ...]:
+    """The distinct /64 networks of this host's stable global IPv6 addresses (same filter as the address choice),
+    sorted. A deprecated address after an ISP renumbering contributes no prefix."""
+    networks: set[str] = set()
+    for line in proc_text.splitlines():
+        address = _stable_address(line)
+        if address is not None:
+            networks.add(str(ipaddress.IPv6Network((address, 64), strict=False)))
+    return tuple(sorted(networks))
 
 
 def select_stable_ipv6(proc_text: str) -> str | None:
@@ -517,12 +629,6 @@ def select_stable_ipv6(proc_text: str) -> str | None:
     if not chosen:
         return None
     return sorted(chosen)[0]
-
-
-def _aaaa_skip(config: DynamicDnsConfig, found: DiscoveredAddresses) -> str:
-    if not config.ipv6 or not found.ipv6:
-        return "skipped"
-    return "unchanged"
 
 
 def _alert(message: str, alert_to: str | None) -> bool:
@@ -598,24 +704,48 @@ def _bool(table: dict[str, object], key: str, default: bool) -> bool:
     return value if isinstance(value, bool) else default
 
 
-def _can_skip(previous: DynamicDnsState | None, found: DiscoveredAddresses, config: DynamicDnsConfig) -> bool:
+def _can_skip(
+    previous: DynamicDnsState | None,
+    found: DiscoveredAddresses,
+    config: DynamicDnsConfig,
+    targets: tuple[_Target, ...],
+) -> bool:
     if previous is None or not previous.ok or previous.error:
         return False
     if previous.ttl != config.ttl or not previous.enabled:
         return False
-    if previous.ipv4 != found.ipv4 or previous.ipv6 != (found.ipv6 or ""):
+    # An address only counts when some name publishes it: an A-only list ignores a change of this host's IPv6.
+    if any(target.wants_a for target in targets) and previous.ipv4 != found.ipv4:
+        return False
+    if _uses_host_ipv6(targets) and previous.ipv6 != (found.ipv6 or ""):
         return False
     if tuple(item.name for item in previous.names) != config.names:
         return False
-    return not any(item.a == "failed" or item.aaaa == "failed" for item in previous.names)
+    if any(item.a == "failed" or item.aaaa == "failed" for item in previous.names):
+        return False
+    for item, target in zip(previous.names, targets, strict=True):
+        # What was published for this name must be exactly what this run would publish, including which record
+        # types, and the address each name's AAAA came from (a peer's address can change on its own).
+        if (item.a == "skipped") == target.wants_a:
+            return False
+        # A state file from before #377 has no per-name address: it published this host's address when AAAA ran.
+        published = item.ipv6 or (previous.ipv6 if item.aaaa != "skipped" else "")
+        if (item.aaaa == "skipped") == bool(target.ipv6) or published != target.ipv6:
+            return False
+    return True
 
 
 def _config_from_strict(table: dict[str, object]) -> DynamicDnsConfig:
     """Settings for a present `[dynamic_dns]` table. A wrong type or a bad name raises ValueError."""
+    names = _strict_names(table)
+    records = _records_strict(table, names)
+    ipv6 = _strict_bool(table, "ipv6", True)
+    _check_records_need_ipv6(ipv6, records)
     return DynamicDnsConfig(
         enabled=_strict_bool(table, "enabled", False),
-        ipv6=_strict_bool(table, "ipv6", True),
-        names=_strict_names(table),
+        ipv6=ipv6,
+        names=names,
+        records=records,
         router_status_url=_strict_router(table),
         ttl=_strict_ttl(table),
     )
@@ -626,10 +756,12 @@ def _config_from(table: dict[str, object]) -> DynamicDnsConfig:
     ttl_value = ttl if isinstance(ttl, int) and not isinstance(ttl, bool) else DEFAULT_TTL
     if ttl_value != AUTO_TTL and not TTL_MIN <= ttl_value <= TTL_MAX:
         ttl_value = DEFAULT_TTL
+    names = _names_from(table.get("names"))
     return DynamicDnsConfig(
         enabled=_bool(table, "enabled", False),
         ipv6=_bool(table, "ipv6", True),
-        names=_names_from(table.get("names")),
+        names=names,
+        records=_records_from(table.get("records"), names),
         router_status_url=_str(table, "router_status_url"),
         ttl=ttl_value,
     )
@@ -769,6 +901,32 @@ def _normalize_names(names: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(normalized)
 
 
+def _check_records_need_ipv6(ipv6: bool, records: tuple[NameOptions, ...]) -> None:
+    """With IPv6 off no AAAA is published, so a name that is AAAA only or follows a peer would publish nothing."""
+    if ipv6:
+        return
+    for item in records:
+        if item.families == FAMILIES_AAAA or item.ipv6_peer:
+            raise ValueError(
+                f"{item.name} publishes AAAA records, but IPv6 is turned off: turn IPv6 on, or change or clear that "
+                "name's options (send `records` with PUT /settings/dynamic-dns, or edit [dynamic_dns.records])"
+            )
+
+
+def _normalize_records(records: tuple[NameOptions, ...], names: tuple[str, ...]) -> tuple[NameOptions, ...]:
+    """Validated per-name options for `names`, in `names` order, without the ones that are all defaults."""
+    found: dict[str, NameOptions] = {}
+    for item in records:
+        name = _one_name(item.name)
+        if name not in names:
+            raise ValueError(f"options were given for {name}, which is not in the list of names")
+        found[name] = _option_from(
+            name,
+            {"families": item.families, "ipv6_peer": item.ipv6_peer, "ipv6_peer_port": item.ipv6_peer_port},
+        )
+    return tuple(found[name] for name in names if name in found and found[name] != NameOptions(name=name))
+
+
 def _normalize_router_url(value: str) -> str:
     text = value.strip()
     if not text:
@@ -798,6 +956,31 @@ def _one_name(raw: str) -> str:
     return name
 
 
+def _option_from(name: str, raw: object) -> NameOptions:
+    """One name's options from a `[dynamic_dns.records."<name>"]` table. Raises ValueError for a bad setting."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"the options for {name} must be a table")
+    unknown = sorted(set(raw) - {"families", "ipv6_peer", "ipv6_peer_port"})
+    if unknown:
+        raise ValueError(f"unknown setting for {name}: {', '.join(unknown)}")
+    families = raw.get("families", FAMILIES_BOTH)
+    if not isinstance(families, str) or families.strip().lower() not in (FAMILIES_A, FAMILIES_AAAA, FAMILIES_BOTH):
+        raise ValueError(f'families for {name} must be "a", "aaaa" or "both"')
+    families = families.strip().lower()
+    peer_text = raw.get("ipv6_peer", "")
+    if not isinstance(peer_text, str):
+        raise ValueError(f"ipv6_peer for {name} must be an IPv4 address or a MAC address")
+    peer = parse_peer(peer_text)[1] if peer_text.strip() else ""
+    port = raw.get("ipv6_peer_port", 0)
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= _MAX_PORT:
+        raise ValueError(f"ipv6_peer_port for {name} must be a TCP port from 1 to {_MAX_PORT}")
+    if port and not peer:
+        raise ValueError(f"ipv6_peer_port for {name} needs ipv6_peer")
+    if peer and families == FAMILIES_A:
+        raise ValueError(f'ipv6_peer for {name} needs AAAA records, but its families is "a"')
+    return NameOptions(name=name, families=families, ipv6_peer=peer, ipv6_peer_port=port)
+
+
 def _parse_router_ipv4(body: str) -> str | None:
     try:
         data = json.loads(body)
@@ -825,14 +1008,65 @@ def _plain_ipv4(text: str) -> str | None:
     return str(address)
 
 
+def _record_table(item: NameOptions) -> dict[str, object]:
+    """The settings of one name that differ from the defaults, as written to config.toml."""
+    table: dict[str, object] = {}
+    if item.families != FAMILIES_BOTH:
+        table["families"] = item.families
+    if item.ipv6_peer:
+        table["ipv6_peer"] = item.ipv6_peer
+    if item.ipv6_peer_port:
+        table["ipv6_peer_port"] = item.ipv6_peer_port
+    return table
+
+
+def _records_from(raw: object, names: tuple[str, ...]) -> tuple[NameOptions, ...]:
+    """Per-name options from config.toml, leniently: an entry that is not valid or names an unlisted name is
+    dropped, like the other settings read for the timer."""
+    if not isinstance(raw, dict):
+        return ()
+    found: dict[str, NameOptions] = {}
+    for key, value in raw.items():
+        try:
+            name = _one_name(key)
+            if name in names:
+                found[name] = _option_from(name, value)
+        except ValueError:
+            continue
+    return tuple(found[name] for name in names if name in found and found[name] != NameOptions(name=name))
+
+
+def _records_strict(table: dict[str, object], names: tuple[str, ...]) -> tuple[NameOptions, ...]:
+    if "records" not in table:
+        return ()
+    raw = table["records"]
+    if not isinstance(raw, dict):
+        raise ValueError("[dynamic_dns].records must be a table of names")
+    found: dict[str, NameOptions] = {}
+    for key, value in raw.items():
+        name = _one_name(key)
+        if name not in names:
+            raise ValueError(f"[dynamic_dns.records] has settings for {name}, which is not in names")
+        found[name] = _option_from(name, value)
+    return tuple(found[name] for name in names if name in found and found[name] != NameOptions(name=name))
+
+
 def _require_positive_timeout(timeout: float) -> None:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"timeout must be finite and positive, got {timeout}")
 
 
-def _publish_key(config: DynamicDnsConfig, found: DiscoveredAddresses) -> str:
+def _publish_key(config: DynamicDnsConfig, found: DiscoveredAddresses, targets: tuple[_Target, ...]) -> str:
     """The addresses, TTL and names of one publish. A retry of the same publish needs no new snapshot."""
-    return "\n".join((found.ipv4, found.ipv6 or "", str(config.ttl), *config.names))
+    # Names on the defaults (A and AAAA from this host) add nothing, so a key from before #377 still matches.
+    custom = (
+        f"{target.name}={int(target.wants_a)}{int(target.wants_aaaa)}{target.ipv6}"
+        for target in targets
+        if target.peer or not target.wants_a or (config.ipv6 and not target.wants_aaaa)
+    )
+    ipv4 = found.ipv4 if any(target.wants_a for target in targets) else ""
+    ipv6 = found.ipv6 or "" if _uses_host_ipv6(targets) else ""
+    return "\n".join((ipv4, ipv6, str(config.ttl), *config.names, *custom))
 
 
 def _read_if_inet6(path: Path) -> str:
@@ -945,8 +1179,27 @@ def _strict_ttl(table: dict[str, object]) -> int:
     return _normalize_ttl(value)
 
 
+def _resolve_peers(
+    wanted: list[tuple[str, int]],
+    found: DiscoveredAddresses,
+    *,
+    resolve_peer: Callable[..., PeerResult],
+    timeout: float,
+) -> dict[tuple[str, int], PeerResult]:
+    """Resolve each distinct peer once, a few at a time, so many silent peers cannot stretch one run past the
+    timer's period (each unanswered probe waits a few seconds)."""
+    if not wanted:
+        return {}
+
+    def one(key: tuple[str, int]) -> PeerResult:
+        return resolve_peer(key[0], prefixes=found.prefixes, timeout=timeout, port=key[1])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(_PEER_WORKERS, len(wanted))) as pool:
+        return dict(zip(wanted, pool.map(one, wanted), strict=True))
+
+
 def _sync_name(
-    name: str,
+    target: _Target,
     found: DiscoveredAddresses,
     config: DynamicDnsConfig,
     cf_headers: dict[str, str],
@@ -955,47 +1208,44 @@ def _sync_name(
     *,
     dry_run: bool,
 ) -> DynamicDnsNameResult:
+    name = target.name
     service = {"name": name, "server_name": name}
-    if found.ipv4:
-        a_result = sync_dns_address_set(
-            name,
-            service,
-            [found.ipv4],
-            cf_headers,
-            timeout,
-            max_retries,
-            proxied=False,
-            dry_run=dry_run,
-            verify_resolution=not dry_run,
-            verify_noop=not dry_run,
-            ttl=config.ttl,
-            allow_other_family=True,
-        )
-    else:
-        a_result = SyncResult(name, "failed", found.ipv4_error or "no IPv4 address discovered")
-    if found.ipv6_error and config.ipv6:
-        aaaa_status = "failed"
-        aaaa_detail = found.ipv6_error
-        details = [text for text in (_trouble(a_result.status, a_result.detail), aaaa_detail) if text]
-        return DynamicDnsNameResult(
-            a=_family_status(a_result.status),
-            aaaa=aaaa_status,
-            detail="; ".join(details),
-            name=name,
-        )
-    if not config.ipv6 or not found.ipv6:
-        trouble = _trouble(a_result.status, a_result.detail)
-        if trouble:
-            detail = trouble
-        elif config.ipv6:
-            detail = found.ipv6_note
+    a_result: SyncResult | None = None
+    if target.wants_a:
+        if found.ipv4:
+            a_result = sync_dns_address_set(
+                name,
+                service,
+                [found.ipv4],
+                cf_headers,
+                timeout,
+                max_retries,
+                proxied=False,
+                dry_run=dry_run,
+                verify_resolution=not dry_run,
+                verify_noop=not dry_run,
+                ttl=config.ttl,
+                allow_other_family=True,
+            )
+        else:
+            a_result = SyncResult(name, "failed", found.ipv4_error or "no IPv4 address discovered")
+    a_status = _family_status(a_result.status) if a_result is not None else "skipped"
+    a_trouble = _trouble(a_result.status, a_result.detail) if a_result is not None else None
+    if target.wants_aaaa and found.ipv6_error:
+        details = [text for text in (a_trouble, found.ipv6_error) if text]
+        return DynamicDnsNameResult(a=a_status, aaaa="failed", detail="; ".join(details), name=name)
+    if not target.ipv6:
+        if a_trouble:
+            detail = a_trouble
+        elif target.wants_aaaa:
+            detail = target.note
         else:
             detail = ""
-        return DynamicDnsNameResult(a=_family_status(a_result.status), aaaa="skipped", detail=detail, name=name)
+        return DynamicDnsNameResult(a=a_status, aaaa="skipped", detail=detail, name=name)
     aaaa_result = sync_dns_address_set(
         name,
         service,
-        [found.ipv6],
+        [target.ipv6],
         cf_headers,
         timeout,
         max_retries,
@@ -1006,17 +1256,69 @@ def _sync_name(
         ttl=config.ttl,
         allow_other_family=True,
     )
-    details = [
-        text
-        for text in (_trouble(a_result.status, a_result.detail), _trouble(aaaa_result.status, aaaa_result.detail))
-        if text
-    ]
+    details = [text for text in (a_trouble, _trouble(aaaa_result.status, aaaa_result.detail)) if text]
     return DynamicDnsNameResult(
-        a=_family_status(a_result.status),
+        a=a_status,
         aaaa=_family_status(aaaa_result.status),
         detail="; ".join(details),
         name=name,
+        ipv6=target.ipv6,
+        ipv6_source=target.source,
     )
+
+
+def _targets(
+    config: DynamicDnsConfig,
+    found: DiscoveredAddresses,
+    *,
+    resolve_peer: Callable[..., PeerResult],
+    timeout: float,
+) -> tuple[_Target, ...]:
+    """What each configured name should publish this run. Peers are resolved once per distinct peer."""
+    wanted: list[tuple[str, int]] = []
+    for name in config.names:
+        options = config.options_for(name)
+        key = (options.ipv6_peer, options.ipv6_peer_port)
+        wants_aaaa = config.ipv6 and options.families in (FAMILIES_AAAA, FAMILIES_BOTH)
+        if options.ipv6_peer and wants_aaaa and not found.ipv6_error and key not in wanted:
+            wanted.append(key)
+    resolved = _resolve_peers(wanted, found, resolve_peer=resolve_peer, timeout=timeout)
+    targets: list[_Target] = []
+    for name in config.names:
+        options = config.options_for(name)
+        wants_a = options.families in (FAMILIES_A, FAMILIES_BOTH)
+        wants_aaaa = config.ipv6 and options.families in (FAMILIES_AAAA, FAMILIES_BOTH)
+        if not wants_aaaa:
+            targets.append(_Target(name=name, wants_a=wants_a, wants_aaaa=False))
+        elif options.ipv6_peer and found.ipv6_error:
+            # The host's addresses could not be read, so there is no prefix to derive from; _sync_name reports it.
+            targets.append(_Target(name=name, wants_a=wants_a, wants_aaaa=True, peer=True))
+        elif options.ipv6_peer:
+            result = resolved[(options.ipv6_peer, options.ipv6_peer_port)]
+            source = SOURCE_PEER if result.address else ""
+            targets.append(
+                _Target(
+                    name=name,
+                    wants_a=wants_a,
+                    wants_aaaa=True,
+                    ipv6=result.address,
+                    note=result.note,
+                    peer=True,
+                    source=source,
+                )
+            )
+        else:
+            targets.append(
+                _Target(
+                    name=name,
+                    wants_a=wants_a,
+                    wants_aaaa=True,
+                    ipv6=found.ipv6 or "",
+                    note=found.ipv6_note,
+                    source=SOURCE_HOST if found.ipv6 else "",
+                )
+            )
+    return tuple(targets)
 
 
 def _trouble(status: str, detail: str) -> str | None:
@@ -1024,6 +1326,24 @@ def _trouble(status: str, detail: str) -> str | None:
     if status in _QUIET_SYNC:
         return None
     return detail or status
+
+
+def _unchanged_result(target: _Target) -> DynamicDnsNameResult:
+    # A peer that did not answer keeps its reason visible on every run; a host-sourced note stays state-level.
+    detail = target.note if target.peer and target.wants_aaaa and not target.ipv6 else ""
+    return DynamicDnsNameResult(
+        a="unchanged" if target.wants_a else "skipped",
+        aaaa="unchanged" if target.ipv6 else "skipped",
+        detail=detail,
+        name=target.name,
+        ipv6=target.ipv6,
+        ipv6_source=target.source,
+    )
+
+
+def _uses_host_ipv6(targets: tuple[_Target, ...]) -> bool:
+    """True when some name publishes this host's own IPv6 address, as opposed to a peer's or none."""
+    return any(target.wants_aaaa and not target.peer for target in targets)
 
 
 def _write_state(path: Path, state: DynamicDnsState) -> None:
@@ -1037,7 +1357,17 @@ def _write_state(path: Path, state: DynamicDnsState) -> None:
         "ipv4": state.ipv4,
         "ipv6": state.ipv6,
         "ipv6_note": state.ipv6_note,
-        "names": [{"a": item.a, "aaaa": item.aaaa, "detail": item.detail, "name": item.name} for item in state.names],
+        "names": [
+            {
+                "a": item.a,
+                "aaaa": item.aaaa,
+                "detail": item.detail,
+                "ipv6": item.ipv6,
+                "ipv6_source": item.ipv6_source,
+                "name": item.name,
+            }
+            for item in state.names
+        ],
         "ok": state.ok,
         "pending_recovery": state.pending_recovery,
         "snapshot_key": state.snapshot_key,

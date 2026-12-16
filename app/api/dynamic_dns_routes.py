@@ -14,6 +14,7 @@ from app.dynamic_dns import (
     DynamicDnsState,
     DynamicDnsStorageError,
     DynamicDnsUpdate,
+    NameOptions,
     load_dynamic_dns_config_strict,
     load_dynamic_dns_state,
     save_dynamic_dns_config,
@@ -27,6 +28,8 @@ class DynamicDnsConfigIn(BaseModel):
     enabled: bool
     ipv6: bool
     names: list[str]
+    # Omitted keeps the per-name options already saved for the names that remain.
+    records: list[DynamicDnsRecord] | None = None
     router_status_url: str = ""
     ttl: int
 
@@ -35,6 +38,7 @@ class DynamicDnsConfigOut(BaseModel):
     enabled: bool
     ipv6: bool
     names: list[str]
+    records: list[DynamicDnsRecord]
     router_status_url: str
     ttl: int
 
@@ -44,6 +48,15 @@ class DynamicDnsNameOut(BaseModel):
     aaaa: str
     detail: str
     name: str
+    ipv6: str = ""
+    ipv6_source: str = ""
+
+
+class DynamicDnsRecord(BaseModel):
+    name: str
+    families: str = "both"
+    ipv6_peer: str = ""
+    ipv6_peer_port: int = 0
 
 
 class DynamicDnsStateOut(BaseModel):
@@ -89,6 +102,7 @@ def put_dynamic_dns_settings(body: DynamicDnsConfigIn) -> DynamicDnsConfigOut:
                 enabled=body.enabled,
                 ipv6=body.ipv6,
                 names=tuple(body.names),
+                records=_records_in(body.records),
                 router_status_url=body.router_status_url,
                 ttl=body.ttl,
             )
@@ -105,13 +119,37 @@ def _config_out(config: DynamicDnsConfig) -> DynamicDnsConfigOut:
         enabled=config.enabled,
         ipv6=config.ipv6,
         names=list(config.names),
+        records=[
+            DynamicDnsRecord(
+                name=item.name, families=item.families, ipv6_peer=item.ipv6_peer, ipv6_peer_port=item.ipv6_peer_port
+            )
+            for item in config.records
+        ],
         router_status_url=config.router_status_url,
         ttl=config.ttl,
     )
 
 
 def _name_out(item: DynamicDnsNameResult) -> DynamicDnsNameOut:
-    return DynamicDnsNameOut(a=item.a, aaaa=item.aaaa, detail=item.detail, name=item.name)
+    return DynamicDnsNameOut(
+        a=item.a,
+        aaaa=item.aaaa,
+        detail=item.detail,
+        name=item.name,
+        ipv6=item.ipv6,
+        ipv6_source=item.ipv6_source,
+    )
+
+
+def _records_in(records: list[DynamicDnsRecord] | None) -> tuple[NameOptions, ...] | None:
+    if records is None:
+        return None
+    return tuple(
+        NameOptions(
+            name=item.name, families=item.families, ipv6_peer=item.ipv6_peer, ipv6_peer_port=item.ipv6_peer_port
+        )
+        for item in records
+    )
 
 
 def _require_host_guard(caller: str) -> None:

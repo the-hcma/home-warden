@@ -156,8 +156,9 @@ def smtp_send_ready(config: SmtpConfig | None) -> bool:
 
 def _dump_toml(data: dict[str, object]) -> str:
     """Minimal TOML writer for this file's bounded shape: top-level scalars
-    (today: `fqdn`) and `admin_users` (a list of strings) plus at most one level of table nesting (`[smtp]`,
-    `[dynamic_dns]`). A table value may be a scalar or an array of scalars.
+    (today: `fqdn`) and `admin_users` (a list of strings) plus tables (`[smtp]`, `[dynamic_dns]`). A table value
+    may be a scalar or an array of scalars, or one more table of scalars (`[dynamic_dns.records."<name>"]`, the
+    per-name dynamic DNS options), written as its own `[table.sub]` section after the table's own keys.
     Regenerates the file from scratch rather than patching text in place --
     simpler and safer than a partial-text editor for a file this repo fully
     owns the shape of, at the cost of not preserving hand-added comments
@@ -176,7 +177,21 @@ def _dump_toml(data: dict[str, object]) -> str:
         lines.append("")
         lines.append(f"[{_toml_key(table_name)}]")
         for key, value in table.items():
-            lines.append(f"{_toml_key(key)} = {_toml_scalar(value)}")
+            if not isinstance(value, dict):
+                lines.append(f"{_toml_key(key)} = {_toml_scalar(value)}")
+        for key, value in table.items():
+            if not isinstance(value, dict):
+                continue
+            for sub_name, sub_table in value.items():
+                if not isinstance(sub_table, dict):
+                    # Refuse rather than drop it: an unrelated save must not erase a setting it cannot write.
+                    raise TypeError(f"unsupported TOML value in [{table_name}.{key}]: {sub_name!r}")
+                if not sub_table:
+                    continue
+                lines.append("")
+                lines.append(f"[{_toml_key(table_name)}.{_toml_key(key)}.{_toml_key(sub_name)}]")
+                for sub_key, sub_value in sub_table.items():
+                    lines.append(f"{_toml_key(sub_key)} = {_toml_scalar(sub_value)}")
 
     lines.append("")
     return "\n".join(lines)

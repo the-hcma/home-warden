@@ -131,4 +131,9 @@ def main() -> int:
         print(f"dynamic-dns: unchanged ({when})")
     if state.ipv6_note:
         print(f"dynamic-dns: {state.ipv6_note}", file=sys.stderr)
+    for item in state.names:
+        if args.dry_run and item.ipv6:
+            print(f"dynamic-dns: {item.name} AAAA {item.ipv6} ({item.ipv6_source}): {item.aaaa}")
+        elif item.detail and item.aaaa == "skipped":
+            print(f"dynamic-dns: {item.name}: {item.detail}", file=sys.stderr)
     return 0
