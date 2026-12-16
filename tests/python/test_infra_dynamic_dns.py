@@ -443,3 +443,12 @@ def test_a_leftover_aaaa_fails_when_ipv6_is_turned_off(tmp_path: Path) -> None:
         config_path=config,
     )
     assert any("ny.example.com AAAA" in f and "remove it in Cloudflare" in f for f in _failures(results))
+
+
+def test_a_last_check_stamped_in_the_future_fails(tmp_path: Path) -> None:
+    results = _run(tmp_path, age=-3600)
+    assert "in the future" in _failures(results)[0]
+
+
+def test_a_small_clock_skew_is_tolerated(tmp_path: Path) -> None:
+    assert _failures(_run(tmp_path, age=-30)) == []

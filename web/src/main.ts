@@ -3284,7 +3284,7 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   function renderPreview(): void {
     const names = namesInput.value
       .split("\n")
-      .map((name) => name.trim())
+      .map((name) => name.trim().toLowerCase().replace(/\.+$/u, ""))
       .filter((name) => name !== "");
     const ipv4 = live?.ipv4 || "(public IPv4 not known yet)";
     const lines: string[] = [];

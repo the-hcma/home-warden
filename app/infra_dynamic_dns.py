@@ -51,6 +51,7 @@ DEFAULT_MAX_AGE_SEC = 600.0
 MIN_DRIFT_GRACE_SEC = 300.0
 PUBLIC_RESOLVER = "1.1.1.1"
 RESOLVE_TIMEOUT = 5.0
+FUTURE_SKEW_SEC = 300.0
 RESOLVE_WORKERS = 16
 
 # (name, "A" | "AAAA") -> addresses, or None when no resolver could answer.
@@ -174,6 +175,13 @@ def _freshness(state: DynamicDnsState, now: float) -> InfraResult:
     if epoch is None:
         return InfraResult(
             "freshness", f"the last check has no readable time ({state.checked_at!r})", ROLE_DYNAMIC_DNS, "fail"
+        )
+    if epoch > now + FUTURE_SKEW_SEC:
+        return InfraResult(
+            "freshness",
+            f"the last check is stamped {_ago(epoch - now)} in the future (clock skew or a bad write)",
+            ROLE_DYNAMIC_DNS,
+            "fail",
         )
     age = now - epoch
     if age > limit:
