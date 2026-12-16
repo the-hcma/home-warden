@@ -371,3 +371,10 @@ def test_an_unreadable_state_file_still_holds_the_records_of_the_settings(tmp_pa
     )
     assert [r.address for r in results if r.status == "fail"] == ["configuration"]
     assert {"ny.example.com A", "vpn.example.com AAAA"} <= {r.address for r in results if r.status == "skip"}
+
+
+def test_dig_nxdomain_is_an_empty_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.infra_dynamic_dns import _dig_resolver
+
+    _dig_with(monkeypatch, ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 1\n")
+    assert _dig_resolver("gone.example.com", "A") == []
