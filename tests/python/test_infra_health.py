@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +26,7 @@ def _run(
     with (
         patch("app.infra_health.probe_catalog", return_value=results),
         patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+        patch("app.infra_health.probe_dynamic_dns", return_value=[]),
         patch("app.infra_health._send_alert") as send,
     ):
         out = run_infra_health(
@@ -304,3 +306,121 @@ def test_a_catalog_problem_is_not_resolved_while_another_problem_hides_the_catal
     assert all("is resolved" not in call.kwargs["subject"] for call in send.call_args_list)
     _, send = _run(make_home(tmp_path / "c"), state, [], now=3.0)
     assert any("is resolved" in call.kwargs["subject"] for call in send.call_args_list)
+
+
+def test_dynamic_dns_rows_alert_once_and_do_not_flip_between_passes(tmp_path: Path) -> None:
+    from app.infra_dynamic_dns import ROLE_DYNAMIC_DNS
+
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    rows = [
+        InfraResult("freshness", "fresh: the last check ran 60s ago", ROLE_DYNAMIC_DNS, "ok"),
+        InfraResult("last check", "the last check failed: router unreachable", ROLE_DYNAMIC_DNS, "fail"),
+        InfraResult("ny.example.com A", "matches what was published", ROLE_DYNAMIC_DNS, "ok"),
+        InfraResult("ny.example.com AAAA", "matches what was published", ROLE_DYNAMIC_DNS, "ok"),
+    ]
+
+    def run(now: float):
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=rows),
+            patch("app.infra_health._send_alert") as send,
+        ):
+            run_infra_health(
+                home,
+                alert=True,
+                alert_to="ops@example.test",
+                now=now,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        return send
+
+    first = run(1000.0)
+    assert first.call_count == 1
+    assert "last check" in first.call_args.kwargs["subject"]
+    assert run(1300.0).call_count == 0
+    assert run(1600.0).call_count == 0
+
+
+def test_a_stale_dynamic_dns_check_mails_failing_and_then_recovered(tmp_path: Path) -> None:
+    from app.infra_dynamic_dns import probe_dynamic_dns
+
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    config = tmp_path / "config.toml"
+    config.write_text('[dynamic_dns]\nenabled = true\nnames = ["a.example.com"]\nipv6 = false\n', encoding="utf-8")
+    ddns_state = tmp_path / "ddns.json"
+
+    def write(checked_at: str) -> None:
+        ddns_state.write_text(
+            json.dumps(
+                {
+                    "checked_at": checked_at,
+                    "enabled": True,
+                    "ipv4": "203.0.113.7",
+                    "names": [{"a": "unchanged", "aaaa": "skipped", "name": "a.example.com"}],
+                    "ok": True,
+                    "ttl": 120,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def run(now: float):
+        probe = lambda **kw: probe_dynamic_dns(  # noqa: E731
+            **kw,
+            resolver=lambda name, kind: ["203.0.113.7"] if kind == "A" else [],
+            state_path=ddns_state,
+            config_path=config,
+            drift_path=tmp_path / "drift.json",
+        )
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", side_effect=probe),
+            patch("app.infra_health._send_alert") as send,
+        ):
+            run_infra_health(
+                home,
+                alert=True,
+                alert_to="ops@example.test",
+                now=now,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        return send
+
+    moment = 1_800_000_000.0
+    write("2027-01-15T00:00:00Z")  # eight hours before `moment`: stale
+    assert "freshness" in run(moment).call_args.kwargs["subject"]
+    write("2027-01-15T08:00:00Z")
+    fresh = datetime.datetime(2027, 1, 15, 8, 1, 0, tzinfo=datetime.timezone.utc).timestamp()
+    sent = run(fresh)
+    assert sent.call_count == 1
+    assert "recovered" in sent.call_args.kwargs["subject"]
+
+
+def test_the_scheduled_pass_records_the_drift_clock_and_a_dry_run_does_not(tmp_path: Path) -> None:
+    home = make_home(tmp_path / "home")
+    for alert, expected in ((True, True), (False, False)):
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=[]) as probe,
+            patch("app.infra_health._send_alert"),
+        ):
+            run_infra_health(
+                home,
+                alert=alert,
+                alert_to=None,
+                now=1.0,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=tmp_path / "state.json",
+                timeout=1.0,
+            )
+        assert probe.call_args.kwargs["record"] is expected

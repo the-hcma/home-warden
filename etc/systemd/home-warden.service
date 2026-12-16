@@ -29,6 +29,8 @@ EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 # RPZ feed paths only (not infra-health.env): that file may raise CATALOG_HEALTH_TIMEOUT_SEC for the timer, which
 # would also slow GET /health/catalog and /health/infrastructure through the web process.
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-rpz-feeds.env
+# DYNAMIC_DNS_MAX_AGE_SEC / DYNAMIC_DNS_DRIFT_GRACE_SEC, shared with infra-health so the page and the mail agree.
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns-watch.env
 ExecStart="@@REPO_DIR@@/scripts/catalog-health-server"
 Restart=on-failure
 RestartSec=5

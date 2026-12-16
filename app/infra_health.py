@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from app.infra_catalog import read_infra_catalog
+from app.infra_dynamic_dns import probe_dynamic_dns
 from app.infra_probes import InfraResult, probe_catalog
 from app.infra_rpz_freshness import probe_rpz_feeds
 from app.smtp_config import SmtpConfig, smtp_send_ready
@@ -49,6 +50,7 @@ def run_infra_health(
         results.extend(probe_catalog(catalog, timeout=timeout))
         moment = time.time() if now is None else now
         results.extend(probe_rpz_feeds(now=moment))
+        results.extend(probe_dynamic_dns(now=moment, record=alert))
         if alert:
             state = _load_state(state_path)
             _alert_on_changes(

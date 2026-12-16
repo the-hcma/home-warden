@@ -22,6 +22,7 @@ def _main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str], resu
         patch("app.infra_health_cli.enforce_host_guard", return_value=guard),
         patch("app.infra_health.probe_catalog", return_value=results),
         patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+        patch("app.infra_health.probe_dynamic_dns", return_value=[]),
         patch("app.infra_health_cli.load_smtp_config", return_value=None) as load_smtp,
         patch("app.infra_health._send_alert", return_value=True),
     ):
@@ -54,6 +55,7 @@ def test_a_catalog_problem_is_in_the_report_and_makes_the_exit_1(monkeypatch, tm
         patch("app.infra_health_cli.enforce_host_guard", return_value=True),
         patch("app.infra_health.probe_catalog", return_value=[]),
         patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+        patch("app.infra_health.probe_dynamic_dns", return_value=[]),
     ):
         code = infra_health_cli.main()
     report = json.loads(capsys.readouterr().out)

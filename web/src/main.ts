@@ -273,10 +273,17 @@ type InfraViewState = {
   loading: boolean;
   refreshing: boolean;
 };
+type DynamicDnsRecordOptions = {
+  families: string;
+  ipv6_peer: string;
+  ipv6_peer_port: number;
+  name: string;
+};
 type DynamicDnsConfigOut = {
   enabled: boolean;
   ipv6: boolean;
   names: string[];
+  records: DynamicDnsRecordOptions[];
   router_status_url: string;
   ttl: number;
 };
@@ -284,6 +291,8 @@ type DynamicDnsNameOut = {
   a: string;
   aaaa: string;
   detail: string;
+  ipv6: string;
+  ipv6_source: string;
   name: string;
 };
 type DynamicDnsStateOut = {
@@ -2769,14 +2778,13 @@ function mountDnsView(root: HTMLElement): () => void {
     }
     summary.classList.add(check.ok ? "message" : "error-banner");
     const checkedAt = formatTimestamp(check.checked_at);
-    const addresses = [check.ipv4, check.ipv6].filter((address) => address !== "");
-    const addressSummary = addresses.length > 0 ? ` Addresses: ${addresses.join(", ")}.` : "";
+    const addressSummary = ` Public IPv4 of this LAN: ${check.ipv4 || "(unknown)"}.`;
     if (!check.enabled) {
       summary.textContent = `Dynamic DNS is off. Last looked at ${checkedAt}.${addressSummary}`;
     } else if (!check.ok) {
       summary.textContent = `Check failed at ${checkedAt}: ${check.error}${addressSummary}`;
     } else {
-      summary.textContent = `Last check ${checkedAt}. Addresses: ${addresses.join(", ") || "(none)"}.`;
+      summary.textContent = `Last check ${checkedAt}.${addressSummary}`;
     }
     section.append(summary);
     if (check.ipv6_note) {
@@ -2789,7 +2797,7 @@ function mountDnsView(root: HTMLElement): () => void {
       const table = document.createElement("table");
       const header = document.createElement("tr");
       styleTable(table);
-      for (const label of ["Name", "A", "AAAA", "Detail"]) {
+      for (const label of ["Name", "A (public IPv4 of this LAN)", "AAAA (IPv6)", "Detail"]) {
         const cell = document.createElement("th");
         cell.textContent = label;
         styleTableCell(cell, true);
@@ -2798,7 +2806,12 @@ function mountDnsView(root: HTMLElement): () => void {
       table.append(header);
       for (const name of check.names) {
         const row = document.createElement("tr");
-        for (const value of [name.name, name.a, name.aaaa, name.detail]) {
+        const aaaa = name.ipv6
+          ? `${name.ipv6} (${name.ipv6_source === "peer" ? "peer host" : "this host"}, ${aaaaOutcome(name.aaaa)})`
+          : name.aaaa;
+        const published = name.a === "updated" || name.a === "unchanged";
+        const a = published && check.ipv4 ? `${check.ipv4} (${name.a})` : name.a;
+        for (const value of [name.name, a, aaaa, name.detail]) {
           const cell = document.createElement("td");
           cell.textContent = value;
           styleTableCell(cell);
@@ -3196,6 +3209,11 @@ function formatTimestamp(value: Date | null | string | undefined): string {
   return `${local} ${part("timeZoneName")} (${date.toISOString().slice(0, 19)}Z)`;
 }
 
+// An address is published only for these outcomes; any other means it was tried or left alone, not confirmed.
+function aaaaOutcome(status: string): string {
+  return status === "updated" || status === "unchanged" ? status : `unconfirmed: ${status || "n/a"}`;
+}
+
 function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   const card = document.createElement("section");
   const heading = document.createElement("h2");
@@ -3209,13 +3227,20 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   const namesLabel = document.createElement("label");
   const namesInput = document.createElement("textarea");
   const saveButton = document.createElement("button");
+  const previewLabel = document.createElement("label");
+  const previewBox = document.createElement("textarea");
+  const currentLabel = document.createElement("label");
+  const currentBox = document.createElement("textarea");
   let request = 0;
+  let records: DynamicDnsRecordOptions[] = [];
+  let live: DynamicDnsStateOut | null = null;
+  let liveUnavailable = false;
 
   styleSection(card);
   heading.textContent = "Dynamic DNS";
   lead.classList.add("message");
   lead.textContent =
-    "Keep these names pointed at this host. The timer publishes a stable IPv6 address and leaves temporary ones unpublished. The Cloudflare token is the one already in conf/cloudflare.ini.";
+    "Keep these public names pointed at this LAN's public IPv4 address (the one the internet sees, learned from the router or an outside lookup). With IPv6 on, a name also gets an AAAA: this host's own stable IPv6 address by default, or the stable address of another host on the LAN for a name set to follow it (such as the SSH gateway). Temporary IPv6 addresses are never published. The Cloudflare token is the one already in conf/cloudflare.ini.";
   enabledInput.type = "checkbox";
   ipv6Input.type = "checkbox";
   ipv6Input.checked = true;
@@ -3231,6 +3256,18 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   const ttlInput = appendTextInput(form, "Record TTL (seconds)", "120", () => {}, "number");
   const routerInput = appendTextInput(form, "Router status URL (optional)", "", () => {});
   form.append(saveButton);
+  for (const box of [previewBox, currentBox]) {
+    box.readOnly = true;
+    box.rows = 7;
+    box.style.width = "100%";
+    box.style.fontFamily = "monospace";
+  }
+  previewLabel.append("Will publish (read-only, follows the settings above)", document.createElement("br"), previewBox);
+  currentLabel.append("Published at the last check (read-only)", document.createElement("br"), currentBox);
+  for (const input of [enabledInput, ipv6Input, namesInput]) {
+    input.addEventListener("input", renderPreview);
+    input.addEventListener("change", renderPreview);
+  }
   const fields = [enabledInput, ipv6Input, namesInput, ttlInput, routerInput];
   let ready = false;
   const setEditable = (on: boolean): void => {
@@ -3245,22 +3282,89 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
     void save();
   });
   status.textContent = "Loading dynamic DNS settings…";
-  card.append(heading, lead, status, form);
+  card.append(heading, lead, status, currentLabel, previewLabel, form);
   void load();
   return card;
+
+  function renderPreview(): void {
+    const names = namesInput.value
+      .split("\n")
+      .map((name) => name.trim().toLowerCase().replace(/\.+$/u, ""))
+      .filter((name) => name !== "");
+    const ipv4 = live?.ipv4 || "(public IPv4 not known yet)";
+    const lines: string[] = [];
+    if (!enabledInput.checked) {
+      lines.push("Dynamic DNS is off: nothing will be published.");
+      previewBox.value = lines.join("\n");
+      return;
+    }
+    lines.push(`Public IPv4 of this LAN: ${live?.ipv4 || "(not known yet; the first run learns it)"}`);
+    for (const name of names) {
+      const options = records.find((item) => item.name === name);
+      const families = options?.families ?? "both";
+      const parts: string[] = [];
+      if (families !== "aaaa") {
+        parts.push(`A ${ipv4}`);
+      }
+      if (families !== "a") {
+        if (!ipv6Input.checked) {
+          parts.push("AAAA none (IPv6 is off)");
+        } else if (options?.ipv6_peer) {
+          const port = options.ipv6_peer_port ? `, port ${String(options.ipv6_peer_port)} open` : "";
+          // The last check's address may come from another source, so only the placeholder is shown here.
+          parts.push(
+            `AAAA the peer's stable address (host ${options.ipv6_peer}, only while it answers${port})`,
+          );
+        } else {
+          parts.push(`AAAA ${live?.ipv6 || "this host's stable IPv6"} (this host)`);
+        }
+      }
+      lines.push(`${name}: ${parts.join("; ")}`);
+    }
+    if (names.length === 0) {
+      lines.push("No names listed.");
+    }
+    previewBox.value = lines.join("\n");
+  }
+
+  function renderCurrent(): void {
+    if (!live) {
+      currentBox.value = liveUnavailable ? "The last check could not be read." : "No check has run yet.";
+      return;
+    }
+    const rows = live.names.map((item) => {
+      const aaaa = item.ipv6
+        ? `${item.ipv6} (${item.ipv6_source === "peer" ? "peer host" : "this host"}, ${aaaaOutcome(item.aaaa)})`
+        : `no new address (${item.aaaa || "n/a"}; the record in DNS may still hold an older one)`;
+      const published = item.a === "updated" || item.a === "unchanged";
+      return `${item.name}: A ${published ? live?.ipv4 || "?" : `none (${item.a || "n/a"})`}; AAAA ${aaaa}${item.detail ? ` [${item.detail}]` : ""}`;
+    });
+    currentBox.value = [
+      `Last check ${formatTimestamp(live.checked_at)}: ${live.ok ? "ok" : `failed (${live.error})`}`,
+      `Public IPv4 of this LAN: ${live.ipv4 || "unknown"}`,
+      ...rows,
+    ].join("\n");
+  }
 
   async function load(): Promise<void> {
     const current = ++request;
     try {
       const config = await readDynamicDnsConfig();
+      live = await readDynamicDnsState().catch(() => {
+        liveUnavailable = true;
+        return null;
+      });
       if (isDisposed() || current !== request) {
         return;
       }
+      records = config.records;
+      renderCurrent();
       enabledInput.checked = config.enabled;
       ipv6Input.checked = config.ipv6;
       namesInput.value = config.names.join("\n");
       ttlInput.value = String(config.ttl);
       routerInput.value = config.router_status_url;
+      renderPreview();
       ready = true;
       setEditable(true);
       status.classList.remove("error-banner");
@@ -3307,6 +3411,8 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
       namesInput.value = saved.names.join("\n");
       ttlInput.value = String(saved.ttl);
       routerInput.value = saved.router_status_url;
+      records = saved.records;
+      renderPreview();
       status.classList.remove("error-banner");
       status.classList.add("message");
       status.textContent = "Saved. The next timer run uses these settings.";
@@ -3357,7 +3463,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
 
   heading.textContent = "SMTP settings";
   lead.classList.add("message");
-  lead.textContent = "Outgoing email for catalog-health alerts. Send a successful test before saving.";
+  lead.textContent = "Outgoing email for catalog-health and dynamic DNS alerts. Fill in the fields, send a successful test email, then save (the Save button is at the bottom of this card).";
   form.noValidate = true;
   testForm.noValidate = true;
   testHeading.textContent = "Send test email";
@@ -3378,6 +3484,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   const fromAddressInput = appendTextInput(form, "From address", "", markDirty);
 
   const actions = document.createElement("div");
+  const saveHint = document.createElement("p");
   const saveButton = document.createElement("button");
   const deleteButton = document.createElement("button");
   saveButton.type = "button";
@@ -3385,7 +3492,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   deleteButton.type = "button";
   deleteButton.addEventListener("click", deleteSettings);
   actions.append(saveButton, deleteButton);
-  form.append(actions);
+  saveHint.classList.add("message");
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     saveSettings();
@@ -3403,7 +3510,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
 
   styleSection(card);
   currentHost.classList.add("message");
-  card.append(heading, lead, currentHost, statusHost, form, testHeading, testForm);
+  card.append(heading, lead, currentHost, statusHost, form, testHeading, testForm, saveHint, actions);
   root.replaceChildren(card, mountDynamicDnsCard(() => disposed));
 
   updateButtons();
@@ -3681,6 +3788,9 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   function updateButtons(): void {
     saveButton.disabled = !state.testPassed || state.saving || state.loading;
     saveButton.title = state.testPassed ? "" : "Send a successful test email first";
+    saveHint.textContent = state.testPassed
+      ? "Save is available for these settings."
+      : "Save is off until a test email succeeds: fill in the host above, enter a recipient, and send the test email.";
     saveButton.textContent = state.saving ? "Saving…" : "Save SMTP settings";
 
     deleteButton.disabled = state.existing === null || state.deleting || state.loading;
