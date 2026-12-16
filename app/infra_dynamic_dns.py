@@ -61,11 +61,11 @@ def dynamic_dns_drift_path() -> Path:
     return Path(os.environ.get("DYNAMIC_DNS_DRIFT_FILE", str(scratch_dir() / "dynamic-dns-drift.json")))
 
 
-def _held(reason: str) -> list[InfraResult]:
+def _held(reason: str, names: tuple[str, ...] = (), skip: frozenset[str] = frozenset()) -> list[InfraResult]:
     """Skips for the checks that are not run, so their alert state is kept and not mistaken for a recovery."""
-    return [
-        InfraResult(address, reason, ROLE_DYNAMIC_DNS, "skip") for address in ("freshness", "last check", "drift clock")
-    ]
+    addresses = ["freshness", "last check", "drift clock"]
+    addresses.extend(f"{name} {kind}" for name in names for kind in ("A", "AAAA"))
+    return [InfraResult(address, reason, ROLE_DYNAMIC_DNS, "skip") for address in addresses if address not in skip]
 
 
 def probe_dynamic_dns(
@@ -77,7 +77,8 @@ def probe_dynamic_dns(
     state_path: Path | None = None,
     config_path: Path | None = None,
 ) -> list[InfraResult]:
-    """The rows for this host, or one `skip` row when the job was never adopted here. `record` stores drift times."""
+    """The watcher rows for this host. Checks that are not run come back as skips (never alerted, and they keep the
+    alert state of a record), and `record` stores the drift times."""
     moment = time.time() if now is None else now
     try:
         config = load_dynamic_dns_config_strict(config_path)
@@ -87,22 +88,24 @@ def probe_dynamic_dns(
             InfraResult("configuration", f"dynamic DNS settings or state unreadable: {exc}", ROLE_DYNAMIC_DNS, "fail"),
             *_held("not checked"),
         ]
+    state_names = tuple(item.name for item in state.names) if state is not None else ()
+    known = tuple(dict.fromkeys([*config.names, *state_names]))
     if not config.enabled and state is None:
         return [
             InfraResult(
                 "configuration", "dynamic DNS is not enabled on this host (not checked)", ROLE_DYNAMIC_DNS, "skip"
             ),
-            *_held("not checked"),
+            *_held("not checked", known),
         ]
     if not config.enabled:
         return [
             InfraResult("configuration", "dynamic DNS is turned off (not checked)", ROLE_DYNAMIC_DNS, "skip"),
-            *_held("not checked"),
+            *_held("not checked", known),
         ]
     if not config.names:
         return [
             InfraResult("configuration", "dynamic DNS is on but lists no names", ROLE_DYNAMIC_DNS, "fail"),
-            *_held("not checked"),
+            *_held("not checked", known),
         ]
     if state is None:
         return [
@@ -112,7 +115,7 @@ def probe_dynamic_dns(
                 ROLE_DYNAMIC_DNS,
                 "fail",
             ),
-            *_held("not checked"),
+            *_held("not checked", known),
         ]
 
     results = [
@@ -122,15 +125,11 @@ def probe_dynamic_dns(
     ]
     if results[1].status == "ok":
         results.extend(_published(config, state, moment, resolver or _dig_resolver, drift_path, record))
-    else:
-        # Not looked at, which is not the same as fine: a skip keeps the alert state of each record.
-        results.extend(
-            InfraResult(f"{name} {kind}", "not checked while the last check is stale", ROLE_DYNAMIC_DNS, "skip")
-            for name, kind, _ in _wanted(config, state)
-        )
-        results.append(
-            InfraResult("drift clock", "not checked while the last check is stale", ROLE_DYNAMIC_DNS, "skip")
-        )
+    # Whatever was not run (a stale check, a record the job left alone, a pass that does not record) is held as a skip,
+    # which never alerts and keeps a record's alert state instead of reading as a recovery.
+    present = {result.address for result in results}
+    reason = "not checked" if results[1].status == "ok" else "not checked while the last check is stale"
+    results.extend(_held(reason, known, skip=frozenset(present)))
     return results
 
 

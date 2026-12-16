@@ -119,7 +119,7 @@ def test_job_never_adopted_is_skipped(tmp_path: Path) -> None:
         config_path=_config(tmp_path, enabled=False),
         drift_path=tmp_path / "d",
     )
-    assert [r.status for r in results] == ["skip"]
+    assert {r.status for r in results} == {"skip"}
 
 
 def test_enabled_with_no_names_fails(tmp_path: Path) -> None:
@@ -349,3 +349,15 @@ def test_rows_that_are_not_run_are_held_as_skips(tmp_path: Path) -> None:
         drift_path=tmp_path / "d",
     )
     assert {"freshness", "last check", "drift clock"} <= {r.address for r in results if r.status == "skip"}
+
+
+def test_a_record_the_job_left_alone_is_held_as_a_skip(tmp_path: Path) -> None:
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["aaaa"] = "failed"
+    state["names"][0]["ipv6"] = ""
+    path = _write(tmp_path, state, NOW)
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=_config(tmp_path)
+    )
+    held = {r.address for r in results if r.status == "skip"}
+    assert "ny.example.com AAAA" in held
