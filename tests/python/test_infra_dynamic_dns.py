@@ -378,3 +378,10 @@ def test_dig_nxdomain_is_an_empty_answer(monkeypatch: pytest.MonkeyPatch) -> Non
 
     _dig_with(monkeypatch, ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 1\n")
     assert _dig_resolver("gone.example.com", "A") == []
+
+
+def test_a_read_only_view_says_a_new_mismatch_is_not_yet_tracked(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    results = _run(tmp_path, resolver=_answers(table), record=False)
+    assert _failures(results) == []
+    assert any("not yet tracked" in r.detail for r in results)

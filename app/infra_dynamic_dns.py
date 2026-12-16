@@ -248,7 +248,12 @@ def _published(
             rows.append(
                 InfraResult(
                     address,
-                    f"public DNS has {got}, expected {want}; within the {int(grace)}s grace",
+                    f"public DNS has {got}, expected {want}; "
+                    + (
+                        f"within the {int(grace)}s grace"
+                        if key in seen or record
+                        else "not yet tracked (the scheduled infra-health pass times the grace)"
+                    ),
                     ROLE_DYNAMIC_DNS,
                     "ok",
                 )
