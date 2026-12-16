@@ -276,6 +276,7 @@ def test_stale_check_keeps_record_rows_as_skips(tmp_path: Path) -> None:
         "ny.example.com AAAA",
         "vpn.example.com A",
         "vpn.example.com AAAA",
+        "drift clock",
     }
 
 
@@ -291,3 +292,60 @@ def test_an_unsaveable_drift_clock_fails_when_recording(tmp_path: Path) -> None:
         config_path=_config(tmp_path),
     )
     assert any(r.address == "drift clock" and r.status == "fail" for r in results)
+
+
+class _Dig:
+    def __init__(self, stdout: str, returncode: int = 0) -> None:
+        self.stdout, self.returncode = stdout, returncode
+
+
+def _dig_with(monkeypatch: pytest.MonkeyPatch, stdout: str, returncode: int = 0) -> None:
+    import app.infra_dynamic_dns as module
+
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: _Dig(stdout, returncode))
+
+
+def test_dig_servfail_is_no_answer_not_an_empty_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.infra_dynamic_dns import _dig_resolver
+
+    _dig_with(monkeypatch, ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1\n")
+    assert _dig_resolver("a.example.com", "A") is None
+
+
+def test_dig_nxdomain_and_noerror_without_records_are_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.infra_dynamic_dns import _dig_resolver
+
+    _dig_with(monkeypatch, ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n")
+    assert _dig_resolver("a.example.com", "AAAA") == []
+
+
+def test_dig_reads_only_records_of_the_asked_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.infra_dynamic_dns import _dig_resolver
+
+    out = (
+        ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+        "a.example.com. 60 IN CNAME b.example.com.\n"
+        "b.example.com. 60 IN A 203.0.113.7\n"
+    )
+    _dig_with(monkeypatch, out)
+    assert _dig_resolver("a.example.com", "A") == ["203.0.113.7"]
+
+
+def test_dig_failure_or_missing_dig_is_no_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.infra_dynamic_dns as module
+
+    def boom(*args, **kwargs):
+        raise FileNotFoundError("dig")
+
+    monkeypatch.setattr(module.subprocess, "run", boom)
+    assert module._dig_resolver("a.example.com", "A") is None
+
+
+def test_rows_that_are_not_run_are_held_as_skips(tmp_path: Path) -> None:
+    results = probe_dynamic_dns(
+        now=NOW,
+        state_path=tmp_path / "none.json",
+        config_path=_config(tmp_path, enabled=False),
+        drift_path=tmp_path / "d",
+    )
+    assert {"freshness", "last check", "drift clock"} <= {r.address for r in results if r.status == "skip"}

@@ -26,12 +26,13 @@ import ipaddress
 import json
 import math
 import os
+import re
+import subprocess
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from app.catalog_checks import DigUnavailable, _resolve_via_authoritative_ns
 from app.catalog_health_settings import scratch_dir
 from app.dynamic_dns import (
     FAMILIES_A,
@@ -50,7 +51,7 @@ DEFAULT_MAX_AGE_SEC = 600.0
 MIN_DRIFT_GRACE_SEC = 300.0
 PUBLIC_RESOLVER = "1.1.1.1"
 RESOLVE_TIMEOUT = 5.0
-RESOLVE_WORKERS = 8
+RESOLVE_WORKERS = 16
 
 # (name, "A" | "AAAA") -> addresses, or None when no resolver could answer.
 Resolver = Callable[[str, str], list[str] | None]
@@ -58,6 +59,13 @@ Resolver = Callable[[str, str], list[str] | None]
 
 def dynamic_dns_drift_path() -> Path:
     return Path(os.environ.get("DYNAMIC_DNS_DRIFT_FILE", str(scratch_dir() / "dynamic-dns-drift.json")))
+
+
+def _held(reason: str) -> list[InfraResult]:
+    """Skips for the checks that are not run, so their alert state is kept and not mistaken for a recovery."""
+    return [
+        InfraResult(address, reason, ROLE_DYNAMIC_DNS, "skip") for address in ("freshness", "last check", "drift clock")
+    ]
 
 
 def probe_dynamic_dns(
@@ -76,18 +84,26 @@ def probe_dynamic_dns(
         state = load_dynamic_dns_state(state_path)
     except DynamicDnsStorageError as exc:
         return [
-            InfraResult("configuration", f"dynamic DNS settings or state unreadable: {exc}", ROLE_DYNAMIC_DNS, "fail")
+            InfraResult("configuration", f"dynamic DNS settings or state unreadable: {exc}", ROLE_DYNAMIC_DNS, "fail"),
+            *_held("not checked"),
         ]
     if not config.enabled and state is None:
         return [
             InfraResult(
                 "configuration", "dynamic DNS is not enabled on this host (not checked)", ROLE_DYNAMIC_DNS, "skip"
-            )
+            ),
+            *_held("not checked"),
         ]
     if not config.enabled:
-        return [InfraResult("configuration", "dynamic DNS is turned off (not checked)", ROLE_DYNAMIC_DNS, "skip")]
+        return [
+            InfraResult("configuration", "dynamic DNS is turned off (not checked)", ROLE_DYNAMIC_DNS, "skip"),
+            *_held("not checked"),
+        ]
     if not config.names:
-        return [InfraResult("configuration", "dynamic DNS is on but lists no names", ROLE_DYNAMIC_DNS, "fail")]
+        return [
+            InfraResult("configuration", "dynamic DNS is on but lists no names", ROLE_DYNAMIC_DNS, "fail"),
+            *_held("not checked"),
+        ]
     if state is None:
         return [
             InfraResult(
@@ -95,7 +111,8 @@ def probe_dynamic_dns(
                 "dynamic DNS is on but has never recorded a check (is the timer running?)",
                 ROLE_DYNAMIC_DNS,
                 "fail",
-            )
+            ),
+            *_held("not checked"),
         ]
 
     results = [
@@ -110,6 +127,9 @@ def probe_dynamic_dns(
         results.extend(
             InfraResult(f"{name} {kind}", "not checked while the last check is stale", ROLE_DYNAMIC_DNS, "skip")
             for name, kind, _ in _wanted(config, state)
+        )
+        results.append(
+            InfraResult("drift clock", "not checked while the last check is stale", ROLE_DYNAMIC_DNS, "skip")
         )
     return results
 
@@ -171,7 +191,7 @@ def _published(
     next_seen: dict[str, float] = {}
     rows: list[InfraResult] = []
     wanted = _wanted(config, state)
-    # Asked together, so a blocked resolver costs one timeout and not one per name and type.
+    # Asked together (16 at a time), so a blocked resolver costs one timeout per 16 lookups, not one per lookup.
     with ThreadPoolExecutor(max_workers=max(1, min(len(wanted), RESOLVE_WORKERS))) as pool:
         answers = list(pool.map(lambda query: resolver(query[0], query[1]), wanted))
     for (name, kind, expected), found in zip(wanted, answers, strict=True):
@@ -226,10 +246,41 @@ def _published(
 
 
 def _dig_resolver(name: str, kind: str) -> list[str] | None:
-    answers = _resolve_via_authoritative_ns(name, kind, PUBLIC_RESOLVER, RESOLVE_TIMEOUT, tries=1)
-    if answers is None or isinstance(answers, DigUnavailable):
+    """The addresses of `kind` for `name`, `[]` for an answer with no such record, None when there is no answer.
+
+    `dig +short` prints nothing for a SERVFAIL as it does for an empty answer, so the status is read from the reply.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "dig",
+                "+tries=1",
+                f"+time={int(RESOLVE_TIMEOUT)}",
+                "+noall",
+                "+comments",
+                "+answer",
+                f"@{PUBLIC_RESOLVER}",
+                name,
+                kind,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=RESOLVE_TIMEOUT + 2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    return [line for line in answers if line and not line.endswith(".")]  # a CNAME hop is not an address
+    if proc.returncode != 0:
+        return None
+    status = re.search(r"status: (\w+)", proc.stdout)
+    if status is None or status.group(1) not in ("NOERROR", "NXDOMAIN"):
+        return None
+    found: list[str] = []
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[2] == "IN" and fields[3] == kind:
+            found.append(fields[4])
+    return found
 
 
 def _load_drift(path: Path) -> dict[str, float]:
