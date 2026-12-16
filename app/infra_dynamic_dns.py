@@ -205,9 +205,15 @@ def _published(
     grace = _env_seconds("DYNAMIC_DNS_DRIFT_GRACE_SEC", max(MIN_DRIFT_GRACE_SEC, 3.0 * max(state.ttl, 0)))
     path = drift_path or dynamic_dns_drift_path()
     seen = _load_drift(path)
-    next_seen: dict[str, float] = {}
     rows: list[InfraResult] = []
     wanted = _wanted(config, state)
+    # A record not asked about this pass (the job left it alone) keeps its running clock; a name no longer listed
+    # loses it. The ones asked about are rewritten below.
+    asked = tuple(f"{name} {kind} " for name, kind, _ in wanted)
+    listed = tuple(f"{name} " for name in dict.fromkeys([*config.names, *(item.name for item in state.names)]))
+    next_seen: dict[str, float] = {
+        key: value for key, value in seen.items() if key.startswith(listed) and not key.startswith(asked)
+    }
     # Asked together (16 at a time), so a blocked resolver costs one timeout per 16 lookups, not one per lookup.
     with ThreadPoolExecutor(max_workers=max(1, min(len(wanted), RESOLVE_WORKERS))) as pool:
         answers = list(pool.map(lambda query: resolver(query[0], query[1]), wanted))

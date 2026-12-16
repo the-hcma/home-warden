@@ -385,3 +385,61 @@ def test_a_read_only_view_says_a_new_mismatch_is_not_yet_tracked(tmp_path: Path)
     results = _run(tmp_path, resolver=_answers(table), record=False)
     assert _failures(results) == []
     assert any("not yet tracked" in r.detail for r in results)
+
+
+def test_a_record_the_job_left_alone_keeps_its_running_clock(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "AAAA"): ["2001:db8::9"]}
+    _run(tmp_path, resolver=_answers(table), record=True)
+    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    state["names"][0]["aaaa"] = "failed"
+    state["names"][0]["ipv6"] = ""
+    probe_dynamic_dns(
+        now=NOW + 300,
+        record=True,
+        resolver=_answers(table),
+        drift_path=tmp_path / "drift.json",
+        state_path=_write(tmp_path, state, NOW + 300),
+        config_path=tmp_path / "config.toml",
+    )
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
+    assert any(f.startswith("ny.example.com AAAA") for f in _failures(results))
+
+
+def test_aaaa_only_name_is_not_checked_for_an_a(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8").replace('families = "a"', 'families = "aaaa"'), encoding="utf-8"
+    )
+    asked: list[tuple[str, str]] = []
+
+    def resolve(name: str, kind: str) -> list[str] | None:
+        asked.append((name, kind))
+        return GOOD.get((name, kind), [])
+
+    probe_dynamic_dns(
+        now=NOW, resolver=resolve, drift_path=tmp_path / "d", state_path=_state(tmp_path), config_path=config
+    )
+    assert ("vpn.example.com", "A") not in asked
+
+
+def test_a_leftover_aaaa_fails_when_ipv6_is_turned_off(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(config.read_text(encoding="utf-8").replace("ipv6 = true", "ipv6 = false"), encoding="utf-8")
+    table = {**GOOD, ("ny.example.com", "AAAA"): [PEER_V6]}
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["ipv6"] = ""
+    state["names"][0]["aaaa"] = "skipped"
+    path = _write(tmp_path, state, NOW)
+    probe_dynamic_dns(
+        now=NOW, record=True, resolver=_answers(table), drift_path=tmp_path / "d", state_path=path, config_path=config
+    )
+    path = _write(tmp_path, state, NOW + 1200)
+    results = probe_dynamic_dns(
+        now=NOW + 1200,
+        record=True,
+        resolver=_answers(table),
+        drift_path=tmp_path / "d",
+        state_path=path,
+        config_path=config,
+    )
+    assert any("ny.example.com AAAA" in f and "remove it in Cloudflare" in f for f in _failures(results))
