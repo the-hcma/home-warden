@@ -59,6 +59,7 @@ _HOSTNAME = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 _MAX_FETCH_BYTES = 1_048_576
 _MAX_NAMES = 32
 _MAX_PORT = 65535
+_PEER_BUDGET = 90.0
 _PEER_WORKERS = 8
 _PROC_IF_INET6 = Path("/proc/net/if_inet6")
 _QUIET_SYNC = frozenset({"created", "updated", "noop", "would-create", "would-update"})
@@ -1221,6 +1222,14 @@ def _strict_ttl(table: dict[str, object]) -> int:
     return _normalize_ttl(value)
 
 
+def _quiet_detail(target: _Target) -> str:
+    """Why a name published no AAAA this run. For a peer it also says the record already in DNS was not touched, so
+    a silent peer is never read as 'the record was removed or is now correct'."""
+    if target.peer and target.note:
+        return f"{target.note}; any existing AAAA record is left unchanged"
+    return target.note
+
+
 def _resolve_peers(
     wanted: list[tuple[str, int]],
     found: DiscoveredAddresses,
@@ -1232,9 +1241,11 @@ def _resolve_peers(
     timer's period (each unanswered probe waits a few seconds)."""
     if not wanted:
         return {}
+    # One budget for all peers, well under the timer's period: a peer not reached in time is reported as a failure.
+    deadline = time.monotonic() + _PEER_BUDGET
 
     def one(key: tuple[str, int]) -> PeerResult:
-        return resolve_peer(key[0], prefixes=found.prefixes, timeout=timeout, port=key[1])
+        return resolve_peer(key[0], prefixes=found.prefixes, timeout=timeout, port=key[1], deadline=deadline)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(_PEER_WORKERS, len(wanted))) as pool:
         return dict(zip(wanted, pool.map(one, wanted), strict=True))
@@ -1280,7 +1291,7 @@ def _sync_name(
         if a_trouble:
             detail = a_trouble
         elif target.wants_aaaa:
-            detail = target.note
+            detail = _quiet_detail(target)
         else:
             detail = ""
         return DynamicDnsNameResult(a=a_status, aaaa="skipped", detail=detail, name=name)
@@ -1373,7 +1384,7 @@ def _trouble(status: str, detail: str) -> str | None:
 
 def _unchanged_result(target: _Target) -> DynamicDnsNameResult:
     # A peer that did not answer keeps its reason visible on every run; a host-sourced note stays state-level.
-    detail = target.note if target.peer and target.wants_aaaa and not target.ipv6 else ""
+    detail = _quiet_detail(target) if target.peer and target.wants_aaaa and not target.ipv6 else ""
     return DynamicDnsNameResult(
         a="unchanged" if target.wants_a else "skipped",
         aaaa="unchanged" if target.ipv6 else "skipped",

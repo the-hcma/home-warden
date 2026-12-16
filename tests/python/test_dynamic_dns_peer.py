@@ -6,6 +6,7 @@ import ipaddress
 import json
 import socket
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -321,7 +322,7 @@ def test_a_peer_that_does_not_answer_is_not_a_failed_check_and_its_record_is_lef
     assert state.ok and state.error == ""
     assert calls == [("gw.example.com", [IPV4])]
     assert state.names[0].aaaa == "skipped"
-    assert state.names[0].detail == "peer did not answer"
+    assert state.names[0].detail == "peer did not answer; any existing AAAA record is left unchanged"
 
 
 def test_an_unchanged_peer_address_does_not_call_cloudflare_and_a_changed_one_does(tmp_path: Path) -> None:
@@ -344,7 +345,10 @@ def test_a_peer_that_goes_quiet_keeps_its_reason_visible_on_the_next_unchanged_r
     calls: list[tuple[str, list[str]]] = []
     state = _run(tmp_path, config, peer=quiet, calls=calls)
     assert calls == []
-    assert state.names[0].aaaa == "skipped" and state.names[0].detail == "peer did not answer"
+    assert (
+        state.names[0].aaaa == "skipped"
+        and state.names[0].detail == "peer did not answer; any existing AAAA record is left unchanged"
+    )
 
 
 def test_changing_the_record_types_republishes_even_when_the_addresses_are_the_same(tmp_path: Path) -> None:
@@ -685,7 +689,7 @@ def test_names_that_only_follow_a_silent_peer_are_not_a_failed_check_and_need_no
     assert (state.names[0].a, state.names[0].aaaa, state.names[0].detail) == (
         "skipped",
         "skipped",
-        "peer did not answer",
+        "peer did not answer; any existing AAAA record is left unchanged",
     )
     sync.assert_not_called()
     assert alerts == []
@@ -970,7 +974,7 @@ def test_a_peer_name_with_no_prefix_here_fails_but_a_silent_peer_with_a_prefix_d
     quiet, calls = _mixed_run(tmp_path, config, silent, host_v6_flags=0x80)
     assert quiet.ok is True and quiet.error == ""
     assert calls == [("vpn.example.com", [IPV4])]
-    assert quiet.names[0].detail == "peer did not answer"
+    assert quiet.names[0].detail == "peer did not answer; any existing AAAA record is left unchanged"
 
 
 def test_the_probe_socket_has_a_timeout_before_the_first_send() -> None:
@@ -1114,3 +1118,76 @@ def test_a_non_ascii_key_in_a_per_name_table_is_quoted_so_the_file_stays_valid_t
     assert '"familíes" = "a"' in text
     assert tomllib.loads(text)["dynamic_dns"]["records"]["gw.example.com"]["familíes"] == "a"
     assert tomllib.loads(text)["admin_users"] == ["ops"]
+
+
+def test_an_echo_that_cannot_be_sent_is_a_probe_failure_not_silence() -> None:
+    class Unroutable(_FakeSocket):
+        def sendto(self, packet: bytes, address: tuple) -> None:
+            raise OSError("Network is unreachable")
+
+    with patch("app.dynamic_dns_peer.socket.socket", return_value=Unroutable([])):
+        with pytest.raises(PeerProbeError, match="could not send"):
+            icmp6_echo(PEER_V6, 1, attempts=1)
+    result = resolve_peer_ipv6(
+        MAC, prefixes=(PREFIX,), timeout=1, probe=lambda *_a: (_ for _ in ()).throw(PeerProbeError("no route"))
+    )
+    assert result.failed is True and result.address == ""
+
+
+def test_an_unreadable_neighbor_table_is_a_probe_failure_not_an_unknown_mac(tmp_path: Path) -> None:
+    result = resolve_peer_ipv6(
+        PEER_IPV4,
+        prefixes=(PREFIX,),
+        timeout=1,
+        arp_path=tmp_path / "no-such-table",
+        probe=lambda _a, _t: True,
+        nudge=lambda _a: None,
+    )
+    assert result.failed is True and "neighbor table" in result.note
+
+
+def test_a_peer_not_reached_before_the_deadline_is_not_probed_and_is_a_failure() -> None:
+    probed: list[str] = []
+
+    def probe(address: str, _timeout: float) -> bool:
+        probed.append(address)
+        return True
+
+    result = resolve_peer_ipv6(MAC, prefixes=(PREFIX,), timeout=1, probe=probe, deadline=time.monotonic() - 1)
+    assert probed == []
+    assert result.failed is True and "time budget" in result.note
+    ahead = resolve_peer_ipv6(MAC, prefixes=(PREFIX,), timeout=1, probe=probe, deadline=time.monotonic() + 60)
+    assert ahead.address == PEER_V6 and ahead.failed is False
+
+
+def test_every_peer_is_resolved_against_one_shared_future_deadline(tmp_path: Path) -> None:
+    seen: list[float] = []
+
+    def resolve(_peer: str, **kwargs: object) -> PeerResult:
+        seen.append(float(kwargs["deadline"]))  # type: ignore[arg-type]
+        return PeerResult(PEER_V6, "")
+
+    config = _config(
+        "one.example.com",
+        "two.example.com",
+        **{
+            "one": NameOptions(name="one.example.com", ipv6_peer=MAC),
+            "two": NameOptions(name="two.example.com", ipv6_peer="52:54:00:00:00:02"),
+        },
+    )
+    found = DiscoveredAddresses(ipv4=IPV4, ipv6=HOST_V6, ipv6_note="", prefixes=(PREFIX,))
+    before = time.monotonic()
+    _targets(config, found, resolve_peer=resolve, timeout=1)
+    assert len(seen) == 2 and seen[0] == seen[1]
+    assert before + 30 < seen[0] < before + 120
+
+
+def test_a_silent_peer_says_the_existing_record_was_not_touched(tmp_path: Path) -> None:
+    config = _config("gw.example.com", **{"gw": NameOptions(name="gw.example.com", ipv6_peer=MAC)})
+    state = _run(tmp_path, config, peer=PeerResult("", "peer did not answer"), calls=[])
+    assert "left unchanged" in state.names[0].detail
+    host = _config("host.example.com")
+    quiet_host = _run(
+        tmp_path, host, peer=PeerResult("", ""), calls=[], host_v6="2606:4700:4700::1", state_name="h.json"
+    )
+    assert "left unchanged" not in quiet_host.names[0].detail

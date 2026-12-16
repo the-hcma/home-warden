@@ -66,7 +66,7 @@ def icmp6_echo(address: str, timeout: float, *, attempts: int = ECHO_ATTEMPTS) -
     """True when `address` answers an ICMPv6 echo request from that same address.
 
     Raises PeerProbeError when the unprivileged ICMPv6 socket cannot be opened (the kernel's
-    `net.ipv4.ping_group_range` does not include this user's group).
+    `net.ipv4.ping_group_range` does not include this user's group) or an echo cannot be sent at all.
     """
     target = ipaddress.IPv6Address(address)
     wait = min(max(timeout, 0.1), MAX_ATTEMPT_TIMEOUT)
@@ -81,8 +81,9 @@ def icmp6_echo(address: str, timeout: float, *, attempts: int = ECHO_ATTEMPTS) -
             packet = struct.pack("!BBHHH", _ECHO_REQUEST, 0, 0, 0, sequence) + b"home-warden"
             try:
                 sock.sendto(packet, (str(target), 0, 0, 0))
-            except OSError:
-                return False
+            except OSError as exc:
+                # No route, no interface, a firewall refusing the send: a fault on this host, not a silent peer.
+                raise PeerProbeError(f"could not send an ICMPv6 echo to {target}: {exc}") from exc
             deadline = time.monotonic() + wait
             while True:
                 remaining = deadline - time.monotonic()
@@ -136,23 +137,31 @@ def resolve_peer_ipv6(
     nudge: Callable[[str], None] | None = None,
     probe: Callable[[str, float], bool] | None = None,
     port_probe: Callable[[str, int, float], bool] | None = None,
+    deadline: float | None = None,
 ) -> PeerResult:
     """The peer's EUI-64 address in one of this host's stable /64 prefixes, or an empty address and why not.
 
     `prefixes` are this host's current stable global /64 networks (never deprecated or temporary ones), so an old
     prefix after an ISP renumbering is never tried. The lexicographically first address that answers wins.
+
+    `deadline` is a `time.monotonic()` value: an address not yet tried when it passes is not tried, and the result
+    says so as a failure (the run ran out of time, which is not the peer being silent).
     """
     kind, value = parse_peer(peer)
     if not prefixes:
         return PeerResult("", "no stable global IPv6 prefix on this host to derive the peer address from")
-    mac = value if kind == "mac" else _mac_for_ipv4(value, arp_path or ARP_TABLE, nudge or _nudge_ipv4)
-    if mac is None:
-        return PeerResult("", f"the MAC of peer {value} is not known yet (no neighbor entry)")
-    candidates = sorted(eui64_address(ipaddress.IPv6Network(prefix), mac) for prefix in prefixes)
     answer = probe or icmp6_echo
     check_port = port_probe or tcp_port_open
     try:
+        mac = value if kind == "mac" else _mac_for_ipv4(value, arp_path or ARP_TABLE, nudge or _nudge_ipv4)
+        if mac is None:
+            return PeerResult("", f"the MAC of peer {value} is not known yet (no neighbor entry)")
+        candidates = sorted(eui64_address(ipaddress.IPv6Network(prefix), mac) for prefix in prefixes)
         for candidate in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                return PeerResult(
+                    "", f"peer {value} was not probed: the time budget for peer probes ran out", failed=True
+                )
             if not answer(candidate, timeout):
                 continue
             if port and not check_port(candidate, port, timeout):
@@ -194,8 +203,8 @@ def _nudge_ipv4(address: str) -> None:
 def _read_arp(address: str, arp_path: Path) -> str | None:
     try:
         lines = arp_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
+    except OSError as exc:
+        raise PeerProbeError(f"could not read the neighbor table {arp_path}: {exc}") from exc
     for line in lines[1:]:
         fields = line.split()
         if len(fields) < 4 or fields[0] != address:
