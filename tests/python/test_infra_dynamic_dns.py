@@ -452,3 +452,10 @@ def test_a_last_check_stamped_in_the_future_fails(tmp_path: Path) -> None:
 
 def test_a_small_clock_skew_is_tolerated(tmp_path: Path) -> None:
     assert _failures(_run(tmp_path, age=-30)) == []
+
+
+def test_a_mismatch_inside_the_grace_is_a_skip_so_it_never_reads_as_a_recovery(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    results = _run(tmp_path, resolver=_answers(table), record=True)
+    row = next(r for r in results if r.address == "ny.example.com A")
+    assert row.status == "skip"

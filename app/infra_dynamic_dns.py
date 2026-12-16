@@ -269,7 +269,8 @@ def _published(
                         else "not yet tracked (the scheduled infra-health pass times the grace)"
                     ),
                     ROLE_DYNAMIC_DNS,
-                    "ok",
+                    # Not ok: that would read as a recovery of a record that is still wrong. A skip keeps its state.
+                    "skip",
                 )
             )
     if record:
