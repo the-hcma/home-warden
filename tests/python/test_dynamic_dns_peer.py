@@ -884,3 +884,86 @@ def test_turning_ipv6_off_is_refused_while_a_name_needs_it_and_allowed_once_the_
         assert "IPv6 is turned off" in refused.json()["detail"] and "clear" in refused.json()["detail"]
         cleared = client.put("/settings/dynamic-dns", json={**body, "ipv6": False, "records": []})
         assert cleared.status_code == 200 and cleared.json()["records"] == []
+
+
+def test_a_save_that_omits_the_options_refuses_a_saved_entry_it_cannot_read(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    original = (
+        f'[dynamic_dns]\nenabled = true\nnames = ["gw.example.com", "old.example.com"]\n\n'
+        f'[dynamic_dns.records."gw.example.com"]\nipv6_peer = "{MAC}"\nipv6_peer_port = 99999\n\n'
+        f'[dynamic_dns.records."old.example.com"]\nfamilies = "a"\n'
+    )
+    path.write_text(original)
+    with pytest.raises(ValueError, match="port"):
+        save_dynamic_dns_config(
+            DynamicDnsUpdate(
+                enabled=True,
+                ipv6=True,
+                names=("gw.example.com", "old.example.com"),
+                router_status_url="",
+                ttl=300,
+            ),
+            path,
+        )
+    assert path.read_text() == original
+    kept = save_dynamic_dns_config(
+        DynamicDnsUpdate(enabled=True, ipv6=True, names=("old.example.com",), router_status_url="", ttl=300), path
+    )
+    assert kept.records == (NameOptions(name="old.example.com", families="a"),)
+
+
+def _mixed_run(tmp_path: Path, config: DynamicDnsConfig, peer: PeerResult, host_v6_flags: int):
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(HOST_V6, host_v6_flags))
+    calls: list[tuple[str, list[str]]] = []
+
+    def sync(name: str, _service: dict, targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        calls.append((name, targets))
+        return SyncResult(name, "updated", "set")
+
+    with patch("app.dynamic_dns.sync_dns_address_set", side_effect=sync), patch("app.dynamic_dns._snapshot"):
+        state = run_dynamic_dns(
+            config,
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=tmp_path / "state.json",
+            fetch=_agree,
+            proc_if_inet6=proc,
+            alerter=lambda _message: True,
+            resolve_peer=lambda *_a, **_k: peer,
+        )
+    return state, calls
+
+
+def test_an_aaaa_only_host_name_without_an_address_fails_even_when_another_name_publishes(tmp_path: Path) -> None:
+    config = _config(
+        "six.example.com",
+        "vpn.example.com",
+        **{
+            "six": NameOptions(name="six.example.com", families="aaaa"),
+            "vpn": NameOptions(name="vpn.example.com", families="a"),
+        },
+    )
+    state, calls = _mixed_run(tmp_path, config, PeerResult("", ""), host_v6_flags=0x01)
+    assert state.ok is False
+    assert "six.example.com" in state.error and "no stable global IPv6" in state.error
+    assert calls == [("vpn.example.com", [IPV4])]
+
+
+def test_a_peer_name_with_no_prefix_here_fails_but_a_silent_peer_with_a_prefix_does_not(tmp_path: Path) -> None:
+    config = _config(
+        "gw.example.com",
+        "vpn.example.com",
+        **{
+            "gw": NameOptions(name="gw.example.com", families="aaaa", ipv6_peer=MAC),
+            "vpn": NameOptions(name="vpn.example.com", families="a"),
+        },
+    )
+    silent = PeerResult("", "peer did not answer")
+    no_prefix, _calls = _mixed_run(tmp_path, config, silent, host_v6_flags=0x01)
+    assert no_prefix.ok is False and "gw.example.com" in no_prefix.error
+    quiet, calls = _mixed_run(tmp_path, config, silent, host_v6_flags=0x80)
+    assert quiet.ok is True and quiet.error == ""
+    assert calls == [("vpn.example.com", [IPV4])]
+    assert quiet.names[0].detail == "peer did not answer"

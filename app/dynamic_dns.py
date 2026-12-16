@@ -435,6 +435,15 @@ def run_dynamic_dns(
     discovery_errors = [
         text for text in (found.ipv4_error if wants_ipv4 else "", found.ipv6_error if wants_ipv6 else "") if text
     ]
+    # A name that publishes only AAAA has nothing else to fall back on. When this host is why it has no address
+    # (no stable address, or no prefix to derive a peer's from), that is a failure even if other names published.
+    # A peer that simply does not answer is not.
+    if not found.ipv6_error:
+        discovery_errors.extend(
+            f"{target.name}: {target.note or found.ipv6_note}"
+            for target in targets
+            if target.wants_aaaa and not target.wants_a and not target.ipv6 and (not target.peer or not found.prefixes)
+        )
     # Names that only follow a peer that is not answering have nothing to publish, which is not a failed check. It
     # is one only while this host has a prefix to derive from and every AAAA name is a peer name: a missing prefix
     # or a host-sourced name with no address is a fault on this host, and stays a failure.
@@ -581,11 +590,7 @@ def save_dynamic_dns_config(update: DynamicDnsUpdate, path: Path | None = None) 
     def upsert(data: dict[str, object]) -> bool:
         existing = data.get(DYNAMIC_DNS_TABLE)
         # A save that does not mention the per-name options (the settings page) keeps those of the names that remain.
-        kept = (
-            explicit
-            if explicit is not None
-            else _records_from(existing.get("records") if isinstance(existing, dict) else None, config.names)
-        )
+        kept = explicit if explicit is not None else _kept_records(existing, config.names)
         _check_records_need_ipv6(config.ipv6, kept)
         saved[0] = kept
         table: dict[str, object] = {
@@ -911,6 +916,23 @@ def _check_records_need_ipv6(ipv6: bool, records: tuple[NameOptions, ...]) -> No
                 f"{item.name} publishes AAAA records, but IPv6 is turned off: turn IPv6 on, or change or clear that "
                 "name's options (send `records` with PUT /settings/dynamic-dns, or edit [dynamic_dns.records])"
             )
+
+
+def _kept_records(existing: object, names: tuple[str, ...]) -> tuple[NameOptions, ...]:
+    """The saved options of the names that remain, validated strictly: a save that does not mention the options must
+    refuse a saved entry it cannot read, not erase it and change how that name publishes. Entries of names that
+    were removed from the list are dropped."""
+    raw = existing.get("records") if isinstance(existing, dict) else None
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError("[dynamic_dns].records must be a table of names")
+    found: dict[str, NameOptions] = {}
+    for key, value in raw.items():
+        name = _one_name(key)
+        if name in names:
+            found[name] = _option_from(name, value)
+    return tuple(found[name] for name in names if name in found and found[name] != NameOptions(name=name))
 
 
 def _normalize_records(records: tuple[NameOptions, ...], names: tuple[str, ...]) -> tuple[NameOptions, ...]:
