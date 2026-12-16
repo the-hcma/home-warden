@@ -29,6 +29,8 @@ Environment="XDG_CONFIG_HOME=@@XDG_CONFIG_HOME@@"
 Environment="SCRATCH_DIR=@@SCRATCH_DIR@@"
 Environment="HOME_REPO_DIR=@@HOME_REPO_DIR@@"
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env
+# The file the web unit and the dynamic DNS timer load too, so a moved SCRATCH_DIR points all three at one state file.
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 # RPZ_* paths in a dedicated file shared with the web unit (see etc/home-warden-rpz-feeds.env.example).
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-rpz-feeds.env
 # DYNAMIC_DNS_MAX_AGE_SEC / DYNAMIC_DNS_DRIFT_GRACE_SEC, shared with the web unit so both judge alike.

@@ -11,7 +11,7 @@ import pytest
 from app.infra_dynamic_dns import probe_dynamic_dns
 
 NOW = datetime.datetime(2026, 12, 16, 20, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
-PEER_V6 = "2600:4041:5f4a:2800:ce48:3aff:fe09:efa5"
+PEER_V6 = "2001:db8:0:1:ce48:3aff:fe09:efa5"
 
 
 def _iso(seconds_ago: float, now: float = NOW) -> str:
@@ -459,3 +459,13 @@ def test_a_mismatch_inside_the_grace_is_a_skip_so_it_never_reads_as_a_recovery(t
     results = _run(tmp_path, resolver=_answers(table), record=True)
     row = next(r for r in results if r.address == "ny.example.com A")
     assert row.status == "skip"
+
+
+def test_a_first_seen_time_in_the_future_does_not_extend_the_grace(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    # A clock that was ahead when the mismatch was first seen, then corrected an hour back.
+    (tmp_path / "drift.json").write_text(json.dumps({"ny.example.com A 203.0.113.7": NOW + 3600}), encoding="utf-8")
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW)
+    assert _failures(results) == []
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
+    assert any(f.startswith("ny.example.com A") for f in _failures(results))

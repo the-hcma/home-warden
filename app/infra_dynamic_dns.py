@@ -245,7 +245,8 @@ def _published(
             continue
         # The expected address is part of the key: a new publication starts its own grace period.
         key = f"{prefix}{want}"
-        first: float = seen.get(key, now)
+        # A first-seen time ahead of the clock (the clock was corrected backwards) restarts at now.
+        first: float = min(seen.get(key, now), now)
         next_seen[key] = first
         if now - first >= grace:
             hint = "; the job never deletes records, so remove it in Cloudflare" if not expected else ""

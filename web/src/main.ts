@@ -2807,7 +2807,7 @@ function mountDnsView(root: HTMLElement): () => void {
       for (const name of check.names) {
         const row = document.createElement("tr");
         const aaaa = name.ipv6
-          ? `${name.ipv6} (${name.ipv6_source === "peer" ? "peer host" : "this host"}, ${name.aaaa})`
+          ? `${name.ipv6} (${name.ipv6_source === "peer" ? "peer host" : "this host"}, ${aaaaOutcome(name.aaaa)})`
           : name.aaaa;
         const published = name.a === "updated" || name.a === "unchanged";
         const a = published && check.ipv4 ? `${check.ipv4} (${name.a})` : name.a;
@@ -3209,6 +3209,11 @@ function formatTimestamp(value: Date | null | string | undefined): string {
   return `${local} ${part("timeZoneName")} (${date.toISOString().slice(0, 19)}Z)`;
 }
 
+// An address is published only for these outcomes; any other means it was tried or left alone, not confirmed.
+function aaaaOutcome(status: string): string {
+  return status === "updated" || status === "unchanged" ? status : `unconfirmed: ${status || "n/a"}`;
+}
+
 function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   const card = document.createElement("section");
   const heading = document.createElement("h2");
@@ -3329,8 +3334,8 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
     }
     const rows = live.names.map((item) => {
       const aaaa = item.ipv6
-        ? `${item.ipv6} (${item.ipv6_source === "peer" ? "peer host" : "this host"}, ${item.aaaa})`
-        : `none (${item.aaaa || "n/a"})`;
+        ? `${item.ipv6} (${item.ipv6_source === "peer" ? "peer host" : "this host"}, ${aaaaOutcome(item.aaaa)})`
+        : `no new address (${item.aaaa || "n/a"}; the record in DNS may still hold an older one)`;
       const published = item.a === "updated" || item.a === "unchanged";
       return `${item.name}: A ${published ? live?.ipv4 || "?" : `none (${item.a || "n/a"})`}; AAAA ${aaaa}${item.detail ? ` [${item.detail}]` : ""}`;
     });
