@@ -2806,7 +2806,9 @@ function mountDnsView(root: HTMLElement): () => void {
       table.append(header);
       for (const name of check.names) {
         const row = document.createElement("tr");
-        const aaaa = name.ipv6 ? `${name.ipv6} (${name.ipv6_source === "peer" ? "peer host" : "this host"})` : name.aaaa;
+        const aaaa = name.ipv6
+          ? `${name.ipv6} (${name.ipv6_source === "peer" ? "peer host" : "this host"}, ${name.aaaa})`
+          : name.aaaa;
         const published = name.a === "updated" || name.a === "unchanged";
         const a = published && check.ipv4 ? `${check.ipv4} (${name.a})` : name.a;
         for (const value of [name.name, a, aaaa, name.detail]) {
@@ -3227,12 +3229,13 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   let request = 0;
   let records: DynamicDnsRecordOptions[] = [];
   let live: DynamicDnsStateOut | null = null;
+  let liveUnavailable = false;
 
   styleSection(card);
   heading.textContent = "Dynamic DNS";
   lead.classList.add("message");
   lead.textContent =
-    "Keep these public names pointed at this LAN's public IPv4 address (the one the internet sees, learned from the router or an outside lookup). Names that follow another host on the LAN, such as the SSH gateway, also get that host's stable IPv6 address; temporary IPv6 addresses are never published. The Cloudflare token is the one already in conf/cloudflare.ini.";
+    "Keep these public names pointed at this LAN's public IPv4 address (the one the internet sees, learned from the router or an outside lookup). With IPv6 on, a name also gets an AAAA: this host's own stable IPv6 address by default, or the stable address of another host on the LAN for a name set to follow it (such as the SSH gateway). Temporary IPv6 addresses are never published. The Cloudflare token is the one already in conf/cloudflare.ini.";
   enabledInput.type = "checkbox";
   ipv6Input.type = "checkbox";
   ipv6Input.checked = true;
@@ -3319,11 +3322,13 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
 
   function renderCurrent(): void {
     if (!live) {
-      currentBox.value = "No check has run yet.";
+      currentBox.value = liveUnavailable ? "The last check could not be read." : "No check has run yet.";
       return;
     }
     const rows = live.names.map((item) => {
-      const aaaa = item.ipv6 ? `${item.ipv6} (${item.ipv6_source === "peer" ? "peer host" : "this host"})` : "none";
+      const aaaa = item.ipv6
+        ? `${item.ipv6} (${item.ipv6_source === "peer" ? "peer host" : "this host"}, ${item.aaaa})`
+        : `none (${item.aaaa || "n/a"})`;
       const published = item.a === "updated" || item.a === "unchanged";
       return `${item.name}: A ${published ? live?.ipv4 || "?" : `none (${item.a || "n/a"})`}; AAAA ${aaaa}${item.detail ? ` [${item.detail}]` : ""}`;
     });
@@ -3338,7 +3343,10 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
     const current = ++request;
     try {
       const config = await readDynamicDnsConfig();
-      live = await readDynamicDnsState().catch(() => null);
+      live = await readDynamicDnsState().catch(() => {
+        liveUnavailable = true;
+        return null;
+      });
       if (isDisposed() || current !== request) {
         return;
       }
@@ -3774,7 +3782,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
     saveButton.disabled = !state.testPassed || state.saving || state.loading;
     saveButton.title = state.testPassed ? "" : "Send a successful test email first";
     saveHint.textContent = state.testPassed
-      ? "The test passed. Save to use these settings for alerts."
+      ? "Save is available for these settings."
       : "Save is off until a test email succeeds: fill in the host above, enter a recipient, and send the test email.";
     saveButton.textContent = state.saving ? "Saving…" : "Save SMTP settings";
 

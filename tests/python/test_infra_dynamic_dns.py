@@ -129,7 +129,7 @@ def test_enabled_with_no_names_fails(tmp_path: Path) -> None:
         config_path=_config(tmp_path, names=(), options=False),
         drift_path=tmp_path / "d",
     )
-    assert _failures(results) == ["dynamic DNS is on but lists no names"]
+    assert _failures(results) == ["configuration dynamic DNS is on but lists no names"]
 
 
 def test_enabled_with_no_state_fails(tmp_path: Path) -> None:
@@ -153,7 +153,7 @@ def test_stale_check_does_not_resolve_records(tmp_path: Path) -> None:
 
 def test_failed_last_check_carries_the_error(tmp_path: Path) -> None:
     results = _run(tmp_path, ok=False, error="router unreachable")
-    assert _failures(results) == ["the last check failed: router unreachable"]
+    assert _failures(results) == ["last check the last check failed: router unreachable"]
 
 
 def test_alerting_state_fails_even_when_ok(tmp_path: Path) -> None:
@@ -171,7 +171,9 @@ def test_changed_record_fails_after_the_grace(tmp_path: Path) -> None:
     table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
     _run(tmp_path, resolver=_answers(table), record=True)
     results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
-    assert any("A is 198.51.100.1 in public DNS but 203.0.113.7 was published" in f for f in _failures(results))
+    assert any(
+        "ny.example.com A public DNS has 198.51.100.1 but 203.0.113.7 was published" in f for f in _failures(results)
+    )
 
 
 def test_drift_that_fixes_itself_resets_the_clock(tmp_path: Path) -> None:
@@ -186,14 +188,14 @@ def test_deleted_record_fails_after_the_grace(tmp_path: Path) -> None:
     table = {**GOOD, ("ny.example.com", "AAAA"): []}
     _run(tmp_path, resolver=_answers(table), record=True)
     results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
-    assert any(f.startswith("ny.example.com AAAA is none") for f in _failures(results))
+    assert any(f.startswith("ny.example.com AAAA public DNS has none") for f in _failures(results))
 
 
 def test_a_only_name_with_an_unexpected_aaaa_fails(tmp_path: Path) -> None:
     table = {**GOOD, ("vpn.example.com", "AAAA"): ["2001:db8::1"]}
     _run(tmp_path, resolver=_answers(table), record=True)
     results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
-    assert any("vpn.example.com AAAA is 2001:db8::1" in f for f in _failures(results))
+    assert any("vpn.example.com AAAA public DNS has 2001:db8::1" in f for f in _failures(results))
 
 
 def test_a_only_name_is_not_flagged_for_lacking_an_aaaa(tmp_path: Path) -> None:
@@ -220,3 +222,48 @@ def test_max_age_setting_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 def test_invalid_max_age_falls_back_to_the_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DYNAMIC_DNS_MAX_AGE_SEC", "soon")
     assert _failures(_run(tmp_path, age=60)) == []
+
+
+def test_every_row_has_its_own_alert_identity(tmp_path: Path) -> None:
+    results = _run(tmp_path)
+    keys = [(r.role, r.address) for r in results]
+    assert len(keys) == len(set(keys))
+
+
+def test_a_resolver_outage_keeps_the_running_clock(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    _run(tmp_path, resolver=_answers(table), record=True)
+    _run(tmp_path, resolver=lambda name, kind: None, record=True, now=NOW + 600)
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
+    assert any("ny.example.com A" in f for f in _failures(results))
+
+
+def test_a_new_publication_gets_its_own_grace(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    _run(tmp_path, resolver=_answers(table), record=True)
+    # The job then publishes another address; public DNS still shows the old one.
+    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    state["ipv4"] = "203.0.113.99"
+    results = probe_dynamic_dns(
+        now=NOW + 1200,
+        record=True,
+        resolver=_answers(table),
+        drift_path=tmp_path / "drift.json",
+        state_path=_write(tmp_path, state, NOW + 1200),
+        config_path=tmp_path / "config.toml",
+    )
+    assert _failures(results) == []
+
+
+def test_an_unexpected_aaaa_names_the_manual_delete(tmp_path: Path) -> None:
+    table = {**GOOD, ("vpn.example.com", "AAAA"): ["2001:db8::1"]}
+    _run(tmp_path, resolver=_answers(table), record=True)
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
+    assert "remove it in Cloudflare" in _failures(results)[0]
+
+
+def _write(tmp_path: Path, state: dict, now: float) -> Path:
+    state["checked_at"] = _iso(60, now)
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    return path

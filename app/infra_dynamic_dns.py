@@ -14,7 +14,8 @@ Checks, each a row with the role `dynamic-dns`:
   `DYNAMIC_DNS_DRIFT_GRACE_SEC` (default three record TTLs, at least five minutes), so a fresh update that is still
   propagating is not reported. When the resolver cannot be reached the row is a skip, not a failure.
 
-The first sighting of a mismatch is kept in a small file (`DYNAMIC_DNS_DRIFT_FILE`) that only the scheduled
+The first sighting of a mismatch (per name, type and expected address) is kept in a small file
+(`DYNAMIC_DNS_DRIFT_FILE`) that only the scheduled
 `infra-health-check --alert` pass writes; the web page reads it.
 """
 
@@ -27,6 +28,7 @@ import math
 import os
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app.catalog_checks import DigUnavailable, _resolve_via_authoritative_ns
@@ -48,6 +50,7 @@ DEFAULT_MAX_AGE_SEC = 600.0
 MIN_DRIFT_GRACE_SEC = 300.0
 PUBLIC_RESOLVER = "1.1.1.1"
 RESOLVE_TIMEOUT = 5.0
+RESOLVE_WORKERS = 8
 
 # (name, "A" | "AAAA") -> addresses, or None when no resolver could answer.
 Resolver = Callable[[str, str], list[str] | None]
@@ -72,13 +75,15 @@ def probe_dynamic_dns(
         config = load_dynamic_dns_config_strict(config_path)
         state = load_dynamic_dns_state(state_path)
     except DynamicDnsStorageError as exc:
-        return [InfraResult("", f"dynamic DNS settings or state unreadable: {exc}", ROLE_DYNAMIC_DNS, "fail")]
+        return [
+            InfraResult("configuration", f"dynamic DNS settings or state unreadable: {exc}", ROLE_DYNAMIC_DNS, "fail")
+        ]
     if not config.enabled and state is None:
         return [InfraResult("", "dynamic DNS is not enabled on this host (not checked)", ROLE_DYNAMIC_DNS, "skip")]
     if not config.enabled:
         return [InfraResult("", "dynamic DNS is turned off (not checked)", ROLE_DYNAMIC_DNS, "skip")]
     if not config.names:
-        return [InfraResult("", "dynamic DNS is on but lists no names", ROLE_DYNAMIC_DNS, "fail")]
+        return [InfraResult("configuration", "dynamic DNS is on but lists no names", ROLE_DYNAMIC_DNS, "fail")]
     if state is None:
         return [
             InfraResult(
@@ -96,7 +101,9 @@ def _freshness(state: DynamicDnsState, now: float) -> InfraResult:
     limit = _env_seconds("DYNAMIC_DNS_MAX_AGE_SEC", DEFAULT_MAX_AGE_SEC)
     epoch = _epoch(state.checked_at)
     if epoch is None:
-        return InfraResult("", f"the last check has no readable time ({state.checked_at!r})", ROLE_DYNAMIC_DNS, "fail")
+        return InfraResult(
+            "freshness", f"the last check has no readable time ({state.checked_at!r})", ROLE_DYNAMIC_DNS, "fail"
+        )
     age = now - epoch
     if age > limit:
         return InfraResult(
@@ -105,14 +112,14 @@ def _freshness(state: DynamicDnsState, now: float) -> InfraResult:
             ROLE_DYNAMIC_DNS,
             "fail",
         )
-    return InfraResult("", f"fresh: the last check ran {_ago(max(age, 0.0))} ago", ROLE_DYNAMIC_DNS, "ok")
+    return InfraResult("freshness", f"fresh: the last check ran {_ago(max(age, 0.0))} ago", ROLE_DYNAMIC_DNS, "ok")
 
 
 def _last_result(state: DynamicDnsState) -> InfraResult:
     if state.ok and not state.alerting:
-        return InfraResult("", "the last check succeeded", ROLE_DYNAMIC_DNS, "ok")
+        return InfraResult("last check", "the last check succeeded", ROLE_DYNAMIC_DNS, "ok")
     return InfraResult(
-        "", f"the last check failed: {state.error or 'no error text recorded'}", ROLE_DYNAMIC_DNS, "fail"
+        "last check", f"the last check failed: {state.error or 'no error text recorded'}", ROLE_DYNAMIC_DNS, "fail"
     )
 
 
@@ -129,9 +136,10 @@ def _published(
     seen = _load_drift(path)
     next_seen: dict[str, float] = {}
     rows: list[InfraResult] = []
+    wanted: list[tuple[str, str, set[str]]] = []
     for item in state.names:
         options = config.options_for(item.name)
-        checks: list[tuple[str, set[str] | None]] = []
+        checks: list[tuple[str, set[str]]] = []
         if item.a in ("updated", "unchanged") and state.ipv4:
             checks.append(("A", {state.ipv4}))
         if item.ipv6 and item.aaaa in ("updated", "unchanged"):
@@ -140,54 +148,52 @@ def _published(
             checks.append(("AAAA", set()))
         if options.families == FAMILIES_AAAA:
             checks = [check for check in checks if check[0] == "AAAA"]
-        for kind, expected in checks:
-            assert expected is not None
-            found = resolver(item.name, kind)
-            if found is None:
-                rows.append(
-                    InfraResult(
-                        item.name,
-                        f"{kind} could not be checked (no answer from {PUBLIC_RESOLVER})",
-                        ROLE_DYNAMIC_DNS,
-                        "skip",
-                    )
+        wanted.extend((item.name, kind, expected) for kind, expected in checks)
+    # Asked together, so a blocked resolver costs one timeout and not one per name and type.
+    with ThreadPoolExecutor(max_workers=max(1, min(len(wanted), RESOLVE_WORKERS))) as pool:
+        answers = list(pool.map(lambda query: resolver(query[0], query[1]), wanted))
+    for (name, kind, expected), found in zip(wanted, answers, strict=True):
+        address = f"{name} {kind}"
+        prefix = f"{address} "
+        if found is None:
+            # An unanswered question is no evidence either way: keep any clock already running for this record.
+            next_seen.update({key: value for key, value in seen.items() if key.startswith(prefix)})
+            rows.append(
+                InfraResult(
+                    address, f"could not be checked (no answer from {PUBLIC_RESOLVER})", ROLE_DYNAMIC_DNS, "skip"
                 )
-                continue
-            actual = {_ip(address) for address in found}
-            if actual == expected:
-                rows.append(
-                    InfraResult(
-                        item.name,
-                        f"{kind} {', '.join(sorted(actual)) or 'none'} matches what was published",
-                        ROLE_DYNAMIC_DNS,
-                        "ok",
-                    )
+            )
+            continue
+        actual = {_ip(entry) for entry in found}
+        got = ", ".join(sorted(actual)) or "none"
+        want = ", ".join(sorted(expected)) or "none"
+        if actual == expected:
+            rows.append(InfraResult(address, f"{got} matches what was published", ROLE_DYNAMIC_DNS, "ok"))
+            continue
+        # The expected address is part of the key: a new publication starts its own grace period.
+        key = f"{prefix}{want}"
+        first: float = seen.get(key, now)
+        next_seen[key] = first
+        if now - first >= grace:
+            hint = "; the job never deletes records, so remove it in Cloudflare" if not expected else ""
+            rows.append(
+                InfraResult(
+                    address,
+                    f"public DNS has {got} but {want} was published "
+                    f"({_ago(now - first)} so far, grace {int(grace)}s){hint}",
+                    ROLE_DYNAMIC_DNS,
+                    "fail",
                 )
-                continue
-            key = f"{item.name} {kind}"
-            first: float = seen.get(key, now)
-            next_seen[key] = first
-            want = ", ".join(sorted(expected)) or "none"
-            got = ", ".join(sorted(actual)) or "none"
-            if now - first >= grace:
-                rows.append(
-                    InfraResult(
-                        item.name,
-                        f"{kind} is {got} in public DNS but {want} was published "
-                        f"({_ago(now - first)} so far, grace {int(grace)}s)",
-                        ROLE_DYNAMIC_DNS,
-                        "fail",
-                    )
+            )
+        else:
+            rows.append(
+                InfraResult(
+                    address,
+                    f"public DNS has {got}, expected {want}; within the {int(grace)}s grace",
+                    ROLE_DYNAMIC_DNS,
+                    "ok",
                 )
-            else:
-                rows.append(
-                    InfraResult(
-                        item.name,
-                        f"{kind} is {got} in public DNS, expected {want}; within the {int(grace)}s grace",
-                        ROLE_DYNAMIC_DNS,
-                        "ok",
-                    )
-                )
+            )
     if record:
         _store_drift(path, next_seen)
     return rows

@@ -305,3 +305,40 @@ def test_a_catalog_problem_is_not_resolved_while_another_problem_hides_the_catal
     assert all("is resolved" not in call.kwargs["subject"] for call in send.call_args_list)
     _, send = _run(make_home(tmp_path / "c"), state, [], now=3.0)
     assert any("is resolved" in call.kwargs["subject"] for call in send.call_args_list)
+
+
+def test_dynamic_dns_rows_alert_once_and_do_not_flip_between_passes(tmp_path: Path) -> None:
+    from app.infra_dynamic_dns import ROLE_DYNAMIC_DNS
+
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    rows = [
+        InfraResult("freshness", "fresh: the last check ran 60s ago", ROLE_DYNAMIC_DNS, "ok"),
+        InfraResult("last check", "the last check failed: router unreachable", ROLE_DYNAMIC_DNS, "fail"),
+        InfraResult("ny.example.com A", "matches what was published", ROLE_DYNAMIC_DNS, "ok"),
+        InfraResult("ny.example.com AAAA", "matches what was published", ROLE_DYNAMIC_DNS, "ok"),
+    ]
+
+    def run(now: float):
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=rows),
+            patch("app.infra_health._send_alert") as send,
+        ):
+            run_infra_health(
+                home,
+                alert=True,
+                alert_to="ops@example.test",
+                now=now,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        return send
+
+    first = run(1000.0)
+    assert first.call_count == 1
+    assert "last check" in first.call_args.kwargs["subject"]
+    assert run(1300.0).call_count == 0
+    assert run(1600.0).call_count == 0
