@@ -6,13 +6,16 @@ Cloudflare and never runs the job.
 
 Checks, each a row with the role `dynamic-dns`:
 
-- **configuration**: skipped when the job is off and has never run on this host; failing when it is on with no names.
-- **freshness**: the last check is newer than `DYNAMIC_DNS_MAX_AGE_SEC` (default 10 minutes, five missed runs).
+- **configuration**: skipped when the job is off; failing when it is on with no names, or when the last check was made
+  with other settings than these (a publisher that reads a different config file).
+- **freshness**: the last check is newer than `DYNAMIC_DNS_MAX_AGE_SEC` (default 20 minutes, since a full batch can
+  run about 11 minutes).
 - **last result**: the last check succeeded; the row carries the recorded error otherwise.
-- **published records**: per name, a public resolver's A and AAAA match what the last check published.
-  A name that publishes no AAAA must have none. A mismatch fails only after it has lasted
-  `DYNAMIC_DNS_DRIFT_GRACE_SEC` (default three record TTLs, at least five minutes), so a fresh update that is still
-  propagating is not reported. When the resolver cannot be reached the row is a skip, not a failure.
+- **published records**: per name, a public resolver's A and AAAA match what the last check published. A name that
+  publishes no AAAA must have none. A mismatch fails only after it has lasted `DYNAMIC_DNS_DRIFT_GRACE_SEC` (default
+  three record TTLs, at least 30 minutes, since a record that was missing can stay cached as absent for the zone's
+  negative TTL), so a fresh update that is still propagating is not reported. When the resolver cannot be reached the
+  row is a skip, not a failure.
 
 The first sighting of a mismatch (per name, type and expected address) is kept in a small file
 (`DYNAMIC_DNS_DRIFT_FILE`) that only the scheduled
@@ -43,12 +46,13 @@ from app.dynamic_dns import (
     load_dynamic_dns_config_strict,
     load_dynamic_dns_state,
 )
+from app.home_warden_config import config_path as config_file
 from app.infra_probes import InfraResult
 
 ROLE_DYNAMIC_DNS = "dynamic-dns"
 
-DEFAULT_MAX_AGE_SEC = 600.0
-MIN_DRIFT_GRACE_SEC = 300.0
+DEFAULT_MAX_AGE_SEC = 1200.0
+MIN_DRIFT_GRACE_SEC = 1800.0
 PUBLIC_RESOLVER = "1.1.1.1"
 RESOLVE_TIMEOUT = 5.0
 FUTURE_SKEW_SEC = 300.0
@@ -94,9 +98,7 @@ def probe_dynamic_dns(
         problems.append(str(exc))
     if problems:
         # Hold the records of whichever file could still be read, so their alert state is kept.
-        config_names = config.names if config is not None else ()
-        state_listed = tuple(item.name for item in state.names) if state is not None else ()
-        held = tuple(dict.fromkeys([*config_names, *state_listed]))
+        held = tuple(dict.fromkeys(config.names)) if config is not None else ()
         return [
             InfraResult(
                 "configuration",
@@ -107,8 +109,7 @@ def probe_dynamic_dns(
             *_held("not checked", held),
         ]
     assert config is not None  # no problems means both loads ran
-    state_names = tuple(item.name for item in state.names) if state is not None else ()
-    known = tuple(dict.fromkeys([*config.names, *state_names]))
+    known = tuple(dict.fromkeys(config.names))
     if not config.enabled and state is None:
         return [
             InfraResult(
@@ -138,7 +139,7 @@ def probe_dynamic_dns(
         ]
 
     results = [
-        InfraResult("configuration", f"dynamic DNS is on for {len(config.names)} name(s)", ROLE_DYNAMIC_DNS, "ok"),
+        _configuration(config, state, moment, config_path),
         _freshness(state, moment),
         _last_result(state),
     ]
@@ -152,9 +153,41 @@ def probe_dynamic_dns(
     return results
 
 
+def _configuration(config: DynamicDnsConfig, state: DynamicDnsState, now: float, path: Path | None) -> InfraResult:
+    """Fine when the last check was made with the settings this host has. A publisher that reads other settings (a
+    different XDG_CONFIG_HOME) writes fresh, successful, empty state, so the two are compared. A change made in the
+    last `DYNAMIC_DNS_MAX_AGE_SEC` is given that long to reach the next run."""
+    listed = tuple(item.name for item in state.names)
+    if state.enabled and set(listed) == set(config.names):
+        return InfraResult(
+            "configuration", f"dynamic DNS is on for {len(config.names)} name(s)", ROLE_DYNAMIC_DNS, "ok"
+        )
+    try:
+        changed = config_file(path).stat().st_mtime
+    except OSError:
+        changed = 0.0
+    if now - changed < _env_seconds("DYNAMIC_DNS_MAX_AGE_SEC", DEFAULT_MAX_AGE_SEC):
+        return InfraResult(
+            "configuration",
+            "the settings changed recently; waiting for the next check to use them",
+            ROLE_DYNAMIC_DNS,
+            "skip",
+        )
+    return InfraResult(
+        "configuration",
+        "the last check was made with different settings (it is "
+        f"{'enabled' if state.enabled else 'disabled'} with {len(listed)} name(s), these have {len(config.names)}); "
+        "the job may read another config file",
+        ROLE_DYNAMIC_DNS,
+        "fail",
+    )
+
+
 def _wanted(config: DynamicDnsConfig, state: DynamicDnsState) -> list[tuple[str, str, set[str]]]:
     wanted: list[tuple[str, str, set[str]]] = []
     for item in state.names:
+        if item.name not in config.names:
+            continue  # no longer listed: the job does not own it, whatever the last check still says
         options = config.options_for(item.name)
         checks: list[tuple[str, set[str]]] = []
         if item.a in ("updated", "unchanged") and state.ipv4:
@@ -218,7 +251,7 @@ def _published(
     # A record not asked about this pass (the job left it alone) keeps its running clock; a name no longer listed
     # loses it. The ones asked about are rewritten below.
     asked = tuple(f"{name} {kind} " for name, kind, _ in wanted)
-    listed = tuple(f"{name} " for name in dict.fromkeys([*config.names, *(item.name for item in state.names)]))
+    listed = tuple(f"{name} " for name in config.names)
     next_seen: dict[str, float] = {
         key: value for key, value in seen.items() if key.startswith(listed) and not key.startswith(asked)
     }

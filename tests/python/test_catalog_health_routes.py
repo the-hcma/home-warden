@@ -404,3 +404,31 @@ def test_health_infrastructure_includes_dynamic_dns_rows_read_only(tmp_path: Pat
     assert [c["role"] for c in body["checks"]] == ["dynamic-dns"]
     assert body["healthy"] is False
     assert probe.call_args.kwargs.get("record", False) is False
+
+
+def test_health_infrastructure_runs_the_dynamic_dns_lookups_beside_the_catalog_probes(tmp_path: Path) -> None:
+    import threading
+
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    started = threading.Event()
+    seen_during_catalog: list[bool] = []
+
+    def catalog_probe(*args, **kwargs):
+        seen_during_catalog.append(started.wait(timeout=5))
+        return []
+
+    def dynamic_probe(*args, **kwargs):
+        started.set()
+        return []
+
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
+        patch("app.api.catalog_health_routes.probe_catalog", side_effect=catalog_probe),
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", side_effect=dynamic_probe),
+    ):
+        assert client.get("/health/infrastructure").status_code == 200
+    assert seen_during_catalog == [True]

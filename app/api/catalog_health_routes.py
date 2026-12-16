@@ -8,6 +8,7 @@ CLI -- see app/catalog_checks.py's module docstring for scope/non-goals.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 
 from fastapi import APIRouter, HTTPException, Query
@@ -136,9 +137,13 @@ def get_infrastructure_health() -> dict:
         )
     try:
         catalog = read_infra_catalog(home_repo_dir())
-        results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
-        results.extend(probe_rpz_feeds())
-        results.extend(probe_dynamic_dns())
+        # The public-DNS lookups can take seconds when the resolver is blocked, so they run beside the catalog probes
+        # and not after them: the page gives up at 55 seconds.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            dynamic = pool.submit(probe_dynamic_dns)
+            results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
+            results.extend(probe_rpz_feeds())
+            results.extend(dynamic.result())
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     checks = [asdict(r) for r in results]
