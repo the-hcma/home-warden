@@ -1041,11 +1041,14 @@ def test_a_run_that_publishes_nothing_does_not_keep_the_old_snapshot_coverage(tm
 
 
 def _publish_then(tmp_path: Path, first: DynamicDnsConfig, second: DynamicDnsConfig) -> tuple[str, str]:
-    """Publish `first`, then run `second` with no Cloudflare credentials (a run that writes nothing, whether it is
-    skipped as unchanged or fails for the missing credentials). Returns the snapshot key saved after each."""
+    """Publish `first`, then run `second` with a different WAN IPv4 and no Cloudflare credentials, so the second run
+    is not skipped as unchanged and fails for the missing credentials. Returns the snapshot key saved after each."""
     proc = tmp_path / "if_inet6"
     proc.write_text(_proc(HOST_V6))
     state_path = tmp_path / "state.json"
+
+    def other_ipv4(_url: str, _timeout: float) -> str:
+        return "1.2.3.5\n"
 
     def run(config: DynamicDnsConfig, headers: dict[str, str] | None):
         with (
@@ -1058,7 +1061,7 @@ def _publish_then(tmp_path: Path, first: DynamicDnsConfig, second: DynamicDnsCon
                 timeout=1,
                 max_retries=1,
                 state_path=state_path,
-                fetch=_agree,
+                fetch=_agree if headers else other_ipv4,
                 proc_if_inet6=proc,
                 alerter=lambda _message: True,
                 resolve_peer=lambda *_a, **_k: PeerResult("", ""),
@@ -1067,7 +1070,8 @@ def _publish_then(tmp_path: Path, first: DynamicDnsConfig, second: DynamicDnsCon
     assert run(first, {"Authorization": "Bearer t"}).ok
     published = json.loads(state_path.read_text())["snapshot_key"]
     assert published
-    run(second, None)
+    failed = run(second, None)
+    assert failed.ok is False and "credentials" in failed.error
     return published, json.loads(state_path.read_text())["snapshot_key"]
 
 
@@ -1191,3 +1195,111 @@ def test_a_silent_peer_says_the_existing_record_was_not_touched(tmp_path: Path) 
         tmp_path, host, peer=PeerResult("", ""), calls=[], host_v6="2606:4700:4700::1", state_name="h.json"
     )
     assert "left unchanged" not in quiet_host.names[0].detail
+
+
+def test_a_peer_with_no_neighbor_entry_is_not_probed_after_the_budget_ran_out(tmp_path: Path) -> None:
+    result = resolve_peer_ipv6(
+        PEER_IPV4,
+        prefixes=(PREFIX,),
+        timeout=1,
+        arp_path=_arp(tmp_path),
+        nudge=lambda _a: None,
+        probe=lambda _a, _t: True,
+        deadline=time.monotonic() - 1,
+    )
+    assert result.failed is True and "time budget" in result.note
+
+
+def test_a_neighbor_lookup_that_cannot_be_sent_is_a_probe_failure_not_an_unknown_mac(tmp_path: Path) -> None:
+    arp = tmp_path / "arp"
+    arp.write_text(ARP_HEADER)
+    with patch("app.dynamic_dns_peer.socket.socket", side_effect=OSError("Network is unreachable")):
+        result = resolve_peer_ipv6(PEER_IPV4, prefixes=(PREFIX,), timeout=1, arp_path=arp, probe=lambda _a, _t: True)
+    assert result.failed is True and "neighbor lookup" in result.note and "Network is unreachable" in result.note
+
+
+def test_one_address_failing_to_probe_does_not_stop_the_search_for_another(tmp_path: Path) -> None:
+    def probe(address: str, _timeout: float) -> bool:
+        if address == PEER_V6:
+            raise PeerProbeError("no route to the first prefix")
+        return True
+
+    found = resolve_peer_ipv6(MAC, prefixes=(PREFIX, OTHER_PREFIX), timeout=1, probe=probe)
+    assert found == PeerResult(OTHER_PEER_V6, "")
+
+    def all_fail(address: str, _timeout: float) -> bool:
+        raise PeerProbeError(f"no route to {address}")
+
+    failed = resolve_peer_ipv6(MAC, prefixes=(PREFIX, OTHER_PREFIX), timeout=1, probe=all_fail)
+    assert failed.failed is True and PEER_V6 in failed.note and OTHER_PEER_V6 in failed.note
+
+    def silent_then_error(address: str, _timeout: float) -> bool:
+        if address == PEER_V6:
+            return False
+        raise PeerProbeError("no route")
+
+    mixed = resolve_peer_ipv6(MAC, prefixes=(PREFIX, OTHER_PREFIX), timeout=1, probe=silent_then_error)
+    assert mixed.failed is True
+
+
+def test_a_dual_stack_peer_name_with_no_prefix_here_fails_the_check_but_still_publishes_its_a(tmp_path: Path) -> None:
+    config = _config("gw.example.com", **{"gw": NameOptions(name="gw.example.com", ipv6_peer=MAC)})
+    state, calls = _mixed_run(
+        tmp_path, config, PeerResult("", "no stable global IPv6 prefix on this host"), host_v6_flags=0x01
+    )
+    assert state.ok is False and "gw.example.com" in state.error
+    assert calls == [("gw.example.com", [IPV4])]
+    quiet, _calls = _mixed_run(tmp_path, config, PeerResult("", "peer did not answer"), host_v6_flags=0x80)
+    assert quiet.ok is True and quiet.error == ""
+
+
+def test_a_failed_config_read_keeps_the_snapshot_coverage(tmp_path: Path) -> None:
+    from app.dynamic_dns import record_config_failure
+
+    config = _config("a.example.com", "b.example.com")
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(HOST_V6))
+    state_path = tmp_path / "state.json"
+    with (
+        patch("app.dynamic_dns.sync_dns_address_set", return_value=SyncResult("x", "updated", "set")),
+        patch("app.dynamic_dns._snapshot"),
+    ):
+        assert run_dynamic_dns(
+            config,
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=state_path,
+            fetch=_agree,
+            proc_if_inet6=proc,
+            alerter=lambda _message: True,
+        ).ok
+    published = json.loads(state_path.read_text())["snapshot_key"]
+    assert published
+    failure = record_config_failure("config.toml is unreadable", state_path=state_path)
+    assert failure.ok is False
+    assert json.loads(state_path.read_text())["snapshot_key"] == published
+
+
+def test_a_failed_a_sync_does_not_hide_why_the_peer_aaaa_was_left_alone(tmp_path: Path) -> None:
+    config = _config("gw.example.com", **{"gw": NameOptions(name="gw.example.com", ipv6_peer=MAC)})
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(HOST_V6))
+    with (
+        patch("app.dynamic_dns.sync_dns_address_set", return_value=SyncResult("gw.example.com", "failed", "A boom")),
+        patch("app.dynamic_dns._snapshot"),
+    ):
+        state = run_dynamic_dns(
+            config,
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=1,
+            state_path=tmp_path / "state.json",
+            fetch=_agree,
+            proc_if_inet6=proc,
+            alerter=lambda _message: True,
+            resolve_peer=lambda *_a, **_k: PeerResult("", "peer did not answer"),
+        )
+    detail = state.names[0].detail
+    assert "A boom" in detail and "peer did not answer" in detail and "left unchanged" in detail
+    assert state.names[0].a == "failed" and state.names[0].aaaa == "skipped"

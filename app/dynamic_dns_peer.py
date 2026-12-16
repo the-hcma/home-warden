@@ -152,6 +152,9 @@ def resolve_peer_ipv6(
         return PeerResult("", "no stable global IPv6 prefix on this host to derive the peer address from")
     answer = probe or icmp6_echo
     check_port = port_probe or tcp_port_open
+    if deadline is not None and time.monotonic() >= deadline:
+        return PeerResult("", f"peer {value} was not probed: the time budget for peer probes ran out", failed=True)
+    errors: list[str] = []
     try:
         mac = value if kind == "mac" else _mac_for_ipv4(value, arp_path or ARP_TABLE, nudge or _nudge_ipv4)
         if mac is None:
@@ -162,13 +165,20 @@ def resolve_peer_ipv6(
                 return PeerResult(
                     "", f"peer {value} was not probed: the time budget for peer probes ran out", failed=True
                 )
-            if not answer(candidate, timeout):
-                continue
-            if port and not check_port(candidate, port, timeout):
+            try:
+                if not answer(candidate, timeout):
+                    continue
+                if port and not check_port(candidate, port, timeout):
+                    continue
+            except PeerProbeError as exc:
+                # One address failing to probe must not stop the search for another that answers.
+                errors.append(str(exc))
                 continue
             return PeerResult(candidate, "")
     except PeerProbeError as exc:
         return PeerResult("", str(exc), failed=True)
+    if errors:
+        return PeerResult("", "; ".join(errors), failed=True)
     suffix = f" and accept TCP port {port}" if port else ""
     return PeerResult("", f"peer {value} did not answer at {', '.join(candidates)}{suffix}")
 
@@ -195,8 +205,9 @@ def _nudge_ipv4(address: str) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(1.0)
             sock.sendto(b"\0", (address, _NUDGE_PORT))
-    except OSError:
-        return
+    except OSError as exc:
+        # No IPv4 route or interface: this host cannot even ask, which is not the peer being silent.
+        raise PeerProbeError(f"could not send a neighbor lookup to {address}: {exc}") from exc
     time.sleep(_NUDGE_WAIT)
 
 

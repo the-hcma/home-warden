@@ -437,16 +437,19 @@ def run_dynamic_dns(
     discovery_errors = [
         text for text in (found.ipv4_error if wants_ipv4 else "", found.ipv6_error if wants_ipv6 else "") if text
     ]
-    # A name that publishes only AAAA has nothing else to fall back on. When this host is why it has no address
-    # (no stable address, or no prefix to derive a peer's from), that is a failure even if other names published.
-    # A peer that simply does not answer is not.
+    # A name that publishes only AAAA has nothing else to fall back on, so no address because this host has no stable
+    # one is a failure even if other names published. A peer name cannot be probed at all when this host has no
+    # prefix to derive its address from, which is a host fault whether or not the name also publishes an A (the A
+    # still publishes). A peer that simply does not answer, with a prefix available, is not a failure.
     # A probe that cannot run at all is a fault on this host too, whatever else the name publishes.
     discovery_errors.extend(f"{target.name}: {target.fault}" for target in targets if target.fault)
     if not found.ipv6_error:
         discovery_errors.extend(
             f"{target.name}: {target.note or found.ipv6_note}"
             for target in targets
-            if target.wants_aaaa and not target.wants_a and not target.ipv6 and (not target.peer or not found.prefixes)
+            if target.wants_aaaa
+            and not target.ipv6
+            and ((target.peer and not found.prefixes) or (not target.peer and not target.wants_a))
         )
     # Names that only follow a peer that is not answering have nothing to publish, which is not a failed check. It
     # is one only while this host has a prefix to derive from and every AAAA name is a peer name: a missing prefix
@@ -575,7 +578,8 @@ def record_config_failure(
         names=(),
         error=error,
         ok=False,
-        snapshot_key=None,
+        # The config could not be read, so no name was released: keep the snapshot coverage as it was.
+        snapshot_key=previous.snapshot_key if previous is not None else "",
     )
 
 
@@ -1288,7 +1292,10 @@ def _sync_name(
         details = [text for text in (a_trouble, found.ipv6_error) if text]
         return DynamicDnsNameResult(a=a_status, aaaa="failed", detail="; ".join(details), name=name)
     if not target.ipv6:
-        if a_trouble:
+        if target.peer and target.wants_aaaa:
+            # Keep both: why the A failed, and why the AAAA was left alone.
+            detail = "; ".join(text for text in (a_trouble, _quiet_detail(target)) if text)
+        elif a_trouble:
             detail = a_trouble
         elif target.wants_aaaa:
             detail = _quiet_detail(target)
