@@ -98,7 +98,11 @@ def probe_dynamic_dns(
         problems.append(str(exc))
     if problems:
         # Hold the records of whichever file could still be read, so their alert state is kept.
-        held = tuple(dict.fromkeys(config.names)) if config is not None else ()
+        # The names of whichever input could still be read: settings first, else the last check's own list.
+        if config is not None:
+            held = tuple(dict.fromkeys(config.names))
+        else:
+            held = tuple(dict.fromkeys(item.name for item in state.names)) if state is not None else ()
         return [
             InfraResult(
                 "configuration",
@@ -158,6 +162,10 @@ def _configuration(config: DynamicDnsConfig, state: DynamicDnsState, now: float,
     different XDG_CONFIG_HOME) writes fresh, successful, empty state, so the two are compared. A change made in the
     last `DYNAMIC_DNS_MAX_AGE_SEC` is given that long to reach the next run."""
     listed = tuple(item.name for item in state.names)
+    if state.enabled and not state.ok and not listed:
+        # A run that failed before it reached any name (discovery, credentials, snapshot) records none; the
+        # `last check` row carries that error, so comparing names would only add a false second alert.
+        return InfraResult("configuration", "the last check failed before any name was handled", ROLE_DYNAMIC_DNS, "ok")
     if state.enabled and set(listed) == set(config.names):
         return InfraResult(
             "configuration", f"dynamic DNS is on for {len(config.names)} name(s)", ROLE_DYNAMIC_DNS, "ok"

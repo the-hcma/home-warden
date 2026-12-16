@@ -512,3 +512,27 @@ def test_a_name_removed_from_the_settings_is_not_checked(tmp_path: Path) -> None
         now=NOW, resolver=resolve, drift_path=tmp_path / "d", state_path=_state(tmp_path), config_path=config
     )
     assert "vpn.example.com" not in asked
+
+
+def test_unreadable_settings_hold_the_records_of_the_readable_state(tmp_path: Path) -> None:
+    bad = tmp_path / "config.toml"
+    bad.write_text("[dynamic_dns\n", encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=_state(tmp_path), config_path=bad
+    )
+    assert [r.address for r in results if r.status == "fail"] == ["configuration"]
+    assert {"ny.example.com A", "vpn.example.com AAAA"} <= {r.address for r in results if r.status == "skip"}
+
+
+def test_a_run_that_failed_before_any_name_does_not_add_a_configuration_alert(tmp_path: Path) -> None:
+    import os
+
+    config = _config(tmp_path)
+    os.utime(config, (NOW - 7200, NOW - 7200))
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state.update(ok=False, error="no IPv4 address discovered", names=[])
+    path = _write(tmp_path, state, NOW)
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
+    )
+    assert _failures(results) == ["last check the last check failed: no IPv4 address discovered"]
