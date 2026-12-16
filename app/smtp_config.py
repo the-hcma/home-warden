@@ -32,6 +32,7 @@ _UPDATE_ATTEMPTS = 5
 DEFAULT_PORT = 25
 
 _CONFIG_HEADER = "# home-warden web UI config."
+_BARE_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 
 
 class SmtpConfigStorageError(RuntimeError):
@@ -298,8 +299,9 @@ def _str(table: dict[str, object], key: str) -> str:
 
 
 def _toml_key(key: str) -> str:
-    """A TOML key: bare when it is letters, digits, `_` or `-`; otherwise a basic string."""
-    if key and all(char.isalnum() or char in "_-" for char in key):
+    """A TOML key: bare when it is ASCII letters, digits, `_` or `-` (a bare key may not hold any other letter, so
+    `str.isalnum` is not enough); otherwise a basic string."""
+    if key and all(char in _BARE_KEY_CHARS for char in key):
         return key
     return _toml_string(key)
 

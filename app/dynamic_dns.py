@@ -102,6 +102,7 @@ class _Target:
     name: str
     wants_a: bool
     wants_aaaa: bool
+    fault: str = ""
     ipv6: str = ""
     note: str = ""
     peer: bool = False
@@ -438,6 +439,8 @@ def run_dynamic_dns(
     # A name that publishes only AAAA has nothing else to fall back on. When this host is why it has no address
     # (no stable address, or no prefix to derive a peer's from), that is a failure even if other names published.
     # A peer that simply does not answer is not.
+    # A probe that cannot run at all is a fault on this host too, whatever else the name publishes.
+    discovery_errors.extend(f"{target.name}: {target.fault}" for target in targets if target.fault)
     if not found.ipv6_error:
         discovery_errors.extend(
             f"{target.name}: {target.note or found.ipv6_note}"
@@ -1340,6 +1343,7 @@ def _targets(
                     name=name,
                     wants_a=wants_a,
                     wants_aaaa=True,
+                    fault=result.note if result.failed else "",
                     ipv6=result.address,
                     note=result.note,
                     peer=True,

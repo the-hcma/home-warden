@@ -46,6 +46,8 @@ class PeerProbeError(RuntimeError):
 class PeerResult:
     address: str
     note: str
+    # True when the probe could not run at all (a fault on this host), as opposed to a peer that did not answer.
+    failed: bool = False
 
 
 def eui64_address(network: ipaddress.IPv6Network, mac: str) -> str:
@@ -157,7 +159,7 @@ def resolve_peer_ipv6(
                 continue
             return PeerResult(candidate, "")
     except PeerProbeError as exc:
-        return PeerResult("", str(exc))
+        return PeerResult("", str(exc), failed=True)
     suffix = f" and accept TCP port {port}" if port else ""
     return PeerResult("", f"peer {value} did not answer at {', '.join(candidates)}{suffix}")
 

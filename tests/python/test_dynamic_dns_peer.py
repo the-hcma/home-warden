@@ -231,6 +231,9 @@ def test_a_probe_that_cannot_run_is_reported_not_raised() -> None:
 
     result = resolve_peer_ipv6(MAC, prefixes=(PREFIX,), timeout=1, probe=broken)
     assert result.address == "" and "denied" in result.note
+    assert result.failed is True
+    silent = resolve_peer_ipv6(MAC, prefixes=(PREFIX,), timeout=1, probe=lambda _a, _t: False)
+    assert silent.failed is False
 
 
 class _FakeSocket:
@@ -1075,3 +1078,39 @@ def test_a_failed_run_after_a_name_was_released_drops_the_snapshot_coverage(tmp_
     only_b = _config("b.example.com")
     published, after = _publish_then(tmp_path, both, only_b)
     assert published and after == ""
+
+
+def test_a_probe_that_cannot_run_fails_the_check_while_a_silent_peer_does_not(tmp_path: Path) -> None:
+    config = _config(
+        "gw.example.com",
+        "vpn.example.com",
+        **{
+            "gw": NameOptions(name="gw.example.com", ipv6_peer=MAC),
+            "vpn": NameOptions(name="vpn.example.com", families="a"),
+        },
+    )
+    broken = PeerResult("", "could not open an unprivileged ICMPv6 socket: denied", failed=True)
+    state, calls = _mixed_run(tmp_path, config, broken, host_v6_flags=0x80)
+    assert state.ok is False
+    assert "gw.example.com" in state.error and "ICMPv6 socket" in state.error
+    assert ("gw.example.com", [IPV4]) in calls and ("vpn.example.com", [IPV4]) in calls
+    silent, _calls = _mixed_run(tmp_path, config, PeerResult("", "peer did not answer"), host_v6_flags=0x80)
+    assert silent.ok is True and silent.error == ""
+
+
+def test_a_non_ascii_key_in_a_per_name_table_is_quoted_so_the_file_stays_valid_toml(tmp_path: Path) -> None:
+    import tomllib
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'admin_users = ["ops"]\n\n[dynamic_dns]\nenabled = true\nnames = ["gw.example.com"]\n\n'
+        '[dynamic_dns.records."gw.example.com"]\n"familíes" = "a"\n'
+    )
+    with pytest.raises(DynamicDnsStorageError, match="unknown setting"):
+        load_dynamic_dns_config_strict(path)
+    from app.smtp_config import _dump_toml
+
+    text = _dump_toml({"admin_users": ["ops"], "dynamic_dns": {"records": {"gw.example.com": {"familíes": "a"}}}})
+    assert '"familíes" = "a"' in text
+    assert tomllib.loads(text)["dynamic_dns"]["records"]["gw.example.com"]["familíes"] == "a"
+    assert tomllib.loads(text)["admin_users"] == ["ops"]
