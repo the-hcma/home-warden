@@ -80,14 +80,32 @@ def probe_dynamic_dns(
     """The watcher rows for this host. Checks that are not run come back as skips (never alerted, and they keep the
     alert state of a record), and `record` stores the drift times."""
     moment = time.time() if now is None else now
+    problems: list[str] = []
+    config: DynamicDnsConfig | None = None
+    state: DynamicDnsState | None = None
     try:
         config = load_dynamic_dns_config_strict(config_path)
+    except DynamicDnsStorageError as exc:
+        problems.append(str(exc))
+    try:
         state = load_dynamic_dns_state(state_path)
     except DynamicDnsStorageError as exc:
+        problems.append(str(exc))
+    if problems:
+        # Hold the records of whichever file could still be read, so their alert state is kept.
+        config_names = config.names if config is not None else ()
+        state_listed = tuple(item.name for item in state.names) if state is not None else ()
+        held = tuple(dict.fromkeys([*config_names, *state_listed]))
         return [
-            InfraResult("configuration", f"dynamic DNS settings or state unreadable: {exc}", ROLE_DYNAMIC_DNS, "fail"),
-            *_held("not checked"),
+            InfraResult(
+                "configuration",
+                f"dynamic DNS settings or state unreadable: {'; '.join(problems)}",
+                ROLE_DYNAMIC_DNS,
+                "fail",
+            ),
+            *_held("not checked", held),
         ]
+    assert config is not None  # no problems means both loads ran
     state_names = tuple(item.name for item in state.names) if state is not None else ()
     known = tuple(dict.fromkeys([*config.names, *state_names]))
     if not config.enabled and state is None:

@@ -402,3 +402,25 @@ def test_a_stale_dynamic_dns_check_mails_failing_and_then_recovered(tmp_path: Pa
     sent = run(fresh)
     assert sent.call_count == 1
     assert "recovered" in sent.call_args.kwargs["subject"]
+
+
+def test_the_scheduled_pass_records_the_drift_clock_and_a_dry_run_does_not(tmp_path: Path) -> None:
+    home = make_home(tmp_path / "home")
+    for alert, expected in ((True, True), (False, False)):
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=[]) as probe,
+            patch("app.infra_health._send_alert"),
+        ):
+            run_infra_health(
+                home,
+                alert=alert,
+                alert_to=None,
+                now=1.0,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=tmp_path / "state.json",
+                timeout=1.0,
+            )
+        assert probe.call_args.kwargs["record"] is expected

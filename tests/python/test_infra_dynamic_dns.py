@@ -361,3 +361,13 @@ def test_a_record_the_job_left_alone_is_held_as_a_skip(tmp_path: Path) -> None:
     )
     held = {r.address for r in results if r.status == "skip"}
     assert "ny.example.com AAAA" in held
+
+
+def test_an_unreadable_state_file_still_holds_the_records_of_the_settings(tmp_path: Path) -> None:
+    bad = tmp_path / "state.json"
+    bad.write_text("{not json", encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=bad, config_path=_config(tmp_path)
+    )
+    assert [r.address for r in results if r.status == "fail"] == ["configuration"]
+    assert {"ny.example.com A", "vpn.example.com AAAA"} <= {r.address for r in results if r.status == "skip"}

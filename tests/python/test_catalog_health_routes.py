@@ -385,3 +385,22 @@ def test_infrastructure_agreement_is_refused_on_a_host_that_is_not_the_designate
     with patch("app.api.catalog_health_routes.enforce_host_guard", return_value=False):
         resp = client.get("/health/infrastructure/agreement")
     assert resp.status_code == 503
+
+
+def test_health_infrastructure_includes_dynamic_dns_rows_read_only(tmp_path: Path) -> None:
+    from app.infra_probes import InfraResult
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    row = InfraResult("freshness", "stale: the last check ran 3 h ago", "dynamic-dns", "fail")
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
+        patch("app.api.catalog_health_routes.probe_catalog", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", return_value=[row]) as probe,
+    ):
+        body = client.get("/health/infrastructure").json()
+    assert [c["role"] for c in body["checks"]] == ["dynamic-dns"]
+    assert body["healthy"] is False
+    assert probe.call_args.kwargs.get("record", False) is False
