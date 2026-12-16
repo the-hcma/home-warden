@@ -31,6 +31,7 @@ from app.catalog_health_settings import (
 from app.cert_inventory import list_managed_certificates, read_certbot_domains
 from app.infra_agreement import check_agreement
 from app.infra_catalog import read_infra_catalog
+from app.infra_dynamic_dns import probe_dynamic_dns
 from app.infra_probes import probe_catalog
 from app.infra_rpz_freshness import probe_rpz_feeds
 
@@ -137,6 +138,7 @@ def get_infrastructure_health() -> dict:
         catalog = read_infra_catalog(home_repo_dir())
         results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
         results.extend(probe_rpz_feeds())
+        results.extend(probe_dynamic_dns())
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     checks = [asdict(r) for r in results]

@@ -25,6 +25,7 @@ def _run(
     with (
         patch("app.infra_health.probe_catalog", return_value=results),
         patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+        patch("app.infra_health.probe_dynamic_dns", return_value=[]),
         patch("app.infra_health._send_alert") as send,
     ):
         out = run_infra_health(

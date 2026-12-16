@@ -295,6 +295,7 @@ def test_health_infrastructure_reports_checks_and_problems(tmp_path: Path) -> No
         patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path, zones=None)),
         patch("app.api.catalog_health_routes.probe_catalog", return_value=results),
         patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", return_value=[]),
     ):
         resp = client.get("/health/infrastructure")
     assert resp.status_code == 200
@@ -319,6 +320,7 @@ def test_health_infrastructure_healthy_when_every_probe_is_ok(tmp_path: Path) ->
             return_value=[InfraResult("192.0.2.10", "x", "ntp", "ok"), InfraResult("", "n", "dhcp4", "skip")],
         ),
         patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", return_value=[]),
     ):
         body = client.get("/health/infrastructure").json()
     assert body["healthy"] is True and body["problems"] == []
@@ -334,6 +336,7 @@ def test_infrastructure_health_probes_the_services_concurrently(tmp_path) -> Non
         patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
         patch("app.api.catalog_health_routes.probe_catalog", return_value=[]) as probe,
         patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", return_value=[]),
     ):
         resp = client.get("/health/infrastructure")
     assert resp.status_code == 200
@@ -354,6 +357,7 @@ def test_health_infrastructure_appends_rpz_feed_checks(tmp_path: Path) -> None:
         patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
         patch("app.api.catalog_health_routes.probe_catalog", return_value=[]),
         patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=rpz),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", return_value=[]),
     ):
         body = client.get("/health/infrastructure").json()
     roles = [c["role"] for c in body["checks"]]

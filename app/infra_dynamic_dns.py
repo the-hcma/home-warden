@@ -1,0 +1,251 @@
+"""Dynamic DNS watcher for infra-health (#378).
+
+The dynamic DNS job mails its own failures, which only works while it runs. This module checks it from outside:
+it reads the job's settings and last-check state and asks public DNS what is published. It never writes to
+Cloudflare and never runs the job.
+
+Checks, each a row with the role `dynamic-dns`:
+
+- **configuration**: skipped when the job is off and has never run on this host; failing when it is on with no names.
+- **freshness**: the last check is newer than `DYNAMIC_DNS_MAX_AGE_SEC` (default 10 minutes, five missed runs).
+- **last result**: the last check succeeded; the row carries the recorded error otherwise.
+- **published records**: per name, a public resolver's A and AAAA match what the last check published.
+  A name that publishes no AAAA must have none. A mismatch fails only after it has lasted
+  `DYNAMIC_DNS_DRIFT_GRACE_SEC` (default three record TTLs, at least five minutes), so a fresh update that is still
+  propagating is not reported. When the resolver cannot be reached the row is a skip, not a failure.
+
+The first sighting of a mismatch is kept in a small file (`DYNAMIC_DNS_DRIFT_FILE`) that only the scheduled
+`infra-health-check --alert` pass writes; the web page reads it.
+"""
+
+from __future__ import annotations
+
+import datetime
+import ipaddress
+import json
+import math
+import os
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from app.catalog_checks import DigUnavailable, _resolve_via_authoritative_ns
+from app.catalog_health_settings import scratch_dir
+from app.dynamic_dns import (
+    FAMILIES_A,
+    FAMILIES_AAAA,
+    DynamicDnsConfig,
+    DynamicDnsState,
+    DynamicDnsStorageError,
+    load_dynamic_dns_config_strict,
+    load_dynamic_dns_state,
+)
+from app.infra_probes import InfraResult
+
+ROLE_DYNAMIC_DNS = "dynamic-dns"
+
+DEFAULT_MAX_AGE_SEC = 600.0
+MIN_DRIFT_GRACE_SEC = 300.0
+PUBLIC_RESOLVER = "1.1.1.1"
+RESOLVE_TIMEOUT = 5.0
+
+# (name, "A" | "AAAA") -> addresses, or None when no resolver could answer.
+Resolver = Callable[[str, str], list[str] | None]
+
+
+def dynamic_dns_drift_path() -> Path:
+    return Path(os.environ.get("DYNAMIC_DNS_DRIFT_FILE", str(scratch_dir() / "dynamic-dns-drift.json")))
+
+
+def probe_dynamic_dns(
+    *,
+    now: float | None = None,
+    record: bool = False,
+    resolver: Resolver | None = None,
+    drift_path: Path | None = None,
+    state_path: Path | None = None,
+    config_path: Path | None = None,
+) -> list[InfraResult]:
+    """The rows for this host, or one `skip` row when the job was never adopted here. `record` stores drift times."""
+    moment = time.time() if now is None else now
+    try:
+        config = load_dynamic_dns_config_strict(config_path)
+        state = load_dynamic_dns_state(state_path)
+    except DynamicDnsStorageError as exc:
+        return [InfraResult("", f"dynamic DNS settings or state unreadable: {exc}", ROLE_DYNAMIC_DNS, "fail")]
+    if not config.enabled and state is None:
+        return [InfraResult("", "dynamic DNS is not enabled on this host (not checked)", ROLE_DYNAMIC_DNS, "skip")]
+    if not config.enabled:
+        return [InfraResult("", "dynamic DNS is turned off (not checked)", ROLE_DYNAMIC_DNS, "skip")]
+    if not config.names:
+        return [InfraResult("", "dynamic DNS is on but lists no names", ROLE_DYNAMIC_DNS, "fail")]
+    if state is None:
+        return [
+            InfraResult(
+                "", "dynamic DNS is on but has never recorded a check (is the timer running?)", ROLE_DYNAMIC_DNS, "fail"
+            )
+        ]
+
+    results = [_freshness(state, moment), _last_result(state)]
+    if results[0].status == "ok":
+        results.extend(_published(config, state, moment, resolver or _dig_resolver, drift_path, record))
+    return results
+
+
+def _freshness(state: DynamicDnsState, now: float) -> InfraResult:
+    limit = _env_seconds("DYNAMIC_DNS_MAX_AGE_SEC", DEFAULT_MAX_AGE_SEC)
+    epoch = _epoch(state.checked_at)
+    if epoch is None:
+        return InfraResult("", f"the last check has no readable time ({state.checked_at!r})", ROLE_DYNAMIC_DNS, "fail")
+    age = now - epoch
+    if age > limit:
+        return InfraResult(
+            "",
+            f"stale: the last check ran {_ago(age)} ago (limit {int(limit)}s); the timer may have stopped",
+            ROLE_DYNAMIC_DNS,
+            "fail",
+        )
+    return InfraResult("", f"fresh: the last check ran {_ago(max(age, 0.0))} ago", ROLE_DYNAMIC_DNS, "ok")
+
+
+def _last_result(state: DynamicDnsState) -> InfraResult:
+    if state.ok and not state.alerting:
+        return InfraResult("", "the last check succeeded", ROLE_DYNAMIC_DNS, "ok")
+    return InfraResult(
+        "", f"the last check failed: {state.error or 'no error text recorded'}", ROLE_DYNAMIC_DNS, "fail"
+    )
+
+
+def _published(
+    config: DynamicDnsConfig,
+    state: DynamicDnsState,
+    now: float,
+    resolver: Resolver,
+    drift_path: Path | None,
+    record: bool,
+) -> list[InfraResult]:
+    grace = _env_seconds("DYNAMIC_DNS_DRIFT_GRACE_SEC", max(MIN_DRIFT_GRACE_SEC, 3.0 * max(state.ttl, 0)))
+    path = drift_path or dynamic_dns_drift_path()
+    seen = _load_drift(path)
+    next_seen: dict[str, float] = {}
+    rows: list[InfraResult] = []
+    for item in state.names:
+        options = config.options_for(item.name)
+        checks: list[tuple[str, set[str] | None]] = []
+        if item.a in ("updated", "unchanged") and state.ipv4:
+            checks.append(("A", {state.ipv4}))
+        if item.ipv6 and item.aaaa in ("updated", "unchanged"):
+            checks.append(("AAAA", {_ip(item.ipv6)}))
+        elif options.families == FAMILIES_A or not config.ipv6:
+            checks.append(("AAAA", set()))
+        if options.families == FAMILIES_AAAA:
+            checks = [check for check in checks if check[0] == "AAAA"]
+        for kind, expected in checks:
+            assert expected is not None
+            found = resolver(item.name, kind)
+            if found is None:
+                rows.append(
+                    InfraResult(
+                        item.name,
+                        f"{kind} could not be checked (no answer from {PUBLIC_RESOLVER})",
+                        ROLE_DYNAMIC_DNS,
+                        "skip",
+                    )
+                )
+                continue
+            actual = {_ip(address) for address in found}
+            if actual == expected:
+                rows.append(
+                    InfraResult(
+                        item.name,
+                        f"{kind} {', '.join(sorted(actual)) or 'none'} matches what was published",
+                        ROLE_DYNAMIC_DNS,
+                        "ok",
+                    )
+                )
+                continue
+            key = f"{item.name} {kind}"
+            first: float = seen.get(key, now)
+            next_seen[key] = first
+            want = ", ".join(sorted(expected)) or "none"
+            got = ", ".join(sorted(actual)) or "none"
+            if now - first >= grace:
+                rows.append(
+                    InfraResult(
+                        item.name,
+                        f"{kind} is {got} in public DNS but {want} was published "
+                        f"({_ago(now - first)} so far, grace {int(grace)}s)",
+                        ROLE_DYNAMIC_DNS,
+                        "fail",
+                    )
+                )
+            else:
+                rows.append(
+                    InfraResult(
+                        item.name,
+                        f"{kind} is {got} in public DNS, expected {want}; within the {int(grace)}s grace",
+                        ROLE_DYNAMIC_DNS,
+                        "ok",
+                    )
+                )
+    if record:
+        _store_drift(path, next_seen)
+    return rows
+
+
+def _dig_resolver(name: str, kind: str) -> list[str] | None:
+    answers = _resolve_via_authoritative_ns(name, kind, PUBLIC_RESOLVER, RESOLVE_TIMEOUT, tries=1)
+    if answers is None or isinstance(answers, DigUnavailable):
+        return None
+    return [line for line in answers if line and not line.endswith(".")]  # a CNAME hop is not an address
+
+
+def _load_drift(path: Path) -> dict[str, float]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
+def _store_drift(path: Path, seen: dict[str, float]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(seen, sort_keys=True), encoding="utf-8")
+        temp.replace(path)
+    except OSError:
+        return  # losing the first-seen time only restarts the grace period
+
+
+def _ip(text: str) -> str:
+    try:
+        return str(ipaddress.ip_address(text.strip()))
+    except ValueError:
+        return text.strip()
+
+
+def _epoch(text: str) -> float | None:
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _ago(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds < 120:
+        return f"{seconds}s"
+    if seconds < 7200:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h"
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default

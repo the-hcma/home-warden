@@ -1,0 +1,222 @@
+"""Dynamic DNS watcher for infra-health (#378): injected settings, state, clock and resolver, so it runs offline."""
+
+from __future__ import annotations
+
+import datetime
+import json
+from pathlib import Path
+
+import pytest
+
+from app.infra_dynamic_dns import probe_dynamic_dns
+
+NOW = datetime.datetime(2026, 12, 16, 20, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+PEER_V6 = "2600:4041:5f4a:2800:ce48:3aff:fe09:efa5"
+
+
+def _iso(seconds_ago: float, now: float = NOW) -> str:
+    return datetime.datetime.fromtimestamp(now - seconds_ago, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _config(
+    tmp_path: Path,
+    *,
+    enabled: bool = True,
+    names: tuple[str, ...] = ("ny.example.com", "vpn.example.com"),
+    options: bool = True,
+) -> Path:
+    path = tmp_path / "config.toml"
+    listed = ", ".join(f'"{name}"' for name in names)
+    path.write_text(
+        f"[dynamic_dns]\nenabled = {str(enabled).lower()}\nnames = [{listed}]\nipv6 = true\nttl = 120\n"
+        + ('\n[dynamic_dns.records."vpn.example.com"]\nfamilies = "a"\n' if options else ""),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _state(
+    tmp_path: Path, *, now: float = NOW, age: float = 60, ok: bool = True, error: str = "", alerting: bool = False
+) -> Path:
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "alerting": alerting,
+                "checked_at": _iso(age, now),
+                "enabled": True,
+                "error": error,
+                "ipv4": "203.0.113.7",
+                "ipv6": "",
+                "ipv6_note": "",
+                "names": [
+                    {
+                        "a": "unchanged",
+                        "aaaa": "unchanged",
+                        "detail": "",
+                        "ipv6": PEER_V6,
+                        "ipv6_source": "peer",
+                        "name": "ny.example.com",
+                    },
+                    {
+                        "a": "unchanged",
+                        "aaaa": "skipped",
+                        "detail": "",
+                        "ipv6": "",
+                        "ipv6_source": "",
+                        "name": "vpn.example.com",
+                    },
+                ],
+                "ok": ok,
+                "ttl": 120,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _answers(table: dict[tuple[str, str], list[str] | None]):
+    def resolve(name: str, kind: str) -> list[str] | None:
+        return table.get((name, kind), [])
+
+    return resolve
+
+
+GOOD = {
+    ("ny.example.com", "A"): ["203.0.113.7"],
+    ("ny.example.com", "AAAA"): [PEER_V6],
+    ("vpn.example.com", "A"): ["203.0.113.7"],
+    ("vpn.example.com", "AAAA"): [],
+}
+
+
+def _run(tmp_path: Path, *, resolver=None, now: float = NOW, record: bool = False, **state_args):
+    return probe_dynamic_dns(
+        now=now,
+        record=record,
+        resolver=resolver or _answers(GOOD),
+        drift_path=tmp_path / "drift.json",
+        state_path=_state(tmp_path, now=now, **state_args),
+        config_path=_config(tmp_path),
+    )
+
+
+def _failures(results) -> list[str]:
+    return [f"{r.address} {r.detail}".strip() for r in results if r.status == "fail"]
+
+
+def test_healthy_job_has_no_failures(tmp_path: Path) -> None:
+    results = _run(tmp_path)
+    assert _failures(results) == []
+    assert {r.role for r in results} == {"dynamic-dns"}
+
+
+def test_job_never_adopted_is_skipped(tmp_path: Path) -> None:
+    results = probe_dynamic_dns(
+        now=NOW,
+        state_path=tmp_path / "missing.json",
+        config_path=_config(tmp_path, enabled=False),
+        drift_path=tmp_path / "d",
+    )
+    assert [r.status for r in results] == ["skip"]
+
+
+def test_enabled_with_no_names_fails(tmp_path: Path) -> None:
+    results = probe_dynamic_dns(
+        now=NOW,
+        state_path=_state(tmp_path),
+        config_path=_config(tmp_path, names=(), options=False),
+        drift_path=tmp_path / "d",
+    )
+    assert _failures(results) == ["dynamic DNS is on but lists no names"]
+
+
+def test_enabled_with_no_state_fails(tmp_path: Path) -> None:
+    results = probe_dynamic_dns(
+        now=NOW, state_path=tmp_path / "missing.json", config_path=_config(tmp_path), drift_path=tmp_path / "d"
+    )
+    assert "never recorded a check" in _failures(results)[0]
+
+
+def test_stale_check_fails_and_says_how_long(tmp_path: Path) -> None:
+    results = _run(tmp_path, age=3 * 3600)
+    assert "stale: the last check ran 3 h ago" in _failures(results)[0]
+
+
+def test_stale_check_does_not_resolve_records(tmp_path: Path) -> None:
+    def explode(name: str, kind: str) -> list[str] | None:
+        raise AssertionError("must not resolve when the check is stale")
+
+    assert _failures(_run(tmp_path, age=3 * 3600, resolver=explode))
+
+
+def test_failed_last_check_carries_the_error(tmp_path: Path) -> None:
+    results = _run(tmp_path, ok=False, error="router unreachable")
+    assert _failures(results) == ["the last check failed: router unreachable"]
+
+
+def test_alerting_state_fails_even_when_ok(tmp_path: Path) -> None:
+    assert _failures(_run(tmp_path, alerting=True))
+
+
+def test_changed_record_is_not_a_failure_inside_the_grace(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    results = _run(tmp_path, resolver=_answers(table), record=True)
+    assert _failures(results) == []
+    assert any("within the" in r.detail for r in results)
+
+
+def test_changed_record_fails_after_the_grace(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    _run(tmp_path, resolver=_answers(table), record=True)
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
+    assert any("A is 198.51.100.1 in public DNS but 203.0.113.7 was published" in f for f in _failures(results))
+
+
+def test_drift_that_fixes_itself_resets_the_clock(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    _run(tmp_path, resolver=_answers(table), record=True)
+    _run(tmp_path, record=True, now=NOW + 600)
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
+    assert _failures(results) == []
+
+
+def test_deleted_record_fails_after_the_grace(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "AAAA"): []}
+    _run(tmp_path, resolver=_answers(table), record=True)
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
+    assert any(f.startswith("ny.example.com AAAA is none") for f in _failures(results))
+
+
+def test_a_only_name_with_an_unexpected_aaaa_fails(tmp_path: Path) -> None:
+    table = {**GOOD, ("vpn.example.com", "AAAA"): ["2001:db8::1"]}
+    _run(tmp_path, resolver=_answers(table), record=True)
+    results = _run(tmp_path, resolver=_answers(table), record=True, now=NOW + 1200)
+    assert any("vpn.example.com AAAA is 2001:db8::1" in f for f in _failures(results))
+
+
+def test_a_only_name_is_not_flagged_for_lacking_an_aaaa(tmp_path: Path) -> None:
+    assert _failures(_run(tmp_path)) == []
+
+
+def test_unreachable_resolver_is_a_skip_not_a_failure(tmp_path: Path) -> None:
+    results = _run(tmp_path, resolver=lambda name, kind: None)
+    assert _failures(results) == []
+    assert any(r.status == "skip" for r in results)
+
+
+def test_unrecorded_run_writes_nothing(tmp_path: Path) -> None:
+    table = {**GOOD, ("ny.example.com", "A"): ["198.51.100.1"]}
+    _run(tmp_path, resolver=_answers(table), record=False)
+    assert not (tmp_path / "drift.json").exists()
+
+
+def test_max_age_setting_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DYNAMIC_DNS_MAX_AGE_SEC", "30")
+    assert "stale" in _failures(_run(tmp_path, age=60))[0]
+
+
+def test_invalid_max_age_falls_back_to_the_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DYNAMIC_DNS_MAX_AGE_SEC", "soon")
+    assert _failures(_run(tmp_path, age=60)) == []
