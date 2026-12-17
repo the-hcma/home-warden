@@ -24,6 +24,7 @@ fresh: the one `reporting` row carries the failure and the checks it stopped ref
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,9 +33,12 @@ import yaml
 
 from app.infra_probes import InfraResult
 from app.timefmt import format_timestamp
-from app.wardenette_report import Report, load_reports
+from app.wardenette_report import Report, load_reports, valid_check_id
 
 ROLE_WARDENETTE = "wardenette"
+# Rows that say the inventory behind the others is incomplete: while one fails, rows missing from a run may only be
+# hidden by what could not be read, so the alert state keeps them (as it does while the catalog cannot be read).
+INVENTORY_ADDRESSES = ("declarations", "reports")
 DEFAULT_GRACE_SECONDS = 3600.0
 FUTURE_SKEW_SECONDS = 300.0
 STALE_INTERVALS = 3
@@ -53,7 +57,7 @@ def grace_seconds() -> float:
         value = float(raw) if raw else DEFAULT_GRACE_SECONDS
     except ValueError:
         return DEFAULT_GRACE_SECONDS
-    return value if value >= 0 else DEFAULT_GRACE_SECONDS
+    return value if math.isfinite(value) and value >= 0 else DEFAULT_GRACE_SECONDS
 
 
 def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, reports_dir: Path) -> list[InfraResult]:
@@ -187,10 +191,15 @@ def _read_declared(home_dir: Path) -> tuple[dict[str, _Declared], dict[str, str]
         return declared, unreadable, f"cannot list the hosts directory: {e}"
     for host_dir in host_dirs:
         path = host_dir / "home-wardenette" / "checks.yml"
-        if not path.is_file():
+        try:
+            modified = path.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            unreadable[host_dir.name] = f"cannot read {path.name}: {e}"
             continue
         try:
-            declared[host_dir.name] = _Declared(ids=_declared_ids(path), modified=path.stat().st_mtime)
+            declared[host_dir.name] = _Declared(ids=_declared_ids(path), modified=modified)
         except (OSError, ValueError, RecursionError, yaml.YAMLError) as e:
             unreadable[host_dir.name] = f"cannot read {path.name}: {e}"
     return declared, unreadable, None
@@ -209,8 +218,8 @@ def _declared_ids(path: Path) -> frozenset[str]:
         raise ValueError("checks must be a list")
     ids: list[str] = []
     for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
-            raise ValueError("every check needs a text id")
+        if not isinstance(entry, dict) or not valid_check_id(entry.get("id")):
+            raise ValueError(f"every check needs an id of letters, digits and ._:/@=+- (got {entry!r:.60})")
         ids.append(entry["id"])
     if len(set(ids)) != len(ids):
         raise ValueError("a check id appears twice")

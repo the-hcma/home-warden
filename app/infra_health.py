@@ -23,7 +23,7 @@ from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
 from app.infra_probes import InfraResult, probe_catalog
 from app.infra_rpz_freshness import probe_rpz_feeds
-from app.infra_wardenette import probe_wardenette
+from app.infra_wardenette import INVENTORY_ADDRESSES, ROLE_WARDENETTE, probe_wardenette
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 from app.timefmt import format_timestamp
@@ -117,7 +117,11 @@ def _alert_on_changes(
     # kept for another try when that mail failed.
     # While the catalog is incomplete a service or a problem may be missing only because its file could not be read, so
     # what the state holds is kept: the recovery or the still-failing notice then comes out right once the file reads.
-    incomplete = any(result.role == ROLE_CATALOG for result in results)
+    incomplete = any(
+        result.role == ROLE_CATALOG
+        or (result.role == ROLE_WARDENETTE and result.address in INVENTORY_ADDRESSES and result.status == "fail")
+        for result in results
+    )
     for key in [k for k in state if k not in seen]:
         entry = state[key]
         if incomplete:

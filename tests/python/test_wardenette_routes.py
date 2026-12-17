@@ -172,3 +172,59 @@ def test_a_stored_report_alerts_through_infra_health_and_recovers(tmp_path: Path
         "home-warden infrastructure: wardenette alpha reporting recovered",
         "home-warden infrastructure: wardenette alpha: disk:/data recovered",
     ]
+
+
+def test_a_failure_survives_an_unreadable_inventory_and_still_recovers(tmp_path: Path) -> None:
+    """failure -> the reports directory cannot be read -> recovery: no repeat alert, and the recovery is mailed."""
+    home, state = tmp_path / "home", tmp_path / "state.json"
+    (home / "hosts" / "alpha" / "home-wardenette").mkdir(parents=True)
+    (home / "hosts" / "alpha" / "home-wardenette" / "checks.yml").write_text(
+        "checks:\n  - id: disk\n    kind: disk\n", encoding="utf-8"
+    )
+    os.utime(home / "hosts" / "alpha" / "home-wardenette" / "checks.yml", (1, 1))
+    client = _client(_as_alpha)
+    clock = {"now": 10_000_000.0}
+
+    def run():
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=[]),
+            patch("app.infra_health.read_infra_catalog") as catalog,
+            patch("app.infra_health._send_alert") as send,
+        ):
+            catalog.return_value.problems = ()
+            run_infra_health(
+                home,
+                alert=True,
+                alert_to="ops@example.test",
+                now=clock["now"],
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        return [c.kwargs["subject"] for c in send.call_args_list]
+
+    def report(status: str) -> None:
+        with patch("app.api.wardenette_routes.time.time", return_value=clock["now"]):
+            resp = client.post(
+                "/api/v1/wardenette/report", json=_body([{"id": "disk", "status": status, "detail": status}])
+            )
+        assert resp.status_code == 204
+
+    report("fail")
+    assert run() == ["home-warden infrastructure: wardenette alpha: disk is failing"]
+    reports_dir = Path(os.environ["WARDENETTE_REPORTS_DIR"])
+    moved = reports_dir.with_name("moved-away")
+    reports_dir.rename(moved)
+    reports_dir.write_text("a file where the directory was")
+    clock["now"] += 60
+    subjects = run()
+    assert "home-warden infrastructure: wardenette alpha: disk is failing" not in subjects
+    assert not any("recovered" in s for s in subjects)
+    reports_dir.unlink()
+    moved.rename(reports_dir)
+    clock["now"] += 60
+    report("ok")
+    assert "home-warden infrastructure: wardenette alpha: disk recovered" in run()

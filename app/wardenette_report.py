@@ -21,6 +21,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +33,8 @@ MAX_ID_CHARS = 128
 MIN_INTERVAL_SECONDS = 30
 MAX_INTERVAL_SECONDS = 86400
 STATUSES = ("ok", "fail", "skip")
+
+LOCK_WAIT_SECONDS = 5.0
 
 _HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _CHECK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@=+-]*")
@@ -52,6 +55,11 @@ class Report:
     interval_seconds: int
     received_at: float
     sent_at: str
+
+
+def valid_check_id(check_id: object) -> bool:
+    """Whether `check_id` is an id a report may carry (the declared lists are held to the same rule)."""
+    return isinstance(check_id, str) and len(check_id) <= MAX_ID_CHARS and _CHECK_ID.fullmatch(check_id) is not None
 
 
 def host_from_client_dn(dn: str | None) -> str | None:
@@ -143,10 +151,23 @@ def save_report(directory: Path, report: Report) -> bool:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock(lock_fd)
         return _replace_if_newer(directory, report)
     finally:
         os.close(lock_fd)
+
+
+def _lock(fd: int) -> None:
+    """Take the directory lock, giving up after a few seconds instead of waiting on a stuck writer."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise OSError("the reports directory is locked by another writer") from None
+            time.sleep(0.02)
 
 
 def _replace_if_newer(directory: Path, report: Report) -> bool:
@@ -181,7 +202,7 @@ def _check_from_entry(entry: object) -> ReportedCheck:
     if not isinstance(entry, dict):
         raise ValueError("each check must be an object")
     check_id = entry.get("id")
-    if not isinstance(check_id, str) or len(check_id) > MAX_ID_CHARS or not _CHECK_ID.fullmatch(check_id):
+    if not valid_check_id(check_id) or not isinstance(check_id, str):
         raise ValueError(f"invalid check id {check_id!r}")
     status = entry.get("status")
     if status not in STATUSES:

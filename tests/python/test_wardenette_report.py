@@ -215,3 +215,29 @@ def test_a_corrupt_stored_report_is_replaced_by_a_new_one(tmp_path: Path) -> Non
     (tmp_path / "alpha.json").write_text("{", encoding="utf-8")
     assert save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW)) is True
     assert load_reports(tmp_path)[1] == {}
+
+
+def test_a_writer_waits_for_the_lock_and_then_gives_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+    import os
+
+    import app.wardenette_report as module
+
+    monkeypatch.setattr(module, "LOCK_WAIT_SECONDS", 0.1)
+    tmp_path.mkdir(exist_ok=True)
+    holder = os.open(tmp_path / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(OSError, match="locked"):
+            save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW))
+    finally:
+        os.close(holder)
+    assert save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW)) is True
+
+
+def test_check_ids_are_validated_in_one_place() -> None:
+    from app.wardenette_report import valid_check_id
+
+    assert valid_check_id("disk:/data") and valid_check_id("unit@x.service")
+    assert not valid_check_id("disk free") and not valid_check_id("") and not valid_check_id(5)
+    assert not valid_check_id("x" * 129)

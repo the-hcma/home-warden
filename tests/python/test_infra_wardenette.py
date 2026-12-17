@@ -298,3 +298,22 @@ def test_an_empty_or_null_checks_list_declares_nothing(tmp_path: Path, text: str
     directory.mkdir(parents=True)
     (directory / "checks.yml").write_text(text, encoding="utf-8")
     assert _run(tmp_path)["alpha checks.yml"].detail == "declares 0 checks"
+
+
+def test_a_non_finite_grace_falls_back_to_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    for bad in ("inf", "-inf", "nan"):
+        monkeypatch.setenv("WARDENETTE_GRACE_SEC", bad)
+        assert grace_seconds() == 3600.0
+
+
+def test_a_checks_yml_that_is_a_directory_is_an_unreadable_list(tmp_path: Path) -> None:
+    (tmp_path / "home" / "hosts" / "alpha" / "home-wardenette" / "checks.yml").mkdir(parents=True)
+    assert _run(tmp_path)["alpha checks.yml"].status == "fail"
+
+
+@pytest.mark.parametrize("bad_id", ["disk free", "x" * 129, "-lead", "a\\tb"])
+def test_a_declared_id_the_receiver_could_never_accept_is_a_list_error(tmp_path: Path, bad_id: str) -> None:
+    directory = tmp_path / "home" / "hosts" / "alpha" / "home-wardenette"
+    directory.mkdir(parents=True)
+    (directory / "checks.yml").write_text(f'checks:\n  - id: "{bad_id}"\n', encoding="utf-8")
+    assert _run(tmp_path)["alpha checks.yml"].status == "fail"

@@ -12,6 +12,7 @@ import time
 from http import HTTPStatus
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from starlette.concurrency import run_in_threadpool
 
 from app.catalog_health_settings import wardenette_reports_dir
 from app.wardenette_report import MAX_BODY_BYTES, parse_report, save_report
@@ -37,7 +38,8 @@ async def receive_report(request: Request) -> Response:
     except ValueError as e:
         raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=str(e)) from None
     try:
-        save_report(wardenette_reports_dir(), report)
+        # Disk and lock waits happen off the event loop, so a slow write cannot stall the login or health routes.
+        await run_in_threadpool(save_report, wardenette_reports_dir(), report)
     except OSError:
         raise HTTPException(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail="the report could not be stored"
