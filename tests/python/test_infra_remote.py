@@ -566,7 +566,7 @@ def test_probes_are_not_started_when_too_many_earlier_ones_are_stuck(tmp_path: P
     _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n")
     with patch.object(infra_remote, "_LIVE", infra_remote.MAX_LIVE_THREADS):
         results = _by_address(probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=1))
-    assert results["a"].status == "fail"
+    assert results["a"].status == "skip"
     assert "stuck" in results["a"].detail
 
 
@@ -630,12 +630,12 @@ def test_a_url_with_a_bad_port_is_malformed(tmp_path: Path, url: str) -> None:
     assert infra_remote.check_probes(tmp_path)[0].status == "fail"
 
 
-def test_a_host_out_of_threads_fails_the_probes_and_gives_the_count_back(tmp_path: Path) -> None:
+def test_a_host_out_of_threads_skips_the_probes_and_gives_the_count_back(tmp_path: Path) -> None:
     _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n")
     before = infra_remote._LIVE
     with patch("app.infra_remote.threading.Thread.start", side_effect=RuntimeError("can't start new thread")):
         results = _by_address(probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=1))
-    assert results["a"].status == "fail"
+    assert results["a"].status == "skip"
     assert infra_remote._LIVE == before
 
 
@@ -690,3 +690,57 @@ def test_a_redirect_target_is_never_quoted_in_a_failure(web: str) -> None:
     assert result.status == "fail"
     assert "SECRET" not in result.detail
     assert "InvalidURL" in result.detail
+
+
+def test_a_duplicate_key_in_the_list_is_refused_by_the_runtime_and_the_offline_check(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\nprobes: []\n")
+    results = _run(tmp_path)
+    assert [(r.address, r.status) for r in results] == [(PROBES_ADDRESS, "fail")]
+    assert infra_remote.check_probes(tmp_path)[0].status == "fail"
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test, host: b.example.test}\n")
+    assert _run(tmp_path)[0].status == "fail"
+
+
+def test_probes_that_never_started_are_skipped_and_keep_their_state(tmp_path: Path) -> None:
+    ids = [f"p{i}" for i in range(10)]
+    _write(tmp_path, "probes:\n" + "".join(f"  - {{id: {i}, kind: ping, host: a.example.test}}\n" for i in ids))
+    release = threading.Event()
+
+    def probe(*, id: str, host: str, timeout: float) -> InfraResult:
+        release.wait(5)
+        return InfraResult(id, "fine", ROLE_REMOTE, "ok")
+
+    try:
+        with patch.object(infra_remote, "probe_ping", probe):
+            results = _run(tmp_path, budget=0.3)
+    finally:
+        release.set()
+    statuses = [r.status for r in results]
+    assert statuses.count("fail") == infra_remote.WORKERS  # started, still running at the deadline
+    assert statuses.count("skip") == len(ids) - infra_remote.WORKERS  # never started: nobody observed them
+    assert all("not probed" in r.detail for r in results if r.status == "skip")
+
+
+def test_a_redirect_to_another_host_is_not_followed() -> None:
+    class Connection:
+        def __init__(self, host, *args, **kwargs) -> None:
+            self.sock = None
+
+        def request(self, *args, **kwargs) -> None:
+            pass
+
+        def getresponse(self):
+            class Response:
+                status = 302
+
+                def getheader(self, name):
+                    return "http://other.example.test/x"
+
+            return Response()
+
+        def close(self) -> None:
+            pass
+
+    with patch("app.infra_remote.http.client.HTTPConnection", Connection):
+        result = probe_http(id="h", url="http://a.example.test/", expect_status=200, cert_days=None, timeout=1)
+    assert (result.status, "another host" in result.detail) == ("fail", True)

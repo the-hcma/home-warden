@@ -54,7 +54,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # CATALOG_HEALTH_TIMEOUT_SEC, and alerts and the saved state come only after the last probe. Keep that product under
 # 30 minutes, less a minute or two for start-up and the mail step: the default 5 s timeout leaves room for hundreds of
 # addresses, and a 60 s timeout for about 25. For more, add a drop-in (`systemctl edit
-# home-warden-infra-health.service`) with a larger TimeoutStartSec.
+# home-warden-infra-health.service`) with a larger TimeoutStartSec, and set `Environment=INFRA_HEALTH_RUN_TIMEOUT_SECONDS=`
+# to the same number of seconds: the remote probes and the mail step size their time from it (5 minutes and 1 minute
+# are kept back), and with the default they stop short of 30 minutes, whatever the unit allows.
 TimeoutStartSec=30min
 TimeoutStopSec=1min
 StandardOutput=append:@@SCRATCH_DIR@@/infra-health.log

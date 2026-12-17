@@ -220,6 +220,11 @@ def probe_remote(
             parsed = (label, f"cannot be read ({type(exc).__name__})")
         planned.append(parsed)
     runnable = [(name, item) for name, item in planned if not isinstance(item, str)]
+    if runnable:
+        # Start from a different probe each pass, so a pass that runs out of budget does not always leave the same
+        # probes at the end of the file unobserved.
+        shift = int(time.time() // 60) % len(runnable)
+        runnable = runnable[shift:] + runnable[:shift]
     if budget is not None and budget <= 0:
         # The run has used its allowance: probing now could pass the unit's own limit, so nothing is probed, and a
         # skipped row keeps each probe's recorded state instead of reporting a failure nobody observed.
@@ -229,11 +234,14 @@ def probe_remote(
             else InfraResult(name, str(item), ROLE_REMOTE, "fail")
             for name, item in planned
         ]
-    finished = _run_in_threads(runnable, budget)
+    finished, started = _run_in_threads(runnable, budget)
     results = [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")]
     for name, item in planned:
         if isinstance(item, str):
             results.append(InfraResult(name, item, ROLE_REMOTE, "fail"))
+        elif name not in started:
+            # Never started (the budget ran out or no thread was free): nobody observed it, so it keeps its state.
+            results.append(InfraResult(name, _not_started_reason(budget), ROLE_REMOTE, "skip"))
         elif name not in finished:
             results.append(InfraResult(name, _unfinished_reason(budget), ROLE_REMOTE, "fail"))
         elif isinstance(finished[name], BaseException):
@@ -405,7 +413,7 @@ def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
     comments only, `{}`), or `(None, problem)` for one that cannot be used. The runtime and the offline check share it,
     so a file one accepts is a file the other accepts."""
     try:
-        data = yaml.safe_load(raw)
+        data = _load_unique(raw)
     except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
         return None, f"{name} does not parse: {type(exc).__name__}"
     if data is None or data == {}:
@@ -449,7 +457,12 @@ def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict
         finally:
             connection.close()
         if status in _REDIRECTS and location and status != expect_status:
-            url = urllib.parse.urljoin(url, location)
+            target = urllib.parse.urljoin(url, location)
+            # A redirect is followed only within the declared host, so an endpoint cannot send the probe to another
+            # service the host can reach.
+            if (urllib.parse.urlsplit(target).hostname or "").lower() != (parts.hostname or "").lower():
+                raise _FetchError("redirected to another host")
+            url = target
             continue
         return status, url, cert
     raise _FetchError(f"more than {MAX_REDIRECTS} redirects")
@@ -465,6 +478,30 @@ def _is_ipv6(value: str) -> bool:
 
 def _is_name(value: object) -> bool:
     return isinstance(value, str) and bool(_NAME.match(value) or _is_ipv6(value))
+
+
+def _load_unique(raw: str) -> object:
+    """`yaml.safe_load` that refuses a duplicate mapping key at any depth, because PyYAML keeps the last one silently
+    and a second `probes:` would then drop the probes declared before it."""
+
+    class _Loader(yaml.SafeLoader):
+        pass
+
+    def mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+        seen: set[object] = set()
+        for key_node, _value in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            try:
+                duplicate = key in seen
+            except TypeError:  # a complex key such as `? [a, b]` cannot be a mapping key
+                raise yaml.YAMLError("unhashable key") from None
+            if duplicate:
+                raise yaml.YAMLError(f"duplicate key at line {key_node.start_mark.line + 1}")
+            seen.add(key)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep)
+
+    _Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    return yaml.load(raw, Loader=_Loader)  # noqa: S506 - a SafeLoader subclass
 
 
 def _parse_entry(
@@ -499,10 +536,17 @@ def _parse_entry(
     return label, built
 
 
+def _not_started_reason(budget: float | None) -> str:
+    if budget is None:
+        return "not probed: too many earlier probes are still stuck"
+    return f"not probed: the pass budget of {budget:g}s ran out before it started (or earlier probes are still stuck)"
+
+
 def _run_in_threads(
     runnable: list[tuple[str, Callable[[], InfraResult]]], budget: float | None
-) -> dict[str, InfraResult | BaseException]:
-    """Run the probes on up to `WORKERS` daemon threads and return what finished within `budget` seconds.
+) -> tuple[dict[str, InfraResult | BaseException], set[str]]:
+    """Run the probes on up to `WORKERS` daemon threads and return what finished within `budget` seconds and the names
+    of the probes that were started (one that started and is missing from the first was still running).
 
     A thread stuck in a name lookup cannot be stopped, so it is abandoned, never joined; the number of live probe
     threads is capped across passes (`MAX_LIVE_THREADS`), so repeated page loads cannot pile threads up behind a hung
@@ -511,6 +555,7 @@ def _run_in_threads(
     global _LIVE
     pending = deque(runnable)
     finished: dict[str, tuple[InfraResult | BaseException, float]] = {}
+    started_names: set[str] = set()
     lock = threading.Lock()
     deadline = None if budget is None else time.monotonic() + budget
 
@@ -522,6 +567,7 @@ def _run_in_threads(
                     if not pending:
                         return
                     name, probe = pending.popleft()
+                    started_names.add(name)
                 try:
                     outcome: InfraResult | BaseException = probe()
                 except Exception as exc:
@@ -555,7 +601,7 @@ def _run_in_threads(
         pending.clear()
         snapshot = {name: outcome for name, (outcome, at) in finished.items() if deadline is None or at <= deadline}
         finished.clear()
-    return snapshot
+        return snapshot, set(started_names)
 
 
 def _shown(url: str) -> str:

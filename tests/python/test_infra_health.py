@@ -455,3 +455,46 @@ def test_a_run_hands_the_remote_probes_a_budget_that_shrinks_with_the_time_spent
             home, alert=False, alert_to=None, resend_seconds=0.0, smtp_config=None, state_path=state, timeout=1.0
         )
     assert remote.call_args.kwargs["budget"] == 100.0
+
+
+def test_the_run_timeout_comes_from_the_environment_and_sizes_the_remote_budget(monkeypatch) -> None:
+    from app.infra_health import RUN_TIMEOUT_ENV, RUN_TIMEOUT_SECONDS, remote_pass_budget, run_timeout_seconds
+
+    assert run_timeout_seconds() == RUN_TIMEOUT_SECONDS
+    monkeypatch.setenv(RUN_TIMEOUT_ENV, "7200")
+    assert run_timeout_seconds() == 7200.0
+    assert remote_pass_budget(2000.0) == 600.0  # the default allowance would leave nothing
+    for bad in ("soon", "5", "-1", "nan"):
+        monkeypatch.setenv(RUN_TIMEOUT_ENV, bad)
+        assert run_timeout_seconds() == RUN_TIMEOUT_SECONDS
+
+
+def test_mail_stops_at_the_deadline_and_each_delivered_notice_is_saved_at_once(tmp_path: Path) -> None:
+    from app import infra_health
+
+    state: dict = {}
+    saved: list[set[str]] = []
+    results = _results(*((f"192.0.2.{i}", "fail") for i in range(1, 5)))
+    sent: list[int] = []
+
+    def deliver(**kwargs) -> bool:
+        sent.append(1)
+        return True
+
+    with (  # the clock passes the deadline once the first notice is out
+        patch("app.infra_health._send_alert", side_effect=deliver) as send,
+        patch("app.infra_health.time.monotonic", lambda: 10.0 if sent else 0.0),
+    ):
+        infra_health._alert_on_changes(
+            results,
+            state,
+            alert_to="ops@example.test",
+            deadline=5.0,
+            now=1.0,
+            resend_seconds=_RESEND,
+            save=lambda: saved.append({k for k, v in state.items() if v.get("last_status") == "bad"}),
+            smtp_config=None,
+        )
+    assert send.call_count == 1
+    assert len(saved) == 1 and len(saved[0]) == 1
+    assert sum(1 for v in state.values() if v.get("last_status") == "bad") == 1  # the rest are tried by the next run
