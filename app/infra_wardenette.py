@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,12 +34,13 @@ import yaml
 
 from app.infra_probes import InfraResult
 from app.timefmt import format_timestamp
-from app.wardenette_report import Report, load_reports, valid_check_id
+from app.wardenette_report import Report, load_reports, valid_check_id, valid_host
 
 ROLE_WARDENETTE = "wardenette"
 # Rows that say the inventory behind the others is incomplete: while one fails, rows missing from a run may only be
 # hidden by what could not be read, so the alert state keeps them (as it does while the catalog cannot be read).
 INVENTORY_ADDRESSES = ("declarations", "reports")
+_LIST_ROW = re.compile(r"[a-z0-9][a-z0-9-]{0,62} checks\.yml")
 DEFAULT_GRACE_SECONDS = 3600.0
 FUTURE_SKEW_SECONDS = 300.0
 STALE_INTERVALS = 3
@@ -60,11 +62,25 @@ def grace_seconds() -> float:
     return value if math.isfinite(value) and value >= 0 else DEFAULT_GRACE_SECONDS
 
 
+def inventory_incomplete(result: InfraResult) -> bool:
+    """Whether this result says the hosts, reports or check lists could not be read, so rows missing from the run may
+    only be hidden by what could not be read."""
+    return (
+        result.role == ROLE_WARDENETTE
+        and result.status == "fail"
+        and (result.address in INVENTORY_ADDRESSES or _LIST_ROW.fullmatch(result.address) is not None)
+    )
+
+
 def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, reports_dir: Path) -> list[InfraResult]:
     wait = grace_seconds() if grace is None else grace
     declared, unreadable, declarations_problem = _read_declared(home_dir)
     reports, problems = load_reports(reports_dir)
-    broken = {name[: -len(".json")]: why for name, why in problems.items() if name.endswith(".json")}
+    broken = {
+        name[: -len(".json")]: why
+        for name, why in problems.items()
+        if name.endswith(".json") and valid_host(name[: -len(".json")])
+    }
     results: list[InfraResult] = []
     if declarations_problem is not None:
         results.append(InfraResult("declarations", declarations_problem, ROLE_WARDENETTE, "fail"))
@@ -76,13 +92,25 @@ def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, 
     blind = "" in problems
     hosts = sorted(set(declared) | set(unreadable) | set(reports) | set(broken))
     if hosts or problems:
-        detail = "; ".join(f"{name or 'directory'}: {why}" for name, why in sorted(problems.items()))
+        # `reports` is about the directory as a whole (it gates the alert state); one corrupt host file is that
+        # host's `reporting` row, and a file that is no host's report is `report files`.
         results.append(
             InfraResult(
                 "reports",
-                detail if problems else "every stored report is readable",
+                problems[""] if blind else "the reports directory is readable",
                 ROLE_WARDENETTE,
-                "fail" if problems else "ok",
+                "fail" if blind else "ok",
+            )
+        )
+        strays = {name: why for name, why in problems.items() if name and name[: -len(".json")] not in broken}
+        results.append(
+            InfraResult(
+                "report files",
+                "; ".join(f"{name}: {why}" for name, why in sorted(strays.items()))
+                if strays
+                else "every stored file is a host report",
+                ROLE_WARDENETTE,
+                "fail" if strays else "ok",
             )
         )
     for host in hosts:

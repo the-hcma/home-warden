@@ -178,8 +178,9 @@ def test_an_unreadable_stored_report_fails_the_reports_row_and_others_survive(tm
     _report(tmp_path / "reports", "alpha", {"a": "ok"})
     (tmp_path / "reports" / "beta.json").write_text("{", encoding="utf-8")
     rows = _run(tmp_path)
-    assert rows["reports"].status == "fail"
-    assert "beta.json" in rows["reports"].detail
+    assert rows["reports"].status == "ok"
+    assert rows["beta reporting"].status == "fail"
+    assert "cannot be read" in rows["beta reporting"].detail
     assert rows["alpha: a"].status == "ok"
 
 
@@ -220,7 +221,7 @@ def test_an_unreadable_stored_report_fails_the_host_and_holds_its_declared_check
     assert rows["alpha reporting"].status == "fail"
     assert "cannot be read" in rows["alpha reporting"].detail
     assert (rows["alpha: a"].status, rows["alpha: b"].status) == ("skip", "skip")
-    assert rows["reports"].status == "fail"
+    assert rows["reports"].status == "ok"
 
 
 def test_an_unreadable_report_of_an_undeclared_host_still_fails_that_host(tmp_path: Path) -> None:
@@ -317,3 +318,31 @@ def test_a_declared_id_the_receiver_could_never_accept_is_a_list_error(tmp_path:
     directory.mkdir(parents=True)
     (directory / "checks.yml").write_text(f'checks:\n  - id: "{bad_id}"\n', encoding="utf-8")
     assert _run(tmp_path)["alpha checks.yml"].status == "fail"
+
+
+def test_a_file_that_is_no_hosts_report_is_its_own_row(tmp_path: Path) -> None:
+    _declare(tmp_path / "home", "alpha", ["a"])
+    _report(tmp_path / "reports", "alpha", {"a": "ok"})
+    (tmp_path / "reports" / "Not A Host.json").write_text("{}", encoding="utf-8")
+    rows = _run(tmp_path)
+    assert rows["report files"].status == "fail"
+    assert "Not A Host.json" in rows["report files"].detail
+    assert rows["reports"].status == "ok"
+    assert rows["alpha: a"].status == "ok"
+
+
+def test_only_a_directory_or_list_failure_marks_the_inventory_incomplete() -> None:
+    from app.infra_wardenette import inventory_incomplete
+
+    def row(address: str, status: str = "fail", role: str = ROLE_WARDENETTE) -> InfraResult:
+        return InfraResult(address, "", role, status)
+
+    assert inventory_incomplete(row("reports"))
+    assert inventory_incomplete(row("declarations"))
+    assert inventory_incomplete(row("alpha checks.yml"))
+    assert not inventory_incomplete(row("reports", "ok"))
+    assert not inventory_incomplete(row("alpha reporting"))
+    assert not inventory_incomplete(row("beta reporting"))
+    assert not inventory_incomplete(row("report files"))
+    assert not inventory_incomplete(row("alpha: checks.yml"))
+    assert not inventory_incomplete(row("reports", role="ntp"))

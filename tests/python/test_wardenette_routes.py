@@ -228,3 +228,91 @@ def test_a_failure_survives_an_unreadable_inventory_and_still_recovers(tmp_path:
     clock["now"] += 60
     report("ok")
     assert "home-warden infrastructure: wardenette alpha: disk recovered" in run()
+
+
+def _alert_rig(tmp_path: Path):
+    """A home checkout with host alpha declaring `disk` and `mem`, and a runner of the scheduled alert pass."""
+    home, state = tmp_path / "home", tmp_path / "state.json"
+    directory = home / "hosts" / "alpha" / "home-wardenette"
+    directory.mkdir(parents=True)
+    checks = directory / "checks.yml"
+    checks.write_text("checks:\n  - id: disk\n  - id: mem\n", encoding="utf-8")
+    os.utime(checks, (1, 1))
+    clock = {"now": 10_000_000.0}
+
+    def run(catalog_problems=()) -> list[str]:
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=[]),
+            patch("app.infra_health.read_infra_catalog") as catalog,
+            patch("app.infra_health._send_alert") as send,
+        ):
+            catalog.return_value.problems = catalog_problems
+            run_infra_health(
+                home,
+                alert=True,
+                alert_to="ops@example.test",
+                now=clock["now"],
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        return [c.kwargs["subject"] for c in send.call_args_list]
+
+    def report(checks_status: dict[str, str]) -> None:
+        body = _body([{"id": i, "status": st, "detail": st} for i, st in checks_status.items()])
+        with patch("app.api.wardenette_routes.time.time", return_value=clock["now"]):
+            assert _client(_as_alpha).post("/api/v1/wardenette/report", json=body).status_code == 204
+
+    return home, checks, clock, run, report
+
+
+def test_an_unreadable_list_keeps_a_missing_checks_alert_until_the_list_reads_again(tmp_path: Path) -> None:
+    home, checks, clock, run, report = _alert_rig(tmp_path)
+    report({"disk": "ok"})
+    assert run() == ["home-warden infrastructure: wardenette alpha: mem is failing"]
+    checks.write_text("checks: [", encoding="utf-8")
+    os.utime(checks, (1, 1))
+    clock["now"] += 60
+    report({"disk": "ok"})
+    subjects = run()
+    assert "home-warden infrastructure: wardenette alpha: mem is failing" not in subjects
+    checks.write_text("checks:\n  - id: disk\n  - id: mem\n", encoding="utf-8")
+    os.utime(checks, (1, 1))
+    clock["now"] += 60
+    report({"disk": "ok", "mem": "ok"})
+    assert "home-warden infrastructure: wardenette alpha: mem recovered" in run()
+
+
+def test_a_hosts_directory_that_cannot_be_listed_keeps_alert_state(tmp_path: Path) -> None:
+    home, checks, clock, run, report = _alert_rig(tmp_path)
+    report({"disk": "fail", "mem": "ok"})
+    assert "home-warden infrastructure: wardenette alpha: disk is failing" in run()
+    hosts = home / "hosts"
+    hosts.chmod(0)
+    try:
+        if os.access(hosts, os.R_OK):
+            pytest.skip("directory permissions are not enforced for this user")
+        clock["now"] += 60
+        report({"disk": "fail", "mem": "ok"})
+        subjects = run()
+    finally:
+        hosts.chmod(0o700)
+    assert "home-warden infrastructure: wardenette alpha: disk is failing" not in subjects
+    clock["now"] += 60
+    report({"disk": "ok", "mem": "ok"})
+    assert "home-warden infrastructure: wardenette alpha: disk recovered" in run()
+
+
+def test_one_corrupt_host_report_does_not_freeze_the_cleanup_of_other_state(tmp_path: Path) -> None:
+    home, checks, clock, run, report = _alert_rig(tmp_path)
+    report({"disk": "ok", "mem": "ok"})
+    run(("a problem reading the served config",))
+    # A retired host's corrupt, never-updated report is only that host's problem.
+    (Path(os.environ["WARDENETTE_REPORTS_DIR"]) / "retired.json").write_text("{", encoding="utf-8")
+    clock["now"] += 60
+    report({"disk": "ok", "mem": "ok"})
+    subjects = run(())
+    assert "home-warden infrastructure: a problem reading the served config is resolved" in subjects

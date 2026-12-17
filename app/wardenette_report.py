@@ -57,6 +57,10 @@ class Report:
     sent_at: str
 
 
+def valid_host(host: str) -> bool:
+    return _HOST.fullmatch(host) is not None
+
+
 def valid_check_id(check_id: object) -> bool:
     """Whether `check_id` is an id a report may carry (the declared lists are held to the same rule)."""
     return isinstance(check_id, str) and len(check_id) <= MAX_ID_CHARS and _CHECK_ID.fullmatch(check_id) is not None

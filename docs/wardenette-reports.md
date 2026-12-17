@@ -45,8 +45,10 @@ Writers take a lock on the directory and an older report never replaces a newer 
 | `<host>: <check id>` | The check's own status (its own namespace, so a check named `reporting` cannot collide with the host's rows). A check declared in `checks.yml` but missing from a fresh report fails. |
 | `<host> checks.yml` | Whether the declared list could be read (and how many checks it declares). |
 | `declarations` | Whether the hosts' check lists could be found. A directory that cannot be listed fails here instead of silently becoming an empty list. |
-| `reports` | Whether every stored report could be read. A host whose stored report cannot be read fails its `reporting` row and its declared checks are held as skips. |
+| `reports` | Whether the reports directory could be read. A corrupt report of one host fails that host's `reporting` row (its declared checks are held as skips), not this one. |
+| `report files` | Fails for a stored file that is no host's report (a name that is not a host). |
 
+- While the reports directory, the hosts directory or a host's check list cannot be read, the alert state keeps the rows missing from the run (as it does while the catalog cannot be read), so a failure is not repeated and its recovery is still mailed once the inventory reads again.
 - When a host's report is not fresh, its checks are **skips**, not their last status: the single `reporting` row carries the failure, and an old `ok` is never taken for a recovery.
 - A host that declares checks but has not reported, and a check newly declared but not yet reported, wait for `WARDENETTE_GRACE_SEC` (default 3600) counted from when the list file last changed on this host, so a host that has not pulled the new list yet is not blamed.
 - A host that reports but has no `checks.yml` is shown and never failed for it.
