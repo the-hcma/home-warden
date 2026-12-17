@@ -285,6 +285,11 @@ def infra_alert_to() -> str | None:
     return os.environ.get("INFRA_HEALTH_ALERT_TO") or None
 
 
+def wardenette_reports_dir() -> Path:
+    """Where the newest report of each host's home-wardenette is kept (`WARDENETTE_REPORTS_DIR`, #383)."""
+    return Path(os.environ.get("WARDENETTE_REPORTS_DIR") or str(scratch_dir() / "wardenette-reports"))
+
+
 def infra_state_path() -> Path:
     """Per-service alert state of `infra-health-check` (`INFRA_HEALTH_STATE_FILE`)."""
     return Path(os.environ.get("INFRA_HEALTH_STATE_FILE", str(scratch_dir() / "infra-health.state.json")))

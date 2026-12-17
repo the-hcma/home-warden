@@ -8,6 +8,7 @@ CLI -- see app/catalog_checks.py's module docstring for scope/non-goals.
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 
@@ -28,6 +29,7 @@ from app.catalog_health_settings import (
     served_nginx_conf,
     services_json_path,
     timeout_seconds,
+    wardenette_reports_dir,
 )
 from app.cert_inventory import list_managed_certificates, read_certbot_domains
 from app.infra_agreement import check_agreement
@@ -35,6 +37,7 @@ from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
 from app.infra_probes import probe_catalog
 from app.infra_rpz_freshness import probe_rpz_feeds
+from app.infra_wardenette import probe_wardenette
 
 # The infrastructure page is read through nginx, whose proxy_read_timeout defaults to 60 s: the services are probed
 # concurrently so a full outage costs about the longest service's addresses x the probe timeout, not the sum.
@@ -143,6 +146,9 @@ def get_infrastructure_health() -> dict:
             dynamic = pool.submit(probe_dynamic_dns)
             results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
             results.extend(probe_rpz_feeds())
+            results.extend(
+                probe_wardenette(home_dir=home_repo_dir(), now=time.time(), reports_dir=wardenette_reports_dir())
+            )
             results.extend(dynamic.result())
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e

@@ -18,10 +18,12 @@ import sys
 import time
 from pathlib import Path
 
+from app.catalog_health_settings import wardenette_reports_dir
 from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
 from app.infra_probes import InfraResult, probe_catalog
 from app.infra_rpz_freshness import probe_rpz_feeds
+from app.infra_wardenette import held_key_prefixes, probe_wardenette
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 from app.timefmt import format_timestamp
@@ -51,6 +53,7 @@ def run_infra_health(
         moment = time.time() if now is None else now
         results.extend(probe_rpz_feeds(now=moment))
         results.extend(probe_dynamic_dns(now=moment, record=alert))
+        results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
         if alert:
             state = _load_state(state_path)
             _alert_on_changes(
@@ -115,9 +118,10 @@ def _alert_on_changes(
     # While the catalog is incomplete a service or a problem may be missing only because its file could not be read, so
     # what the state holds is kept: the recovery or the still-failing notice then comes out right once the file reads.
     incomplete = any(result.role == ROLE_CATALOG for result in results)
+    held = held_key_prefixes(results)
     for key in [k for k in state if k not in seen]:
         entry = state[key]
-        if incomplete:
+        if incomplete or key.startswith(held):
             # Catalog problems included: a problem missing from this run may only be hidden by a file that could not
             # be read, so it is announced as resolved only by a run whose read of the catalog is complete.
             continue
