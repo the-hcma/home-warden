@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import http.server
 import socket
+import ssl
 import threading
 import time
 from pathlib import Path
@@ -635,3 +637,56 @@ def test_a_host_out_of_threads_fails_the_probes_and_gives_the_count_back(tmp_pat
         results = _by_address(probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=1))
     assert results["a"].status == "fail"
     assert infra_remote._LIVE == before
+
+
+def test_the_certificate_is_read_before_a_connection_close_response_drops_the_socket() -> None:
+    class Socket(ssl.SSLSocket):
+        def __init__(self) -> None:
+            pass
+
+        def getpeercert(self, binary_form: bool = False) -> dict:  # type: ignore[override]
+            return _cert(90, time.time())
+
+    class Response:
+        status = 200
+
+        def getheader(self, name: str) -> None:
+            return None
+
+    class Connection:
+        def __init__(self, *args, **kwargs) -> None:
+            self.sock: Socket | None = None
+
+        def request(self, *args, **kwargs) -> None:
+            self.sock = Socket()
+
+        def getresponse(self) -> Response:
+            self.sock = None  # `Connection: close`: http.client lets go of the socket here
+            return Response()
+
+        def close(self) -> None:
+            pass
+
+    with patch("app.infra_remote.http.client.HTTPSConnection", Connection):
+        result = probe_http(id="h", url="https://a.example.test/", expect_status=200, cert_days=14, timeout=1)
+    assert (result.status, "certificate valid" in result.detail) == ("ok", True)
+
+
+def test_a_redirect_target_is_never_quoted_in_a_failure(web: str) -> None:
+    class Connection:
+        def __init__(self, *args, **kwargs) -> None:
+            self.sock = None
+
+        def request(self, *args, **kwargs) -> None:
+            raise http.client.InvalidURL(
+                "URL can't contain control characters. '/x?token=SECRET y' (found at least ' ')"
+            )
+
+        def close(self) -> None:
+            pass
+
+    with patch("app.infra_remote.http.client.HTTPConnection", Connection):
+        result = probe_http(id="h", url=f"{web}/ok", expect_status=200, cert_days=None, timeout=1)
+    assert result.status == "fail"
+    assert "SECRET" not in result.detail
+    assert "InvalidURL" in result.detail

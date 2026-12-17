@@ -390,6 +390,16 @@ def _days_from_certificate(cert: dict | None, now: float | None) -> float | str:
     return (expires - (time.time() if now is None else now)) / 86400
 
 
+def _describe(exc: Exception) -> str:
+    """What a failed fetch says, without the request: an `InvalidURL` or a `ValueError` quotes the target, and a
+    redirect may have put a token in it, so only the kind of error and, for a socket or TLS error, its own reason."""
+    if isinstance(exc, ssl.SSLError):
+        return f"{type(exc).__name__}: {str(exc)[:120]}"
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror}"
+    return type(exc).__name__
+
+
 def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
     """The entries of a list's text as `(entries, None)`, `(None, None)` for a document that declares nothing (empty,
     comments only, `{}`), or `(None, problem)` for one that cannot be used. The runtime and the offline check share it,
@@ -428,12 +438,14 @@ def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict
                 (parts.path or "/") + (f"?{parts.query}" if parts.query else ""),
                 headers={"User-Agent": "home-warden-infra-probe"},
             )
-            response = connection.getresponse()
-            status, location = response.status, response.getheader("Location")
+            # Read the certificate before the response: a `Connection: close` response drops the socket from the
+            # connection as soon as it is read.
             sock = connection.sock
             cert = sock.getpeercert() if parts.scheme == "https" and isinstance(sock, ssl.SSLSocket) else None
+            response = connection.getresponse()
+            status, location = response.status, response.getheader("Location")
         except (OSError, http.client.HTTPException, ValueError) as exc:
-            raise _FetchError(f"{type(exc).__name__}: {str(exc)[:120]}") from exc
+            raise _FetchError(_describe(exc)) from exc
         finally:
             connection.close()
         if status in _REDIRECTS and location and status != expect_status:
