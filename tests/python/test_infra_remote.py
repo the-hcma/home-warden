@@ -183,40 +183,34 @@ def test_http_connection_refused_is_a_failure(listener: socket.socket) -> None:
     )
 
 
-class _Response:
-    status = 200
-
-    def __init__(self, url: str = "https://stash.example.test/") -> None:
-        self.url = url
-
-    def geturl(self) -> str:
-        return self.url
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
+def _cert(days: float, now: float = 1_800_000_000.0) -> dict:
+    return {"notAfter": time.strftime("%b %d %H:%M:%S %Y GMT", time.gmtime(now + days * 86400))}
 
 
-@pytest.mark.parametrize(
-    ("days_left", "status"),
-    [(40.0, "ok"), (13.0, "fail"), ("certificate not verified (SSLCertVerificationError)", "fail")],
-)
-def test_https_certificate_expiry(days_left: float | str, status: str) -> None:
-    with (
-        patch("app.infra_remote.urllib.request.urlopen", return_value=_Response()),
-        patch("app.infra_remote._certificate_days_left", return_value=days_left),
-    ):
-        result = probe_http(id="h", url="https://stash.example.test/", expect_status=200, cert_days=14, timeout=1)
+@pytest.mark.parametrize(("days_left", "status"), [(40.0, "ok"), (13.0, "fail")])
+def test_https_certificate_expiry(days_left: float, status: str) -> None:
+    fetched = (200, "https://stash.example.test/", _cert(days_left))
+    with patch("app.infra_remote._fetch", return_value=fetched):
+        result = probe_http(
+            id="h", url="https://stash.example.test/", expect_status=200, cert_days=14, timeout=1, now=1_800_000_000.0
+        )
     assert result.status == status
 
 
+def test_https_without_a_verified_certificate_fails() -> None:
+    with patch("app.infra_remote._fetch", return_value=(200, "https://stash.example.test/", None)):
+        result = probe_http(id="h", url="https://stash.example.test/", expect_status=200, cert_days=14, timeout=1)
+    assert (result.status, "no verified certificate" in result.detail) == ("fail", True)
+
+
+def test_a_fetch_that_cannot_verify_the_certificate_fails() -> None:
+    with patch("app.infra_remote._fetch", side_effect=infra_remote._FetchError("SSLCertVerificationError: expired")):
+        result = probe_http(id="h", url="https://stash.example.test/", expect_status=200, cert_days=14, timeout=1)
+    assert (result.status, "SSLCertVerificationError" in result.detail) == ("fail", True)
+
+
 def test_https_certificate_check_can_be_turned_off() -> None:
-    with (
-        patch("app.infra_remote.urllib.request.urlopen", return_value=_Response()),
-        patch("app.infra_remote._certificate_days_left", side_effect=AssertionError("must not look")),
-    ):
+    with patch("app.infra_remote._fetch", return_value=(200, "https://x.test/", None)):
         assert probe_http(id="h", url="https://x.test/", expect_status=200, cert_days=None, timeout=1).status == "ok"
 
 
@@ -459,13 +453,12 @@ def test_a_missing_dig_is_said_so() -> None:
 
 
 def test_https_certificate_is_read_from_where_the_redirects_ended() -> None:
-    with (
-        patch("app.infra_remote.urllib.request.urlopen", return_value=_Response("https://other.example.test:8443/")),
-        patch("app.infra_remote._certificate_days_left", return_value=90.0) as cert,
-    ):
-        result = probe_http(id="h", url="http://first.example.test/", expect_status=200, cert_days=14, timeout=1)
+    fetched = (200, "https://other.example.test:8443/", _cert(90))
+    with patch("app.infra_remote._fetch", return_value=fetched):
+        result = probe_http(
+            id="h", url="http://first.example.test/", expect_status=200, cert_days=14, timeout=1, now=1_800_000_000.0
+        )
     assert result.status == "ok"
-    assert cert.call_args.args[:2] == ("other.example.test", 8443)
 
 
 def test_a_pass_budget_turns_a_slow_probe_into_a_failure(tmp_path: Path) -> None:
@@ -599,12 +592,33 @@ def test_fixing_a_broken_list_by_emptying_it_is_a_recovery(tmp_path: Path) -> No
 
 def test_an_http_url_that_redirects_to_https_is_checked_for_its_certificate_by_default(tmp_path: Path) -> None:
     _write(tmp_path, "probes:\n  - {id: h, kind: http, url: 'http://a.example.test/'}\n")
-    with (
-        patch("app.infra_remote.urllib.request.urlopen", return_value=_Response("https://a.example.test/")),
-        patch("app.infra_remote._certificate_days_left", return_value=1.0),
-    ):
+    fetched = (200, "https://a.example.test/", _cert(1, time.time()))
+    with patch("app.infra_remote._fetch", return_value=fetched):
         results = _by_address(_run(tmp_path))
     assert results["h"].status == "fail"
+
+
+def test_a_url_with_a_query_is_refused_and_reports_never_show_one(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: h, kind: http, url: 'https://a.example.test/x?token=SECRET'}\n")
+    results = _run(tmp_path)
+    assert results[0].status == "fail"
+    assert "SECRET" not in results[0].detail
+    assert infra_remote.check_probes(tmp_path)[0].status == "fail"
+    assert "token" not in infra_remote._shown("https://u:p@a.example.test:8443/x?token=SECRET#f")
+    assert infra_remote._shown("https://u:p@a.example.test:8443/x?token=SECRET#f") == "https://a.example.test:8443/x"
+
+
+def test_redirects_are_followed_to_a_limit_and_a_stop_status_is_not_followed(web: str) -> None:
+    assert probe_http(id="h", url=f"{web}/moved", expect_status=302, cert_days=None, timeout=2).status == "ok"
+    with patch.object(infra_remote, "MAX_REDIRECTS", 0):
+        result = probe_http(id="h", url=f"{web}/moved", expect_status=200, cert_days=None, timeout=2)
+    assert (result.status, "redirects" in result.detail) == ("fail", True)
+
+
+def test_the_remote_pass_is_skipped_when_the_run_has_no_time_left(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n  - {id: bad, kind: smoke}\n")
+    results = _by_address(probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=0))
+    assert (results["a"].status, results["bad"].status, results[PROBES_ADDRESS].status) == ("skip", "fail", "ok")
 
 
 @pytest.mark.parametrize("url", ["https://a.example.test:70000/", "https://a.example.test:oops/"])

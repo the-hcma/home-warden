@@ -30,6 +30,7 @@ Credentials are not supported: a probe that needs one waits for a secret store (
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import socket
@@ -37,9 +38,7 @@ import ssl
 import struct
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
@@ -54,6 +53,7 @@ CHECK_PROBES = "probes-valid"
 DEFAULT_CERT_DAYS = 14
 MAX_LIVE_THREADS = 64
 MAX_PROBES = 500
+MAX_REDIRECTS = 5
 MAX_TIMEOUT_SECONDS = 60.0
 PROBES_ADDRESS = "probes.yml"
 ROLE_REMOTE = "remote"
@@ -120,28 +120,22 @@ def probe_dns(*, id: str, name: str, record_type: str, server: str, tcp: bool, t
 def probe_http(
     *, id: str, url: str, expect_status: int, cert_days: int | None, timeout: float, now: float | None = None
 ) -> InfraResult:
-    request = urllib.request.Request(url, headers={"User-Agent": "home-warden-infra-probe"})
+    shown = _shown(url)
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - scheme checked at parse time
-            status = response.status
-            final = urllib.parse.urlsplit(response.geturl())
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        final = urllib.parse.urlsplit(exc.geturl() or url)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        reason = getattr(exc, "reason", exc)
-        return InfraResult(id, f"{url}: {type(reason).__name__}: {str(reason)[:120]}", ROLE_REMOTE, "fail")
+        status, final_url, cert = _fetch(url, expect_status, timeout)
+    except _FetchError as exc:
+        return InfraResult(id, f"{shown}: {exc}", ROLE_REMOTE, "fail")
     elapsed = time.monotonic() - started
     if status != expect_status:
-        return InfraResult(id, f"{url} answered {status}, expected {expect_status}", ROLE_REMOTE, "fail")
-    detail = f"{url} answered {status} in {elapsed * 1000:.0f} ms"
-    if final.scheme == "https" and cert_days is not None:
-        cert = _certificate_days_left(final.hostname or "", final.port or 443, timeout, now)
-        if isinstance(cert, str):
-            return InfraResult(id, f"{detail}; {cert}", ROLE_REMOTE, "fail")
-        detail += f"; certificate valid for {cert:.0f} more days"
-        if cert < cert_days:
+        return InfraResult(id, f"{shown} answered {status}, expected {expect_status}", ROLE_REMOTE, "fail")
+    detail = f"{shown} answered {status} in {elapsed * 1000:.0f} ms"
+    if urllib.parse.urlsplit(final_url).scheme == "https" and cert_days is not None:
+        days = _days_from_certificate(cert, now)
+        if isinstance(days, str):
+            return InfraResult(id, f"{detail}; {days}", ROLE_REMOTE, "fail")
+        detail += f"; certificate valid for {days:.0f} more days"
+        if days < cert_days:
             return InfraResult(id, f"{detail} (less than {cert_days})", ROLE_REMOTE, "fail")
     return InfraResult(id, detail, ROLE_REMOTE, "ok")
 
@@ -226,6 +220,15 @@ def probe_remote(
             parsed = (label, f"cannot be read ({type(exc).__name__})")
         planned.append(parsed)
     runnable = [(name, item) for name, item in planned if not isinstance(item, str)]
+    if budget is not None and budget <= 0:
+        # The run has used its allowance: probing now could pass the unit's own limit, so nothing is probed, and a
+        # skipped row keeps each probe's recorded state instead of reporting a failure nobody observed.
+        return [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")] + [
+            InfraResult(name, "not probed: the run had no time left", ROLE_REMOTE, "skip")
+            if callable(item)
+            else InfraResult(name, str(item), ROLE_REMOTE, "fail")
+            for name, item in planned
+        ]
     finished = _run_in_threads(runnable, budget)
     results = [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")]
     for name, item in planned:
@@ -317,6 +320,8 @@ def _build_http(probe_id: str, entry: dict, timeout: float):
         return "needs a `url` with a valid port"
     if parts is None or parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
         return "needs a `url` that is http or https, with no credentials in it"
+    if parts.query or parts.fragment:
+        return "`url` must have no query string or fragment (credentials are not supported, and it is shown in alerts)"
     status = entry.get("expect_status", 200)
     if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
         return "`expect_status` must be an HTTP status code"
@@ -365,22 +370,6 @@ def _build_udp(probe_id: str, entry: dict, timeout: float):
     )
 
 
-def _certificate_days_left(host: str, port: int, timeout: float, now: float | None) -> float | str:
-    """Days until the verified certificate expires, or why it could not be read."""
-    context = ssl.create_default_context()
-    try:
-        with socket.create_connection((host, port), timeout=timeout) as raw:
-            with context.wrap_socket(raw, server_hostname=host) as tls:
-                cert = tls.getpeercert()
-    except (OSError, ssl.SSLError) as exc:
-        return f"certificate not verified ({type(exc).__name__})"
-    try:
-        expires = ssl.cert_time_to_seconds(str(cert["notAfter"]))  # type: ignore[index]
-    except (KeyError, TypeError, ValueError):
-        return "certificate has no readable expiry"
-    return (expires - (time.time() if now is None else now)) / 86400
-
-
 def _checksum(data: bytes) -> int:
     if len(data) % 2:
         data += b"\x00"
@@ -388,6 +377,17 @@ def _checksum(data: bytes) -> int:
     total = (total & 0xFFFF) + (total >> 16)
     total = (total & 0xFFFF) + (total >> 16)
     return ~total & 0xFFFF
+
+
+def _days_from_certificate(cert: dict | None, now: float | None) -> float | str:
+    """Days until the certificate that served the response expires, or why that cannot be said."""
+    if not cert:
+        return "no verified certificate was presented"
+    try:
+        expires = ssl.cert_time_to_seconds(str(cert["notAfter"]))
+    except (KeyError, TypeError, ValueError):
+        return "certificate has no readable expiry"
+    return (expires - (time.time() if now is None else now)) / 86400
 
 
 def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
@@ -406,6 +406,41 @@ def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
     if len(entries) > MAX_PROBES:
         return None, f"{name} lists more than {MAX_PROBES} probes"
     return entries, None
+
+
+def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict | None]:
+    """GET `url`, following redirects (at most `MAX_REDIRECTS`) unless the status is the one expected, and return the
+    final status, the final URL and, for https, the verified certificate of the very connection that answered."""
+    for _hop in range(MAX_REDIRECTS + 1):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise _FetchError("redirected to an address that is not http or https")
+        connection: http.client.HTTPConnection
+        if parts.scheme == "https":
+            connection = http.client.HTTPSConnection(
+                parts.hostname, parts.port, timeout=timeout, context=ssl.create_default_context()
+            )
+        else:
+            connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+        try:
+            connection.request(
+                "GET",
+                (parts.path or "/") + (f"?{parts.query}" if parts.query else ""),
+                headers={"User-Agent": "home-warden-infra-probe"},
+            )
+            response = connection.getresponse()
+            status, location = response.status, response.getheader("Location")
+            sock = connection.sock
+            cert = sock.getpeercert() if parts.scheme == "https" and isinstance(sock, ssl.SSLSocket) else None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise _FetchError(f"{type(exc).__name__}: {str(exc)[:120]}") from exc
+        finally:
+            connection.close()
+        if status in _REDIRECTS and location and status != expect_status:
+            url = urllib.parse.urljoin(url, location)
+            continue
+        return status, url, cert
+    raise _FetchError(f"more than {MAX_REDIRECTS} redirects")
 
 
 def _is_ipv6(value: str) -> bool:
@@ -463,8 +498,9 @@ def _run_in_threads(
     """
     global _LIVE
     pending = deque(runnable)
-    finished: dict[str, InfraResult | BaseException] = {}
+    finished: dict[str, tuple[InfraResult | BaseException, float]] = {}
     lock = threading.Lock()
+    deadline = None if budget is None else time.monotonic() + budget
 
     def work() -> None:
         global _LIVE
@@ -479,7 +515,7 @@ def _run_in_threads(
                 except Exception as exc:
                     outcome = exc
                 with lock:
-                    finished[name] = outcome
+                    finished[name] = (outcome, time.monotonic())
         finally:
             with _LIVE_LOCK:
                 _LIVE -= 1
@@ -499,16 +535,24 @@ def _run_in_threads(
                 _LIVE -= count - started
             break
         threads.append(thread)
-    deadline = None if budget is None else time.monotonic() + budget
     for thread in threads:
         thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
     with lock:
         # What finished by the deadline is the answer; a probe that is still running, and one that starts later, is
         # not, whatever it returns after this point.
         pending.clear()
-        snapshot = dict(finished)
+        snapshot = {name: outcome for name, (outcome, at) in finished.items() if deadline is None or at <= deadline}
         finished.clear()
     return snapshot
+
+
+def _shown(url: str) -> str:
+    """The URL as it is reported: no user information, query or fragment, which could carry a credential."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    return (
+        f"{parts.scheme}://{f'[{host}]' if ':' in host else host}{f':{parts.port}' if parts.port else ''}{parts.path}"
+    )
 
 
 def _unfinished_reason(budget: float | None) -> str:
@@ -517,10 +561,15 @@ def _unfinished_reason(budget: float | None) -> str:
     return f"did not finish within the pass budget of {budget:g}s (or too many earlier probes are still stuck)"
 
 
+class _FetchError(Exception):
+    """A fetch that did not produce a response; the message is what the row says."""
+
+
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._@/-]{0,127}\Z")
 _LIVE = 0
 _LIVE_LOCK = threading.Lock()
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}\Z")
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _RECORD_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT"})
 _KINDS = {
     "dns": (("name", "server", "tcp", "type"), _build_dns),

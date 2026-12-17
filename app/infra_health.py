@@ -32,17 +32,16 @@ from app.timefmt import format_timestamp
 
 # The scheduled unit stops at 30 minutes. The remote pass starts after the catalog, feed, dynamic DNS and host-report
 # probes, so its budget is what is left of the run's allowance (RUN_ALLOWANCE_SECONDS, which leaves the rest of the 30
-# minutes for alerting), at most REMOTE_PASS_BUDGET_SECONDS and at least REMOTE_PASS_MIN_BUDGET_SECONDS.
+# minutes for alerting) and at most REMOTE_PASS_BUDGET_SECONDS; with nothing left the probes are skipped.
 REMOTE_PASS_BUDGET_SECONDS = 600.0
-REMOTE_PASS_MIN_BUDGET_SECONDS = 30.0
 RUN_ALLOWANCE_SECONDS = 1500.0
 ROLE_CATALOG = "catalog"
 
 
 def remote_pass_budget(elapsed: float) -> float:
     """Seconds the remote probes may use when the run has already spent `elapsed`: what is left of the run's allowance,
-    at most `REMOTE_PASS_BUDGET_SECONDS` and never below `REMOTE_PASS_MIN_BUDGET_SECONDS`."""
-    return max(REMOTE_PASS_MIN_BUDGET_SECONDS, min(REMOTE_PASS_BUDGET_SECONDS, RUN_ALLOWANCE_SECONDS - elapsed))
+    at most `REMOTE_PASS_BUDGET_SECONDS` and zero once the allowance is gone."""
+    return max(0.0, min(REMOTE_PASS_BUDGET_SECONDS, RUN_ALLOWANCE_SECONDS - elapsed))
 
 
 def run_infra_health(

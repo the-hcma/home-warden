@@ -431,14 +431,13 @@ def test_the_scheduled_pass_records_the_drift_clock_and_a_dry_run_does_not(tmp_p
 def test_the_remote_pass_gets_what_is_left_of_the_run_allowance() -> None:
     from app.infra_health import (
         REMOTE_PASS_BUDGET_SECONDS,
-        REMOTE_PASS_MIN_BUDGET_SECONDS,
         RUN_ALLOWANCE_SECONDS,
         remote_pass_budget,
     )
 
     assert remote_pass_budget(0.0) == REMOTE_PASS_BUDGET_SECONDS
     assert remote_pass_budget(RUN_ALLOWANCE_SECONDS - 120.0) == 120.0
-    assert remote_pass_budget(RUN_ALLOWANCE_SECONDS + 1000.0) == REMOTE_PASS_MIN_BUDGET_SECONDS
+    assert remote_pass_budget(RUN_ALLOWANCE_SECONDS + 1000.0) == 0.0
 
 
 def test_a_run_hands_the_remote_probes_a_budget_that_shrinks_with_the_time_spent(tmp_path: Path) -> None:
