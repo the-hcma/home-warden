@@ -37,6 +37,8 @@ STATUSES = ("ok", "fail", "skip")
 LOCK_WAIT_SECONDS = 5.0
 # A receive time outside this range is not a clock reading (it could not be shown as a date either).
 MAX_RECEIVED_AT = 1e11
+# A stored report this far ahead of a new one was stamped by a clock that has since been corrected: it is replaced.
+CLOCK_STEP_SECONDS = 300.0
 
 _HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _CHECK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@=+-]*")
@@ -152,7 +154,9 @@ def save_report(directory: Path, report: Report) -> bool:
     """Replace the host's stored report atomically (a reader sees the old file or the new one, never half of one).
 
     Writers of one directory exclude each other, and an older report never replaces a newer one: two requests in
-    flight at once, in any order, leave the newest stored (False when this one was the older and was dropped).
+    flight at once, in any order, leave the newest stored (False when this one was the older and was dropped). A stored
+    report more than `CLOCK_STEP_SECONDS` ahead of this one was stamped before the server clock was corrected backwards,
+    and is replaced so the host is not held as future-stamped until the old time comes round again.
     """
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -179,7 +183,7 @@ def _lock(fd: int) -> None:
 def _replace_if_newer(directory: Path, report: Report) -> bool:
     try:
         current = _report_from_stored(report.host, json.loads((directory / f"{report.host}.json").read_text()))
-        if current.received_at > report.received_at:
+        if 0 < current.received_at - report.received_at <= CLOCK_STEP_SECONDS:
             return False
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         pass

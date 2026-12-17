@@ -174,8 +174,6 @@ def _host_results(
         reported = {c.check_id for c in report.checks} if report is not None else set()
         settling = now - declared.modified < wait
         for check_id in sorted(declared.ids - reported):
-            if report is None and broken is None and not blind:
-                continue
             if not fresh or settling:
                 status = "skip"
             else:

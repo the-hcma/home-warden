@@ -253,3 +253,14 @@ def test_an_unrenderable_stored_receive_time_is_a_problem_not_a_crash(tmp_path: 
     # A valid report repairs the corrupt file instead of tripping over it.
     assert save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW)) is True
     assert load_reports(tmp_path)[1] == {}
+
+
+def test_a_report_after_a_backward_clock_correction_replaces_the_future_stamped_one(tmp_path: Path) -> None:
+    save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW + 3600))
+    assert save_report(tmp_path, parse_report(_body(checks=[]), host="alpha", now=NOW)) is True
+    assert load_reports(tmp_path)[0]["alpha"].received_at == NOW
+
+
+def test_a_report_a_few_seconds_older_than_the_stored_one_is_still_dropped(tmp_path: Path) -> None:
+    save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW + 5))
+    assert save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW)) is False

@@ -373,3 +373,10 @@ def test_a_host_that_declares_no_checks_is_not_required_to_report(tmp_path: Path
     row = _run(tmp_path)["alpha reporting"]
     assert row.status == "ok"
     assert "nothing is expected" in row.detail
+
+
+def test_declared_checks_keep_their_state_when_the_hosts_report_file_disappears(tmp_path: Path) -> None:
+    _declare(tmp_path / "home", "alpha", ["a", "b"])
+    rows = _run(tmp_path)
+    assert (rows["alpha: a"].status, rows["alpha: b"].status) == ("skip", "skip")
+    assert rows["alpha reporting"].status == "fail"
