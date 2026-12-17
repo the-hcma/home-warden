@@ -229,7 +229,12 @@ def probe_remote(
     if budget is not None and budget <= 0:
         # The run has used its allowance: probing now could pass the unit's own limit, so nothing is probed, and a
         # skipped row keeps each probe's recorded state instead of reporting a failure nobody observed.
-        return [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")] + [
+        head = (
+            InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes but the run had no time left", ROLE_REMOTE, "fail")
+            if runnable
+            else InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")
+        )
+        return [head] + [
             InfraResult(name, "not probed: the run had no time left", ROLE_REMOTE, "skip")
             if callable(item)
             else InfraResult(name, str(item), ROLE_REMOTE, "fail")
@@ -331,7 +336,7 @@ def _build_http(probe_id: str, entry: dict, timeout: float):
     port_ok = True
     if parts is not None:
         try:
-            parts.port  # noqa: B018 - reading it validates the port
+            port_ok = parts.port != 0  # reading it also validates the port
         except ValueError:
             port_ok = False
     if not port_ok:
@@ -418,6 +423,14 @@ def _describe(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def _effective_port(parts: urllib.parse.SplitResult) -> int:
+    """The port a URL reaches: the one it names, else the default of its scheme (-1 for one that is not valid)."""
+    try:
+        return parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return -1
+
+
 def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
     """The entries of a list's text as `(entries, None)`, `(None, None)` for a document that declares nothing (empty,
     comments only, `{}`), or `(None, problem)` for one that cannot be used. The runtime and the offline check share it,
@@ -444,12 +457,13 @@ def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise _FetchError("redirected to an address that is not http or https")
         connection: http.client.HTTPConnection
+        port = _effective_port(parts)  # explicit, because an IPv6 host with no port is misread by http.client
         if parts.scheme == "https":
             connection = http.client.HTTPSConnection(
-                parts.hostname, parts.port, timeout=timeout, context=ssl.create_default_context()
+                parts.hostname, port, timeout=timeout, context=ssl.create_default_context()
             )
         else:
-            connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+            connection = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
         try:
             connection.request(
                 "GET",
@@ -471,7 +485,7 @@ def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict
             # A redirect is followed only within the declared host, so an endpoint cannot send the probe to another
             # service the host can reach.
             moved = urllib.parse.urlsplit(target)
-            if (moved.hostname or "").lower() != (parts.hostname or "").lower() or _port(moved) != _port(parts):
+            if (moved.hostname or "").lower() != (parts.hostname or "").lower() or not _same_service(parts, moved):
                 raise _FetchError("redirected to another host or port")
             url = target
             continue
@@ -569,16 +583,6 @@ def _not_started_reason(budget: float | None) -> str:
     return f"not probed: the pass budget of {budget:g}s ran out before it started (or earlier probes are still stuck)"
 
 
-def _port(parts: urllib.parse.SplitResult) -> int | None:
-    """The port a URL names, with the default of http or https (80, 443) counted as one, so `http://h/` may redirect to
-    `https://h/` and neither may redirect to a port of its own choosing."""
-    try:
-        port = parts.port
-    except ValueError:
-        return -1
-    return port if port not in (None, 80, 443) else None
-
-
 def _run_in_threads(
     runnable: list[tuple[str, Callable[[], InfraResult]]], budget: float | None
 ) -> tuple[dict[str, InfraResult | BaseException], set[str]]:
@@ -639,6 +643,13 @@ def _run_in_threads(
         snapshot = {name: outcome for name, (outcome, at) in finished.items() if deadline is None or at <= deadline}
         finished.clear()
         return snapshot, set(started_names)
+
+
+def _same_service(origin: urllib.parse.SplitResult, target: urllib.parse.SplitResult) -> bool:
+    """True when a redirect stays on the origin's port, or is the usual upgrade from the default http port to the
+    default https port; a port of its own choosing, or http on 443 and https on 80, is another service."""
+    before, after = _effective_port(origin), _effective_port(target)
+    return before == after or (origin.scheme, before, target.scheme, after) == ("http", 80, "https", 443)
 
 
 def _shown(url: str) -> str:

@@ -524,3 +524,16 @@ def test_a_resolved_catalog_problem_is_saved_as_soon_as_its_mail_went_out() -> N
             smtp_config=None,
         )
     assert saved == [False] and not state
+
+
+def test_a_new_notice_is_sent_before_a_resend_of_one_already_sent() -> None:
+    from app import infra_health
+
+    state = {"ntp:192.0.2.1": {"last_status": "bad", "last_alert_epoch": 0.0, "detail": "x"}}
+    results = _results(("192.0.2.1", "fail"), ("192.0.2.2", "fail"))  # the first is a resend, the second is new
+    order: list[str] = []
+    with patch("app.infra_health._send_alert", side_effect=lambda **kw: order.append(kw["subject"]) or True):
+        infra_health._alert_on_changes(
+            results, state, alert_to="ops@example.test", now=1e9, resend_seconds=1.0, smtp_config=None
+        )
+    assert [("192.0.2.2" in s) for s in order] == [True, False]

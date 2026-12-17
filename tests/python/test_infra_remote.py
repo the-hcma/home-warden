@@ -620,10 +620,13 @@ def test_redirects_are_followed_to_a_limit_and_a_stop_status_is_not_followed(web
 def test_the_remote_pass_is_skipped_when_the_run_has_no_time_left(tmp_path: Path) -> None:
     _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n  - {id: bad, kind: smoke}\n")
     results = _by_address(probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=0))
-    assert (results["a"].status, results["bad"].status, results[PROBES_ADDRESS].status) == ("skip", "fail", "ok")
+    # the list row fails (the check must not read as healthy), the probes stay skips and keep their state
+    assert (results["a"].status, results["bad"].status, results[PROBES_ADDRESS].status) == ("skip", "fail", "fail")
 
 
-@pytest.mark.parametrize("url", ["https://a.example.test:70000/", "https://a.example.test:oops/"])
+@pytest.mark.parametrize(
+    "url", ["https://a.example.test:70000/", "https://a.example.test:oops/", "https://a.example.test:0/"]
+)
 def test_a_url_with_a_bad_port_is_malformed(tmp_path: Path, url: str) -> None:
     _write(tmp_path, f"probes:\n  - {{id: h, kind: http, url: '{url}'}}\n")
     assert "port" in _run(tmp_path)[0].detail
@@ -755,10 +758,15 @@ def test_a_merge_key_in_the_list_still_works_and_an_explicit_override_wins(tmp_p
     assert sorted(r.address for r in _run(tmp_path)) == ["a", "b"]
 
 
-def test_a_redirect_to_another_port_is_not_followed_but_an_https_upgrade_is() -> None:
+def test_a_redirect_may_upgrade_to_https_but_not_change_to_another_service() -> None:
     parts = infra_remote.urllib.parse.urlsplit
-    assert infra_remote._port(parts("http://h/")) == infra_remote._port(parts("https://h/"))
-    assert infra_remote._port(parts("https://h/")) != infra_remote._port(parts("https://h:8080/"))
+    same = infra_remote._same_service
+    assert same(parts("http://h/"), parts("https://h/"))
+    assert same(parts("https://h/"), parts("https://h:443/x"))
+    assert not same(parts("https://h/"), parts("https://h:8080/"))
+    assert not same(parts("http://h/"), parts("http://h:443/"))
+    assert not same(parts("https://h/"), parts("http://h/"))
+    assert infra_remote._effective_port(parts("https://[::1]/")) == 443
 
 
 def test_when_no_probe_could_start_the_list_row_fails_and_the_probes_stay_skips(tmp_path: Path) -> None:

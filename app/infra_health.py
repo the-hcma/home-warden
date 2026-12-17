@@ -128,8 +128,15 @@ def _alert_on_changes(
         if save is not None:
             save()
 
+    def is_transition(result: InfraResult) -> bool:
+        if result.status == "skip":
+            return False
+        return (result.status == "fail") != (state.get(_key(result), {}).get("last_status") == "bad")
+
     seen: set[str] = set()
-    for result in results:
+    # A notice that has not gone out yet (a new failure or a recovery) is sent before a resend of one that has, so a
+    # run that stops at its deadline never leaves a first notice behind for the sake of a repeat.
+    for result in sorted(results, key=lambda r: not is_transition(r)):
         key = _key(result)
         if result.status == "skip":
             # Not probed this time: whatever was recorded for the address stays until a probe answers again.
