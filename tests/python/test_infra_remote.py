@@ -129,8 +129,9 @@ def test_a_malformed_entry_fails_alone_and_the_others_still_run(tmp_path: Path, 
 
 def test_a_duplicate_id_is_reported(tmp_path: Path) -> None:
     _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: x}\n  - {id: a, kind: ping, host: y}\n")
-    details = [r.detail for r in _run(tmp_path)]
-    assert any("duplicates" in d for d in details)
+    results = _run(tmp_path)
+    assert any("duplicates" in r.detail for r in results)
+    assert [r.address for r in results].count("a") == 1  # the duplicate has a row of its own, not the first one's key
 
 
 def test_tcp_accepts_and_refuses(listener: socket.socket) -> None:

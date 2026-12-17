@@ -31,8 +31,9 @@ from app.smtp_service import SmtpConnectionParams, build_message, send_email, sm
 from app.timefmt import format_timestamp
 
 ROLE_CATALOG = "catalog"
-# The scheduled unit stops at 30 minutes: the remote probes may use two thirds of that.
-REMOTE_PASS_BUDGET_SECONDS = 1200.0
+# The scheduled unit stops at 30 minutes and the remote pass starts after the catalog, feed, dynamic DNS and host-report
+# probes, so its own budget counts from that start and is kept well short of the limit.
+REMOTE_PASS_BUDGET_SECONDS = 600.0
 
 
 def run_infra_health(

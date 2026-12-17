@@ -54,6 +54,7 @@ MAX_TIMEOUT_SECONDS = 60.0
 PROBES_ADDRESS = "probes.yml"
 ROLE_REMOTE = "remote"
 WORKERS = 8
+_POOL = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="remote-probe")
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._@/-]{0,127}\Z")
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}\Z")
@@ -66,69 +67,6 @@ def held_key_prefixes(results: list[InfraResult]) -> tuple[str, ...]:
         if result.role == ROLE_REMOTE and result.address == PROBES_ADDRESS and result.status == "fail":
             return (f"{ROLE_REMOTE}:",)
     return ()
-
-
-def probes_file(home_dir: Path, host: str | None = None) -> Path:
-    short = (host or socket.gethostname()).split(".")[0]
-    return home_dir / "hosts" / short / "home-warden" / "probes.yml"
-
-
-def probe_remote(
-    *, home_dir: Path, timeout: float, host: str | None = None, workers: int = WORKERS, budget: float | None = None
-) -> list[InfraResult]:
-    """One result per declared probe, in the file's order; none when the host declares no list.
-
-    `budget` bounds the whole pass in seconds: a probe still running when it ends is reported as a failure and its
-    thread is left to finish on its own timeout.
-    """
-    path = probes_file(home_dir, host)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
-    except (OSError, UnicodeDecodeError) as exc:
-        return [InfraResult(PROBES_ADDRESS, f"cannot read {path.name}: {type(exc).__name__}", ROLE_REMOTE, "fail")]
-    try:
-        data = yaml.safe_load(raw)
-    except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
-        return [InfraResult(PROBES_ADDRESS, f"{path.name} does not parse: {type(exc).__name__}", ROLE_REMOTE, "fail")]
-    entries = data.get("probes") if isinstance(data, dict) else None
-    if entries is None and (data is None or data == {}):
-        return []
-    if not isinstance(entries, list):
-        return [InfraResult(PROBES_ADDRESS, f"{path.name} needs a `probes` list", ROLE_REMOTE, "fail")]
-    if len(entries) > MAX_PROBES:
-        return [InfraResult(PROBES_ADDRESS, f"{path.name} lists more than {MAX_PROBES} probes", ROLE_REMOTE, "fail")]
-
-    planned: list[tuple[str, Callable[[], InfraResult] | str]] = []
-    seen: set[str] = set()
-    for index, entry in enumerate(entries, start=1):
-        try:
-            parsed = _parse_entry(entry, index, seen, timeout)
-        except Exception as exc:  # a malformed entry is that entry's failure, never the whole list's
-            named = entry.get("id") if isinstance(entry, dict) else None
-            label = named if isinstance(named, str) and _ID.match(named) else f"{PROBES_ADDRESS} entry {index}"
-            parsed = (label, f"cannot be read ({type(exc).__name__})")
-        planned.append(parsed)
-    runnable = [(name, item) for name, item in planned if not isinstance(item, str)]
-    pool = ThreadPoolExecutor(max_workers=max(1, min(workers, len(runnable) or 1)))
-    futures = {name: pool.submit(item) for name, item in runnable}
-    wait(futures.values(), timeout=budget)
-    pool.shutdown(wait=False, cancel_futures=True)
-    results = [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")]
-    for name, item in planned:
-        if isinstance(item, str):
-            results.append(InfraResult(name, item, ROLE_REMOTE, "fail"))
-        elif not futures[name].done() or futures[name].cancelled():
-            results.append(
-                InfraResult(name, f"did not finish within the pass budget of {budget:g}s", ROLE_REMOTE, "fail")
-            )
-        else:
-            try:
-                results.append(futures[name].result())
-            except Exception as exc:  # a probe bug is that probe's failure, never the whole pass's
-                results.append(InfraResult(name, f"probe error: {type(exc).__name__}", ROLE_REMOTE, "fail"))
-    return results
 
 
 def probe_dns(*, id: str, name: str, record_type: str, server: str, tcp: bool, timeout: float) -> InfraResult:
@@ -221,6 +159,66 @@ def probe_ping(*, id: str, host: str, timeout: float) -> InfraResult:
     )
 
 
+def probe_remote(
+    *, home_dir: Path, timeout: float, host: str | None = None, budget: float | None = None
+) -> list[InfraResult]:
+    """One result per declared probe, in the file's order; none when the host declares no list.
+
+    `budget` bounds the whole pass in seconds: a probe still running when it ends is reported as a failure and its
+    thread is left to finish on its own timeout.
+    """
+    path = probes_file(home_dir, host)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as exc:
+        return [InfraResult(PROBES_ADDRESS, f"cannot read {path.name}: {type(exc).__name__}", ROLE_REMOTE, "fail")]
+    try:
+        data = yaml.safe_load(raw)
+    except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
+        return [InfraResult(PROBES_ADDRESS, f"{path.name} does not parse: {type(exc).__name__}", ROLE_REMOTE, "fail")]
+    entries = data.get("probes") if isinstance(data, dict) else None
+    if entries is None and (data is None or data == {}):
+        return []
+    if not isinstance(entries, list):
+        return [InfraResult(PROBES_ADDRESS, f"{path.name} needs a `probes` list", ROLE_REMOTE, "fail")]
+    if len(entries) > MAX_PROBES:
+        return [InfraResult(PROBES_ADDRESS, f"{path.name} lists more than {MAX_PROBES} probes", ROLE_REMOTE, "fail")]
+
+    planned: list[tuple[str, Callable[[], InfraResult] | str]] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(entries, start=1):
+        try:
+            parsed = _parse_entry(entry, index, seen, timeout)
+        except Exception as exc:  # a malformed entry is that entry's failure, never the whole list's
+            named = entry.get("id") if isinstance(entry, dict) else None
+            label = named if isinstance(named, str) and _ID.match(named) else f"{PROBES_ADDRESS} entry {index}"
+            parsed = (label, f"cannot be read ({type(exc).__name__})")
+        planned.append(parsed)
+    runnable = [(name, item) for name, item in planned if not isinstance(item, str)]
+    # One shared pool bounds the threads for the life of the process: a probe stuck in a name lookup holds a worker
+    # until it returns, but repeated page loads cannot pile up new threads behind it.
+    futures = {name: _POOL.submit(item) for name, item in runnable}
+    wait(futures.values(), timeout=budget)
+    for future in futures.values():
+        future.cancel()
+    results = [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")]
+    for name, item in planned:
+        if isinstance(item, str):
+            results.append(InfraResult(name, item, ROLE_REMOTE, "fail"))
+        elif not futures[name].done() or futures[name].cancelled():
+            results.append(
+                InfraResult(name, f"did not finish within the pass budget of {budget:g}s", ROLE_REMOTE, "fail")
+            )
+        else:
+            try:
+                results.append(futures[name].result())
+            except Exception as exc:  # a probe bug is that probe's failure, never the whole pass's
+                results.append(InfraResult(name, f"probe error: {type(exc).__name__}", ROLE_REMOTE, "fail"))
+    return results
+
+
 def probe_tcp(*, id: str, host: str, port: int, timeout: float) -> InfraResult:
     started = time.monotonic()
     try:
@@ -264,61 +262,9 @@ def probe_udp(*, id: str, host: str, port: int, payload: bytes, expect_reply: bo
     return InfraResult(id, f"{host}:{port}/udp replied with {len(reply)} bytes", ROLE_REMOTE, "ok")
 
 
-def _certificate_days_left(host: str, port: int, timeout: float, now: float | None) -> float | str:
-    """Days until the verified certificate expires, or why it could not be read."""
-    context = ssl.create_default_context()
-    try:
-        with socket.create_connection((host, port), timeout=timeout) as raw:
-            with context.wrap_socket(raw, server_hostname=host) as tls:
-                cert = tls.getpeercert()
-    except (OSError, ssl.SSLError) as exc:
-        return f"certificate not verified ({type(exc).__name__})"
-    try:
-        expires = ssl.cert_time_to_seconds(str(cert["notAfter"]))  # type: ignore[index]
-    except (KeyError, TypeError, ValueError):
-        return "certificate has no readable expiry"
-    return (expires - (time.time() if now is None else now)) / 86400
-
-
-def _checksum(data: bytes) -> int:
-    if len(data) % 2:
-        data += b"\x00"
-    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
-    total = (total & 0xFFFF) + (total >> 16)
-    total = (total & 0xFFFF) + (total >> 16)
-    return ~total & 0xFFFF
-
-
-def _parse_entry(
-    entry: object, index: int, seen: set[str], default_timeout: float
-) -> tuple[str, Callable[[], InfraResult] | str]:
-    """`(name, runner)` for a valid entry, `(name, reason)` for a malformed one."""
-    label = f"{PROBES_ADDRESS} entry {index}"
-    if not isinstance(entry, dict):
-        return label, "is not a mapping"
-    probe_id = entry.get("id")
-    if not isinstance(probe_id, str) or not _ID.match(probe_id) or probe_id == PROBES_ADDRESS:
-        return label, "needs an `id` of letters, digits and `:._@/-` (not `probes.yml`)"
-    label = probe_id
-    if probe_id in seen:
-        return label, "duplicates the `id` of an earlier entry"
-    seen.add(probe_id)
-    timeout = default_timeout
-    if "timeout" in entry:
-        timeout = entry["timeout"]
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_TIMEOUT_SECONDS:
-            return label, f"`timeout` must be a number of seconds above 0 and at most {MAX_TIMEOUT_SECONDS:g}"
-        timeout = float(timeout)
-    kind = entry.get("kind")
-    handler = _KINDS.get(kind) if isinstance(kind, str) else None
-    if handler is None:
-        return label, f"`kind` must be one of {', '.join(sorted(_KINDS))}"
-    allowed, build = handler
-    unknown = sorted(str(key) for key in entry if key not in {"id", "kind", "timeout", *allowed})
-    if unknown:
-        return label, f"has unknown settings: {', '.join(unknown)}"
-    built = build(probe_id, entry, timeout)
-    return label, built
+def probes_file(home_dir: Path, host: str | None = None) -> Path:
+    short = (host or socket.gethostname()).split(".")[0]
+    return home_dir / "hosts" / short / "home-warden" / "probes.yml"
 
 
 def _build_dns(probe_id: str, entry: dict, timeout: float):
@@ -389,8 +335,29 @@ def _build_udp(probe_id: str, entry: dict, timeout: float):
     )
 
 
-def _is_name(value: object) -> bool:
-    return isinstance(value, str) and bool(_NAME.match(value) or _is_ipv6(value))
+def _certificate_days_left(host: str, port: int, timeout: float, now: float | None) -> float | str:
+    """Days until the verified certificate expires, or why it could not be read."""
+    context = ssl.create_default_context()
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=host) as tls:
+                cert = tls.getpeercert()
+    except (OSError, ssl.SSLError) as exc:
+        return f"certificate not verified ({type(exc).__name__})"
+    try:
+        expires = ssl.cert_time_to_seconds(str(cert["notAfter"]))  # type: ignore[index]
+    except (KeyError, TypeError, ValueError):
+        return "certificate has no readable expiry"
+    return (expires - (time.time() if now is None else now)) / 86400
+
+
+def _checksum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\x00"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    total = (total & 0xFFFF) + (total >> 16)
+    total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
 
 
 def _is_ipv6(value: str) -> bool:
@@ -399,6 +366,42 @@ def _is_ipv6(value: str) -> bool:
     except OSError:
         return False
     return True
+
+
+def _is_name(value: object) -> bool:
+    return isinstance(value, str) and bool(_NAME.match(value) or _is_ipv6(value))
+
+
+def _parse_entry(
+    entry: object, index: int, seen: set[str], default_timeout: float
+) -> tuple[str, Callable[[], InfraResult] | str]:
+    """`(name, runner)` for a valid entry, `(name, reason)` for a malformed one."""
+    label = f"{PROBES_ADDRESS} entry {index}"
+    if not isinstance(entry, dict):
+        return label, "is not a mapping"
+    probe_id = entry.get("id")
+    if not isinstance(probe_id, str) or not _ID.match(probe_id) or probe_id == PROBES_ADDRESS:
+        return label, "needs an `id` of letters, digits and `:._@/-` (not `probes.yml`)"
+    label = probe_id
+    if probe_id in seen:
+        return f"{PROBES_ADDRESS} entry {index}", f"duplicates the `id` {probe_id} of an earlier entry"
+    seen.add(probe_id)
+    timeout = default_timeout
+    if "timeout" in entry:
+        timeout = entry["timeout"]
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+            return label, f"`timeout` must be a number of seconds above 0 and at most {MAX_TIMEOUT_SECONDS:g}"
+        timeout = float(timeout)
+    kind = entry.get("kind")
+    handler = _KINDS.get(kind) if isinstance(kind, str) else None
+    if handler is None:
+        return label, f"`kind` must be one of {', '.join(sorted(_KINDS))}"
+    allowed, build = handler
+    unknown = sorted(str(key) for key in entry if key not in {"id", "kind", "timeout", *allowed})
+    if unknown:
+        return label, f"has unknown settings: {', '.join(unknown)}"
+    built = build(probe_id, entry, timeout)
+    return label, built
 
 
 _KINDS = {
