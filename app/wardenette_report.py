@@ -35,6 +35,8 @@ MAX_INTERVAL_SECONDS = 86400
 STATUSES = ("ok", "fail", "skip")
 
 LOCK_WAIT_SECONDS = 5.0
+# A receive time outside this range is not a clock reading (it could not be shown as a date either).
+MAX_RECEIVED_AT = 1e11
 
 _HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _CHECK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@=+-]*")
@@ -101,7 +103,7 @@ def load_reports(directory: Path) -> tuple[dict[str, Report], dict[str, str]]:
             continue
         try:
             reports[host] = _report_from_stored(host, json.loads((directory / name).read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError, RecursionError) as e:
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError) as e:
             problems[name] = str(e) or type(e).__name__
     return reports, problems
 
@@ -179,7 +181,7 @@ def _replace_if_newer(directory: Path, report: Report) -> bool:
         current = _report_from_stored(report.host, json.loads((directory / f"{report.host}.json").read_text()))
         if current.received_at > report.received_at:
             return False
-    except (OSError, ValueError, TypeError, RecursionError):
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         pass
     payload = {
         "checks": [{"detail": c.detail, "id": c.check_id, "status": c.status} for c in report.checks],
@@ -225,7 +227,13 @@ def _report_from_stored(host: str, data: object) -> Report:
     if not isinstance(data, dict):
         raise ValueError("not a JSON object")
     received_at = data.get("received_at")
-    if isinstance(received_at, bool) or not isinstance(received_at, (int, float)) or not math.isfinite(received_at):
+    if isinstance(received_at, bool) or not isinstance(received_at, (int, float)):
+        raise ValueError("no receive time")
+    try:
+        in_range = math.isfinite(received_at) and 0 <= received_at <= MAX_RECEIVED_AT
+    except OverflowError:
+        in_range = False
+    if not in_range:
         raise ValueError("no receive time")
     interval = data.get("interval_s")
     if isinstance(interval, bool) or not isinstance(interval, int) or interval <= 0:

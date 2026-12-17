@@ -241,3 +241,15 @@ def test_check_ids_are_validated_in_one_place() -> None:
     assert valid_check_id("disk:/data") and valid_check_id("unit@x.service")
     assert not valid_check_id("disk free") and not valid_check_id("") and not valid_check_id(5)
     assert not valid_check_id("x" * 129)
+
+
+@pytest.mark.parametrize("received_at", ["-1e100", "-1", "1e12", "1" + "0" * 400])
+def test_an_unrenderable_stored_receive_time_is_a_problem_not_a_crash(tmp_path: Path, received_at: str) -> None:
+    (tmp_path / "alpha.json").write_text(
+        '{"received_at": %s, "interval_s": 300, "checks": []}' % received_at, encoding="utf-8"
+    )
+    reports, problems = load_reports(tmp_path)
+    assert reports == {} and list(problems) == ["alpha.json"]
+    # A valid report repairs the corrupt file instead of tripping over it.
+    assert save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW)) is True
+    assert load_reports(tmp_path)[1] == {}

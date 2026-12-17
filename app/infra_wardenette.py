@@ -196,6 +196,8 @@ def _reporting_row(
 ) -> tuple[bool, InfraResult]:
     address = f"{host} reporting"
     if report is None:
+        if declared is not None and not declared.ids:
+            return False, InfraResult(address, "declares no checks, so nothing is expected", ROLE_WARDENETTE, "ok")
         if declared is not None and now - declared.modified < wait:
             return False, InfraResult(address, "declared, waiting for its first report", ROLE_WARDENETTE, "skip")
         return False, InfraResult(address, "declares checks but has never reported", ROLE_WARDENETTE, "fail")

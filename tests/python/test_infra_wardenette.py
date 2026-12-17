@@ -362,3 +362,14 @@ def test_a_host_directory_that_is_no_valid_host_name_is_ignored(tmp_path: Path) 
     directory.mkdir(parents=True)
     (directory / "checks.yml").write_text("checks: [", encoding="utf-8")
     assert _run(tmp_path) == {}
+
+
+def test_a_host_that_declares_no_checks_is_not_required_to_report(tmp_path: Path) -> None:
+    directory = tmp_path / "home" / "hosts" / "alpha" / "home-wardenette"
+    directory.mkdir(parents=True)
+    path = directory / "checks.yml"
+    path.write_text("checks: []\n", encoding="utf-8")
+    os.utime(path, (1, 1))
+    row = _run(tmp_path)["alpha reporting"]
+    assert row.status == "ok"
+    assert "nothing is expected" in row.detail
