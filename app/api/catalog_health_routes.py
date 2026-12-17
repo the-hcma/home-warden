@@ -43,6 +43,8 @@ from app.infra_wardenette import probe_wardenette
 # The infrastructure page is read through nginx, whose proxy_read_timeout defaults to 60 s: the services are probed
 # concurrently so a full outage costs about the longest service's addresses x the probe timeout, not the sum.
 INFRA_PROBE_WORKERS = 8
+# The page gives up at 55 seconds (nginx at 60): the remote probes get what is left after the catalog probes start.
+INFRA_REMOTE_BUDGET_SECONDS = 40.0
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -145,7 +147,9 @@ def get_infrastructure_health() -> dict:
         # and not after them: the page gives up at 55 seconds.
         with ThreadPoolExecutor(max_workers=2) as pool:
             dynamic = pool.submit(probe_dynamic_dns)
-            remote = pool.submit(probe_remote, home_dir=home_repo_dir(), timeout=timeout_seconds())
+            remote = pool.submit(
+                probe_remote, home_dir=home_repo_dir(), timeout=timeout_seconds(), budget=INFRA_REMOTE_BUDGET_SECONDS
+            )
             results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
             results.extend(probe_rpz_feeds())
             results.extend(

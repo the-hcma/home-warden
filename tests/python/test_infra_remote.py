@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from app import infra_remote
+from app.catalog_checks import DIG_UNAVAILABLE
 from app.infra_catalog import InfraCatalog
 from app.infra_health import run_infra_health
 from app.infra_probes import InfraResult
@@ -25,7 +26,7 @@ from app.infra_remote import (
     probe_udp,
 )
 
-HOST = "tron"
+HOST = "probe-host"
 
 
 def _write(home: Path, text: str) -> None:
@@ -166,6 +167,12 @@ def test_http_connection_refused_is_a_failure(listener: socket.socket) -> None:
 
 class _Response:
     status = 200
+
+    def __init__(self, url: str = "https://stash.example.test/") -> None:
+        self.url = url
+
+    def geturl(self) -> str:
+        return self.url
 
     def __enter__(self):
         return self
@@ -323,7 +330,7 @@ def test_results_keep_the_file_order(tmp_path: Path, listener: socket.socket) ->
 
 def test_the_short_host_name_picks_the_file(tmp_path: Path) -> None:
     _write(tmp_path, "probes:\n  - {id: a, kind: tcp, host: 127.0.0.1, port: 1}\n")
-    assert len(probe_remote(home_dir=tmp_path, timeout=1, host="tron.house.hcma")) == 2
+    assert len(probe_remote(home_dir=tmp_path, timeout=1, host="probe-host.example.test")) == 2
     assert probe_remote(home_dir=tmp_path, timeout=1, host="other") == []
 
 
@@ -393,3 +400,92 @@ def test_an_unreadable_list_does_not_read_as_a_recovery(tmp_path: Path, listener
     _alert_pass(home, state, mail, 1600.0)
     assert mail.sent[-1] == "home-warden infrastructure: remote probes.yml recovered"
     assert "remote tcp:thing recovered" not in " ".join(mail.sent)
+
+
+def test_a_default_timeout_above_the_entry_limit_does_not_fail_entries(tmp_path: Path, listener: socket.socket) -> None:
+    port = listener.getsockname()[1]
+    _write(tmp_path, f"probes:\n  - {{id: t, kind: tcp, host: 127.0.0.1, port: {port}}}\n")
+    assert _by_address(probe_remote(home_dir=tmp_path, timeout=120.0, host=HOST))["t"].status == "ok"
+
+
+def test_a_payload_that_yaml_reads_as_a_number_is_refused(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: u, kind: udp, host: x.example.test, port: 1194, payload_hex: 0100}\n")
+    assert "quoted string" in _run(tmp_path)[0].detail
+
+
+def test_an_entry_that_makes_the_parser_raise_fails_alone(tmp_path: Path, listener: socket.socket) -> None:
+    port = listener.getsockname()[1]
+    _write(
+        tmp_path,
+        "probes:\n  - {id: h, kind: http, url: 'http://[::1'}\n"
+        f"  - {{id: t, kind: tcp, host: 127.0.0.1, port: {port}}}\n",
+    )
+    results = _by_address(_run(tmp_path))
+    assert (results["h"].status, results["t"].status) == ("fail", "ok")
+
+
+def test_a_value_yaml_rejects_is_an_unreadable_file_not_a_crash(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: x.example.test, when: 2001-13-45}\n")
+    results = _run(tmp_path)
+    assert [(r.address, r.status) for r in results] == [(PROBES_ADDRESS, "fail")]
+    assert held_key_prefixes(results) == ("remote:",)
+
+
+def test_a_missing_dig_is_said_so() -> None:
+    with patch("app.infra_remote._resolve_via_authoritative_ns", return_value=DIG_UNAVAILABLE):
+        result = infra_remote.probe_dns(
+            id="d", name="x.test", record_type="A", server="192.0.2.9", tcp=False, timeout=1
+        )
+    assert (result.status, "dig is not available" in result.detail) == ("fail", True)
+
+
+def test_https_certificate_is_read_from_where_the_redirects_ended() -> None:
+    with (
+        patch("app.infra_remote.urllib.request.urlopen", return_value=_Response("https://other.example.test:8443/")),
+        patch("app.infra_remote._certificate_days_left", return_value=90.0) as cert,
+    ):
+        result = probe_http(id="h", url="http://first.example.test/", expect_status=200, cert_days=14, timeout=1)
+    assert result.status == "ok"
+    assert cert.call_args.args[:2] == ("other.example.test", 8443)
+
+
+def test_a_pass_budget_turns_a_slow_probe_into_a_failure(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "probes:\n  - {id: slow, kind: ping, host: a.example.test}\n  - {id: fast, kind: ping, host: b.example.test}\n",
+    )
+    release = threading.Event()
+
+    def probe(*, id: str, host: str, timeout: float) -> InfraResult:
+        if id == "slow":
+            release.wait(5)
+        return InfraResult(id, "fine", ROLE_REMOTE, "ok")
+
+    try:
+        with patch.object(infra_remote, "probe_ping", probe):
+            results = _by_address(probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=0.2))
+    finally:
+        release.set()
+    assert (results["slow"].status, "budget" in results["slow"].detail, results["fast"].status) == ("fail", True, "ok")
+
+
+def test_ping_gives_up_at_its_deadline_while_unrelated_packets_keep_arriving() -> None:
+    class Noisy:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def settimeout(self, value):
+            pass
+
+        def sendto(self, data, address):
+            pass
+
+        def recvfrom(self, size):
+            return b"\x08\x00\x00\x00\x00\x00\x00\x00", ("203.0.113.9", 0)
+
+    with patch("app.infra_remote.socket.socket", return_value=Noisy()):
+        result = probe_ping(id="p", host="127.0.0.1", timeout=0.2)
+    assert (result.status, "did not answer" in result.detail) == ("fail", True)

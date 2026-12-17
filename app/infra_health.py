@@ -31,6 +31,8 @@ from app.smtp_service import SmtpConnectionParams, build_message, send_email, sm
 from app.timefmt import format_timestamp
 
 ROLE_CATALOG = "catalog"
+# The scheduled unit stops at 30 minutes: the remote probes may use two thirds of that.
+REMOTE_PASS_BUDGET_SECONDS = 1200.0
 
 
 def run_infra_health(
@@ -56,7 +58,7 @@ def run_infra_health(
         results.extend(probe_rpz_feeds(now=moment))
         results.extend(probe_dynamic_dns(now=moment, record=alert))
         results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
-        results.extend(probe_remote(home_dir=home_dir, timeout=timeout))
+        results.extend(probe_remote(home_dir=home_dir, timeout=timeout, budget=REMOTE_PASS_BUDGET_SECONDS))
         if alert:
             state = _load_state(state_path)
             _alert_on_changes(

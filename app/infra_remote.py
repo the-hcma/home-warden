@@ -1,4 +1,4 @@
-"""Probes tron runs from outside the target, declared in the served-config repository (#383, phase 4).
+"""Probes the designated host runs from outside the target, declared in the served-config repository (#383, phase 4).
 
 These are the checks that ask what a client sees: does a host answer a ping, does a TCP port accept a
 connection, is a UDP port refused, does a
@@ -9,11 +9,11 @@ the command failed and said nothing when the cron job itself stopped.
 The list is `hosts/<this host's short name>/home-warden/probes.yml` under the served-config checkout:
 
     probes:
-      - {id: ping:keylime, kind: ping, host: keylime.house.hcma}
-      - {id: tcp:ny-ssh, kind: tcp, host: ny.hcma.info, port: 22}
-      - {id: http:stash, kind: http, url: "https://stash.house.hcma.info", expect_status: 200, cert_days: 14}
-      - {id: udp:vpn, kind: udp, host: vpn.hcma.info, port: 1194}
-      - {id: dns:resolver-1, kind: dns, server: 192.168.86.9, name: google.com, type: A, tcp: false}
+      - {id: ping:nas, kind: ping, host: nas.example.com}
+      - {id: tcp:gateway-ssh, kind: tcp, host: gateway.example.com, port: 22}
+      - {id: http:app, kind: http, url: "https://app.example.com", expect_status: 200, cert_days: 14}
+      - {id: udp:vpn, kind: udp, host: vpn.example.com, port: 1194}
+      - {id: dns:resolver-1, kind: dns, server: 192.0.2.9, name: google.com, type: A, tcp: false}
 
 Every entry has a unique `id` (the alert address, so a failing probe is mailed as `remote <id>`), a `kind` and the
 settings of that kind; an optional `timeout` (seconds, at most 60) replaces the run's default. A file that is absent
@@ -21,8 +21,11 @@ declares nothing. A file that cannot be read or parsed is one failing row, `prob
 `remote` row is held meanwhile, so an unreadable list is never read as every probe recovering. An entry that is
 malformed is a failing row of its own and does not stop the others.
 
-Each probe asks one question once, with an explicit timeout, and changes nothing. Credentials are not supported: a
-probe that needs one waits for a secret store (see #383).
+Each probe asks one question, with an explicit timeout on every connection it opens (an http probe opens one per
+redirect hop and one more for the certificate; a host name is looked up by the system resolver, which has no limit of
+its own here), and changes nothing. The whole pass has a budget: a probe still running when it ends is a failure.
+
+Credentials are not supported: a probe that needs one waits for a secret store (see #383).
 """
 
 from __future__ import annotations
@@ -37,12 +40,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import yaml
 
-from app.catalog_checks import _resolve_via_authoritative_ns, _unverified
+from app.catalog_checks import DIG_UNAVAILABLE, _resolve_via_authoritative_ns, _unverified
 from app.infra_probes import InfraResult
 
 DEFAULT_CERT_DAYS = 14
@@ -71,9 +74,13 @@ def probes_file(home_dir: Path, host: str | None = None) -> Path:
 
 
 def probe_remote(
-    *, home_dir: Path, timeout: float, host: str | None = None, workers: int = WORKERS
+    *, home_dir: Path, timeout: float, host: str | None = None, workers: int = WORKERS, budget: float | None = None
 ) -> list[InfraResult]:
-    """One result per declared probe, in the file's order; none when the host declares no list."""
+    """One result per declared probe, in the file's order; none when the host declares no list.
+
+    `budget` bounds the whole pass in seconds: a probe still running when it ends is reported as a failure and its
+    thread is left to finish on its own timeout.
+    """
     path = probes_file(home_dir, host)
     try:
         raw = path.read_text(encoding="utf-8")
@@ -83,7 +90,7 @@ def probe_remote(
         return [InfraResult(PROBES_ADDRESS, f"cannot read {path.name}: {type(exc).__name__}", ROLE_REMOTE, "fail")]
     try:
         data = yaml.safe_load(raw)
-    except (yaml.YAMLError, RecursionError) as exc:
+    except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
         return [InfraResult(PROBES_ADDRESS, f"{path.name} does not parse: {type(exc).__name__}", ROLE_REMOTE, "fail")]
     entries = data.get("probes") if isinstance(data, dict) else None
     if entries is None and (data is None or data == {}):
@@ -96,26 +103,39 @@ def probe_remote(
     planned: list[tuple[str, Callable[[], InfraResult] | str]] = []
     seen: set[str] = set()
     for index, entry in enumerate(entries, start=1):
-        parsed = _parse_entry(entry, index, seen, timeout)
+        try:
+            parsed = _parse_entry(entry, index, seen, timeout)
+        except Exception as exc:  # a malformed entry is that entry's failure, never the whole list's
+            named = entry.get("id") if isinstance(entry, dict) else None
+            label = named if isinstance(named, str) and _ID.match(named) else f"{PROBES_ADDRESS} entry {index}"
+            parsed = (label, f"cannot be read ({type(exc).__name__})")
         planned.append(parsed)
     runnable = [(name, item) for name, item in planned if not isinstance(item, str)]
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(runnable) or 1))) as pool:
-        futures = {name: pool.submit(item) for name, item in runnable}
+    pool = ThreadPoolExecutor(max_workers=max(1, min(workers, len(runnable) or 1)))
+    futures = {name: pool.submit(item) for name, item in runnable}
+    wait(futures.values(), timeout=budget)
+    pool.shutdown(wait=False, cancel_futures=True)
     results = [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")]
     for name, item in planned:
-        if not isinstance(item, str):
+        if isinstance(item, str):
+            results.append(InfraResult(name, item, ROLE_REMOTE, "fail"))
+        elif not futures[name].done() or futures[name].cancelled():
+            results.append(
+                InfraResult(name, f"did not finish within the pass budget of {budget:g}s", ROLE_REMOTE, "fail")
+            )
+        else:
             try:
                 results.append(futures[name].result())
             except Exception as exc:  # a probe bug is that probe's failure, never the whole pass's
                 results.append(InfraResult(name, f"probe error: {type(exc).__name__}", ROLE_REMOTE, "fail"))
-        else:
-            results.append(InfraResult(name, str(item), ROLE_REMOTE, "fail"))
     return results
 
 
 def probe_dns(*, id: str, name: str, record_type: str, server: str, tcp: bool, timeout: float) -> InfraResult:
     answers = _resolve_via_authoritative_ns(name, record_type, server, timeout, tcp=tcp, tries=1)
     via = "TCP" if tcp else "UDP"
+    if answers is DIG_UNAVAILABLE:
+        return InfraResult(id, "dig is not available on this host, so no DNS probe can run", ROLE_REMOTE, "fail")
     if _unverified(answers):
         return InfraResult(id, f"no answer from {server} over {via} for {name} {record_type}", ROLE_REMOTE, "fail")
     assert isinstance(answers, list)
@@ -129,14 +149,15 @@ def probe_dns(*, id: str, name: str, record_type: str, server: str, tcp: bool, t
 def probe_http(
     *, id: str, url: str, expect_status: int, cert_days: int | None, timeout: float, now: float | None = None
 ) -> InfraResult:
-    parts = urllib.parse.urlsplit(url)
     request = urllib.request.Request(url, headers={"User-Agent": "home-warden-infra-probe"})
     started = time.monotonic()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - scheme checked at parse time
             status = response.status
+            final = urllib.parse.urlsplit(response.geturl())
     except urllib.error.HTTPError as exc:
         status = exc.code
+        final = urllib.parse.urlsplit(exc.geturl() or url)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", exc)
         return InfraResult(id, f"{url}: {type(reason).__name__}: {str(reason)[:120]}", ROLE_REMOTE, "fail")
@@ -144,8 +165,8 @@ def probe_http(
     if status != expect_status:
         return InfraResult(id, f"{url} answered {status}, expected {expect_status}", ROLE_REMOTE, "fail")
     detail = f"{url} answered {status} in {elapsed * 1000:.0f} ms"
-    if parts.scheme == "https" and cert_days is not None:
-        cert = _certificate_days_left(parts.hostname or "", parts.port or 443, timeout, now)
+    if final.scheme == "https" and cert_days is not None:
+        cert = _certificate_days_left(final.hostname or "", final.port or 443, timeout, now)
         if isinstance(cert, str):
             return InfraResult(id, f"{detail}; {cert}", ROLE_REMOTE, "fail")
         detail += f"; certificate valid for {cert:.0f} more days"
@@ -175,7 +196,10 @@ def probe_ping(*, id: str, host: str, timeout: float) -> InfraResult:
             sock.sendto(bytes(request), (address, 0))
             deadline = started + timeout
             while True:
-                sock.settimeout(max(0.01, deadline - time.monotonic()))
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                sock.settimeout(left)
                 data, source = sock.recvfrom(1024)
                 if data and data[0] >> 4 == 4 and not v6:
                     data = data[(data[0] & 0x0F) * 4 :]  # some systems (macOS) hand back the IP header too
@@ -279,10 +303,12 @@ def _parse_entry(
     if probe_id in seen:
         return label, "duplicates the `id` of an earlier entry"
     seen.add(probe_id)
-    timeout = entry.get("timeout", default_timeout)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_TIMEOUT_SECONDS:
-        return label, f"`timeout` must be a number of seconds above 0 and at most {MAX_TIMEOUT_SECONDS:g}"
-    timeout = float(timeout)
+    timeout = default_timeout
+    if "timeout" in entry:
+        timeout = entry["timeout"]
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+            return label, f"`timeout` must be a number of seconds above 0 and at most {MAX_TIMEOUT_SECONDS:g}"
+        timeout = float(timeout)
     kind = entry.get("kind")
     handler = _KINDS.get(kind) if isinstance(kind, str) else None
     if handler is None:
@@ -349,8 +375,11 @@ def _build_udp(probe_id: str, entry: dict, timeout: float):
     expect = entry.get("expect_reply", False)
     if not isinstance(expect, bool):
         return "`expect_reply` must be true or false"
+    raw_payload = entry.get("payload_hex", "00")
+    if not isinstance(raw_payload, str):
+        return "`payload_hex` must be a quoted string of hexadecimal digits"
     try:
-        payload = bytes.fromhex(str(entry.get("payload_hex", "00")))
+        payload = bytes.fromhex(raw_payload)
     except ValueError:
         return "`payload_hex` must be hexadecimal"
     if not 0 < len(payload) <= 512:
