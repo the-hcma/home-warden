@@ -779,3 +779,12 @@ def test_a_worker_does_not_start_a_probe_after_the_deadline(tmp_path: Path) -> N
     with patch.object(infra_remote, "probe_ping", probe):
         results = probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=1e-9)
     assert ran == [] and [r.status for r in results][1:] == ["skip"]
+
+
+def test_a_duplicate_key_inside_a_merge_source_is_refused(tmp_path: Path) -> None:
+    _write(tmp_path, "<<: {probes: [{id: a, kind: ping, host: a.example.test}], probes: []}\n")
+    assert [(r.address, r.status) for r in _run(tmp_path)] == [(PROBES_ADDRESS, "fail")]
+    _write(tmp_path, "<<: [{probes: []}, {x: 1, x: 2}]\n")
+    assert _run(tmp_path)[0].status == "fail"
+    _write(tmp_path, "<<: {probes: []}\nprobes: [{id: a, kind: ping, host: a.example.test}]\n")
+    assert [r.address for r in _run(tmp_path)] == ["a"]  # an explicit key overriding a merge is not a duplicate

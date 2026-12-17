@@ -498,11 +498,21 @@ def _load_unique(raw: str) -> object:
     class _Loader(yaml.SafeLoader):
         pass
 
-    def mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+    def check(loader: yaml.SafeLoader, node: yaml.MappingNode, active: set[int]) -> None:
+        # The keys written in one mapping must differ. A merge source (`<<: *anchor`, or a list of them) is flattened by
+        # SafeLoader without going through this constructor, so its own keys are checked here; the explicit keys of
+        # the mapping that merges it override it, which is not a duplicate.
+        if id(node) in active:
+            return
+        active.add(id(node))
         seen: set[object] = set()
-        for key_node, _value in node.value:
+        for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
-                continue  # `<<: *anchor`: SafeLoader flattens it and the explicit keys override it
+                sources = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+                for source in sources:
+                    if isinstance(source, yaml.MappingNode):
+                        check(loader, source, active)
+                continue
             key = loader.construct_object(key_node, deep=True)
             try:
                 duplicate = key in seen
@@ -511,6 +521,10 @@ def _load_unique(raw: str) -> object:
             if duplicate:
                 raise yaml.YAMLError(f"duplicate key at line {key_node.start_mark.line + 1}")
             seen.add(key)
+        active.discard(id(node))
+
+    def mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+        check(loader, node, set())
         return yaml.SafeLoader.construct_mapping(loader, node, deep)
 
     _Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
