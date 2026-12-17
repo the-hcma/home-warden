@@ -134,7 +134,7 @@ def test_save_and_load_round_trip_with_private_files(tmp_path: Path) -> None:
     assert reports["alpha"].checks[0].check_id == "disk:/data"
     assert stat.S_IMODE((directory / "alpha.json").stat().st_mode) == 0o600
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
-    assert [p.name for p in directory.iterdir()] == ["alpha.json"]
+    assert sorted(p.name for p in directory.iterdir()) == [".lock", "alpha.json"]
 
 
 def test_a_newer_report_replaces_the_older_one(tmp_path: Path) -> None:
@@ -185,3 +185,33 @@ def test_a_deeply_nested_stored_file_is_a_problem(tmp_path: Path) -> None:
     (tmp_path / "alpha.json").write_text("[" * 100_000, encoding="utf-8")
     reports, problems = load_reports(tmp_path)
     assert reports == {} and list(problems) == ["alpha.json"]
+
+
+def test_an_older_report_never_replaces_a_newer_one(tmp_path: Path) -> None:
+    newer = parse_report(_body(checks=[{"id": "a", "status": "fail"}]), host="alpha", now=NOW + 60)
+    older = parse_report(_body(checks=[{"id": "a", "status": "ok"}]), host="alpha", now=NOW)
+    assert save_report(tmp_path, newer) is True
+    assert save_report(tmp_path, older) is False
+    reports, _ = load_reports(tmp_path)
+    assert reports["alpha"].checks[0].status == "fail"
+    assert reports["alpha"].received_at == NOW + 60
+
+
+def test_concurrent_writers_leave_the_newest_report(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    reports = [
+        parse_report(_body(checks=[{"id": "a", "status": "ok" if i else "fail"}]), host="alpha", now=NOW + i)
+        for i in range(20)
+    ]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda r: save_report(tmp_path, r), reversed(reports)))
+    stored, problems = load_reports(tmp_path)
+    assert problems == {}
+    assert stored["alpha"].received_at == NOW + 19
+
+
+def test_a_corrupt_stored_report_is_replaced_by_a_new_one(tmp_path: Path) -> None:
+    (tmp_path / "alpha.json").write_text("{", encoding="utf-8")
+    assert save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW)) is True
+    assert load_reports(tmp_path)[1] == {}

@@ -15,6 +15,7 @@ Nothing in a report is trusted:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -133,9 +134,28 @@ def parse_report(raw: bytes, *, host: str, now: float) -> Report:
     return Report(checks=tuple(checks), host=host, interval_seconds=interval, received_at=now, sent_at=sent_at)
 
 
-def save_report(directory: Path, report: Report) -> None:
-    """Replace the host's stored report atomically (a reader sees the old file or the new one, never half of one)."""
+def save_report(directory: Path, report: Report) -> bool:
+    """Replace the host's stored report atomically (a reader sees the old file or the new one, never half of one).
+
+    Writers of one directory exclude each other, and an older report never replaces a newer one: two requests in
+    flight at once, in any order, leave the newest stored (False when this one was the older and was dropped).
+    """
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _replace_if_newer(directory, report)
+    finally:
+        os.close(lock_fd)
+
+
+def _replace_if_newer(directory: Path, report: Report) -> bool:
+    try:
+        current = _report_from_stored(report.host, json.loads((directory / f"{report.host}.json").read_text()))
+        if current.received_at > report.received_at:
+            return False
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
     payload = {
         "checks": [{"detail": c.detail, "id": c.check_id, "status": c.status} for c in report.checks],
         "interval_s": report.interval_seconds,
@@ -148,6 +168,7 @@ def save_report(directory: Path, report: Report) -> None:
             json.dump(payload, f, sort_keys=True)
         os.chmod(tmp, 0o600)
         os.replace(tmp, directory / f"{report.host}.json")
+        return True
     except BaseException:
         try:
             os.unlink(tmp)

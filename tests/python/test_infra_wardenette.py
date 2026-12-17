@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -231,13 +232,15 @@ def test_an_unreadable_report_of_an_undeclared_host_still_fails_that_host(tmp_pa
 
 def test_a_hosts_directory_that_cannot_be_listed_is_a_failure_not_an_empty_inventory(tmp_path: Path) -> None:
     (tmp_path / "home" / "hosts").mkdir(parents=True)
-    (tmp_path / "home" / "hosts").chmod(0)
+    hosts = tmp_path / "home" / "hosts"
+    hosts.chmod(0)
     try:
+        enforced = not os.access(hosts, os.R_OK)
         rows = _run(tmp_path)
     finally:
-        (tmp_path / "home" / "hosts").chmod(0o700)
-    if os.access(tmp_path / "home" / "hosts", os.R_OK) and rows.get("declarations") is None:
-        pytest.skip("directory permissions are not enforced here")
+        hosts.chmod(0o700)
+    if not enforced:
+        pytest.skip("directory permissions are not enforced for this user")
     assert rows["declarations"].status == "fail"
 
 
@@ -260,3 +263,38 @@ def test_a_deeply_nested_list_is_an_unreadable_list_not_a_crash(tmp_path: Path) 
     directory.mkdir(parents=True)
     (directory / "checks.yml").write_text("checks: " + "[" * 50_000 + "]" * 50_000, encoding="utf-8")
     assert _run(tmp_path)["alpha checks.yml"].status == "fail"
+
+
+def test_an_unreadable_reports_directory_holds_every_row_instead_of_blaming_each_host(tmp_path: Path) -> None:
+    _declare(tmp_path / "home", "alpha", ["a"])
+    with patch("app.infra_wardenette.load_reports", return_value=({}, {"": "cannot read the reports directory"})):
+        rows = _run(tmp_path)
+    assert rows["reports"].status == "fail"
+    assert rows["alpha reporting"].status == "skip"
+    assert rows["alpha: a"].status == "skip"
+
+
+def test_a_fresh_host_with_an_unreadable_list_is_not_called_undeclared(tmp_path: Path) -> None:
+    directory = tmp_path / "home" / "hosts" / "alpha" / "home-wardenette"
+    directory.mkdir(parents=True)
+    (directory / "checks.yml").write_text("checks: [", encoding="utf-8")
+    _report(tmp_path / "reports", "alpha", {"a": "ok"})
+    row = _run(tmp_path)["alpha reporting"]
+    assert row.status == "ok"
+    assert "no checks.yml" not in row.detail
+
+
+@pytest.mark.parametrize("value", ["false", "{}", '""', "0", "x"])
+def test_checks_that_are_not_a_list_are_an_unreadable_list(tmp_path: Path, value: str) -> None:
+    directory = tmp_path / "home" / "hosts" / "alpha" / "home-wardenette"
+    directory.mkdir(parents=True)
+    (directory / "checks.yml").write_text(f"checks: {value}\n", encoding="utf-8")
+    assert _run(tmp_path)["alpha checks.yml"].status == "fail"
+
+
+@pytest.mark.parametrize("text", ["checks:\n", "checks: []\n", "checks: null\n"])
+def test_an_empty_or_null_checks_list_declares_nothing(tmp_path: Path, text: str) -> None:
+    directory = tmp_path / "home" / "hosts" / "alpha" / "home-wardenette"
+    directory.mkdir(parents=True)
+    (directory / "checks.yml").write_text(text, encoding="utf-8")
+    assert _run(tmp_path)["alpha checks.yml"].detail == "declares 0 checks"

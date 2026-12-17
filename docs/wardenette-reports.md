@@ -33,7 +33,7 @@ The app learns the certificate's subject through `create_app(wardenette_identity
 
 ## Storage
 
-The newest report of each host is `$WARDENETTE_REPORTS_DIR/<host>.json` (default `$SCRATCH_DIR/wardenette-reports`), written atomically with mode `0600`. Freshness is the time home-warden **received** the report; the sender's `sent_at` is kept for display only, so a host with a wrong clock cannot look fresh or stale.
+Writers take a lock on the directory and an older report never replaces a newer one, so two requests in flight at once leave the newest stored. The newest report of each host is `$WARDENETTE_REPORTS_DIR/<host>.json` (default `$SCRATCH_DIR/wardenette-reports`), written atomically with mode `0600`. Freshness is the time home-warden **received** the report; the sender's `sent_at` is kept for display only, so a host with a wrong clock cannot look fresh or stale.
 
 ## How reports are judged
 

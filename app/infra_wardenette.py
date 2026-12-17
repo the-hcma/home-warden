@@ -68,6 +68,8 @@ def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, 
         results.append(
             InfraResult("declarations", f"read the check lists of {len(declared)} hosts", ROLE_WARDENETTE, "ok")
         )
+    # The whole directory cannot be read: no host can be judged, and the one problem is the `reports` row.
+    blind = "" in problems
     hosts = sorted(set(declared) | set(unreadable) | set(reports) | set(broken))
     if hosts or problems:
         detail = "; ".join(f"{name or 'directory'}: {why}" for name, why in sorted(problems.items()))
@@ -82,7 +84,7 @@ def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, 
     for host in hosts:
         results.extend(
             _host_results(
-                host, declared.get(host), unreadable.get(host), reports.get(host), broken.get(host), now, wait
+                host, declared.get(host), unreadable.get(host), reports.get(host), broken.get(host), blind, now, wait
             )
         )
     return results
@@ -94,6 +96,7 @@ def _host_results(
     unreadable: str | None,
     report: Report | None,
     broken: str | None,
+    blind: bool,
     now: float,
     wait: float,
 ) -> list[InfraResult]:
@@ -102,7 +105,11 @@ def _host_results(
         results.append(InfraResult(f"{host} checks.yml", unreadable, ROLE_WARDENETTE, "fail"))
     elif declared is not None:
         results.append(InfraResult(f"{host} checks.yml", f"declares {len(declared.ids)} checks", ROLE_WARDENETTE, "ok"))
-    if broken is not None:
+    if blind:
+        # The stored reports cannot be listed at all: every row is held, so recorded state survives until they can be.
+        fresh = False
+        results.append(InfraResult(f"{host} reporting", "the stored reports cannot be read", ROLE_WARDENETTE, "skip"))
+    elif broken is not None:
         # The stored report cannot be read: the host cannot be judged, but its declared checks keep their recorded
         # state (skips) so the recovery of a failing one is still mailed once a readable report arrives.
         fresh = False
@@ -114,7 +121,7 @@ def _host_results(
         # nothing to judge the host against until the list reads or the host reports.
         fresh = False
     else:
-        fresh, row = _reporting_row(host, declared, report, now, wait)
+        fresh, row = _reporting_row(host, declared, unreadable is not None, report, now, wait)
         results.append(row)
     if report is not None:
         for check in report.checks:
@@ -124,7 +131,7 @@ def _host_results(
         reported = {c.check_id for c in report.checks} if report is not None else set()
         settling = now - declared.modified < wait
         for check_id in sorted(declared.ids - reported):
-            if report is None and broken is None:
+            if report is None and broken is None and not blind:
                 continue
             if not fresh or settling:
                 status = "skip"
@@ -142,7 +149,7 @@ def _host_results(
 
 
 def _reporting_row(
-    host: str, declared: _Declared | None, report: Report | None, now: float, wait: float
+    host: str, declared: _Declared | None, listed: bool, report: Report | None, now: float, wait: float
 ) -> tuple[bool, InfraResult]:
     address = f"{host} reporting"
     if report is None:
@@ -160,7 +167,7 @@ def _reporting_row(
             ROLE_WARDENETTE,
             "fail",
         )
-    note = "" if declared is not None else " (no checks.yml declares this host)"
+    note = "" if declared is not None or listed else " (no checks.yml declares this host)"
     return True, InfraResult(
         address,
         f"reported {_duration(max(age, 0.0))} ago, {len(report.checks)} checks{note}",
@@ -195,7 +202,9 @@ def _declared_ids(path: Path) -> frozenset[str]:
         return frozenset()
     if not isinstance(data, dict):
         raise ValueError("the file must be a mapping")
-    entries = data.get("checks") or []
+    entries = data.get("checks")
+    if entries is None:
+        entries = []
     if not isinstance(entries, list):
         raise ValueError("checks must be a list")
     ids: list[str] = []
