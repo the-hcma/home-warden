@@ -74,7 +74,8 @@ def held_key_prefixes(results: list[InfraResult]) -> tuple[str, ...]:
         if result.address in INVENTORY_ADDRESSES:
             return (f"{ROLE_WARDENETTE}:",)
         if result.address.endswith(LIST_SUFFIX) and ":" not in result.address:
-            prefixes.append(f"{ROLE_WARDENETTE}:{result.address[: -len(LIST_SUFFIX)]}: ")
+            host = result.address[: -len(LIST_SUFFIX)]
+            prefixes.extend((f"{ROLE_WARDENETTE}:{host}: ", f"{ROLE_WARDENETTE}:{host} "))
     return tuple(prefixes)
 
 

@@ -341,7 +341,9 @@ def test_holds_are_scoped_to_the_wardenette_keys_that_could_not_be_judged() -> N
     assert held_key_prefixes([row("declarations")]) == ("wardenette:",)
     assert held_key_prefixes([row("alpha checks.yml"), row("beta checks.yml")]) == (
         "wardenette:alpha: ",
+        "wardenette:alpha ",
         "wardenette:beta: ",
+        "wardenette:beta ",
     )
     assert held_key_prefixes([row("reports", "ok"), row("alpha reporting"), row("report files")]) == ()
     assert held_key_prefixes([row("alpha: checks.yml")]) == ()

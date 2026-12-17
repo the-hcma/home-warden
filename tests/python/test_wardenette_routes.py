@@ -328,3 +328,17 @@ def test_a_bad_list_for_one_host_holds_only_that_hosts_state(tmp_path: Path) -> 
     report({"disk": "ok", "mem": "ok"})
     # The served-config problem is resolved and mailed even while alpha's list is unreadable.
     assert "home-warden infrastructure: a problem reading the served config is resolved" in run(())
+
+
+def test_a_never_reported_host_keeps_its_alert_while_its_list_is_unreadable(tmp_path: Path) -> None:
+    home, checks, clock, run, report = _alert_rig(tmp_path)
+    clock["now"] = 10_000_000.0 + 2 * 3600
+    assert run() == ["home-warden infrastructure: wardenette alpha reporting is failing"]
+    checks.write_text("checks: [", encoding="utf-8")
+    os.utime(checks, (1, 1))
+    clock["now"] += 60
+    assert not any("recovered" in s or "reporting is failing" in s for s in run())
+    checks.write_text("checks:\n  - id: disk\n", encoding="utf-8")
+    os.utime(checks, (1, 1))
+    clock["now"] += 60
+    assert "home-warden infrastructure: wardenette alpha reporting is failing" not in run()
