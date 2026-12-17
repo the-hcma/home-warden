@@ -183,7 +183,10 @@ def _lock(fd: int) -> None:
 def _replace_if_newer(directory: Path, report: Report) -> bool:
     try:
         current = _report_from_stored(report.host, json.loads((directory / f"{report.host}.json").read_text()))
-        if 0 < current.received_at - report.received_at <= CLOCK_STEP_SECONDS:
+        newer = current.received_at > report.received_at
+        # A stored time ahead of the clock now was stamped before a backward correction; one the clock has reached is
+        # a real report, and a request that was merely delayed must not roll it back.
+        if newer and current.received_at <= time.time() + CLOCK_STEP_SECONDS:
             return False
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         pass

@@ -21,6 +21,12 @@ from app.wardenette_report import (
 NOW = 1_800_000_000.0
 
 
+@pytest.fixture(autouse=True)
+def _clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The store compares stored times with the wall clock; keep it just after the times these tests use.
+    monkeypatch.setattr("app.wardenette_report.time.time", lambda: NOW + 1000)
+
+
 def _body(**changes) -> bytes:
     data = {
         "schema": 1,
@@ -255,12 +261,29 @@ def test_an_unrenderable_stored_receive_time_is_a_problem_not_a_crash(tmp_path: 
     assert load_reports(tmp_path)[1] == {}
 
 
-def test_a_report_after_a_backward_clock_correction_replaces_the_future_stamped_one(tmp_path: Path) -> None:
+def test_a_report_after_a_backward_clock_correction_replaces_the_future_stamped_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.wardenette_report.time.time", lambda: NOW + 10)
     save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW + 3600))
     assert save_report(tmp_path, parse_report(_body(checks=[]), host="alpha", now=NOW)) is True
     assert load_reports(tmp_path)[0]["alpha"].received_at == NOW
 
 
-def test_a_report_a_few_seconds_older_than_the_stored_one_is_still_dropped(tmp_path: Path) -> None:
+def test_a_report_a_few_seconds_older_than_the_stored_one_is_still_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.wardenette_report.time.time", lambda: NOW + 10)
     save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW + 5))
     assert save_report(tmp_path, parse_report(_body(), host="alpha", now=NOW)) is False
+
+
+def test_a_delayed_request_cannot_roll_back_a_report_the_clock_has_reached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.wardenette_report.time.time", lambda: NOW + 500)
+    failure = parse_report(_body(checks=[{"id": "a", "status": "fail"}]), host="alpha", now=NOW + 400)
+    stale_ok = parse_report(_body(checks=[{"id": "a", "status": "ok"}]), host="alpha", now=NOW)
+    assert save_report(tmp_path, failure) is True
+    assert save_report(tmp_path, stale_ok) is False
+    assert load_reports(tmp_path)[0]["alpha"].checks[0].status == "fail"
