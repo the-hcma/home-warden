@@ -38,7 +38,7 @@ dependencies = [
     "tiny-pki[cli]==2.0.0",
     "tldextract>=5.4.0",
     "urllib3==2.8.0",
-    "uvicorn[standard]>=0.55.0",
+    "uvicorn[standard]>=0.56.0",
 ]
 
 [project.scripts]
@@ -103,7 +103,7 @@ known-first-party = ["app", "config"]
 
 [dependency-groups]
 dev = [
-    "httpx2>=2.18.0",
+    "httpx2>=2.18.1",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
