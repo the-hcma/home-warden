@@ -523,3 +523,14 @@ def test_the_offline_check_names_every_problem(tmp_path: Path) -> None:
 def test_the_offline_check_fails_a_list_that_does_not_parse(tmp_path: Path) -> None:
     _write(tmp_path, "probes: [broken")
     assert infra_remote.check_probes(tmp_path)[0].status == "fail"
+
+
+def test_the_offline_check_accepts_what_the_host_accepts_and_refuses_what_it_refuses(tmp_path: Path) -> None:
+    for text in ("", "# only a comment\n", "{}\n"):
+        _write(tmp_path, text)
+        assert infra_remote.check_probes(tmp_path)[0].status == "ok", text
+        assert probe_remote(home_dir=tmp_path, timeout=1, host=HOST) == []
+    too_many = "probes:\n" + "".join(f"  - {{id: p{i}, kind: ping, host: h.example.test}}\n" for i in range(501))
+    _write(tmp_path, too_many)
+    assert infra_remote.check_probes(tmp_path)[0].status == "fail"
+    assert [r.status for r in probe_remote(home_dir=tmp_path, timeout=1, host=HOST)] == ["fail"]

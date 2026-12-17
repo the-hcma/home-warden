@@ -73,14 +73,16 @@ def check_probes(home_dir: Path) -> list[AgreementResult]:
     for path in files:
         label = f"{path.parent.parent.name}/{path.name}"
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
             problems.append(f"{label} cannot be read ({type(exc).__name__})")
             continue
-        entries = data.get("probes") if isinstance(data, dict) else None
-        if not isinstance(entries, list):
-            problems.append(f"{label} needs a `probes` list")
+        entries, problem = _entries(raw, label)
+        if problem is not None:
+            problems.append(problem)
             continue
+        if entries is None:
+            continue  # an empty file declares nothing, as on the host
         seen: set[str] = set()
         for index, entry in enumerate(entries, start=1):
             try:
@@ -208,17 +210,11 @@ def probe_remote(
         return []
     except (OSError, UnicodeDecodeError) as exc:
         return [InfraResult(PROBES_ADDRESS, f"cannot read {path.name}: {type(exc).__name__}", ROLE_REMOTE, "fail")]
-    try:
-        data = yaml.safe_load(raw)
-    except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
-        return [InfraResult(PROBES_ADDRESS, f"{path.name} does not parse: {type(exc).__name__}", ROLE_REMOTE, "fail")]
-    entries = data.get("probes") if isinstance(data, dict) else None
-    if entries is None and (data is None or data == {}):
+    entries, problem = _entries(raw, path.name)
+    if problem is not None:
+        return [InfraResult(PROBES_ADDRESS, problem, ROLE_REMOTE, "fail")]
+    if entries is None:
         return []
-    if not isinstance(entries, list):
-        return [InfraResult(PROBES_ADDRESS, f"{path.name} needs a `probes` list", ROLE_REMOTE, "fail")]
-    if len(entries) > MAX_PROBES:
-        return [InfraResult(PROBES_ADDRESS, f"{path.name} lists more than {MAX_PROBES} probes", ROLE_REMOTE, "fail")]
 
     planned: list[tuple[str, Callable[[], InfraResult] | str]] = []
     seen: set[str] = set()
@@ -392,6 +388,24 @@ def _checksum(data: bytes) -> int:
     total = (total & 0xFFFF) + (total >> 16)
     total = (total & 0xFFFF) + (total >> 16)
     return ~total & 0xFFFF
+
+
+def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
+    """The entries of a list's text as `(entries, None)`, `(None, None)` for a document that declares nothing (empty,
+    comments only, `{}`), or `(None, problem)` for one that cannot be used. The runtime and the offline check share it,
+    so a file one accepts is a file the other accepts."""
+    try:
+        data = yaml.safe_load(raw)
+    except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
+        return None, f"{name} does not parse: {type(exc).__name__}"
+    if data is None or data == {}:
+        return None, None
+    entries = data.get("probes") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return None, f"{name} needs a `probes` list"
+    if len(entries) > MAX_PROBES:
+        return None, f"{name} lists more than {MAX_PROBES} probes"
+    return entries, None
 
 
 def _is_ipv6(value: str) -> bool:
