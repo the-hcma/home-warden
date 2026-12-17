@@ -109,6 +109,10 @@ def _host_results(
         results.append(
             InfraResult(f"{host} reporting", f"its stored report cannot be read: {broken}", ROLE_WARDENETTE, "fail")
         )
+    elif unreadable is not None and report is None:
+        # A list that cannot be read, from a host that has not reported: one problem (the list), not two. There is
+        # nothing to judge the host against until the list reads or the host reports.
+        fresh = False
     else:
         fresh, row = _reporting_row(host, declared, report, now, wait)
         results.append(row)
@@ -180,7 +184,7 @@ def _read_declared(home_dir: Path) -> tuple[dict[str, _Declared], dict[str, str]
             continue
         try:
             declared[host_dir.name] = _Declared(ids=_declared_ids(path), modified=path.stat().st_mtime)
-        except (OSError, ValueError, yaml.YAMLError) as e:
+        except (OSError, ValueError, RecursionError, yaml.YAMLError) as e:
             unreadable[host_dir.name] = f"cannot read {path.name}: {e}"
     return declared, unreadable, None
 

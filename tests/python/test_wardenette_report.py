@@ -174,3 +174,14 @@ def test_a_corrupt_stored_report_is_a_problem_not_a_crash(tmp_path: Path, stored
     reports, problems = load_reports(tmp_path)
     assert reports == {}
     assert list(problems) == ["alpha.json"]
+
+
+def test_deeply_nested_json_is_a_refused_report_not_a_crash() -> None:
+    with pytest.raises(ValueError, match="not JSON"):
+        parse_report(b"[" * 100_000, host="alpha", now=NOW)
+
+
+def test_a_deeply_nested_stored_file_is_a_problem(tmp_path: Path) -> None:
+    (tmp_path / "alpha.json").write_text("[" * 100_000, encoding="utf-8")
+    reports, problems = load_reports(tmp_path)
+    assert reports == {} and list(problems) == ["alpha.json"]

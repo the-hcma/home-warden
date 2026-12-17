@@ -88,8 +88,8 @@ def load_reports(directory: Path) -> tuple[dict[str, Report], dict[str, str]]:
             continue
         try:
             reports[host] = _report_from_stored(host, json.loads((directory / name).read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError) as e:
-            problems[name] = str(e)
+        except (OSError, ValueError, TypeError, RecursionError) as e:
+            problems[name] = str(e) or type(e).__name__
     return reports, problems
 
 
@@ -101,8 +101,8 @@ def parse_report(raw: bytes, *, host: str, now: float) -> Report:
         raise ValueError(f"the report is larger than {MAX_BODY_BYTES} bytes")
     try:
         data = json.loads(raw)
-    except (UnicodeDecodeError, ValueError) as e:
-        raise ValueError(f"not JSON: {e}") from None
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise ValueError(f"not JSON: {type(e).__name__}") from None
     if not isinstance(data, dict):
         raise ValueError("the report must be a JSON object")
     if data.get("schema") != SCHEMA_VERSION:

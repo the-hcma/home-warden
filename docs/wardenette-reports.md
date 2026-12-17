@@ -45,7 +45,7 @@ The newest report of each host is `$WARDENETTE_REPORTS_DIR/<host>.json` (default
 | `<host>: <check id>` | The check's own status (its own namespace, so a check named `reporting` cannot collide with the host's rows). A check declared in `checks.yml` but missing from a fresh report fails. |
 | `<host> checks.yml` | Whether the declared list could be read (and how many checks it declares). |
 | `declarations` | Whether the hosts' check lists could be found. A directory that cannot be listed fails here instead of silently becoming an empty list. |
-| `reports` | Whether every stored report could be read. | A host whose stored report cannot be read fails its `reporting` row and its declared checks are held as skips. |
+| `reports` | Whether every stored report could be read. A host whose stored report cannot be read fails its `reporting` row and its declared checks are held as skips. |
 
 - When a host's report is not fresh, its checks are **skips**, not their last status: the single `reporting` row carries the failure, and an old `ok` is never taken for a recovery.
 - A host that declares checks but has not reported, and a check newly declared but not yet reported, wait for `WARDENETTE_GRACE_SEC` (default 3600) counted from when the list file last changed on this host, so a host that has not pulled the new list yet is not blamed.

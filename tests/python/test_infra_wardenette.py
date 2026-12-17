@@ -244,3 +244,19 @@ def test_a_hosts_directory_that_cannot_be_listed_is_a_failure_not_an_empty_inven
 def test_the_declarations_row_recovers_when_the_lists_can_be_read(tmp_path: Path) -> None:
     _declare(tmp_path / "home", "alpha", ["a"])
     assert _run(tmp_path)["declarations"].status == "ok"
+
+
+def test_an_unreadable_list_from_a_host_that_never_reported_is_one_problem(tmp_path: Path) -> None:
+    directory = tmp_path / "home" / "hosts" / "alpha" / "home-wardenette"
+    directory.mkdir(parents=True)
+    (directory / "checks.yml").write_text("checks: [", encoding="utf-8")
+    rows = _run(tmp_path)
+    assert rows["alpha checks.yml"].status == "fail"
+    assert "alpha reporting" not in rows
+
+
+def test_a_deeply_nested_list_is_an_unreadable_list_not_a_crash(tmp_path: Path) -> None:
+    directory = tmp_path / "home" / "hosts" / "alpha" / "home-wardenette"
+    directory.mkdir(parents=True)
+    (directory / "checks.yml").write_text("checks: " + "[" * 50_000 + "]" * 50_000, encoding="utf-8")
+    assert _run(tmp_path)["alpha checks.yml"].status == "fail"
