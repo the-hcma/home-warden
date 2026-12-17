@@ -1,0 +1,212 @@
+"""What a host's home-wardenette reports to home-warden, and where the latest report of each host is kept (#383).
+
+The report is the host's whole set of local checks. home-warden stores the newest one per host and
+`app.infra_wardenette` turns it into infrastructure results, so the alert state, the recovery mail and the web page are
+the existing ones.
+
+Nothing in a report is trusted:
+
+- The host comes from the client certificate (`host_from_client_dn`), never from the body, and a body that names another
+  host is refused.
+- Freshness is the time home-warden received the report. The sender's own `sent_at` is kept for display and never
+  used to decide whether a host is alive, so a host with a wrong clock cannot look fresh or stale.
+- Size, count and character limits bound what is stored and later shown; a check's `detail` is plain text.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+MAX_BODY_BYTES = 256 * 1024
+MAX_CHECKS = 500
+MAX_DETAIL_CHARS = 500
+MAX_ID_CHARS = 128
+MIN_INTERVAL_SECONDS = 30
+MAX_INTERVAL_SECONDS = 86400
+STATUSES = ("ok", "fail", "skip")
+
+_HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+_CHECK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@=+-]*")
+_CERT_CN = re.compile(r"wardenette-([a-z0-9][a-z0-9-]{0,62})")
+
+
+@dataclass(frozen=True)
+class ReportedCheck:
+    check_id: str
+    detail: str
+    status: str
+
+
+@dataclass(frozen=True)
+class Report:
+    checks: tuple[ReportedCheck, ...]
+    host: str
+    interval_seconds: int
+    received_at: float
+    sent_at: str
+
+
+def host_from_client_dn(dn: str | None) -> str | None:
+    """The host a client certificate speaks for: its common name must be `wardenette-<host>`.
+
+    `dn` is nginx's `$ssl_client_s_dn` (RFC 2253, most specific RDN first). Anything else, including a name that is
+    only similar, is no host; a DN with two common names is refused rather than guessed at.
+    """
+    if not dn:
+        return None
+    common_names = [part[3:] for part in _split_dn(dn) if part[:3].upper() == "CN="]
+    if len(common_names) != 1:
+        return None
+    match = _CERT_CN.fullmatch(common_names[0])
+    return match.group(1) if match else None
+
+
+def load_reports(directory: Path) -> tuple[dict[str, Report], list[str]]:
+    """The stored report of every host, and one problem per file that could not be read."""
+    reports: dict[str, Report] = {}
+    problems: list[str] = []
+    try:
+        names = sorted(p.name for p in directory.iterdir() if p.name.endswith(".json"))
+    except FileNotFoundError:
+        return reports, problems
+    except OSError as e:
+        return reports, [f"cannot read the reports directory: {e}"]
+    for name in names:
+        host = name[: -len(".json")]
+        if not _HOST.fullmatch(host):
+            problems.append(f"{name}: not a host report file name")
+            continue
+        try:
+            reports[host] = _report_from_stored(host, json.loads((directory / name).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as e:
+            problems.append(f"{name}: {e}")
+    return reports, problems
+
+
+def parse_report(raw: bytes, *, host: str, now: float) -> Report:
+    """A validated report from the request body of `host` (as the certificate names it); ValueError on anything else."""
+    if not _HOST.fullmatch(host):
+        raise ValueError("not a valid host name")
+    if len(raw) > MAX_BODY_BYTES:
+        raise ValueError(f"the report is larger than {MAX_BODY_BYTES} bytes")
+    try:
+        data = json.loads(raw)
+    except (UnicodeDecodeError, ValueError) as e:
+        raise ValueError(f"not JSON: {e}") from None
+    if not isinstance(data, dict):
+        raise ValueError("the report must be a JSON object")
+    if data.get("schema") != SCHEMA_VERSION:
+        raise ValueError(f"unsupported schema {data.get('schema')!r}, expected {SCHEMA_VERSION}")
+    if data.get("host") != host:
+        raise ValueError("the report names a different host than its certificate")
+    interval = data.get("interval_s")
+    if isinstance(interval, bool) or not isinstance(interval, int):
+        raise ValueError("interval_s must be an integer number of seconds")
+    if not MIN_INTERVAL_SECONDS <= interval <= MAX_INTERVAL_SECONDS:
+        raise ValueError(f"interval_s must be between {MIN_INTERVAL_SECONDS} and {MAX_INTERVAL_SECONDS}")
+    sent_at = data.get("sent_at", "")
+    if not isinstance(sent_at, str) or len(sent_at) > 40 or not _plain(sent_at):
+        raise ValueError("sent_at must be a short text")
+    checks_raw = data.get("checks")
+    if not isinstance(checks_raw, list):
+        raise ValueError("checks must be a list")
+    if len(checks_raw) > MAX_CHECKS:
+        raise ValueError(f"more than {MAX_CHECKS} checks")
+    checks: list[ReportedCheck] = []
+    seen: set[str] = set()
+    for entry in checks_raw:
+        check = _check_from_entry(entry)
+        if check.check_id in seen:
+            raise ValueError(f"check {check.check_id!r} appears twice")
+        seen.add(check.check_id)
+        checks.append(check)
+    return Report(checks=tuple(checks), host=host, interval_seconds=interval, received_at=now, sent_at=sent_at)
+
+
+def save_report(directory: Path, report: Report) -> None:
+    """Replace the host's stored report atomically (a reader sees the old file or the new one, never half of one)."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {
+        "checks": [{"detail": c.detail, "id": c.check_id, "status": c.status} for c in report.checks],
+        "interval_s": report.interval_seconds,
+        "received_at": report.received_at,
+        "sent_at": report.sent_at,
+    }
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{report.host}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, directory / f"{report.host}.json")
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _check_from_entry(entry: object) -> ReportedCheck:
+    if not isinstance(entry, dict):
+        raise ValueError("each check must be an object")
+    check_id = entry.get("id")
+    if not isinstance(check_id, str) or len(check_id) > MAX_ID_CHARS or not _CHECK_ID.fullmatch(check_id):
+        raise ValueError(f"invalid check id {check_id!r}")
+    status = entry.get("status")
+    if status not in STATUSES:
+        raise ValueError(f"check {check_id!r}: status must be one of {', '.join(STATUSES)}")
+    detail = entry.get("detail", "")
+    if not isinstance(detail, str) or len(detail) > MAX_DETAIL_CHARS or not _plain(detail):
+        raise ValueError(f"check {check_id!r}: detail must be plain text of at most {MAX_DETAIL_CHARS} characters")
+    return ReportedCheck(check_id=check_id, detail=detail, status=status)
+
+
+def _plain(text: str) -> bool:
+    return all(c == " " or (c.isprintable() and c not in "  ") for c in text)
+
+
+def _report_from_stored(host: str, data: object) -> Report:
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    received_at = data.get("received_at")
+    if isinstance(received_at, bool) or not isinstance(received_at, (int, float)):
+        raise ValueError("no receive time")
+    interval = data.get("interval_s")
+    if isinstance(interval, bool) or not isinstance(interval, int) or interval <= 0:
+        raise ValueError("no interval")
+    checks = tuple(_check_from_entry(c) for c in data.get("checks") or [])
+    sent_at = data.get("sent_at", "")
+    return Report(
+        checks=checks,
+        host=host,
+        interval_seconds=interval,
+        received_at=float(received_at),
+        sent_at=sent_at if isinstance(sent_at, str) else "",
+    )
+
+
+def _split_dn(dn: str) -> list[str]:
+    """RDNs of an RFC 2253 string, split on unescaped commas; a `+` multi-valued RDN is split too."""
+    parts: list[str] = []
+    current: list[str] = []
+    escaped = False
+    for c in dn:
+        if escaped:
+            current.append(c)
+            escaped = False
+        elif c == "\\":
+            current.append(c)
+            escaped = True
+        elif c in ",+":
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(c)
+    parts.append("".join(current).strip())
+    return [p for p in parts if p]

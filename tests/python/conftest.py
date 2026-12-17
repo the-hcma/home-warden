@@ -27,3 +27,10 @@ def _no_answer_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DNS_SYNC_ANSWER_TRIES", "7")
     # An invalid DYNAMIC_DNS_RESEND_SEC in the operator's environment would abort CLI tests before they run.
     monkeypatch.delenv("DYNAMIC_DNS_RESEND_SEC", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_wardenette_reports(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    # Host reports (#383) live under the scratch directory: no test reads or writes the operator's real ones.
+    monkeypatch.setenv("WARDENETTE_REPORTS_DIR", str(tmp_path_factory.mktemp("wardenette-reports")))
+    monkeypatch.delenv("WARDENETTE_GRACE_SEC", raising=False)

@@ -25,6 +25,7 @@ from app.api.dns_view_routes import router as dns_view_router
 from app.api.dynamic_dns_routes import router as dynamic_dns_router
 from app.api.pki_view_routes import router as pki_view_router
 from app.api.smtp_routes import router as smtp_router
+from app.api.wardenette_routes import router as wardenette_router
 from app.home_warden_auth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -46,6 +47,7 @@ def create_app(
     authenticate_user: Callable[[str, str], bool] | None = None,
     login_rate_limiter: LoginRateLimiter | None = None,
     session_secret: str | None = None,
+    wardenette_identity: Callable[[Request], str | None] | None = None,
 ) -> FastAPI:
     # FastAPI's default /docs (Swagger UI) and /redoc pull their JS/CSS/fonts
     # from third-party CDNs (jsdelivr, fonts.googleapis.com), which the CSP
@@ -69,7 +71,10 @@ def create_app(
     # injection above) so tests get isolated state instead of sharing a
     # module-level singleton across cases.
     app.state.login_rate_limiter = login_rate_limiter or LoginRateLimiter()
+    # Who a report comes from: nobody until nginx hands over a verified client certificate subject (#383).
+    app.state.wardenette_identity = wardenette_identity or (lambda request: None)
     app.include_router(auth_router)
+    app.include_router(wardenette_router)
     # #68's self-catalog vhost proxies every path on the configured FQDN to
     # this app, so a route that used to only matter on a trusted loopback
     # call (health/cert/DNS details, incl. exception text) must not be

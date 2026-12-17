@@ -1,0 +1,174 @@
+"""POST /api/v1/wardenette/report and the end-to-end alert path through infra-health (#383)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from fastapi import Request
+from fastapi.testclient import TestClient
+
+from app.api.app import create_app
+from app.infra_health import run_infra_health
+from app.wardenette_report import MAX_BODY_BYTES, host_from_client_dn
+
+_RESEND = 3600.0
+
+
+def _client(identity=None) -> TestClient:
+    app = create_app(session_secret="test-session-secret", wardenette_identity=identity)
+    return TestClient(app, base_url="https://testserver")
+
+
+def _as_alpha(request: Request) -> str | None:
+    return "alpha"
+
+
+def _body(checks=None, **changes) -> dict:
+    data = {
+        "schema": 1,
+        "host": "alpha",
+        "sent_at": "2026-12-16T22:40:00Z",
+        "interval_s": 300,
+        "checks": checks if checks is not None else [{"id": "disk:/data", "status": "ok", "detail": "plenty"}],
+    }
+    data.update(changes)
+    return data
+
+
+def _stored(name: str = "alpha") -> Path:
+    return Path(os.environ["WARDENETTE_REPORTS_DIR"]) / f"{name}.json"
+
+
+def test_with_no_identity_wired_every_report_is_refused() -> None:
+    resp = _client().post("/api/v1/wardenette/report", json=_body())
+    assert resp.status_code == 403
+    assert not _stored().exists()
+
+
+def test_a_header_naming_a_host_is_not_an_identity() -> None:
+    resp = _client().post(
+        "/api/v1/wardenette/report", json=_body(), headers={"X-Client-Cert-CN": "wardenette-alpha", "X-Host": "alpha"}
+    )
+    assert resp.status_code == 403
+    assert not _stored().exists()
+
+
+def test_the_report_needs_no_web_session_when_the_host_is_identified() -> None:
+    resp = _client(_as_alpha).post("/api/v1/wardenette/report", json=_body())
+    assert resp.status_code == 204
+    assert json.loads(_stored().read_text())["checks"][0]["id"] == "disk:/data"
+
+
+def test_the_identity_comes_from_the_resolver_and_can_be_built_from_a_subject() -> None:
+    def from_header(request: Request) -> str | None:
+        return host_from_client_dn(request.headers.get("x-verified-subject"))
+
+    client = _client(from_header)
+    assert client.post("/api/v1/wardenette/report", json=_body()).status_code == 403
+    ok = client.post(
+        "/api/v1/wardenette/report", json=_body(), headers={"x-verified-subject": "CN=wardenette-alpha,O=House"}
+    )
+    assert ok.status_code == 204
+
+
+def test_a_body_naming_another_host_is_refused_and_nothing_is_stored() -> None:
+    resp = _client(_as_alpha).post("/api/v1/wardenette/report", json=_body(host="beta"))
+    assert resp.status_code == 422
+    assert "different host" in resp.json()["detail"]
+    assert list(Path(os.environ["WARDENETTE_REPORTS_DIR"]).glob("*")) == []
+
+
+@pytest.mark.parametrize("payload", [b"not json", b"[]", json.dumps({"schema": 9}).encode()])
+def test_malformed_bodies_are_refused(payload: bytes) -> None:
+    resp = _client(_as_alpha).post(
+        "/api/v1/wardenette/report", content=payload, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 422
+
+
+def test_an_oversized_body_is_refused() -> None:
+    resp = _client(_as_alpha).post(
+        "/api/v1/wardenette/report",
+        content=b"x" * (MAX_BODY_BYTES + 1),
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 413
+
+
+def test_a_report_that_cannot_be_stored_is_a_server_error() -> None:
+    with patch("app.api.wardenette_routes.save_report", side_effect=OSError("disk full")):
+        resp = _client(_as_alpha).post("/api/v1/wardenette/report", json=_body())
+    assert resp.status_code == 500
+    assert "disk full" not in resp.text
+
+
+def test_the_other_routes_still_need_a_session() -> None:
+    assert _client(_as_alpha).get("/health/infrastructure").status_code == 401
+
+
+def test_a_stored_report_alerts_through_infra_health_and_recovers(tmp_path: Path) -> None:
+    home, state = tmp_path / "home", tmp_path / "state.json"
+    (home / "hosts" / "alpha" / "home-wardenette").mkdir(parents=True)
+    (home / "hosts" / "alpha" / "home-wardenette" / "checks.yml").write_text(
+        "checks:\n  - id: disk:/data\n    kind: disk\n", encoding="utf-8"
+    )
+    os.utime(home / "hosts" / "alpha" / "home-wardenette" / "checks.yml", (1, 1))
+    client = _client(_as_alpha)
+
+    def run(now: float):
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=[]),
+            patch("app.infra_health.read_infra_catalog") as catalog,
+            patch("app.infra_health._send_alert") as send,
+        ):
+            catalog.return_value.problems = ()
+            results = run_infra_health(
+                home,
+                alert=True,
+                alert_to="ops@example.test",
+                now=now,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        return {r.address: r for r in results}, send
+
+    def send_report(status: str) -> float:
+        with patch("app.api.wardenette_routes.time.time", return_value=current):
+            resp = client.post(
+                "/api/v1/wardenette/report",
+                json=_body([{"id": "disk:/data", "status": status, "detail": f"disk is {status}"}]),
+            )
+        assert resp.status_code == 204
+        return current
+
+    current = 10_000_000.0
+    send_report("fail")
+    rows, send = run(current)
+    assert rows["alpha disk:/data"].status == "fail"
+    assert [c.kwargs["subject"] for c in send.call_args_list] == [
+        "home-warden infrastructure: wardenette alpha disk:/data is failing"
+    ]
+
+    # The host goes silent: its rows are held, so the old failure is neither repeated nor read as a recovery.
+    rows, send = run(current + 3 * 300 + 60)
+    assert rows["alpha reporting"].status == "fail"
+    assert rows["alpha disk:/data"].status == "skip"
+    subjects = [c.kwargs["subject"] for c in send.call_args_list]
+    assert subjects == ["home-warden infrastructure: wardenette alpha reporting is failing"]
+
+    current += 4000.0
+    send_report("ok")
+    rows, send = run(current)
+    subjects = sorted(c.kwargs["subject"] for c in send.call_args_list)
+    assert subjects == [
+        "home-warden infrastructure: wardenette alpha disk:/data recovered",
+        "home-warden infrastructure: wardenette alpha reporting recovered",
+    ]

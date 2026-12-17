@@ -1,0 +1,181 @@
+"""Judge what each host's home-wardenette reports (#383): the server side of the host checks.
+
+`probe_wardenette` reads the stored reports (`app.wardenette_report`) and the hosts' declared check lists in the
+served-config repository (`hosts/<host>/home-wardenette/checks.yml`, see its `wardenette-host-checks` rule) and returns
+`InfraResult` rows, so the existing alert state, mail on a change and web page apply without a second path. Rows use the
+role `wardenette`:
+
+- `<host> reporting`: the host's report is fresh. It fails when the newest report is older than three of the host's own
+  intervals, when its receive time is in the future, and when a host that declares checks has never reported (after a
+  grace period that starts when the list last changed, so a host that has not pulled it yet is not blamed).
+- `<host> <check id>`: each check the host reported, with its own status. A declared check missing from a fresh report
+  fails (the check stopped); inside the grace after the list changed it is a skip.
+- `<host> checks.yml`: whether the declared list could be read.
+- `reports`: whether every stored report could be read.
+
+A `skip` keeps whatever the alert state recorded, so rows the host cannot vouch for are skips whenever its report is not
+fresh: the one `reporting` row carries the failure and the checks it stopped refreshing are not re-judged from old data
+(an old `ok` would read as a recovery). A host that reports but declares nothing is shown, never failed for it.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from app.infra_probes import InfraResult
+from app.timefmt import format_timestamp
+from app.wardenette_report import Report, load_reports
+
+ROLE_WARDENETTE = "wardenette"
+DEFAULT_GRACE_SECONDS = 3600.0
+FUTURE_SKEW_SECONDS = 300.0
+STALE_INTERVALS = 3
+
+
+@dataclass(frozen=True)
+class _Declared:
+    ids: frozenset[str]
+    modified: float
+
+
+def grace_seconds() -> float:
+    """How long a newly declared host or check may be missing from reports (`WARDENETTE_GRACE_SEC`, default 1 hour)."""
+    raw = os.environ.get("WARDENETTE_GRACE_SEC")
+    try:
+        value = float(raw) if raw else DEFAULT_GRACE_SECONDS
+    except ValueError:
+        return DEFAULT_GRACE_SECONDS
+    return value if value >= 0 else DEFAULT_GRACE_SECONDS
+
+
+def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, reports_dir: Path) -> list[InfraResult]:
+    wait = grace_seconds() if grace is None else grace
+    declared, unreadable = _read_declared(home_dir)
+    reports, problems = load_reports(reports_dir)
+    results: list[InfraResult] = []
+    hosts = sorted(set(declared) | set(unreadable) | set(reports))
+    if hosts or problems:
+        results.append(
+            InfraResult(
+                "reports",
+                "; ".join(problems) if problems else "every stored report is readable",
+                ROLE_WARDENETTE,
+                "fail" if problems else "ok",
+            )
+        )
+    for host in hosts:
+        results.extend(_host_results(host, declared.get(host), unreadable.get(host), reports.get(host), now, wait))
+    return results
+
+
+def _host_results(
+    host: str, declared: _Declared | None, unreadable: str | None, report: Report | None, now: float, wait: float
+) -> list[InfraResult]:
+    results: list[InfraResult] = []
+    if unreadable is not None:
+        results.append(InfraResult(f"{host} checks.yml", unreadable, ROLE_WARDENETTE, "fail"))
+    elif declared is not None:
+        results.append(InfraResult(f"{host} checks.yml", f"declares {len(declared.ids)} checks", ROLE_WARDENETTE, "ok"))
+    fresh, row = _reporting_row(host, declared, report, now, wait)
+    results.append(row)
+    if report is not None:
+        for check in report.checks:
+            status = check.status if fresh else "skip"
+            results.append(InfraResult(f"{host} {check.check_id}", check.detail, ROLE_WARDENETTE, status))
+    if declared is not None:
+        reported = {c.check_id for c in report.checks} if report is not None else set()
+        settling = now - declared.modified < wait
+        for check_id in sorted(declared.ids - reported):
+            if report is None:
+                continue
+            if not fresh or settling:
+                status = "skip"
+            else:
+                status = "fail"
+            results.append(
+                InfraResult(
+                    f"{host} {check_id}",
+                    "declared in checks.yml but absent from the host's report",
+                    ROLE_WARDENETTE,
+                    status,
+                )
+            )
+    return results
+
+
+def _reporting_row(
+    host: str, declared: _Declared | None, report: Report | None, now: float, wait: float
+) -> tuple[bool, InfraResult]:
+    address = f"{host} reporting"
+    if report is None:
+        if declared is not None and now - declared.modified < wait:
+            return False, InfraResult(address, "declared, waiting for its first report", ROLE_WARDENETTE, "skip")
+        return False, InfraResult(address, "declares checks but has never reported", ROLE_WARDENETTE, "fail")
+    age = now - report.received_at
+    if age < -FUTURE_SKEW_SECONDS:
+        return False, InfraResult(address, "the stored report is stamped in the future", ROLE_WARDENETTE, "fail")
+    if age > STALE_INTERVALS * report.interval_seconds:
+        return False, InfraResult(
+            address,
+            f"last report {format_timestamp(report.received_at)}, {_duration(age)} ago; "
+            f"expected every {report.interval_seconds} s",
+            ROLE_WARDENETTE,
+            "fail",
+        )
+    note = "" if declared is not None else " (no checks.yml declares this host)"
+    return True, InfraResult(
+        address,
+        f"reported {_duration(max(age, 0.0))} ago, {len(report.checks)} checks{note}",
+        ROLE_WARDENETTE,
+        "ok",
+    )
+
+
+def _read_declared(home_dir: Path) -> tuple[dict[str, _Declared], dict[str, str]]:
+    declared: dict[str, _Declared] = {}
+    unreadable: dict[str, str] = {}
+    try:
+        host_dirs = sorted(p for p in (home_dir / "hosts").iterdir() if p.is_dir())
+    except OSError:
+        return declared, unreadable
+    for host_dir in host_dirs:
+        path = host_dir / "home-wardenette" / "checks.yml"
+        if not path.is_file():
+            continue
+        try:
+            declared[host_dir.name] = _Declared(ids=_declared_ids(path), modified=path.stat().st_mtime)
+        except (OSError, ValueError, yaml.YAMLError) as e:
+            unreadable[host_dir.name] = f"cannot read {path.name}: {e}"
+    return declared, unreadable
+
+
+def _declared_ids(path: Path) -> frozenset[str]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if data is None:
+        return frozenset()
+    if not isinstance(data, dict):
+        raise ValueError("the file must be a mapping")
+    entries = data.get("checks") or []
+    if not isinstance(entries, list):
+        raise ValueError("checks must be a list")
+    ids: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
+            raise ValueError("every check needs a text id")
+        ids.append(entry["id"])
+    if len(set(ids)) != len(ids):
+        raise ValueError("a check id appears twice")
+    return frozenset(ids)
+
+
+def _duration(seconds: float) -> str:
+    total = int(seconds)
+    if total < 120:
+        return f"{total} s"
+    if total < 7200:
+        return f"{total // 60} min"
+    return f"{total // 3600} h"
