@@ -129,7 +129,10 @@ def test_a_malformed_entry_fails_alone_and_the_others_still_run(tmp_path: Path, 
 
 def test_a_duplicate_id_is_reported(tmp_path: Path) -> None:
     _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: x}\n  - {id: a, kind: ping, host: y}\n")
-    results = _run(tmp_path)
+    with patch.object(
+        infra_remote, "probe_ping", lambda *, id, host, timeout: InfraResult(id, "fine", ROLE_REMOTE, "ok")
+    ):
+        results = _run(tmp_path)
     assert any("duplicates" in r.detail for r in results)
     assert [r.address for r in results].count("a") == 1  # the duplicate has a row of its own, not the first one's key
 
@@ -144,7 +147,8 @@ def test_tcp_accepts_and_refuses(listener: socket.socket) -> None:
 
 
 def test_tcp_reports_a_name_that_does_not_resolve() -> None:
-    result = probe_tcp(id="t", host="nonexistent.invalid", port=22, timeout=1)
+    with patch("socket.getaddrinfo", side_effect=socket.gaierror(-2, "Name or service not known")):
+        result = probe_tcp(id="t", host="nonexistent.invalid", port=22, timeout=1)
     assert result.status == "fail"
     assert "does not resolve" in result.detail
 
@@ -304,7 +308,8 @@ def test_ping_that_cannot_open_the_socket_says_why() -> None:
 
 
 def test_ping_a_name_that_does_not_resolve_fails() -> None:
-    assert "does not resolve" in probe_ping(id="p", host="nonexistent.invalid", timeout=1).detail
+    with patch("socket.getaddrinfo", side_effect=socket.gaierror(-2, "Name or service not known")):
+        assert "does not resolve" in probe_ping(id="p", host="nonexistent.invalid", timeout=1).detail
 
 
 def test_a_probe_that_raises_fails_alone(tmp_path: Path) -> None:
