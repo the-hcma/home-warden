@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import random
 import re
 import socket
 import ssl
@@ -223,7 +224,7 @@ def probe_remote(
     if runnable:
         # Start from a different probe each pass, so a pass that runs out of budget does not always leave the same
         # probes at the end of the file unobserved.
-        shift = int(time.time() // 60) % len(runnable)
+        shift = random.randrange(len(runnable))
         runnable = runnable[shift:] + runnable[:shift]
     if budget is not None and budget <= 0:
         # The run has used its allowance: probing now could pass the unit's own limit, so nothing is probed, and a
@@ -235,7 +236,16 @@ def probe_remote(
             for name, item in planned
         ]
     finished, started = _run_in_threads(runnable, budget)
-    results = [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")]
+    if runnable and not started:
+        # Nothing could run at all (no thread: the host is out of them, or earlier probes are stuck): that is a failure
+        # of the runner, reported on the list's own row so the check does not read as healthy. The probes stay skips,
+        # so their alert state is kept.
+        head = InfraResult(
+            PROBES_ADDRESS, f"read {len(entries)} probes but could not start any of them", ROLE_REMOTE, "fail"
+        )
+    else:
+        head = InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")
+    results = [head]
     for name, item in planned:
         if isinstance(item, str):
             results.append(InfraResult(name, item, ROLE_REMOTE, "fail"))
@@ -460,8 +470,9 @@ def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict
             target = urllib.parse.urljoin(url, location)
             # A redirect is followed only within the declared host, so an endpoint cannot send the probe to another
             # service the host can reach.
-            if (urllib.parse.urlsplit(target).hostname or "").lower() != (parts.hostname or "").lower():
-                raise _FetchError("redirected to another host")
+            moved = urllib.parse.urlsplit(target)
+            if (moved.hostname or "").lower() != (parts.hostname or "").lower() or _port(moved) != _port(parts):
+                raise _FetchError("redirected to another host or port")
             url = target
             continue
         return status, url, cert
@@ -490,6 +501,8 @@ def _load_unique(raw: str) -> object:
     def mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
         seen: set[object] = set()
         for key_node, _value in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue  # `<<: *anchor`: SafeLoader flattens it and the explicit keys override it
             key = loader.construct_object(key_node, deep=True)
             try:
                 duplicate = key in seen
@@ -542,6 +555,16 @@ def _not_started_reason(budget: float | None) -> str:
     return f"not probed: the pass budget of {budget:g}s ran out before it started (or earlier probes are still stuck)"
 
 
+def _port(parts: urllib.parse.SplitResult) -> int | None:
+    """The port a URL names, with the default of http or https (80, 443) counted as one, so `http://h/` may redirect to
+    `https://h/` and neither may redirect to a port of its own choosing."""
+    try:
+        port = parts.port
+    except ValueError:
+        return -1
+    return port if port not in (None, 80, 443) else None
+
+
 def _run_in_threads(
     runnable: list[tuple[str, Callable[[], InfraResult]]], budget: float | None
 ) -> tuple[dict[str, InfraResult | BaseException], set[str]]:
@@ -564,7 +587,7 @@ def _run_in_threads(
         try:
             while True:
                 with lock:
-                    if not pending:
+                    if not pending or (deadline is not None and time.monotonic() > deadline):
                         return
                     name, probe = pending.popleft()
                     started_names.add(name)

@@ -729,11 +729,11 @@ def test_a_redirect_to_another_host_is_not_followed() -> None:
         def request(self, *args, **kwargs) -> None:
             pass
 
-        def getresponse(self):
+        def getresponse(self) -> object:
             class Response:
                 status = 302
 
-                def getheader(self, name):
+                def getheader(self, name: str) -> str:
                     return "http://other.example.test/x"
 
             return Response()
@@ -744,3 +744,38 @@ def test_a_redirect_to_another_host_is_not_followed() -> None:
     with patch("app.infra_remote.http.client.HTTPConnection", Connection):
         result = probe_http(id="h", url="http://a.example.test/", expect_status=200, cert_days=None, timeout=1)
     assert (result.status, "another host" in result.detail) == ("fail", True)
+
+
+def test_a_merge_key_in_the_list_still_works_and_an_explicit_override_wins(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "probes:\n  - &base {id: a, kind: tcp, host: 127.0.0.1, port: 1}\n  - {<<: *base, id: b}\n",
+    )
+    assert infra_remote.check_probes(tmp_path)[0].status != "fail"
+    assert sorted(r.address for r in _run(tmp_path)) == ["a", "b"]
+
+
+def test_a_redirect_to_another_port_is_not_followed_but_an_https_upgrade_is() -> None:
+    parts = infra_remote.urllib.parse.urlsplit
+    assert infra_remote._port(parts("http://h/")) == infra_remote._port(parts("https://h/"))
+    assert infra_remote._port(parts("https://h/")) != infra_remote._port(parts("https://h:8080/"))
+
+
+def test_when_no_probe_could_start_the_list_row_fails_and_the_probes_stay_skips(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n")
+    with patch.object(infra_remote, "_LIVE", infra_remote.MAX_LIVE_THREADS):
+        results = probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=1)
+    assert [(r.address, r.status) for r in results] == [(PROBES_ADDRESS, "fail"), ("a", "skip")]
+
+
+def test_a_worker_does_not_start_a_probe_after_the_deadline(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n")
+    ran: list[str] = []
+
+    def probe(*, id: str, host: str, timeout: float) -> InfraResult:
+        ran.append(id)
+        return InfraResult(id, "fine", ROLE_REMOTE, "ok")
+
+    with patch.object(infra_remote, "probe_ping", probe):
+        results = probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=1e-9)
+    assert ran == [] and [r.status for r in results][1:] == ["skip"]

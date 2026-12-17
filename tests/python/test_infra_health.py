@@ -7,11 +7,19 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from app.infra_catalog import InfraCatalog
 from app.infra_health import run_infra_health
 from app.infra_probes import InfraResult
 from app.smtp_config import SmtpConfig
 from tests.python.infra_fixtures import make_home
+
+
+@pytest.fixture(autouse=True)
+def _default_run_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("INFRA_HEALTH_RUN_TIMEOUT_SECONDS", raising=False)
+
 
 _RESEND = 3600.0
 
@@ -498,3 +506,21 @@ def test_mail_stops_at_the_deadline_and_each_delivered_notice_is_saved_at_once(t
     assert send.call_count == 1
     assert len(saved) == 1 and len(saved[0]) == 1
     assert sum(1 for v in state.values() if v.get("last_status") == "bad") == 1  # the rest are tried by the next run
+
+
+def test_a_resolved_catalog_problem_is_saved_as_soon_as_its_mail_went_out() -> None:
+    from app import infra_health
+
+    state = {"catalog::old problem": {"last_status": "bad", "detail": "old problem"}}
+    saved: list[bool] = []
+    with patch("app.infra_health._send_alert", return_value=True):
+        infra_health._alert_on_changes(
+            [],
+            state,
+            alert_to="ops@example.test",
+            now=1.0,
+            resend_seconds=_RESEND,
+            save=lambda: saved.append("catalog::old problem" in state),
+            smtp_config=None,
+        )
+    assert saved == [False] and not state

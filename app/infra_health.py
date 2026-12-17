@@ -201,6 +201,9 @@ def _alert_on_changes(
             )
             if not delivered:
                 continue
+            del state[key]
+            delivered_note()
+            continue
         del state[key]
     if deferred:
         print(
