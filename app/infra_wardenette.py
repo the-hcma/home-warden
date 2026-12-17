@@ -8,10 +8,14 @@ role `wardenette`:
 - `<host> reporting`: the host's report is fresh. It fails when the newest report is older than three of the host's own
   intervals, when its receive time is in the future, and when a host that declares checks has never reported (after a
   grace period that starts when the list last changed, so a host that has not pulled it yet is not blamed).
-- `<host> <check id>`: each check the host reported, with its own status. A declared check missing from a fresh report
+- `<host>: <check id>`: each check the host reported, with its own status. A declared check missing from a fresh report
   fails (the check stopped); inside the grace after the list changed it is a skip.
 - `<host> checks.yml`: whether the declared list could be read.
+- `declarations`: whether the hosts' check lists could be found at all.
 - `reports`: whether every stored report could be read.
+
+A check's row is `<host>: <check id>`, a separate namespace from the rows above (which have no colon), so a check named
+`reporting` or `checks.yml` can never share an alert key with them.
 
 A `skip` keeps whatever the alert state recorded, so rows the host cannot vouch for are skips whenever its report is not
 fresh: the one `reporting` row carries the failure and the checks it stopped refreshing are not re-judged from old data
@@ -54,43 +58,69 @@ def grace_seconds() -> float:
 
 def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, reports_dir: Path) -> list[InfraResult]:
     wait = grace_seconds() if grace is None else grace
-    declared, unreadable = _read_declared(home_dir)
+    declared, unreadable, declarations_problem = _read_declared(home_dir)
     reports, problems = load_reports(reports_dir)
+    broken = {name[: -len(".json")]: why for name, why in problems.items() if name.endswith(".json")}
     results: list[InfraResult] = []
-    hosts = sorted(set(declared) | set(unreadable) | set(reports))
+    if declarations_problem is not None:
+        results.append(InfraResult("declarations", declarations_problem, ROLE_WARDENETTE, "fail"))
+    elif declared or unreadable:
+        results.append(
+            InfraResult("declarations", f"read the check lists of {len(declared)} hosts", ROLE_WARDENETTE, "ok")
+        )
+    hosts = sorted(set(declared) | set(unreadable) | set(reports) | set(broken))
     if hosts or problems:
+        detail = "; ".join(f"{name or 'directory'}: {why}" for name, why in sorted(problems.items()))
         results.append(
             InfraResult(
                 "reports",
-                "; ".join(problems) if problems else "every stored report is readable",
+                detail if problems else "every stored report is readable",
                 ROLE_WARDENETTE,
                 "fail" if problems else "ok",
             )
         )
     for host in hosts:
-        results.extend(_host_results(host, declared.get(host), unreadable.get(host), reports.get(host), now, wait))
+        results.extend(
+            _host_results(
+                host, declared.get(host), unreadable.get(host), reports.get(host), broken.get(host), now, wait
+            )
+        )
     return results
 
 
 def _host_results(
-    host: str, declared: _Declared | None, unreadable: str | None, report: Report | None, now: float, wait: float
+    host: str,
+    declared: _Declared | None,
+    unreadable: str | None,
+    report: Report | None,
+    broken: str | None,
+    now: float,
+    wait: float,
 ) -> list[InfraResult]:
     results: list[InfraResult] = []
     if unreadable is not None:
         results.append(InfraResult(f"{host} checks.yml", unreadable, ROLE_WARDENETTE, "fail"))
     elif declared is not None:
         results.append(InfraResult(f"{host} checks.yml", f"declares {len(declared.ids)} checks", ROLE_WARDENETTE, "ok"))
-    fresh, row = _reporting_row(host, declared, report, now, wait)
-    results.append(row)
+    if broken is not None:
+        # The stored report cannot be read: the host cannot be judged, but its declared checks keep their recorded
+        # state (skips) so the recovery of a failing one is still mailed once a readable report arrives.
+        fresh = False
+        results.append(
+            InfraResult(f"{host} reporting", f"its stored report cannot be read: {broken}", ROLE_WARDENETTE, "fail")
+        )
+    else:
+        fresh, row = _reporting_row(host, declared, report, now, wait)
+        results.append(row)
     if report is not None:
         for check in report.checks:
             status = check.status if fresh else "skip"
-            results.append(InfraResult(f"{host} {check.check_id}", check.detail, ROLE_WARDENETTE, status))
+            results.append(InfraResult(f"{host}: {check.check_id}", check.detail, ROLE_WARDENETTE, status))
     if declared is not None:
         reported = {c.check_id for c in report.checks} if report is not None else set()
         settling = now - declared.modified < wait
         for check_id in sorted(declared.ids - reported):
-            if report is None:
+            if report is None and broken is None:
                 continue
             if not fresh or settling:
                 status = "skip"
@@ -98,7 +128,7 @@ def _host_results(
                 status = "fail"
             results.append(
                 InfraResult(
-                    f"{host} {check_id}",
+                    f"{host}: {check_id}",
                     "declared in checks.yml but absent from the host's report",
                     ROLE_WARDENETTE,
                     status,
@@ -135,13 +165,15 @@ def _reporting_row(
     )
 
 
-def _read_declared(home_dir: Path) -> tuple[dict[str, _Declared], dict[str, str]]:
+def _read_declared(home_dir: Path) -> tuple[dict[str, _Declared], dict[str, str], str | None]:
     declared: dict[str, _Declared] = {}
     unreadable: dict[str, str] = {}
     try:
         host_dirs = sorted(p for p in (home_dir / "hosts").iterdir() if p.is_dir())
-    except OSError:
-        return declared, unreadable
+    except FileNotFoundError:
+        return declared, unreadable, None
+    except OSError as e:
+        return declared, unreadable, f"cannot list the hosts directory: {e}"
     for host_dir in host_dirs:
         path = host_dir / "home-wardenette" / "checks.yml"
         if not path.is_file():
@@ -150,7 +182,7 @@ def _read_declared(home_dir: Path) -> tuple[dict[str, _Declared], dict[str, str]
             declared[host_dir.name] = _Declared(ids=_declared_ids(path), modified=path.stat().st_mtime)
         except (OSError, ValueError, yaml.YAMLError) as e:
             unreadable[host_dir.name] = f"cannot read {path.name}: {e}"
-    return declared, unreadable
+    return declared, unreadable, None
 
 
 def _declared_ids(path: Path) -> frozenset[str]:

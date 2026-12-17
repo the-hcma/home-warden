@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from app.infra_probes import InfraResult
 from app.infra_wardenette import ROLE_WARDENETTE, grace_seconds, probe_wardenette
 from app.wardenette_report import Report, ReportedCheck, save_report
@@ -51,9 +53,9 @@ def test_a_healthy_host_reports_each_check_with_its_own_status(tmp_path: Path) -
     _report(tmp_path / "reports", "alpha", {"disk:/data": "fail", "ups": "ok"})
     rows = _run(tmp_path)
     assert rows["alpha reporting"].status == "ok"
-    assert rows["alpha disk:/data"].status == "fail"
-    assert rows["alpha disk:/data"].detail == "disk:/data is fail"
-    assert rows["alpha ups"].status == "ok"
+    assert rows["alpha: disk:/data"].status == "fail"
+    assert rows["alpha: disk:/data"].detail == "disk:/data is fail"
+    assert rows["alpha: ups"].status == "ok"
     assert rows["alpha checks.yml"].status == "ok"
     assert rows["reports"].status == "ok"
 
@@ -62,14 +64,14 @@ def test_a_declared_check_missing_from_a_fresh_report_fails(tmp_path: Path) -> N
     _declare(tmp_path / "home", "alpha", ["disk:/data", "ups"])
     _report(tmp_path / "reports", "alpha", {"ups": "ok"})
     rows = _run(tmp_path)
-    assert rows["alpha disk:/data"].status == "fail"
-    assert "absent" in rows["alpha disk:/data"].detail
+    assert rows["alpha: disk:/data"].status == "fail"
+    assert "absent" in rows["alpha: disk:/data"].detail
 
 
 def test_a_check_declared_moments_ago_is_not_blamed_yet(tmp_path: Path) -> None:
     _declare(tmp_path / "home", "alpha", ["disk:/data", "ups"], age=60)
     _report(tmp_path / "reports", "alpha", {"ups": "ok"})
-    assert _run(tmp_path)["alpha disk:/data"].status == "skip"
+    assert _run(tmp_path)["alpha: disk:/data"].status == "skip"
 
 
 def test_a_stale_report_fails_the_host_and_holds_its_checks(tmp_path: Path) -> None:
@@ -78,8 +80,8 @@ def test_a_stale_report_fails_the_host_and_holds_its_checks(tmp_path: Path) -> N
     rows = _run(tmp_path)
     assert rows["alpha reporting"].status == "fail"
     assert "expected every 300 s" in rows["alpha reporting"].detail
-    assert rows["alpha disk:/data"].status == "skip"
-    assert rows["alpha ups"].status == "skip"
+    assert rows["alpha: disk:/data"].status == "skip"
+    assert rows["alpha: ups"].status == "skip"
 
 
 def test_a_report_just_inside_three_intervals_is_fresh(tmp_path: Path) -> None:
@@ -111,7 +113,7 @@ def test_a_stored_report_stamped_in_the_future_fails(tmp_path: Path) -> None:
     _report(tmp_path / "reports", "alpha", {"a": "ok"}, age=-1000)
     rows = _run(tmp_path)
     assert rows["alpha reporting"].status == "fail"
-    assert rows["alpha a"].status == "skip"
+    assert rows["alpha: a"].status == "skip"
 
 
 def test_a_small_clock_step_into_the_future_is_tolerated(tmp_path: Path) -> None:
@@ -125,7 +127,7 @@ def test_a_reporting_host_with_no_declaration_is_shown_not_failed(tmp_path: Path
     rows = _run(tmp_path)
     assert rows["beta reporting"].status == "ok"
     assert "no checks.yml declares this host" in rows["beta reporting"].detail
-    assert rows["beta b"].status == "skip"
+    assert rows["beta: b"].status == "skip"
     assert "beta checks.yml" not in rows
 
 
@@ -136,7 +138,7 @@ def test_an_unreadable_declaration_fails_and_reported_checks_are_still_shown(tmp
     _report(tmp_path / "reports", "alpha", {"a": "ok"})
     rows = _run(tmp_path)
     assert rows["alpha checks.yml"].status == "fail"
-    assert rows["alpha a"].status == "ok"
+    assert rows["alpha: a"].status == "ok"
     assert rows["alpha reporting"].status == "ok"
 
 
@@ -177,7 +179,7 @@ def test_an_unreadable_stored_report_fails_the_reports_row_and_others_survive(tm
     rows = _run(tmp_path)
     assert rows["reports"].status == "fail"
     assert "beta.json" in rows["reports"].detail
-    assert rows["alpha a"].status == "ok"
+    assert rows["alpha: a"].status == "ok"
 
 
 def test_a_recovered_report_turns_the_rows_ok_again(tmp_path: Path) -> None:
@@ -186,10 +188,10 @@ def test_a_recovered_report_turns_the_rows_ok_again(tmp_path: Path) -> None:
     assert _run(tmp_path)["alpha reporting"].status == "fail"
     _report(tmp_path / "reports", "alpha", {"a": "ok"}, age=5)
     rows = _run(tmp_path)
-    assert (rows["alpha reporting"].status, rows["alpha a"].status) == ("ok", "ok")
+    assert (rows["alpha reporting"].status, rows["alpha: a"].status) == ("ok", "ok")
 
 
-def test_the_grace_comes_from_the_environment(monkeypatch) -> None:
+def test_the_grace_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("WARDENETTE_GRACE_SEC", raising=False)
     assert grace_seconds() == 3600.0
     monkeypatch.setenv("WARDENETTE_GRACE_SEC", "120")
@@ -197,3 +199,48 @@ def test_the_grace_comes_from_the_environment(monkeypatch) -> None:
     for bad in ("soon", "-5"):
         monkeypatch.setenv("WARDENETTE_GRACE_SEC", bad)
         assert grace_seconds() == 3600.0
+
+
+def test_a_check_named_like_a_row_of_the_host_has_its_own_alert_key(tmp_path: Path) -> None:
+    _declare(tmp_path / "home", "alpha", ["reporting", "checks.yml"])
+    _report(tmp_path / "reports", "alpha", {"reporting": "fail", "checks.yml": "fail"}, age=5000)
+    rows = _run(tmp_path)
+    assert rows["alpha reporting"].status == "fail"
+    assert rows["alpha: reporting"].status == "skip"
+    assert rows["alpha: checks.yml"].status == "skip"
+    assert rows["alpha checks.yml"].status == "ok"
+
+
+def test_an_unreadable_stored_report_fails_the_host_and_holds_its_declared_checks(tmp_path: Path) -> None:
+    _declare(tmp_path / "home", "alpha", ["a", "b"])
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports" / "alpha.json").write_text('{"received_at": 1, "interval_s": 300, "checks": 1}')
+    rows = _run(tmp_path)
+    assert rows["alpha reporting"].status == "fail"
+    assert "cannot be read" in rows["alpha reporting"].detail
+    assert (rows["alpha: a"].status, rows["alpha: b"].status) == ("skip", "skip")
+    assert rows["reports"].status == "fail"
+
+
+def test_an_unreadable_report_of_an_undeclared_host_still_fails_that_host(tmp_path: Path) -> None:
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports" / "beta.json").write_text("{")
+    rows = _run(tmp_path)
+    assert rows["beta reporting"].status == "fail"
+
+
+def test_a_hosts_directory_that_cannot_be_listed_is_a_failure_not_an_empty_inventory(tmp_path: Path) -> None:
+    (tmp_path / "home" / "hosts").mkdir(parents=True)
+    (tmp_path / "home" / "hosts").chmod(0)
+    try:
+        rows = _run(tmp_path)
+    finally:
+        (tmp_path / "home" / "hosts").chmod(0o700)
+    if os.access(tmp_path / "home" / "hosts", os.R_OK) and rows.get("declarations") is None:
+        pytest.skip("directory permissions are not enforced here")
+    assert rows["declarations"].status == "fail"
+
+
+def test_the_declarations_row_recovers_when_the_lists_can_be_read(tmp_path: Path) -> None:
+    _declare(tmp_path / "home", "alpha", ["a"])
+    assert _run(tmp_path)["declarations"].status == "ok"

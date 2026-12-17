@@ -16,6 +16,7 @@ Nothing in a report is trusted:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -67,25 +68,28 @@ def host_from_client_dn(dn: str | None) -> str | None:
     return match.group(1) if match else None
 
 
-def load_reports(directory: Path) -> tuple[dict[str, Report], list[str]]:
-    """The stored report of every host, and one problem per file that could not be read."""
+def load_reports(directory: Path) -> tuple[dict[str, Report], dict[str, str]]:
+    """The stored report of every host, and the reason for each file that could not be read.
+
+    The problems are keyed by file name; `""` is the directory itself.
+    """
     reports: dict[str, Report] = {}
-    problems: list[str] = []
+    problems: dict[str, str] = {}
     try:
         names = sorted(p.name for p in directory.iterdir() if p.name.endswith(".json"))
     except FileNotFoundError:
         return reports, problems
     except OSError as e:
-        return reports, [f"cannot read the reports directory: {e}"]
+        return reports, {"": f"cannot read the reports directory: {e}"}
     for name in names:
         host = name[: -len(".json")]
         if not _HOST.fullmatch(host):
-            problems.append(f"{name}: not a host report file name")
+            problems[name] = "not a host report file name"
             continue
         try:
             reports[host] = _report_from_stored(host, json.loads((directory / name).read_text(encoding="utf-8")))
-        except (OSError, ValueError) as e:
-            problems.append(f"{name}: {e}")
+        except (OSError, ValueError, TypeError) as e:
+            problems[name] = str(e)
     return reports, problems
 
 
@@ -175,12 +179,15 @@ def _report_from_stored(host: str, data: object) -> Report:
     if not isinstance(data, dict):
         raise ValueError("not a JSON object")
     received_at = data.get("received_at")
-    if isinstance(received_at, bool) or not isinstance(received_at, (int, float)):
+    if isinstance(received_at, bool) or not isinstance(received_at, (int, float)) or not math.isfinite(received_at):
         raise ValueError("no receive time")
     interval = data.get("interval_s")
     if isinstance(interval, bool) or not isinstance(interval, int) or interval <= 0:
         raise ValueError("no interval")
-    checks = tuple(_check_from_entry(c) for c in data.get("checks") or [])
+    entries = data.get("checks", [])
+    if not isinstance(entries, list):
+        raise ValueError("checks must be a list")
+    checks = tuple(_check_from_entry(c) for c in entries)
     sent_at = data.get("sent_at", "")
     return Report(
         checks=checks,

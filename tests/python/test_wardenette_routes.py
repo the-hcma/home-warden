@@ -152,15 +152,15 @@ def test_a_stored_report_alerts_through_infra_health_and_recovers(tmp_path: Path
     current = 10_000_000.0
     send_report("fail")
     rows, send = run(current)
-    assert rows["alpha disk:/data"].status == "fail"
+    assert rows["alpha: disk:/data"].status == "fail"
     assert [c.kwargs["subject"] for c in send.call_args_list] == [
-        "home-warden infrastructure: wardenette alpha disk:/data is failing"
+        "home-warden infrastructure: wardenette alpha: disk:/data is failing"
     ]
 
     # The host goes silent: its rows are held, so the old failure is neither repeated nor read as a recovery.
     rows, send = run(current + 3 * 300 + 60)
     assert rows["alpha reporting"].status == "fail"
-    assert rows["alpha disk:/data"].status == "skip"
+    assert rows["alpha: disk:/data"].status == "skip"
     subjects = [c.kwargs["subject"] for c in send.call_args_list]
     assert subjects == ["home-warden infrastructure: wardenette alpha reporting is failing"]
 
@@ -169,6 +169,6 @@ def test_a_stored_report_alerts_through_infra_health_and_recovers(tmp_path: Path
     rows, send = run(current)
     subjects = sorted(c.kwargs["subject"] for c in send.call_args_list)
     assert subjects == [
-        "home-warden infrastructure: wardenette alpha disk:/data recovered",
         "home-warden infrastructure: wardenette alpha reporting recovered",
+        "home-warden infrastructure: wardenette alpha: disk:/data recovered",
     ]

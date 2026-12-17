@@ -129,7 +129,7 @@ def test_save_and_load_round_trip_with_private_files(tmp_path: Path) -> None:
     directory = tmp_path / "reports"
     save_report(directory, parse_report(_body(), host="alpha", now=NOW))
     reports, problems = load_reports(directory)
-    assert problems == []
+    assert problems == {}
     assert reports["alpha"].received_at == NOW
     assert reports["alpha"].checks[0].check_id == "disk:/data"
     assert stat.S_IMODE((directory / "alpha.json").stat().st_mode) == 0o600
@@ -146,7 +146,7 @@ def test_a_newer_report_replaces_the_older_one(tmp_path: Path) -> None:
 
 
 def test_a_missing_directory_has_no_reports(tmp_path: Path) -> None:
-    assert load_reports(tmp_path / "none") == ({}, [])
+    assert load_reports(tmp_path / "none") == ({}, {})
 
 
 def test_an_unreadable_report_is_a_problem_and_the_others_still_load(tmp_path: Path) -> None:
@@ -156,7 +156,21 @@ def test_an_unreadable_report_is_a_problem_and_the_others_still_load(tmp_path: P
     (tmp_path / "gamma.json").write_text(json.dumps({"checks": []}), encoding="utf-8")
     reports, problems = load_reports(tmp_path)
     assert list(reports) == ["alpha"]
-    assert len(problems) == 3
-    assert any(p.startswith("beta.json") for p in problems)
-    assert any(p.startswith("Bad Name.json") for p in problems)
-    assert any(p.startswith("gamma.json") for p in problems)
+    assert sorted(problems) == ["Bad Name.json", "beta.json", "gamma.json"]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"received_at": 1.0, "interval_s": 300, "checks": 1},
+        {"received_at": 1.0, "interval_s": 300, "checks": True},
+        {"received_at": float("nan"), "interval_s": 300, "checks": []},
+        {"received_at": float("inf"), "interval_s": 300, "checks": []},
+        {"received_at": 1.0, "interval_s": 300, "checks": [5]},
+    ],
+)
+def test_a_corrupt_stored_report_is_a_problem_not_a_crash(tmp_path: Path, stored: dict) -> None:
+    (tmp_path / "alpha.json").write_text(json.dumps(stored), encoding="utf-8")
+    reports, problems = load_reports(tmp_path)
+    assert reports == {}
+    assert list(problems) == ["alpha.json"]
