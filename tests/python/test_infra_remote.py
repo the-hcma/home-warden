@@ -612,3 +612,12 @@ def test_a_url_with_a_bad_port_is_malformed(tmp_path: Path, url: str) -> None:
     _write(tmp_path, f"probes:\n  - {{id: h, kind: http, url: '{url}'}}\n")
     assert "port" in _run(tmp_path)[0].detail
     assert infra_remote.check_probes(tmp_path)[0].status == "fail"
+
+
+def test_a_host_out_of_threads_fails_the_probes_and_gives_the_count_back(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n")
+    before = infra_remote._LIVE
+    with patch("app.infra_remote.threading.Thread.start", side_effect=RuntimeError("can't start new thread")):
+        results = _by_address(probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=1))
+    assert results["a"].status == "fail"
+    assert infra_remote._LIVE == before

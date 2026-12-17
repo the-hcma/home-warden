@@ -487,9 +487,18 @@ def _run_in_threads(
     with _LIVE_LOCK:
         count = max(0, min(WORKERS, len(runnable), MAX_LIVE_THREADS - _LIVE))
         _LIVE += count
-    threads = [threading.Thread(target=work, name="remote-probe", daemon=True) for _ in range(count)]
-    for thread in threads:
-        thread.start()
+    threads: list[threading.Thread] = []
+    for started in range(count):
+        thread = threading.Thread(target=work, name="remote-probe", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            # The host is out of threads: give back the share that never started, run with what did, and leave the
+            # probes nobody picks up as unfinished.
+            with _LIVE_LOCK:
+                _LIVE -= count - started
+            break
+        threads.append(thread)
     deadline = None if budget is None else time.monotonic() + budget
     for thread in threads:
         thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
