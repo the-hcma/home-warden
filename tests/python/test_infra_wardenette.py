@@ -331,21 +331,21 @@ def test_a_file_that_is_no_hosts_report_is_its_own_row(tmp_path: Path) -> None:
     assert rows["alpha: a"].status == "ok"
 
 
-def test_only_a_directory_or_list_failure_marks_the_inventory_incomplete() -> None:
-    from app.infra_wardenette import inventory_incomplete
+def test_holds_are_scoped_to_the_wardenette_keys_that_could_not_be_judged() -> None:
+    from app.infra_wardenette import held_key_prefixes
 
     def row(address: str, status: str = "fail", role: str = ROLE_WARDENETTE) -> InfraResult:
         return InfraResult(address, "", role, status)
 
-    assert inventory_incomplete(row("reports"))
-    assert inventory_incomplete(row("declarations"))
-    assert inventory_incomplete(row("alpha checks.yml"))
-    assert not inventory_incomplete(row("reports", "ok"))
-    assert not inventory_incomplete(row("alpha reporting"))
-    assert not inventory_incomplete(row("beta reporting"))
-    assert not inventory_incomplete(row("report files"))
-    assert not inventory_incomplete(row("alpha: checks.yml"))
-    assert not inventory_incomplete(row("reports", role="ntp"))
+    assert held_key_prefixes([row("reports")]) == ("wardenette:",)
+    assert held_key_prefixes([row("declarations")]) == ("wardenette:",)
+    assert held_key_prefixes([row("alpha checks.yml"), row("beta checks.yml")]) == (
+        "wardenette:alpha: ",
+        "wardenette:beta: ",
+    )
+    assert held_key_prefixes([row("reports", "ok"), row("alpha reporting"), row("report files")]) == ()
+    assert held_key_prefixes([row("alpha: checks.yml")]) == ()
+    assert held_key_prefixes([row("reports", role="ntp")]) == ()
 
 
 def test_the_stray_file_row_is_held_while_the_directory_cannot_be_read(tmp_path: Path) -> None:
@@ -353,3 +353,10 @@ def test_the_stray_file_row_is_held_while_the_directory_cannot_be_read(tmp_path:
     with patch("app.infra_wardenette.load_reports", return_value=({}, {"": "cannot read the reports directory"})):
         rows = _run(tmp_path)
     assert rows["report files"].status == "skip"
+
+
+def test_a_host_directory_that_is_no_valid_host_name_is_ignored(tmp_path: Path) -> None:
+    directory = tmp_path / "home" / "hosts" / "Bad Name" / "home-wardenette"
+    directory.mkdir(parents=True)
+    (directory / "checks.yml").write_text("checks: [", encoding="utf-8")
+    assert _run(tmp_path) == {}

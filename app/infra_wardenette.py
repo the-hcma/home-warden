@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,7 +39,7 @@ ROLE_WARDENETTE = "wardenette"
 # Rows that say the inventory behind the others is incomplete: while one fails, rows missing from a run may only be
 # hidden by what could not be read, so the alert state keeps them (as it does while the catalog cannot be read).
 INVENTORY_ADDRESSES = ("declarations", "reports")
-_LIST_ROW = re.compile(r"[a-z0-9][a-z0-9-]{0,62} checks\.yml")
+LIST_SUFFIX = " checks.yml"
 DEFAULT_GRACE_SECONDS = 3600.0
 FUTURE_SKEW_SECONDS = 300.0
 STALE_INTERVALS = 3
@@ -62,14 +61,21 @@ def grace_seconds() -> float:
     return value if math.isfinite(value) and value >= 0 else DEFAULT_GRACE_SECONDS
 
 
-def inventory_incomplete(result: InfraResult) -> bool:
-    """Whether this result says the hosts, reports or check lists could not be read, so rows missing from the run may
-    only be hidden by what could not be read."""
-    return (
-        result.role == ROLE_WARDENETTE
-        and result.status == "fail"
-        and (result.address in INVENTORY_ADDRESSES or _LIST_ROW.fullmatch(result.address) is not None)
-    )
+def held_key_prefixes(results: list[InfraResult]) -> tuple[str, ...]:
+    """Alert-state key prefixes that must survive this run because what they were judged from could not be read.
+
+    A reports or hosts directory that cannot be read holds every wardenette key; a host's list that cannot be read
+    holds only that host's. Nothing outside the wardenette keys is held: one bad list never freezes the other roles.
+    """
+    prefixes: list[str] = []
+    for result in results:
+        if result.role != ROLE_WARDENETTE or result.status != "fail":
+            continue
+        if result.address in INVENTORY_ADDRESSES:
+            return (f"{ROLE_WARDENETTE}:",)
+        if result.address.endswith(LIST_SUFFIX) and ":" not in result.address:
+            prefixes.append(f"{ROLE_WARDENETTE}:{result.address[: -len(LIST_SUFFIX)]}: ")
+    return tuple(prefixes)
 
 
 def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, reports_dir: Path) -> list[InfraResult]:
@@ -222,6 +228,8 @@ def _read_declared(home_dir: Path) -> tuple[dict[str, _Declared], dict[str, str]
     except OSError as e:
         return declared, unreadable, f"cannot list the hosts directory: {e}"
     for host_dir in host_dirs:
+        if not valid_host(host_dir.name):
+            continue
         path = host_dir / "home-wardenette" / "checks.yml"
         try:
             modified = path.stat().st_mtime

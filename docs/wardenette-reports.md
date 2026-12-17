@@ -48,7 +48,9 @@ Writers take a lock on the directory and an older report never replaces a newer 
 | `reports` | Whether the reports directory could be read. A corrupt report of one host fails that host's `reporting` row (its declared checks are held as skips), not this one. |
 | `report files` | Fails for a stored file that is no host's report (a name that is not a host). |
 
-- While the reports directory, the hosts directory or a host's check list cannot be read, the alert state keeps the rows missing from the run (as it does while the catalog cannot be read), so a failure is not repeated and its recovery is still mailed once the inventory reads again.
+- While the reports directory or the hosts directory cannot be read, the alert state keeps every `wardenette` row missing from the run; while one host's check list cannot be read it keeps only that host's rows. A failure is then not repeated, and its recovery is still mailed once the inventory reads again. Other roles' state is never held by this.
+- A declared check id follows the same rule as a reported one: letters, digits and `._:/@=+-`, starting with a letter or digit, at most 128 characters. A list holding an id outside it (a space, say) is an unreadable list for that host, and its `<host> checks.yml` row names the id.
+- Only directories under `hosts/` that are valid host names (lowercase letters, digits and hyphens) are read; any other is ignored.
 - When a host's report is not fresh, its checks are **skips**, not their last status: the single `reporting` row carries the failure, and an old `ok` is never taken for a recovery.
 - A host that declares checks but has not reported, and a check newly declared but not yet reported, wait for `WARDENETTE_GRACE_SEC` (default 3600) counted from when the list file last changed on this host, so a host that has not pulled the new list yet is not blamed.
 - A host that reports but has no `checks.yml` is shown and never failed for it.

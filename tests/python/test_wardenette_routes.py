@@ -316,3 +316,15 @@ def test_one_corrupt_host_report_does_not_freeze_the_cleanup_of_other_state(tmp_
     report({"disk": "ok", "mem": "ok"})
     subjects = run(())
     assert "home-warden infrastructure: a problem reading the served config is resolved" in subjects
+
+
+def test_a_bad_list_for_one_host_holds_only_that_hosts_state(tmp_path: Path) -> None:
+    home, checks, clock, run, report = _alert_rig(tmp_path)
+    report({"disk": "ok", "mem": "ok"})
+    run(("a problem reading the served config",))
+    checks.write_text("checks: [", encoding="utf-8")
+    os.utime(checks, (1, 1))
+    clock["now"] += 60
+    report({"disk": "ok", "mem": "ok"})
+    # The served-config problem is resolved and mailed even while alpha's list is unreadable.
+    assert "home-warden infrastructure: a problem reading the served config is resolved" in run(())
