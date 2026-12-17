@@ -534,3 +534,39 @@ def test_the_offline_check_accepts_what_the_host_accepts_and_refuses_what_it_ref
     _write(tmp_path, too_many)
     assert infra_remote.check_probes(tmp_path)[0].status == "fail"
     assert [r.status for r in probe_remote(home_dir=tmp_path, timeout=1, host=HOST)] == ["fail"]
+
+
+def test_a_probe_that_finishes_after_the_budget_is_still_a_failure(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: late, kind: ping, host: a.example.test}\n")
+    started, release = threading.Event(), threading.Event()
+
+    def probe(*, id: str, host: str, timeout: float) -> InfraResult:
+        started.set()
+        release.wait(5)
+        return InfraResult(id, "fine", ROLE_REMOTE, "ok")
+
+    try:
+        with patch.object(infra_remote, "probe_ping", probe):
+            results = probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=0.2)
+    finally:
+        release.set()
+    assert started.is_set()
+    assert [(r.address, r.status) for r in results] == [(PROBES_ADDRESS, "ok"), ("late", "fail")]
+
+
+def test_probes_are_not_started_when_too_many_earlier_ones_are_stuck(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n")
+    with patch.object(infra_remote, "_LIVE", infra_remote.MAX_LIVE_THREADS):
+        results = _by_address(probe_remote(home_dir=tmp_path, timeout=1, host=HOST, budget=1))
+    assert results["a"].status == "fail"
+    assert "stuck" in results["a"].detail
+
+
+def test_the_threads_are_released_after_a_pass(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: a, kind: ping, host: a.example.test}\n")
+    before = infra_remote._LIVE
+    with patch.object(
+        infra_remote, "probe_ping", lambda *, id, host, timeout: InfraResult(id, "ok", ROLE_REMOTE, "ok")
+    ):
+        _run(tmp_path)
+    assert infra_remote._LIVE == before

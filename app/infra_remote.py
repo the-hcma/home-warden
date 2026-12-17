@@ -35,12 +35,13 @@ import re
 import socket
 import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import yaml
@@ -49,18 +50,14 @@ from app.catalog_checks import DIG_UNAVAILABLE, _resolve_via_authoritative_ns, _
 from app.infra_agreement import AgreementResult
 from app.infra_probes import InfraResult
 
+CHECK_PROBES = "probes-valid"
 DEFAULT_CERT_DAYS = 14
+MAX_LIVE_THREADS = 64
 MAX_PROBES = 500
 MAX_TIMEOUT_SECONDS = 60.0
 PROBES_ADDRESS = "probes.yml"
-CHECK_PROBES = "probes-valid"
 ROLE_REMOTE = "remote"
 WORKERS = 8
-_POOL = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="remote-probe")
-
-_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._@/-]{0,127}\Z")
-_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}\Z")
-_RECORD_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT"})
 
 
 def check_probes(home_dir: Path) -> list[AgreementResult]:
@@ -201,7 +198,7 @@ def probe_remote(
     """One result per declared probe, in the file's order; none when the host declares no list.
 
     `budget` bounds the whole pass in seconds: a probe still running when it ends is reported as a failure and its
-    thread is left to finish on its own timeout.
+    thread is abandoned (a daemon, so it cannot hold the process open) and its late answer is ignored.
     """
     path = probes_file(home_dir, host)
     try:
@@ -227,25 +224,18 @@ def probe_remote(
             parsed = (label, f"cannot be read ({type(exc).__name__})")
         planned.append(parsed)
     runnable = [(name, item) for name, item in planned if not isinstance(item, str)]
-    # One shared pool bounds the threads for the life of the process: a probe stuck in a name lookup holds a worker
-    # until it returns, but repeated page loads cannot pile up new threads behind it.
-    futures = {name: _POOL.submit(item) for name, item in runnable}
-    wait(futures.values(), timeout=budget)
-    for future in futures.values():
-        future.cancel()
+    finished = _run_in_threads(runnable, budget)
     results = [InfraResult(PROBES_ADDRESS, f"read {len(entries)} probes", ROLE_REMOTE, "ok")]
     for name, item in planned:
         if isinstance(item, str):
             results.append(InfraResult(name, item, ROLE_REMOTE, "fail"))
-        elif not futures[name].done() or futures[name].cancelled():
-            results.append(
-                InfraResult(name, f"did not finish within the pass budget of {budget:g}s", ROLE_REMOTE, "fail")
-            )
+        elif name not in finished:
+            results.append(InfraResult(name, _unfinished_reason(budget), ROLE_REMOTE, "fail"))
+        elif isinstance(finished[name], BaseException):
+            # a probe bug is that probe's failure, never the whole pass's
+            results.append(InfraResult(name, f"probe error: {type(finished[name]).__name__}", ROLE_REMOTE, "fail"))
         else:
-            try:
-                results.append(futures[name].result())
-            except Exception as exc:  # a probe bug is that probe's failure, never the whole pass's
-                results.append(InfraResult(name, f"probe error: {type(exc).__name__}", ROLE_REMOTE, "fail"))
+            results.append(finished[name])  # type: ignore[arg-type]
     return results
 
 
@@ -452,6 +442,67 @@ def _parse_entry(
     return label, built
 
 
+def _run_in_threads(
+    runnable: list[tuple[str, Callable[[], InfraResult]]], budget: float | None
+) -> dict[str, InfraResult | BaseException]:
+    """Run the probes on up to `WORKERS` daemon threads and return what finished within `budget` seconds.
+
+    A thread stuck in a name lookup cannot be stopped, so it is abandoned, never joined; the number of live probe
+    threads is capped across passes (`MAX_LIVE_THREADS`), so repeated page loads cannot pile threads up behind a hung
+    resolver. A probe that cannot get a thread is left out of the result, like one that ran out of budget.
+    """
+    global _LIVE
+    pending = deque(runnable)
+    finished: dict[str, InfraResult | BaseException] = {}
+    lock = threading.Lock()
+
+    def work() -> None:
+        global _LIVE
+        try:
+            while True:
+                with lock:
+                    if not pending:
+                        return
+                    name, probe = pending.popleft()
+                try:
+                    outcome: InfraResult | BaseException = probe()
+                except Exception as exc:
+                    outcome = exc
+                with lock:
+                    finished[name] = outcome
+        finally:
+            with _LIVE_LOCK:
+                _LIVE -= 1
+
+    with _LIVE_LOCK:
+        count = max(0, min(WORKERS, len(runnable), MAX_LIVE_THREADS - _LIVE))
+        _LIVE += count
+    threads = [threading.Thread(target=work, name="remote-probe", daemon=True) for _ in range(count)]
+    for thread in threads:
+        thread.start()
+    deadline = None if budget is None else time.monotonic() + budget
+    for thread in threads:
+        thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+    with lock:
+        # What finished by the deadline is the answer; a probe that is still running, and one that starts later, is
+        # not, whatever it returns after this point.
+        pending.clear()
+        snapshot = dict(finished)
+        finished.clear()
+    return snapshot
+
+
+def _unfinished_reason(budget: float | None) -> str:
+    if budget is None:
+        return "was not run: too many earlier probes are still stuck"
+    return f"did not finish within the pass budget of {budget:g}s (or too many earlier probes are still stuck)"
+
+
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._@/-]{0,127}\Z")
+_LIVE = 0
+_LIVE_LOCK = threading.Lock()
+_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}\Z")
+_RECORD_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT"})
 _KINDS = {
     "dns": (("name", "server", "tcp", "type"), _build_dns),
     "http": (("cert_days", "expect_status", "url"), _build_http),
