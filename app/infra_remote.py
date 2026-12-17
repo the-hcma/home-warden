@@ -512,20 +512,24 @@ def _load_unique(raw: str) -> object:
     class _Loader(yaml.SafeLoader):
         pass
 
-    def check(loader: yaml.SafeLoader, node: yaml.MappingNode, active: set[int]) -> None:
+    done: set[int] = set()
+
+    def check(loader: yaml.SafeLoader, node: yaml.MappingNode) -> None:
         # The keys written in one mapping must differ. A merge source (`<<: *anchor`, or a list of them) is flattened by
         # SafeLoader without going through this constructor, so its own keys are checked here; the explicit keys of
         # the mapping that merges it override it, which is not a duplicate.
-        if id(node) in active:
+        # A node is checked once, before it is flattened: afterwards its pairs include the ones it inherited, which an
+        # explicit key of its own overrides, and a mapping merged into several others is only read once.
+        if id(node) in done:
             return
-        active.add(id(node))
+        done.add(id(node))
         seen: set[object] = set()
         for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
                 sources = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
                 for source in sources:
                     if isinstance(source, yaml.MappingNode):
-                        check(loader, source, active)
+                        check(loader, source)
                 continue
             key = loader.construct_object(key_node, deep=True)
             try:
@@ -535,10 +539,9 @@ def _load_unique(raw: str) -> object:
             if duplicate:
                 raise yaml.YAMLError(f"duplicate key at line {key_node.start_mark.line + 1}")
             seen.add(key)
-        active.discard(id(node))
 
     def mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
-        check(loader, node, set())
+        check(loader, node)
         return yaml.SafeLoader.construct_mapping(loader, node, deep)
 
     _Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
@@ -646,10 +649,12 @@ def _run_in_threads(
 
 
 def _same_service(origin: urllib.parse.SplitResult, target: urllib.parse.SplitResult) -> bool:
-    """True when a redirect stays on the origin's port, or is the usual upgrade from the default http port to the
-    default https port; a port of its own choosing, or http on 443 and https on 80, is another service."""
+    """True when a redirect keeps the origin's scheme and port, or is the usual upgrade from default http (80) to
+    default https (443); a port of its own choosing, a downgrade, or http on 443 and https on 80 is another service."""
     before, after = _effective_port(origin), _effective_port(target)
-    return before == after or (origin.scheme, before, target.scheme, after) == ("http", 80, "https", 443)
+    if origin.scheme == target.scheme:
+        return before == after
+    return (origin.scheme, before, target.scheme, after) == ("http", 80, "https", 443)
 
 
 def _shown(url: str) -> str:

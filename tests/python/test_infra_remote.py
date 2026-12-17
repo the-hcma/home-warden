@@ -766,6 +766,7 @@ def test_a_redirect_may_upgrade_to_https_but_not_change_to_another_service() -> 
     assert not same(parts("https://h/"), parts("https://h:8080/"))
     assert not same(parts("http://h/"), parts("http://h:443/"))
     assert not same(parts("https://h/"), parts("http://h/"))
+    assert not same(parts("https://h:8443/"), parts("http://h:8443/"))
     assert infra_remote._effective_port(parts("https://[::1]/")) == 443
 
 
@@ -796,3 +797,13 @@ def test_a_duplicate_key_inside_a_merge_source_is_refused(tmp_path: Path) -> Non
     assert _run(tmp_path)[0].status == "fail"
     _write(tmp_path, "<<: {probes: []}\nprobes: [{id: a, kind: ping, host: a.example.test}]\n")
     assert [r.address for r in _run(tmp_path)] == ["a"]  # an explicit key overriding a merge is not a duplicate
+
+
+def test_a_chain_of_merges_is_valid(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "probes:\n  - &base {id: a, kind: tcp, host: 127.0.0.1, port: 22}\n  - &copy {<<: *base, id: b}\n"
+        "  - {<<: *copy, id: c}\n",
+    )
+    assert infra_remote.check_probes(tmp_path)[0].status != "fail"
+    assert sorted(r.address for r in _run(tmp_path)) == ["a", "b", "c"]
