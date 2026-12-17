@@ -346,3 +346,10 @@ def test_only_a_directory_or_list_failure_marks_the_inventory_incomplete() -> No
     assert not inventory_incomplete(row("report files"))
     assert not inventory_incomplete(row("alpha: checks.yml"))
     assert not inventory_incomplete(row("reports", role="ntp"))
+
+
+def test_the_stray_file_row_is_held_while_the_directory_cannot_be_read(tmp_path: Path) -> None:
+    _declare(tmp_path / "home", "alpha", ["a"])
+    with patch("app.infra_wardenette.load_reports", return_value=({}, {"": "cannot read the reports directory"})):
+        rows = _run(tmp_path)
+    assert rows["report files"].status == "skip"

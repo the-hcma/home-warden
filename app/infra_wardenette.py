@@ -103,16 +103,20 @@ def probe_wardenette(*, grace: float | None = None, home_dir: Path, now: float, 
             )
         )
         strays = {name: why for name, why in problems.items() if name and name[: -len(".json")] not in broken}
-        results.append(
-            InfraResult(
-                "report files",
-                "; ".join(f"{name}: {why}" for name, why in sorted(strays.items()))
-                if strays
-                else "every stored file is a host report",
-                ROLE_WARDENETTE,
-                "fail" if strays else "ok",
+        if blind:
+            # Nothing was listed, so nothing can be said about the files: the row keeps its recorded state.
+            results.append(InfraResult("report files", "the reports directory cannot be read", ROLE_WARDENETTE, "skip"))
+        else:
+            results.append(
+                InfraResult(
+                    "report files",
+                    "; ".join(f"{name}: {why}" for name, why in sorted(strays.items()))
+                    if strays
+                    else "every stored file is a host report",
+                    ROLE_WARDENETTE,
+                    "fail" if strays else "ok",
+                )
             )
-        )
     for host in hosts:
         results.extend(
             _host_results(
