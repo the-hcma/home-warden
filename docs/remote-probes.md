@@ -31,6 +31,10 @@ Each probe is one `remote` row in the infrastructure check, through the same ale
 
 Probes run up to eight at a time. Every connection a probe opens has the probe's timeout (an http probe opens one per redirect hop and one for the certificate), but a host name is looked up by the system resolver, which has no limit of its own here. The whole pass has a budget (10 minutes for the scheduled pass, counted from when the remote probes start, since the scheduled unit stops at 30 minutes; 40 seconds for the web page, which gives up at 55): a probe still running when it ends is reported as a failure.
 
+## Checking the file offline
+
+`infra-agreement-check` (which the served-config repository's CI runs) includes a `probes-valid` check: every `hosts/*/home-warden/probes.yml` must parse and every entry must be well formed, with a unique `id`. Nothing is probed.
+
 ## Not here
 
 A probe that needs a credential (the phone adapter) waits for a secret store; no credential is accepted in a URL. Checks of a host's own state (units, disks, UPS) are home-wardenette's (`docs/wardenette-reports.md`).

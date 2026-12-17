@@ -46,12 +46,14 @@ from pathlib import Path
 import yaml
 
 from app.catalog_checks import DIG_UNAVAILABLE, _resolve_via_authoritative_ns, _unverified
+from app.infra_agreement import AgreementResult
 from app.infra_probes import InfraResult
 
 DEFAULT_CERT_DAYS = 14
 MAX_PROBES = 500
 MAX_TIMEOUT_SECONDS = 60.0
 PROBES_ADDRESS = "probes.yml"
+CHECK_PROBES = "probes-valid"
 ROLE_REMOTE = "remote"
 WORKERS = 8
 _POOL = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="remote-probe")
@@ -59,6 +61,38 @@ _POOL = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="remote-probe
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._@/-]{0,127}\Z")
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}\Z")
 _RECORD_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT"})
+
+
+def check_probes(home_dir: Path) -> list[AgreementResult]:
+    """The offline shape check of every `hosts/*/home-warden/probes.yml`: parses, and every entry is well formed with
+    a unique `id`. Nothing is probed, so it runs in the served-config repository's own CI (`infra-agreement-check`)."""
+    files = sorted((home_dir / "hosts").glob("*/home-warden/probes.yml"))
+    if not files:
+        return [AgreementResult(CHECK_PROBES, "no hosts/*/home-warden/probes.yml file exists", "skip")]
+    problems: list[str] = []
+    for path in files:
+        label = f"{path.parent.parent.name}/{path.name}"
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
+            problems.append(f"{label} cannot be read ({type(exc).__name__})")
+            continue
+        entries = data.get("probes") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            problems.append(f"{label} needs a `probes` list")
+            continue
+        seen: set[str] = set()
+        for index, entry in enumerate(entries, start=1):
+            try:
+                name, outcome = _parse_entry(entry, index, seen, 5.0)
+            except Exception as exc:
+                problems.append(f"{label} entry {index} cannot be read ({type(exc).__name__})")
+                continue
+            if isinstance(outcome, str):
+                problems.append(f"{label}: {name} {outcome}")
+    if problems:
+        return [AgreementResult(CHECK_PROBES, "; ".join(problems), "fail")]
+    return [AgreementResult(CHECK_PROBES, f"{len(files)} probe list(s) are well formed", "ok")]
 
 
 def held_key_prefixes(results: list[InfraResult]) -> tuple[str, ...]:

@@ -51,6 +51,8 @@ def test_every_check_agrees_when_the_files_agree(tmp_path: Path) -> None:
         # no dns/rpz-*.zone files either (thehcma/home#143)
         "rpz-allow-covers-forward-zones": "skip",
         "rpz-local-zones-are-well-formed": "skip",
+        # and no hosts/*/home-warden/probes.yml
+        "probes-valid": "skip",
     }
 
 

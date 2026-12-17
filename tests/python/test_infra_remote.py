@@ -495,3 +495,31 @@ def test_ping_gives_up_at_its_deadline_while_unrelated_packets_keep_arriving() -
     with patch("app.infra_remote.socket.socket", return_value=Noisy()):
         result = probe_ping(id="p", host="127.0.0.1", timeout=0.2)
     assert (result.status, "did not answer" in result.detail) == ("fail", True)
+
+
+def test_the_offline_check_skips_without_a_list_and_passes_a_good_one(tmp_path: Path) -> None:
+    assert [r.status for r in infra_remote.check_probes(tmp_path)] == ["skip"]
+    _write(
+        tmp_path,
+        "probes:\n  - {id: a, kind: ping, host: a.example.test}\n"
+        "  - {id: b, kind: tcp, host: b.example.test, port: 22}\n",
+    )
+    [result] = infra_remote.check_probes(tmp_path)
+    assert (result.check, result.status) == (infra_remote.CHECK_PROBES, "ok")
+
+
+def test_the_offline_check_names_every_problem(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "probes:\n  - {id: a, kind: ping, host: a.example.test}\n  - {id: a, kind: ping, host: b.example.test}\n"
+        "  - {id: c, kind: tcp, host: c.example.test}\n  - {id: d, kind: smoke}\n",
+    )
+    [result] = infra_remote.check_probes(tmp_path)
+    assert result.status == "fail"
+    for fragment in ("duplicates", "port", "one of dns"):
+        assert fragment in result.detail
+
+
+def test_the_offline_check_fails_a_list_that_does_not_parse(tmp_path: Path) -> None:
+    _write(tmp_path, "probes: [broken")
+    assert infra_remote.check_probes(tmp_path)[0].status == "fail"
