@@ -30,9 +30,12 @@ from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 from app.timefmt import format_timestamp
 
-# The scheduled unit stops at 30 minutes and the remote pass starts after the catalog, feed, dynamic DNS and host-report
-# probes, so its own budget counts from that start and is kept well short of the limit.
+# The scheduled unit stops at 30 minutes. The remote pass starts after the catalog, feed, dynamic DNS and host-report
+# probes, so its budget is what is left of the run's allowance (RUN_ALLOWANCE_SECONDS, which leaves the rest of the 30
+# minutes for alerting), at most REMOTE_PASS_BUDGET_SECONDS and at least REMOTE_PASS_MIN_BUDGET_SECONDS.
 REMOTE_PASS_BUDGET_SECONDS = 600.0
+REMOTE_PASS_MIN_BUDGET_SECONDS = 30.0
+RUN_ALLOWANCE_SECONDS = 1500.0
 ROLE_CATALOG = "catalog"
 
 
@@ -52,6 +55,7 @@ def run_infra_health(
     # mail the same transition, overwrite each other's state, or apply a result observed before the other run's
     # recovery. A busy lock fails the run, it never waits.
     with _state_lock(state_path) if alert else contextlib.nullcontext():
+        started = time.monotonic()
         catalog = read_infra_catalog(home_dir)
         results = [InfraResult("", problem, ROLE_CATALOG, "fail") for problem in catalog.problems]
         results.extend(probe_catalog(catalog, timeout=timeout))
@@ -59,7 +63,11 @@ def run_infra_health(
         results.extend(probe_rpz_feeds(now=moment))
         results.extend(probe_dynamic_dns(now=moment, record=alert))
         results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
-        results.extend(probe_remote(home_dir=home_dir, timeout=timeout, budget=REMOTE_PASS_BUDGET_SECONDS))
+        remote_budget = max(
+            REMOTE_PASS_MIN_BUDGET_SECONDS,
+            min(REMOTE_PASS_BUDGET_SECONDS, RUN_ALLOWANCE_SECONDS - (time.monotonic() - started)),
+        )
+        results.extend(probe_remote(home_dir=home_dir, timeout=timeout, budget=remote_budget))
         if alert:
             state = _load_state(state_path)
             _alert_on_changes(

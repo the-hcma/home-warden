@@ -211,7 +211,9 @@ def probe_remote(
     if problem is not None:
         return [InfraResult(PROBES_ADDRESS, problem, ROLE_REMOTE, "fail")]
     if entries is None:
-        return []
+        # A file that exists and declares nothing still reports that it was read, so fixing a broken list by
+        # emptying it is a recovery of the `probes.yml` row and not a silent disappearance.
+        return [InfraResult(PROBES_ADDRESS, "read 0 probes", ROLE_REMOTE, "ok")]
 
     planned: list[tuple[str, Callable[[], InfraResult] | str]] = []
     seen: set[str] = set()
@@ -305,12 +307,20 @@ def _build_dns(probe_id: str, entry: dict, timeout: float):
 def _build_http(probe_id: str, entry: dict, timeout: float):
     url = entry.get("url")
     parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    port_ok = True
+    if parts is not None:
+        try:
+            parts.port  # noqa: B018 - reading it validates the port
+        except ValueError:
+            port_ok = False
+    if not port_ok:
+        return "needs a `url` with a valid port"
     if parts is None or parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
         return "needs a `url` that is http or https, with no credentials in it"
     status = entry.get("expect_status", 200)
     if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
         return "`expect_status` must be an HTTP status code"
-    days = entry.get("cert_days", DEFAULT_CERT_DAYS if parts.scheme == "https" else None)
+    days = entry.get("cert_days", DEFAULT_CERT_DAYS)
     if days is not None and (isinstance(days, bool) or not isinstance(days, int) or days < 0):
         return "`cert_days` must be a number of days, or null to skip the certificate"
     return lambda: probe_http(id=probe_id, url=str(url), expect_status=status, cert_days=days, timeout=timeout)

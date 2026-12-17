@@ -84,9 +84,11 @@ def test_a_host_without_a_list_declares_nothing(tmp_path: Path) -> None:
     assert _run(tmp_path) == []
 
 
-def test_an_empty_file_declares_nothing(tmp_path: Path) -> None:
+def test_an_empty_file_declares_no_probes_and_says_it_was_read(tmp_path: Path) -> None:
     _write(tmp_path, "")
-    assert _run(tmp_path) == []
+    assert [(r.address, r.status) for r in probe_remote(home_dir=tmp_path, timeout=1, host=HOST)] == [
+        (PROBES_ADDRESS, "ok")
+    ]
 
 
 def test_an_unparseable_file_is_one_failing_row_that_holds_the_state(tmp_path: Path) -> None:
@@ -529,7 +531,7 @@ def test_the_offline_check_accepts_what_the_host_accepts_and_refuses_what_it_ref
     for text in ("", "# only a comment\n", "{}\n"):
         _write(tmp_path, text)
         assert infra_remote.check_probes(tmp_path)[0].status == "ok", text
-        assert probe_remote(home_dir=tmp_path, timeout=1, host=HOST) == []
+        assert [r.status for r in probe_remote(home_dir=tmp_path, timeout=1, host=HOST)] == ["ok"]
     too_many = "probes:\n" + "".join(f"  - {{id: p{i}, kind: ping, host: h.example.test}}\n" for i in range(501))
     _write(tmp_path, too_many)
     assert infra_remote.check_probes(tmp_path)[0].status == "fail"
@@ -570,3 +572,32 @@ def test_the_threads_are_released_after_a_pass(tmp_path: Path) -> None:
     ):
         _run(tmp_path)
     assert infra_remote._LIVE == before
+
+
+def test_fixing_a_broken_list_by_emptying_it_is_a_recovery(tmp_path: Path) -> None:
+    home, state, mail = tmp_path / "home", tmp_path / "state.json", _Mail()
+    _write(home, "probes: [broken")
+    _alert_pass(home, state, mail, 1000.0)
+    _write(home, "")
+    _alert_pass(home, state, mail, 1300.0)
+    assert mail.sent == [
+        "home-warden infrastructure: remote probes.yml is failing",
+        "home-warden infrastructure: remote probes.yml recovered",
+    ]
+
+
+def test_an_http_url_that_redirects_to_https_is_checked_for_its_certificate_by_default(tmp_path: Path) -> None:
+    _write(tmp_path, "probes:\n  - {id: h, kind: http, url: 'http://a.example.test/'}\n")
+    with (
+        patch("app.infra_remote.urllib.request.urlopen", return_value=_Response("https://a.example.test/")),
+        patch("app.infra_remote._certificate_days_left", return_value=1.0),
+    ):
+        results = _by_address(_run(tmp_path))
+    assert results["h"].status == "fail"
+
+
+@pytest.mark.parametrize("url", ["https://a.example.test:70000/", "https://a.example.test:oops/"])
+def test_a_url_with_a_bad_port_is_malformed(tmp_path: Path, url: str) -> None:
+    _write(tmp_path, f"probes:\n  - {{id: h, kind: http, url: '{url}'}}\n")
+    assert "port" in _run(tmp_path)[0].detail
+    assert infra_remote.check_probes(tmp_path)[0].status == "fail"
