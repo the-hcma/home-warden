@@ -39,6 +39,12 @@ RUN_ALLOWANCE_SECONDS = 1500.0
 ROLE_CATALOG = "catalog"
 
 
+def remote_pass_budget(elapsed: float) -> float:
+    """Seconds the remote probes may use when the run has already spent `elapsed`: what is left of the run's allowance,
+    at most `REMOTE_PASS_BUDGET_SECONDS` and never below `REMOTE_PASS_MIN_BUDGET_SECONDS`."""
+    return max(REMOTE_PASS_MIN_BUDGET_SECONDS, min(REMOTE_PASS_BUDGET_SECONDS, RUN_ALLOWANCE_SECONDS - elapsed))
+
+
 def run_infra_health(
     home_dir: Path,
     *,
@@ -63,11 +69,9 @@ def run_infra_health(
         results.extend(probe_rpz_feeds(now=moment))
         results.extend(probe_dynamic_dns(now=moment, record=alert))
         results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
-        remote_budget = max(
-            REMOTE_PASS_MIN_BUDGET_SECONDS,
-            min(REMOTE_PASS_BUDGET_SECONDS, RUN_ALLOWANCE_SECONDS - (time.monotonic() - started)),
+        results.extend(
+            probe_remote(home_dir=home_dir, timeout=timeout, budget=remote_pass_budget(time.monotonic() - started))
         )
-        results.extend(probe_remote(home_dir=home_dir, timeout=timeout, budget=remote_budget))
         if alert:
             state = _load_state(state_path)
             _alert_on_changes(

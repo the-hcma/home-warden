@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import socket
 import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,6 +47,16 @@ def _is_read_row(result: InfraResult) -> bool:
 
 def _by_address(results: list[InfraResult]) -> dict[str, InfraResult]:
     return {r.address: r for r in results}
+
+
+@pytest.fixture(autouse=True)
+def _threads_settled():
+    """A probe thread that outlives a test (a budget test) lowers the live count when it ends: wait for that, so a
+    test never sees another test's thread in the counter."""
+    yield
+    deadline = time.monotonic() + 5
+    while infra_remote._LIVE and time.monotonic() < deadline:
+        time.sleep(0.01)
 
 
 @pytest.fixture
