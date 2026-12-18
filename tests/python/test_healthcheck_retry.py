@@ -157,6 +157,7 @@ def test_the_state_file_keeps_the_attempts_and_the_evidence_while_the_alert_is_s
     second = _run(tmp_path, ["35", "35", "35"])
 
     assert first.mail is not None
+    assert second.mail is None
     for state in (first.state, second.state):
         assert "last_evidence=Attempts: HTTPS probe failed" in state
         assert "curl exit 35" in state
@@ -192,6 +193,7 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
     stubs.mkdir(exist_ok=True)
     (tmp_path / "curl-calls").unlink(missing_ok=True)
     (tmp_path / "sleeps").unlink(missing_ok=True)
+    (tmp_path / "mail").unlink(missing_ok=True)
     (tmp_path / "curl-script").write_text("\n".join(script) + "\n")
     (stubs / "curl").write_text(_CURL.format(dir=tmp_path))
     (stubs / "systemctl").write_text(_SYSTEMCTL)
