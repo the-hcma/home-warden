@@ -114,9 +114,9 @@ jobs:
         timeout-minutes: 7
         run: |
           set -euo pipefail
-          .github/ci/apt-install nginx shellcheck
+          .github/ci/apt-install nginx
           nginx -t -c "$PWD/nginx/nginx.conf"
-          ./scripts/ci-shellcheck
+          .github/ci/shellcheck
 
   python-static:
     name: Python lint & format checks
