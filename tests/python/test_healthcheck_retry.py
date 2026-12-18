@@ -20,6 +20,7 @@ step="${{step:-fail}}"
 case "$step" in
   ok) printf 200 ;;
   503) printf 503 ;;
+  200stall) echo "curl: (28) Operation timed out" >&2; printf 200; exit 28 ;;
   *) echo "curl: ($step) Send failure: Broken pipe" >&2; printf 000; exit "$step" ;;
 esac
 """
@@ -91,19 +92,45 @@ def test_a_failed_attempt_is_kept_when_the_last_answer_is_an_unaccepted_status(t
     assert "earlier: attempt 1: curl exit 35" in run.mail
 
 
-def test_an_attempt_count_with_a_leading_zero_is_decimal(tmp_path: Path) -> None:
-    run = _run(tmp_path, ["35", "35", "35", "35", "35", "35", "35", "35", "ok"], {"HEALTHCHECK_ATTEMPTS": "08"})
+def test_the_pause_doubles_up_to_twice_the_base_with_bounded_jitter(tmp_path: Path) -> None:
+    run = _run(
+        tmp_path, ["35", "35", "35", "35", "ok"], {"HEALTHCHECK_ATTEMPTS": "5", "HEALTHCHECK_RETRY_DELAY_SEC": "4"}
+    )
 
-    assert run.curl_calls == 8
+    assert run.curl_calls == 5
+    pauses = [int(p) for p in run.sleeps]
+    assert len(pauses) == 4
+    # base 4: 4, 8, then capped at 8; jitter adds 0 to 2.
+    for pause, floor in zip(pauses, [4, 8, 8, 8]):
+        assert floor <= pause <= floor + 2
+
+
+def test_a_non_numeric_delay_falls_back_to_five_seconds(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "ok"], {"HEALTHCHECK_RETRY_DELAY_SEC": "soon"})
+
+    assert 5 <= int(run.sleeps[0]) <= 7
+
+
+def test_the_attempt_count_is_capped_at_five(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35"] * 20, {"HEALTHCHECK_ATTEMPTS": "50"})
+
+    assert run.curl_calls == 5
     assert run.mail is not None
 
 
-def test_the_attempt_count_follows_its_env_override(tmp_path: Path) -> None:
-    run = _run(tmp_path, ["35", "35", "35", "ok"], {"HEALTHCHECK_ATTEMPTS": "4"})
+def test_an_http_200_that_curl_did_not_finish_is_retried(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["200stall", "ok"])
 
-    assert run.curl_calls == 4
+    assert run.curl_calls == 2
     assert run.mail is None
-    assert "NOTE: HEALTHCHECK_BLIP attempts=4 code=35" in run.log
+    assert "NOTE: HEALTHCHECK_BLIP attempts=2 code=28" in run.log
+
+
+def test_an_attempt_count_with_a_leading_zero_is_decimal(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "35", "35", "35", "ok"], {"HEALTHCHECK_ATTEMPTS": "08"})
+
+    assert run.curl_calls == 5
+    assert run.mail is None
 
 
 class _Run:
@@ -112,6 +139,7 @@ class _Run:
         self.mail = mail
         self.log = log
         self.state = state
+        self.sleeps: list[str] = []
 
 
 def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = None) -> _Run:
@@ -122,6 +150,7 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
     (stubs / "systemctl").write_text(_SYSTEMCTL)
     journal = "".join(f"echo 'journal line {i}'\n" for i in range(1, 21))
     (stubs / "journalctl").write_text("#!/usr/bin/env bash\n" + journal)
+    (stubs / "sleep").write_text(f'#!/usr/bin/env bash\necho "$1" >>"{tmp_path}/sleeps"\n')
     (stubs / "sendmail").write_text(f'#!/usr/bin/env bash\ncat >"{tmp_path}/mail"\n')
     for stub in stubs.iterdir():
         stub.chmod(0o755)
@@ -139,9 +168,12 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
     assert result.returncode == 0, result.stdout + result.stderr
     mail = tmp_path / "mail"
     calls = tmp_path / "curl-calls"
-    return _Run(
+    sleeps = tmp_path / "sleeps"
+    run = _Run(
         curl_calls=int(calls.read_text()),
         mail=mail.read_text() if mail.exists() else None,
         log=(scratch / "healthcheck.log").read_text(),
         state=(scratch / "healthcheck.state").read_text(),
     )
+    run.sleeps = sleeps.read_text().split() if sleeps.exists() else []
+    return run

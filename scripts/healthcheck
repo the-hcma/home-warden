@@ -25,7 +25,9 @@
 # reset) is probed again up to HEALTHCHECK_ATTEMPTS times, HEALTHCHECK_RETRY_DELAY_SEC apart, because nginx can drop
 # one handshake while a worker exits or a reload runs. Only when every attempt fails is the host unhealthy. An HTTP
 # status that is not accepted, a failed unit and a missing socket fail at once. A probe that failed and then passed
-# prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to the log (the journal under systemd), without mail.
+# prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to healthcheck.log, without mail. The retries are capped:
+# at most 5 attempts, a base pause of at most 10 seconds, and no new attempt that could end past a 90 second budget,
+# which keeps a full outage inside the unit's TimeoutStartSec (2 minutes) so the mail still goes out.
 # The UNHEALTHY mail carries every attempt's curl exit code and message, the nginx unit state and the last 20 lines
 # of its journal.
 #
@@ -116,10 +118,17 @@ if [[ ! "${attempts}" =~ ^[0-9]+$ ]] || ((10#${attempts} < 1)); then
   attempts=3
 fi
 attempts=$((10#${attempts}))
+if ((attempts > 5)); then
+  attempts=5
+fi
 if [[ ! "${retry_delay_sec}" =~ ^[0-9]+$ ]]; then
   retry_delay_sec=5
 fi
 retry_delay_sec=$((10#${retry_delay_sec}))
+if ((retry_delay_sec > 10)); then
+  retry_delay_sec=10
+fi
+readonly retry_budget_sec=90
 
 mkdir -p "${scratch_dir}"
 : >>"${log_file}" 2>/dev/null || true
@@ -221,8 +230,9 @@ probe() {
   fi
 
   local url="https://${probe_host}${url_path}"
-  local code err rc attempt=1 trail="" first_rc="" msg backoff
+  local code err rc attempt=1 trail="" first_rc="" msg backoff pause
   err="$(mktemp)"
+  local started=${SECONDS}
   blip_attempts=0
   blip_code=""
   while :; do
@@ -233,7 +243,8 @@ probe() {
         -o /dev/null -w '%{http_code}' \
         "${url}" 2>"${err}"
     )" || rc=$?
-    if [[ -n "${code}" && "${code}" != "000" ]]; then
+    # A response that curl then failed to finish (HTTP 200 followed by a stall, exit 28) is not a pass.
+    if ((rc == 0)) && [[ -n "${code}" && "${code}" != "000" ]]; then
       break
     fi
     msg="$(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g; s/ $//')"
@@ -250,8 +261,16 @@ probe() {
     if ((backoff > retry_delay_sec * 2)); then
       backoff=$((retry_delay_sec * 2))
     fi
+    pause=$((backoff + RANDOM % (retry_delay_sec / 2 + 1)))
+    if ((SECONDS - started + pause + timeout_sec > retry_budget_sec)); then
+      _ok=0
+      _detail="HTTPS probe failed for ${url} via 127.0.0.1 after ${attempt} attempt(s): ${trail}"
+      _detail+=" (retry budget of ${retry_budget_sec}s reached)"
+      rm -f "${err}"
+      return 0
+    fi
     attempt=$((attempt + 1))
-    sleep "$((backoff + RANDOM % (retry_delay_sec / 2 + 1)))"
+    sleep "${pause}"
   done
   rm -f "${err}"
   if ((attempt > 1)); then
