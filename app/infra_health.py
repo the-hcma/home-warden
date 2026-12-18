@@ -47,22 +47,6 @@ RUN_TIMEOUT_SECONDS = 1800.0
 START_RESERVE_SECONDS = 300.0
 RUN_ALLOWANCE_SECONDS = RUN_TIMEOUT_SECONDS - START_RESERVE_SECONDS
 
-# The kinds of notice, in the order they are sent, with the subject of a mail that carries one row and of one that
-# carries several.
-_NOTICE_KINDS = ("failing", "recovered", "resolved", "resend")
-_BATCH_SUBJECTS = {
-    "failing": "home-warden infrastructure: {count} checks are failing",
-    "recovered": "home-warden infrastructure: {count} checks recovered",
-    "resend": "home-warden infrastructure: {count} checks are still failing",
-    "resolved": "home-warden infrastructure: {count} problems reading the served config are resolved",
-}
-_SINGLE_SUBJECTS = {
-    "failing": "home-warden infrastructure: {label} is failing",
-    "recovered": "home-warden infrastructure: {label} recovered",
-    "resend": "home-warden infrastructure: {label} is failing",
-    "resolved": "home-warden infrastructure: a problem reading the served config is resolved",
-}
-
 
 def remote_pass_budget(elapsed: float) -> float:
     """Seconds the remote probes may use when the run has already spent `elapsed`: what is left of the run's allowance,
@@ -121,6 +105,35 @@ def run_timeout_seconds() -> float:
     except ValueError:
         return RUN_TIMEOUT_SECONDS
     return value if 600.0 < value < 86400.0 else RUN_TIMEOUT_SECONDS
+
+
+# The subject of a mail that carries several rows, by kind of notice.
+_BATCH_SUBJECTS = {
+    "failing": "home-warden infrastructure: {count} checks are failing",
+    "recovered": "home-warden infrastructure: {count} checks recovered",
+    "resend": "home-warden infrastructure: {count} checks are still failing",
+    "resolved": "home-warden infrastructure: {count} problems reading the served config are resolved",
+}
+# The kinds of notice, in the order they are sent.
+_NOTICE_KINDS = ("failing", "recovered", "resolved", "resend")
+
+
+@dataclass(frozen=True)
+class _Notice:
+    """One row of a mail: what to call it, what to say, and the state change to make once the mail is out."""
+
+    apply: Callable[[], None]
+    detail: str
+    label: str
+
+
+# The subject of a mail that carries one row, by kind of notice.
+_SINGLE_SUBJECTS = {
+    "failing": "home-warden infrastructure: {label} is failing",
+    "recovered": "home-warden infrastructure: {label} recovered",
+    "resend": "home-warden infrastructure: {label} is failing",
+    "resolved": "home-warden infrastructure: a problem reading the served config is resolved",
+}
 
 
 def _alert_on_changes(
@@ -223,15 +236,6 @@ def _alert_on_changes(
         )
 
 
-@dataclass(frozen=True)
-class _Notice:
-    """One row of a mail: what to call it, what to say, and the state change to make once the mail is out."""
-
-    apply: Callable[[], None]
-    detail: str
-    label: str
-
-
 def _compose_batch(kind: str, notices: list[_Notice], stamp: str) -> tuple[str, str]:
     """Subject and body of one mail. A single row reads as it always did; several are listed in the body."""
     if len(notices) == 1:
@@ -250,6 +254,28 @@ def _drop_key(state: dict, key: str) -> Callable[[], None]:
     return apply
 
 
+def _key(result: InfraResult) -> str:
+    # The detail is part of the key for a catalog problem: two problems are two things to fix, and one going away is a
+    # recovery of that problem, not of the other.
+    return (
+        f"{result.role}:{result.address}:{result.detail}"
+        if result.role == ROLE_CATALOG
+        else f"{result.role}:{result.address}"
+    )
+
+
+def _load_state(path: Path) -> dict:
+    """The saved state; none (a first run) when there is no file or it is not JSON. A file that exists but cannot be
+    read (permissions, a directory) raises, so the run stops before it mails instead of repeating notices."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _mark_failing(entry: dict, now: float) -> Callable[[], None]:
     def apply() -> None:
         entry["last_alert_epoch"] = now
@@ -263,42 +289,6 @@ def _mark_good(entry: dict) -> Callable[[], None]:
         entry["last_status"] = "good"
 
     return apply
-
-
-def _key(result: InfraResult) -> str:
-    # The detail is part of the key for a catalog problem: two problems are two things to fix, and one going away is a
-    # recovery of that problem, not of the other.
-    return (
-        f"{result.role}:{result.address}:{result.detail}"
-        if result.role == ROLE_CATALOG
-        else f"{result.role}:{result.address}"
-    )
-
-
-@contextlib.contextmanager
-def _state_lock(path: Path):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path.with_name(f"{path.name}.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError(f"another infra-health-check --alert run holds the lock on {path}") from exc
-        yield
-    finally:
-        os.close(fd)
-
-
-def _load_state(path: Path) -> dict:
-    """The saved state; none (a first run) when there is no file or it is not JSON. A file that exists but cannot be
-    read (permissions, a directory) raises, so the run stops before it mails instead of repeating notices."""
-    try:
-        data = json.loads(path.read_text())
-    except FileNotFoundError:
-        return {}
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
 def _save_state(path: Path, state: dict) -> None:
@@ -340,3 +330,17 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
         )
         return False
     return True
+
+
+@contextlib.contextmanager
+def _state_lock(path: Path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path.with_name(f"{path.name}.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(f"another infra-health-check --alert run holds the lock on {path}") from exc
+        yield
+    finally:
+        os.close(fd)
