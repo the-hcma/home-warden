@@ -1499,14 +1499,14 @@ function mountCatalogManager(root: HTMLElement): () => void {
       });
       const healthLabel = document.createElement("label");
       const healthSelect = document.createElement("select");
-      healthLabel.textContent = "Health expects (health.expect)";
+      healthLabel.append("Health expects (health.expect) ", healthSelect);
       healthSelect.append(new Option("2xx", "2xx"), new Option("anything but 5xx", "non-5xx"));
       healthSelect.value = state.form.healthExpect;
       healthSelect.addEventListener("change", () => {
         state.form.healthExpect = healthSelect.value === "non-5xx" ? "non-5xx" : "2xx";
         markPreviewStale();
       });
-      form.append(healthLabel, document.createElement("br"), healthSelect, document.createElement("br"));
+      form.append(healthLabel, document.createElement("br"));
     } else {
       appendTextInput(form, "Static root", state.form.staticRoot, (value) => {
         state.form.staticRoot = value;

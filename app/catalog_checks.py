@@ -900,12 +900,24 @@ def health_problem(health: object) -> str | None:
     return None
 
 
-def _http_status(url: str, timeout: float, ctx: ssl.SSLContext | None) -> int:
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Hand a 3xx back as an HTTPError instead of following it, so the status a health path itself returns is the
+    one that is judged (a redirect to a login page that answers 200 must not pass `expect: 2xx`, #380)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _http_status(url: str, timeout: float, ctx: ssl.SSLContext | None, *, follow_redirects: bool = True) -> int:
     """GET `url` and return the HTTP status, an error status included. Anything else (a refused connection, a
     listener that does not speak HTTP) raises."""
     req = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        if follow_redirects:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return resp.getcode()
+        opener = urllib.request.build_opener(_NoRedirects, urllib.request.HTTPSHandler(context=ctx))
+        with opener.open(req, timeout=timeout) as resp:
             return resp.getcode()
     except urllib.error.HTTPError as e:
         return e.code
@@ -970,7 +982,7 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
     health_url = f"{base}{health['path']}"
     expect = health.get("expect", "2xx")
     try:
-        health_code = _http_status(health_url, timeout, ctx)
+        health_code = _http_status(health_url, timeout, ctx, follow_redirects=False)
     except Exception as e:
         return CheckResult(
             name, "upstream", "fail", f"{url} responded HTTP {code}, but health probe to {health_url} failed: {e}"
