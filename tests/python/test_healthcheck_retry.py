@@ -119,7 +119,7 @@ def test_the_attempt_count_is_capped_at_five(tmp_path: Path) -> None:
 
 
 def test_no_retry_starts_when_it_could_end_past_the_budget(tmp_path: Path) -> None:
-    run = _run(tmp_path, ["35", "ok"], {"HEALTHCHECK_TIMEOUT_SEC": "80", "HEALTHCHECK_RETRY_DELAY_SEC": "10"})
+    run = _run(tmp_path, ["35", "ok"], {"HEALTHCHECK_TIMEOUT_SEC": "85", "HEALTHCHECK_RETRY_DELAY_SEC": "10"})
 
     assert run.curl_calls == 1
     assert run.sleeps == []
