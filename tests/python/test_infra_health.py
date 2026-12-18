@@ -79,10 +79,12 @@ def test_a_healthy_first_run_mails_nothing(tmp_path: Path) -> None:
     assert send.call_count == 0
 
 
-def test_each_address_is_its_own_alert(tmp_path: Path) -> None:
+def test_the_failures_of_one_pass_are_one_mail_that_lists_each_address(tmp_path: Path) -> None:
     home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
     _, send = _run(home, state, _results(("192.0.2.10", "fail"), ("192.0.2.20", "fail")), now=1.0)
-    assert send.call_count == 2
+    assert send.call_count == 1
+    assert send.call_args.kwargs["subject"] == "home-warden infrastructure: 2 checks are failing"
+    assert "192.0.2.10" in send.call_args.kwargs["body"] and "192.0.2.20" in send.call_args.kwargs["body"]
     _, send = _run(home, state, _results(("192.0.2.10", "fail"), ("192.0.2.20", "ok")), now=2.0)
     assert send.call_count == 1 and "recovered" in send.call_args.kwargs["subject"]
 
@@ -313,9 +315,9 @@ def test_a_catalog_problem_is_not_resolved_while_another_problem_hides_the_catal
     _run(make_home(tmp_path / "a", zones=bad_record), state, [], now=1.0)
     # The file now fails to parse: the record-level problem is not observed, but it is not fixed either.
     _, send = _run(make_home(tmp_path / "b", zones="domains: [\n"), state, [], now=2.0)
-    assert all("is resolved" not in call.kwargs["subject"] for call in send.call_args_list)
+    assert all("resolved" not in call.kwargs["subject"] for call in send.call_args_list)
     _, send = _run(make_home(tmp_path / "c"), state, [], now=3.0)
-    assert any("is resolved" in call.kwargs["subject"] for call in send.call_args_list)
+    assert any("resolved" in call.kwargs["subject"] for call in send.call_args_list)
 
 
 def test_dynamic_dns_rows_alert_once_and_do_not_flip_between_passes(tmp_path: Path) -> None:
@@ -489,7 +491,8 @@ def test_mail_stops_at_the_deadline_and_each_delivered_notice_is_saved_at_once(t
         sent.append(1)
         return True
 
-    with (  # the clock passes the deadline once the first notice is out
+    with (  # the clock passes the deadline once the first mail is out; one row to a mail makes four mails of it
+        patch("app.infra_health.MAX_ROWS_PER_MAIL", 1),
         patch("app.infra_health._send_alert", side_effect=deliver) as send,
         patch("app.infra_health.time.monotonic", lambda: 10.0 if sent else 0.0),
     ):
@@ -537,3 +540,131 @@ def test_a_new_notice_is_sent_before_a_resend_of_one_already_sent() -> None:
             results, state, alert_to="ops@example.test", now=1e9, resend_seconds=1.0, smtp_config=None
         )
     assert [("192.0.2.2" in s) for s in order] == [True, False]
+
+
+def test_a_burst_of_failures_is_a_bounded_number_of_mails_that_are_all_recorded() -> None:
+    from app import infra_health
+
+    state: dict = {}
+    saves: list[int] = []
+    results = _results(*((f"192.0.2.{i}", "fail") for i in range(1, 121)))
+
+    with patch("app.infra_health._send_alert", return_value=True) as send:
+        infra_health._alert_on_changes(
+            results,
+            state,
+            alert_to="ops@example.test",
+            now=1.0,
+            resend_seconds=_RESEND,
+            save=lambda: saves.append(1),
+            smtp_config=None,
+        )
+
+    assert send.call_count == 3  # 50 + 50 + 20 rows
+    assert [call.kwargs["body"].count("\n- ") + 1 for call in send.call_args_list] == [50, 50, 20]
+    assert len(saves) == 3
+    assert all(v["last_status"] == "bad" for v in state.values()) and len(state) == 120
+
+
+def test_a_batch_that_could_not_be_sent_is_retried_and_the_others_are_not() -> None:
+    from app import infra_health
+
+    state: dict = {}
+    results = _results(*((f"192.0.2.{i}", "fail") for i in range(1, 4)))
+    outcomes = iter([True, False])
+
+    with (
+        patch("app.infra_health.MAX_ROWS_PER_MAIL", 2),
+        patch("app.infra_health._send_alert", side_effect=lambda **kw: next(outcomes)),
+    ):
+        infra_health._alert_on_changes(
+            results, state, alert_to="ops@example.test", now=1.0, resend_seconds=_RESEND, smtp_config=None
+        )
+
+    bad = sorted(k for k, v in state.items() if v.get("last_status") == "bad")
+    assert bad == ["ntp:192.0.2.1", "ntp:192.0.2.2"]  # the failed mail's row is not recorded, so the next run retries
+
+
+def test_new_failures_go_out_before_recoveries_and_resends() -> None:
+    from app import infra_health
+
+    state = {
+        "ntp:192.0.2.1": {"last_status": "bad", "last_alert_epoch": 0.0},
+        "ntp:192.0.2.2": {"last_status": "bad", "last_alert_epoch": 100.0},
+    }
+    results = _results(("192.0.2.1", "ok"), ("192.0.2.2", "fail"), ("192.0.2.3", "fail"))
+    subjects: list[str] = []
+
+    with patch("app.infra_health._send_alert", side_effect=lambda **kw: subjects.append(kw["subject"]) or True):
+        infra_health._alert_on_changes(
+            results,
+            state,
+            alert_to="ops@example.test",
+            now=100.0 + _RESEND + 1,
+            resend_seconds=_RESEND,
+            smtp_config=None,
+        )
+
+    assert [s.split(": ", 1)[1] for s in subjects] == [
+        "ntp 192.0.2.3 is failing",
+        "ntp 192.0.2.1 recovered",
+        "ntp 192.0.2.2 is failing",
+    ]
+
+
+def test_several_resolved_catalog_problems_are_one_mail_with_a_readable_line_each() -> None:
+    from app import infra_health
+
+    state = {
+        "catalog::first problem": {"last_status": "bad", "detail": "first problem"},
+        "catalog::second problem": {"last_status": "bad", "detail": "second problem"},
+    }
+    with patch("app.infra_health._send_alert", return_value=True) as send:
+        infra_health._alert_on_changes(
+            [], state, alert_to="ops@example.test", now=1.0, resend_seconds=_RESEND, smtp_config=None
+        )
+
+    assert send.call_count == 1
+    assert (
+        send.call_args.kwargs["subject"]
+        == "home-warden infrastructure: 2 problems reading the served config are resolved"
+    )
+    body = send.call_args.kwargs["body"]
+    assert "- catalog: first problem" in body and "- catalog: second problem" in body
+    assert "catalog::" not in body
+    assert state == {}
+
+
+def test_several_resends_are_one_mail_that_says_they_are_still_failing() -> None:
+    from app import infra_health
+
+    state = {f"ntp:192.0.2.{i}": {"last_status": "bad", "last_alert_epoch": 0.0} for i in (1, 2)}
+    with patch("app.infra_health._send_alert", return_value=True) as send:
+        infra_health._alert_on_changes(
+            _results(("192.0.2.1", "fail"), ("192.0.2.2", "fail")),
+            state,
+            alert_to="ops@example.test",
+            now=_RESEND + 1,
+            resend_seconds=_RESEND,
+            smtp_config=None,
+        )
+
+    assert send.call_count == 1
+    assert send.call_args.kwargs["subject"] == "home-warden infrastructure: 2 checks are still failing"
+
+
+def test_identical_catalog_problems_are_one_notice() -> None:
+    from app import infra_health
+    from app.infra_health import ROLE_CATALOG
+
+    state: dict = {}
+    problems = [InfraResult("", "the same problem", ROLE_CATALOG, "fail") for _ in range(51)]
+
+    with patch("app.infra_health._send_alert", return_value=True) as send:
+        infra_health._alert_on_changes(
+            problems, state, alert_to="ops@example.test", now=1.0, resend_seconds=_RESEND, smtp_config=None
+        )
+
+    assert send.call_count == 1
+    assert send.call_args.kwargs["subject"] == "home-warden infrastructure: catalog is failing"
+    assert len(state) == 1

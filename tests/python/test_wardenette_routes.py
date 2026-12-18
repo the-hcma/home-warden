@@ -167,11 +167,11 @@ def test_a_stored_report_alerts_through_infra_health_and_recovers(tmp_path: Path
     current += 4000.0
     send_report("ok")
     rows, send = run(current)
-    subjects = sorted(c.kwargs["subject"] for c in send.call_args_list)
-    assert subjects == [
-        "home-warden infrastructure: wardenette alpha reporting recovered",
-        "home-warden infrastructure: wardenette alpha: disk:/data recovered",
-    ]
+    # Both recoveries of the pass are one mail that lists each row.
+    assert [c.kwargs["subject"] for c in send.call_args_list] == ["home-warden infrastructure: 2 checks recovered"]
+    body = send.call_args.kwargs["body"]
+    assert "- wardenette alpha reporting:" in body
+    assert "- wardenette alpha: disk:/data:" in body
 
 
 def test_a_failure_survives_an_unreadable_inventory_and_still_recovers(tmp_path: Path) -> None:
@@ -204,7 +204,9 @@ def test_a_failure_survives_an_unreadable_inventory_and_still_recovers(tmp_path:
                 state_path=state,
                 timeout=1.0,
             )
-        return [c.kwargs["subject"] for c in send.call_args_list]
+        return _Mails(
+            [c.kwargs["subject"] for c in send.call_args_list], [c.kwargs["body"] for c in send.call_args_list]
+        )
 
     def report(status: str) -> None:
         with patch("app.api.wardenette_routes.time.time", return_value=clock["now"]):
@@ -227,7 +229,17 @@ def test_a_failure_survives_an_unreadable_inventory_and_still_recovers(tmp_path:
     moved.rename(reports_dir)
     clock["now"] += 60
     report("ok")
-    assert "home-warden infrastructure: wardenette alpha: disk recovered" in run()
+    mails = run()
+    assert mails == ["home-warden infrastructure: 2 checks recovered"]
+    assert "wardenette alpha: disk" in mails.bodies[0] and "wardenette reports" in mails.bodies[0]
+
+
+class _Mails(list):
+    """The subjects of the mails a pass sent; `bodies` holds their bodies in the same order."""
+
+    def __init__(self, subjects: list[str], bodies: list[str]) -> None:
+        super().__init__(subjects)
+        self.bodies = bodies
 
 
 def _alert_rig(tmp_path: Path):
@@ -240,7 +252,7 @@ def _alert_rig(tmp_path: Path):
     os.utime(checks, (1, 1))
     clock = {"now": 10_000_000.0}
 
-    def run(catalog_problems=()) -> list[str]:
+    def run(catalog_problems=()) -> _Mails:
         with (
             patch("app.infra_health.probe_catalog", return_value=[]),
             patch("app.infra_health.probe_rpz_feeds", return_value=[]),
@@ -259,7 +271,9 @@ def _alert_rig(tmp_path: Path):
                 state_path=state,
                 timeout=1.0,
             )
-        return [c.kwargs["subject"] for c in send.call_args_list]
+        return _Mails(
+            [c.kwargs["subject"] for c in send.call_args_list], [c.kwargs["body"] for c in send.call_args_list]
+        )
 
     def report(checks_status: dict[str, str]) -> None:
         body = _body([{"id": i, "status": st, "detail": st} for i, st in checks_status.items()])
@@ -283,7 +297,9 @@ def test_an_unreadable_list_keeps_a_missing_checks_alert_until_the_list_reads_ag
     os.utime(checks, (1, 1))
     clock["now"] += 60
     report({"disk": "ok", "mem": "ok"})
-    assert "home-warden infrastructure: wardenette alpha: mem recovered" in run()
+    mails = run()
+    assert mails == ["home-warden infrastructure: 2 checks recovered"]
+    assert "wardenette alpha: mem" in mails.bodies[0] and "wardenette alpha checks.yml" in mails.bodies[0]
 
 
 def test_a_hosts_directory_that_cannot_be_listed_keeps_alert_state(tmp_path: Path) -> None:
@@ -303,7 +319,9 @@ def test_a_hosts_directory_that_cannot_be_listed_keeps_alert_state(tmp_path: Pat
     assert "home-warden infrastructure: wardenette alpha: disk is failing" not in subjects
     clock["now"] += 60
     report({"disk": "ok", "mem": "ok"})
-    assert "home-warden infrastructure: wardenette alpha: disk recovered" in run()
+    mails = run()
+    assert mails == ["home-warden infrastructure: 2 checks recovered"]
+    assert "wardenette alpha: disk" in mails.bodies[0] and "wardenette declarations" in mails.bodies[0]
 
 
 def test_one_corrupt_host_report_does_not_freeze_the_cleanup_of_other_state(tmp_path: Path) -> None:
