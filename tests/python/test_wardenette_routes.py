@@ -167,11 +167,11 @@ def test_a_stored_report_alerts_through_infra_health_and_recovers(tmp_path: Path
     current += 4000.0
     send_report("ok")
     rows, send = run(current)
-    subjects = sorted(c.kwargs["subject"] for c in send.call_args_list)
-    assert subjects == [
-        "home-warden infrastructure: wardenette alpha reporting recovered",
-        "home-warden infrastructure: wardenette alpha: disk:/data recovered",
-    ]
+    # Both recoveries of the pass are one mail that lists each row.
+    assert [c.kwargs["subject"] for c in send.call_args_list] == ["home-warden infrastructure: 2 checks recovered"]
+    body = send.call_args.kwargs["body"]
+    assert "- wardenette alpha reporting:" in body
+    assert "- wardenette alpha: disk:/data:" in body
 
 
 def test_a_failure_survives_an_unreadable_inventory_and_still_recovers(tmp_path: Path) -> None:
@@ -227,7 +227,7 @@ def test_a_failure_survives_an_unreadable_inventory_and_still_recovers(tmp_path:
     moved.rename(reports_dir)
     clock["now"] += 60
     report("ok")
-    assert "home-warden infrastructure: wardenette alpha: disk recovered" in run()
+    assert run() == ["home-warden infrastructure: 2 checks recovered"]  # the check and the host's reporting row
 
 
 def _alert_rig(tmp_path: Path):
@@ -283,7 +283,7 @@ def test_an_unreadable_list_keeps_a_missing_checks_alert_until_the_list_reads_ag
     os.utime(checks, (1, 1))
     clock["now"] += 60
     report({"disk": "ok", "mem": "ok"})
-    assert "home-warden infrastructure: wardenette alpha: mem recovered" in run()
+    assert run() == ["home-warden infrastructure: 2 checks recovered"]  # the check and the host's reporting row
 
 
 def test_a_hosts_directory_that_cannot_be_listed_keeps_alert_state(tmp_path: Path) -> None:
@@ -303,7 +303,7 @@ def test_a_hosts_directory_that_cannot_be_listed_keeps_alert_state(tmp_path: Pat
     assert "home-warden infrastructure: wardenette alpha: disk is failing" not in subjects
     clock["now"] += 60
     report({"disk": "ok", "mem": "ok"})
-    assert "home-warden infrastructure: wardenette alpha: disk recovered" in run()
+    assert run() == ["home-warden infrastructure: 2 checks recovered"]  # the check and the host's reporting row
 
 
 def test_one_corrupt_host_report_does_not_freeze_the_cleanup_of_other_state(tmp_path: Path) -> None:

@@ -651,3 +651,20 @@ def test_several_resends_are_one_mail_that_says_they_are_still_failing() -> None
 
     assert send.call_count == 1
     assert send.call_args.kwargs["subject"] == "home-warden infrastructure: 2 checks are still failing"
+
+
+def test_identical_catalog_problems_are_one_notice() -> None:
+    from app import infra_health
+    from app.infra_health import ROLE_CATALOG
+
+    state: dict = {}
+    problems = [InfraResult("", "the same problem", ROLE_CATALOG, "fail") for _ in range(51)]
+
+    with patch("app.infra_health._send_alert", return_value=True) as send:
+        infra_health._alert_on_changes(
+            problems, state, alert_to="ops@example.test", now=1.0, resend_seconds=_RESEND, smtp_config=None
+        )
+
+    assert send.call_count == 1
+    assert send.call_args.kwargs["subject"] == "home-warden infrastructure: catalog is failing"
+    assert len(state) == 1

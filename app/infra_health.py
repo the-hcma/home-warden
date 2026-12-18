@@ -152,6 +152,9 @@ def _alert_on_changes(
     stamp = format_timestamp(now)
     for result in sorted(results, key=lambda r: not is_transition(r)):
         key = _key(result)
+        if result.role == ROLE_CATALOG and key in seen:
+            # Identical catalog problems (a repeated DHCP option) share one alert key, so they are one notice.
+            continue
         if result.status == "skip":
             # Not probed this time: whatever was recorded for the address stays until a probe answers again.
             seen.add(key)
