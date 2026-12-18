@@ -98,7 +98,7 @@ def test_an_unpackable_tarball_names_the_cause(tmp_path: Path) -> None:
     assert "could not unpack" in run.stderr
 
 
-# These two exercise the /usr/local/bin branch with a stub sudo; a real shellcheck already there would be reused instead.
+# These two exercise the /usr/local/bin branch with a stub sudo; a real shellcheck there would be reused instead.
 _no_usr_local_shellcheck = pytest.mark.skipif(
     Path("/usr/local/bin/shellcheck").exists(), reason="/usr/local/bin/shellcheck exists on this host"
 )
