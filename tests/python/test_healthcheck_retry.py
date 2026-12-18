@@ -42,6 +42,9 @@ def test_a_single_dropped_handshake_is_a_blip_not_an_alert(tmp_path: Path) -> No
     assert run.mail is None
     assert "NOTE: HEALTHCHECK_BLIP attempts=2 code=35" in run.log
     assert "needed 2 attempts" in run.log
+    assert run.journal == [
+        "--tag home-warden-healthcheck --priority user.notice -- NOTE: HEALTHCHECK_BLIP attempts=2 code=35"
+    ]
 
 
 def test_a_probe_that_passes_first_time_leaves_no_blip_note(tmp_path: Path) -> None:
@@ -211,6 +214,7 @@ class _Run:
         self.log = log
         self.state = state
         self.sleeps: list[str] = []
+        self.journal: list[str] = []
 
 
 def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = None) -> _Run:
@@ -219,12 +223,14 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
     (tmp_path / "curl-calls").unlink(missing_ok=True)
     (tmp_path / "sleeps").unlink(missing_ok=True)
     (tmp_path / "mail").unlink(missing_ok=True)
+    (tmp_path / "logger").unlink(missing_ok=True)
     (tmp_path / "curl-script").write_text("\n".join(script) + "\n")
     (stubs / "curl").write_text(_CURL.format(dir=tmp_path))
     (stubs / "systemctl").write_text(_SYSTEMCTL)
     journal = "".join(f"echo 'journal line {i}'\n" for i in range(1, 21))
     (stubs / "journalctl").write_text("#!/usr/bin/env bash\n" + journal)
     (stubs / "sleep").write_text(f'#!/usr/bin/env bash\necho "$1" >>"{tmp_path}/sleeps"\n')
+    (stubs / "logger").write_text(f'#!/usr/bin/env bash\necho "$*" >>"{tmp_path}/logger"\n')
     (stubs / "sendmail").write_text(f'#!/usr/bin/env bash\ncat >"{tmp_path}/mail"\n')
     for stub in stubs.iterdir():
         stub.chmod(0o755)
@@ -250,4 +256,6 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
         state=(scratch / "healthcheck.state").read_text(),
     )
     run.sleeps = sleeps.read_text().split() if sleeps.exists() else []
+    logged = tmp_path / "logger"
+    run.journal = logged.read_text().splitlines() if logged.exists() else []
     return run
