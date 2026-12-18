@@ -24,6 +24,10 @@ type StaticConfig = JsonObject & {
   listing_path?: null | string;
   root: string;
 };
+type HealthConfig = JsonObject & {
+  expect?: "2xx" | "non-5xx";
+  path: string;
+};
 type UpstreamConfig = JsonObject & {
   host: string;
   path?: string;
@@ -36,6 +40,7 @@ type ServiceEntry = JsonObject & {
   forward_client_ip?: boolean | null;
   forward_host_header?: boolean | null;
   gzip?: boolean | null;
+  health?: HealthConfig | null;
   kind: ServiceKind;
   managed_by?: ManagedBy | null;
   name: string;
@@ -144,6 +149,8 @@ type FormState = {
   forwardClientIp: boolean;
   forwardHostHeader: boolean;
   gzipDisabled: boolean;
+  healthExpect: "2xx" | "non-5xx";
+  healthPath: string;
   kind: ServiceKind;
   managedByScope: UnitScope;
   managedByUnitScopes: UnitScope[];
@@ -549,6 +556,8 @@ function blankFormState(): FormState {
     forwardClientIp: false,
     forwardHostHeader: false,
     gzipDisabled: false,
+    healthExpect: "2xx",
+    healthPath: "",
     kind: "proxy",
     managedByScope: "",
     managedByUnitScopes: [],
@@ -624,11 +633,26 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
       port: Number(form.upstreamPort),
       scheme: form.upstreamScheme,
     };
+    if (form.healthPath.trim()) {
+      service.health = { expect: form.healthExpect, path: form.healthPath.trim() };
+    } else if (forUpdate && base?.health != null) {
+      // Only an editor that opened a service with a health policy may delete it: a snapshot without the field must
+      // not send a deletion that would revoke a policy another operator saved since (#380).
+      service.health = null;
+    } else {
+      delete service.health;
+    }
   } else {
     if (forUpdate) {
       service.upstream = null;
     } else {
       delete service.upstream;
+    }
+    // A static service cannot carry a health policy (the server rejects one), so a switch to static always clears it.
+    if (forUpdate) {
+      service.health = null;
+    } else {
+      delete service.health;
     }
     const staticConfig: StaticConfig = {
       ...(service.static ?? {}),
@@ -1471,6 +1495,21 @@ function mountCatalogManager(root: HTMLElement): () => void {
         markPreviewStale();
       });
       form.append(schemeLabel, document.createElement("br"), schemeSelect, document.createElement("br"));
+
+      appendTextInput(form, "Health path (health.path, optional)", state.form.healthPath, (value) => {
+        state.form.healthPath = value;
+        markPreviewStale();
+      });
+      const healthLabel = document.createElement("label");
+      const healthSelect = document.createElement("select");
+      healthLabel.append("Health expects (health.expect) ", healthSelect);
+      healthSelect.append(new Option("2xx", "2xx"), new Option("anything but 5xx", "non-5xx"));
+      healthSelect.value = state.form.healthExpect;
+      healthSelect.addEventListener("change", () => {
+        state.form.healthExpect = healthSelect.value === "non-5xx" ? "non-5xx" : "2xx";
+        markPreviewStale();
+      });
+      form.append(healthLabel, document.createElement("br"));
     } else {
       appendTextInput(form, "Static root", state.form.staticRoot, (value) => {
         state.form.staticRoot = value;
@@ -4190,6 +4229,8 @@ function serviceToFormState(service: ServiceEntry): FormState {
     forwardClientIp: service.forward_client_ip === true,
     forwardHostHeader: service.forward_host_header === true,
     gzipDisabled: service.gzip === false,
+    healthExpect: service.health?.expect === "non-5xx" ? "non-5xx" : "2xx",
+    healthPath: service.health?.path ?? "",
     kind: service.kind,
     managedByScope: scopes.scope,
     managedByUnitScopes: scopes.unitScopes,

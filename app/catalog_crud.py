@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from app.catalog_checks import load_catalog
+from app.catalog_checks import health_problem, load_catalog
 from app.catalog_health_settings import certs_live_dir, services_json_path
 from app.catalog_render import RenderContext, render_catalog
 from app.catalog_runtime import parse_managed_by
@@ -307,6 +307,12 @@ def validate_service(service: dict) -> dict:
     client_cert = candidate.get("client_cert")
     if client_cert is not None:
         _validate_client_cert(client_cert, name)
+
+    problem = health_problem(candidate.get("health"))
+    if problem is not None:
+        raise CatalogValidationError(f"service {name!r} {problem}")
+    if candidate.get("health") is not None and kind != "proxy":
+        raise CatalogValidationError(f"service {name!r} field 'health' is only valid for kind 'proxy'")
 
     if kind == "proxy":
         _validate_proxy_service(candidate, name)

@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import datetime
 import email.message
+import http.server
 import ipaddress
 import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 from pathlib import Path
@@ -28,6 +30,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from app import catalog_checks
 from app.catalog_checks import (
     _RESOLVE_SCRIPT,
     CheckResult,
@@ -685,6 +688,143 @@ def test_check_upstream_ok() -> None:
 
     assert result.status == "ok"
     assert "responded HTTP 200" in result.detail
+
+
+class _HealthHandler(http.server.BaseHTTPRequestHandler):
+    """Answers each path with the status (and Location, for a 3xx) configured on the server."""
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server's naming
+        self.server.hosts.append(self.headers.get("Host"))  # type: ignore[attr-defined]
+        status, location = self.server.routes.get(self.path, (404, None))  # type: ignore[attr-defined]
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def health_server():
+    """A real HTTP server on loopback; tests set `server.routes[path] = (status, location)`."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    server.routes = {"/": (200, None)}  # type: ignore[attr-defined]
+    server.hosts = []  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _upstream_with_health(server: http.server.HTTPServer, health: object) -> dict:
+    return {
+        "kind": "proxy",
+        "upstream": {"scheme": "http", "host": "127.0.0.1", "port": server.server_address[1], "path": "/"},
+        "health": health,
+    }
+
+
+@pytest.mark.parametrize(
+    ("route", "expect", "status", "detail"),
+    [
+        ((200, None), "2xx", "ok", "/v1/ui/state responded HTTP 200"),
+        ((500, None), "2xx", "fail", "/v1/ui/state responded HTTP 500, expected 2xx"),
+        ((404, None), "2xx", "fail", "responded HTTP 404, expected 2xx"),
+        ((302, "/login"), "2xx", "fail", "responded HTTP 302, expected 2xx"),
+        ((401, None), "non-5xx", "ok", "/v1/ui/state responded HTTP 401"),
+        ((302, "/login"), "non-5xx", "ok", "responded HTTP 302"),
+        ((302, "http://["), "non-5xx", "ok", "responded HTTP 302"),
+        ((302, "http://["), "2xx", "fail", "responded HTTP 302, expected 2xx"),
+        ((503, None), "non-5xx", "fail", "responded HTTP 503, expected non-5xx"),
+    ],
+)
+def test_check_upstream_probes_the_health_path(
+    health_server, route: tuple[int, str | None], expect: str, status: str, detail: str
+) -> None:
+    health_server.routes["/v1/ui/state"] = route
+    health_server.routes["/login"] = (200, None)
+
+    result = check_upstream("svc", _upstream_with_health(health_server, {"path": "/v1/ui/state", "expect": expect}), 2)
+
+    assert result.status == status
+    assert detail in result.detail
+
+
+@pytest.mark.parametrize(("forward", "expected_host"), [(True, "db.example.com"), (False, None), (None, None)])
+def test_check_upstream_health_probe_forwards_the_public_host_only_when_nginx_does(
+    health_server, forward: bool | None, expected_host: str | None
+) -> None:
+    health_server.routes["/health"] = (200, None)
+    service = _upstream_with_health(health_server, {"path": "/health"})
+    service["server_name"] = "db.example.com"
+    if forward is not None:
+        service["forward_host_header"] = forward
+
+    assert check_upstream("svc", service, 2).status == "ok"
+
+    health_host = health_server.hosts[-1]
+    if expected_host is None:
+        assert health_host.startswith("127.0.0.1:")
+    else:
+        assert health_host == expected_host
+
+
+def test_check_upstream_health_root_redirect_to_an_unreachable_name_does_not_fail_the_probe(health_server) -> None:
+    health_server.routes["/"] = (302, "http://127.0.0.1:1/unreachable")
+    health_server.routes["/health"] = (200, None)
+
+    result = check_upstream("svc", _upstream_with_health(health_server, {"path": "/health"}), 2)
+
+    assert result.status == "ok"
+
+
+def test_check_upstream_health_defaults_to_two_hundreds(health_server) -> None:
+    health_server.routes["/health"] = (500, None)
+
+    assert check_upstream("svc", _upstream_with_health(health_server, {"path": "/health"}), 2).status == "fail"
+
+
+def test_check_upstream_health_probe_failure_is_a_fail(health_server) -> None:
+    service = _upstream_with_health(health_server, {"path": "/health"})
+    real_status = catalog_checks._http_status
+
+    def _status(url, timeout, ctx, **kwargs):
+        if url.endswith("/health"):
+            raise urllib.error.URLError("timed out")
+        return real_status(url, timeout, ctx, **kwargs)
+
+    with patch.object(catalog_checks, "_http_status", side_effect=_status):
+        result = check_upstream("svc", service, 2)
+
+    assert result.status == "fail"
+    assert "health probe" in result.detail
+
+
+def test_check_upstream_without_health_still_counts_a_5xx_as_up(health_server) -> None:
+    health_server.routes["/"] = (500, None)
+    service = _upstream_with_health(health_server, None)
+    del service["health"]
+
+    result = check_upstream("svc", service, 2)
+
+    assert result.status == "ok"
+    assert "responded HTTP 500" in result.detail
+
+
+@pytest.mark.parametrize("health", ["/health", {}, {"path": "health"}, {"path": "/h", "expect": "3xx"}])
+def test_check_upstream_reports_an_unusable_health_block(health_server, health: object) -> None:
+    with patch.object(catalog_checks, "_http_status") as probe:
+        result = check_upstream("svc", _upstream_with_health(health_server, health), 2)
+
+    assert result.status == "fail"
+    assert "health" in result.detail
+    probe.assert_not_called()
 
 
 def test_check_upstream_ipv6_host_bracketed() -> None:
