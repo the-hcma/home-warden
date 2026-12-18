@@ -9,6 +9,9 @@
 #   HEALTHCHECK_TIMEOUT_SEC  default: 5 (whole HTTPS probe)
 #   HEALTHCHECK_CONNECT_TIMEOUT_SEC  default: 3 (TCP + TLS handshake to 127.0.0.1)
 #   HEALTHCHECK_OK_STATUSES  default: 200,204,301,302,303,307,308
+#   HEALTHCHECK_ATTEMPTS     default: 3 (probes before a connection-level failure counts as an outage)
+#   HEALTHCHECK_RETRY_DELAY_SEC  default: 3 (base pause between those probes: doubles up to 2x, plus jitter; 0 = none)
+#   HEALTHCHECK_BUDGET_SEC   default: 20, at most 90 (no retry starts that could end past this many seconds)
 #   HEALTHCHECK_RESEND_SEC   default: 1800 (re-alert while still failing)
 #   HEALTHCHECK_SERVICE      default: home-warden-nginx.service
 #   HEALTHCHECK_SOCKET       default: home-warden-nginx.socket
@@ -18,6 +21,18 @@
 # home-warden-nginx.socket listens, and the first connection starts it. That is not a failure; the probe below is
 # that first connection. Unhealthy means: the socket is not listening, the service failed or is restarting,
 # curl is missing, or HTTPS does not answer with an accepted status.
+#
+# A connection-level curl failure (exit 7, 28, 35, 52 or 56: refused, timed out, TLS handshake dropped, empty reply,
+# reset) is probed again up to HEALTHCHECK_ATTEMPTS times, HEALTHCHECK_RETRY_DELAY_SEC apart, because nginx can drop
+# one handshake while a worker exits or a reload runs. Only when every attempt fails is the host unhealthy. An HTTP
+# status that is not accepted, a failed unit and a missing socket fail at once. A probe that failed and then passed
+# prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to healthcheck.log and, through logger, to the journal, without mail. The retries are capped:
+# at most 5 attempts, a base pause of at most 10 seconds, and no new attempt that could end past
+# HEALTHCHECK_BUDGET_SEC (default 20, at most 90, which keeps a full outage inside the unit's TimeoutStartSec of
+# 2 minutes so the mail still goes out). With the defaults a refused or reset connection is confirmed in 9 to 13
+# seconds, and probes that each time out stop after two attempts, at about 13 to 15 seconds.
+# The UNHEALTHY mail carries every attempt's curl exit code and message, the nginx unit state and the last 20 lines
+# of its journal.
 #
 # Exit: always 0 when run from the timer (email is the alarm). Use --check-only
 # to exit 1 on unhealthy for manual / CI probing (no mail, no state writes).
@@ -49,6 +64,9 @@ timeout_sec="${HEALTHCHECK_TIMEOUT_SEC:-5}"
 connect_timeout_sec="${HEALTHCHECK_CONNECT_TIMEOUT_SEC:-3}"
 ok_statuses="${HEALTHCHECK_OK_STATUSES:-200,204,301,302,303,307,308}"
 resend_sec="${HEALTHCHECK_RESEND_SEC:-1800}"
+attempts="${HEALTHCHECK_ATTEMPTS:-3}"
+retry_delay_sec="${HEALTHCHECK_RETRY_DELAY_SEC:-3}"
+retry_budget_sec="${HEALTHCHECK_BUDGET_SEC:-20}"
 service_name="${HEALTHCHECK_SERVICE:-home-warden-nginx.service}"
 socket_name="${HEALTHCHECK_SOCKET:-home-warden-nginx.socket}"
 state_file="${scratch_dir}/healthcheck.state"
@@ -99,6 +117,36 @@ if [[ ! "${resend_sec}" =~ ^[0-9]+$ ]]; then
   resend_sec=1800
 fi
 
+# 10# keeps a leading zero ("08") from being read as octal by the arithmetic below.
+if [[ ! "${attempts}" =~ ^[0-9]+$ ]] || ((10#${attempts} < 1)); then
+  attempts=3
+fi
+attempts=$((10#${attempts}))
+if ((attempts > 5)); then
+  attempts=5
+fi
+if [[ ! "${retry_delay_sec}" =~ ^[0-9]+$ ]]; then
+  retry_delay_sec=3
+fi
+# curl takes a fractional timeout; the retry budget below needs whole seconds: the integer part plus one, so a
+# fraction is never undercounted (a whole-number timeout of 5 counts as 6, on the safe side).
+if [[ "${timeout_sec}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  timeout_budget_sec=$((10#${timeout_sec%%.*} + 1))
+else
+  timeout_budget_sec=6
+fi
+retry_delay_sec=$((10#${retry_delay_sec}))
+if ((retry_delay_sec > 10)); then
+  retry_delay_sec=10
+fi
+if [[ ! "${retry_budget_sec}" =~ ^[0-9]+$ ]]; then
+  retry_budget_sec=20
+fi
+retry_budget_sec=$((10#${retry_budget_sec}))
+if ((retry_budget_sec > 90)); then
+  retry_budget_sec=90
+fi
+
 mkdir -p "${scratch_dir}"
 : >>"${log_file}" 2>/dev/null || true
 
@@ -145,6 +193,17 @@ status_ok() {
 }
 
 idle_start=0
+blip_attempts=0
+blip_code=""
+
+# curl exit codes that mean the connection broke, not that the server answered: 7 couldn't connect, 28 timed out,
+# 35 TLS handshake failed, 52 empty reply, 56 receive failure.
+retryable_curl_exit() {
+  case "$1" in
+    7 | 28 | 35 | 52 | 56) return 0 ;;
+  esac
+  return 1
+}
 
 probe() {
   # Sets nameref: ok (0/1), detail (string); idle_start=1 when the socket was up and the service idle
@@ -188,31 +247,89 @@ probe() {
   fi
 
   local url="https://${probe_host}${url_path}"
-  local code err
+  local code err rc attempt=1 trail="" first_rc="" msg backoff pause
   err="$(mktemp)"
-  code="$(
-    curl -sS --connect-timeout "${connect_timeout_sec}" --max-time "${timeout_sec}" \
-      --resolve "${probe_host}:443:127.0.0.1" \
-      -o /dev/null -w '%{http_code}' \
-      "${url}" 2>"${err}" || true
-  )"
-  if [[ -z "${code}" || "${code}" == "000" ]]; then
-    _ok=0
-    _detail="HTTPS probe failed for ${url} via 127.0.0.1: $(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g')"
-    rm -f "${err}"
-    return 0
-  fi
+  local started=${SECONDS}
+  blip_attempts=0
+  blip_code=""
+  while :; do
+    rc=0
+    code="$(
+      curl -sS --connect-timeout "${connect_timeout_sec}" --max-time "${timeout_sec}" \
+        --resolve "${probe_host}:443:127.0.0.1" \
+        -o /dev/null -w '%{http_code}' \
+        "${url}" 2>"${err}"
+    )" || rc=$?
+    # A response that curl then failed to finish (HTTP 200 followed by a stall, exit 28) is not a pass, but an HTTP
+    # status that is not accepted fails at once whatever curl's exit code says.
+    if [[ -n "${code}" && "${code}" != "000" ]] && { ((rc == 0)) || ! status_ok "${code}"; }; then
+      if ((rc != 0)); then
+        # The final answer is an unaccepted status that curl then failed to finish: keep its exit code and message.
+        msg="$(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g; s/ $//')"
+        trail+="${trail:+; }attempt ${attempt}: HTTP ${code}, curl exit ${rc}: ${msg}"
+      fi
+      break
+    fi
+    msg="$(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g; s/ $//')"
+    trail+="${trail:+; }attempt ${attempt}: curl exit ${rc}: ${msg}"
+    first_rc="${first_rc:-${rc}}"
+    if ((attempt >= attempts)) || ! retryable_curl_exit "${rc}"; then
+      _ok=0
+      _detail="HTTPS probe failed for ${url} via 127.0.0.1 after ${attempt} attempt(s): ${trail}"
+      rm -f "${err}"
+      return 0
+    fi
+    # Backoff capped at twice the base, plus up to half the base of jitter; a base of 0 never sleeps.
+    backoff=$((retry_delay_sec * attempt))
+    if ((backoff > retry_delay_sec * 2)); then
+      backoff=$((retry_delay_sec * 2))
+    fi
+    pause=$((backoff + RANDOM % (retry_delay_sec / 2 + 1)))
+    if ((SECONDS - started + pause + timeout_budget_sec > retry_budget_sec)); then
+      _ok=0
+      _detail="HTTPS probe failed for ${url} via 127.0.0.1 after ${attempt} attempt(s): ${trail}"
+      _detail+=" (retry budget of ${retry_budget_sec}s reached)"
+      rm -f "${err}"
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    sleep "${pause}"
+  done
   rm -f "${err}"
+  if ((attempt > 1)); then
+    blip_attempts="${attempt}"
+    blip_code="${first_rc}"
+  fi
   if ! status_ok "${code}"; then
     _ok=0
     _detail="HTTPS ${url} returned HTTP ${code} (ok statuses: ${ok_statuses})"
+    if [[ -n "${trail}" ]]; then
+      _detail+="; earlier: ${trail}"
+    fi
     return 0
   fi
   _detail="ok service=${service_name} https=${url} status=${code}"
+  if ((blip_attempts > 1)); then
+    _detail="${_detail} (needed ${blip_attempts} attempts)"
+  fi
   if ((idle_start)); then
     _detail="${_detail} (the service was idle, waiting for its first connection; this probe started it)"
   fi
   return 0
+}
+
+# What state nginx was in, for the alert: unit state and its last start, then the tail of its journal.
+collect_evidence() {
+  local show
+  show="$(systemctl show "${service_name}" --property=ActiveState,SubState,NRestarts,ActiveEnterTimestamp \
+    --property=ExecMainStartTimestamp 2>&1 | tr '\n' ' ')" || true
+  printf 'Unit state: %s\n' "${show:-unavailable}"
+  if command -v journalctl >/dev/null 2>&1; then
+    printf 'Last 20 journal lines of %s:\n' "${service_name}"
+    journalctl --unit "${service_name}" --lines 20 --no-pager 2>&1 || true
+  else
+    printf 'journalctl not found; no journal lines.\n'
+  fi
 }
 
 # Parse KEY=VALUE lines; never source the state file.
@@ -262,6 +379,7 @@ write_state() {
   local detail=$3
   local ff=${4:-0}
   local fd=${5:-}
+  local ev=${6:-}
   local tmp
   umask 077
   tmp="$(mktemp "${scratch_dir}/healthcheck.state.XXXXXX")"
@@ -272,6 +390,9 @@ write_state() {
     printf 'first_fail_epoch=%s\n' "${ff}"
     printf 'fail_detail=%s\n' "$(printf '%s' "${fd}" | tr '\n\r' '  ')"
     printf '# last_detail=%s\n' "${detail}"
+    if [[ -n "${ev}" ]]; then
+      printf '# last_evidence=%s\n' "$(printf '%s' "${ev}" | tr '\n\r' '||' | cut -c1-4000)"
+    fi
   } >"${tmp}"
   mv -f "${tmp}" "${state_file}"
 }
@@ -329,6 +450,14 @@ subject_prefix="[home-warden ${host_short}]"
 
 if ((healthy)); then
   log_out "OK ${detail}"
+  if ((blip_attempts > 1)); then
+    blip_note="NOTE: HEALTHCHECK_BLIP attempts=${blip_attempts} code=${blip_code}"
+    log_out "${blip_note}"
+    # The unit appends stdout to healthcheck.log, so the journal gets its own copy for `journalctl | grep BLIP`.
+    if command -v logger >/dev/null 2>&1; then
+      logger --tag home-warden-healthcheck --priority user.notice -- "${blip_note}" || true
+    fi
+  fi
   if ((check_only)); then
     exit 0
   fi
@@ -367,6 +496,10 @@ if [[ "${prev_status}" != "fail" || "${first_fail}" -le 0 ]]; then
   first_fail_detail="${detail}"
 fi
 
+# Every failing run records what nginx was doing, so the state file never loses it while the outage lasts.
+evidence="$(collect_evidence)"
+state_evidence="Attempts: ${detail}"$'\n'"${evidence}"
+
 should_alert=0
 if [[ "${prev_status}" != "fail" ]]; then
   should_alert=1
@@ -385,7 +518,7 @@ if ((should_alert)); then
   if [[ "${prev_status}" != "fail" ]]; then
     pre_alert=0
   fi
-  write_state "fail" "${pre_alert}" "${detail}" "${first_fail}" "${first_fail_detail}"
+  write_state "fail" "${pre_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}"
   if send_mail "${subject_prefix} UNHEALTHY" \
     "home-warden on ${host_short} failed its health check at $(fmt_time "${now_epoch}").
 
@@ -393,17 +526,20 @@ ${failing_line}
 
 Why: ${detail}
 
+Evidence:
+${evidence}
+
 Check: systemctl status ${service_name} ${socket_name}
        journalctl -u ${service_name} -n 50
        ${script_dir}/healthcheck --verbose --check-only
 
 You get a mail when this changes, and another every ${resend_sec}s while it keeps failing.
 "; then
-    write_state "fail" "${now_epoch}" "${detail}" "${first_fail}" "${first_fail_detail}"
+    write_state "fail" "${now_epoch}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}"
   else
     log_out "WARN: the UNHEALTHY mail could not be sent; it will be tried again on the next check"
   fi
 else
-  write_state "fail" "${last_alert}" "${detail}" "${first_fail}" "${first_fail_detail}"
+  write_state "fail" "${last_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}"
 fi
 exit 0

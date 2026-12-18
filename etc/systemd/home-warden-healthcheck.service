@@ -17,6 +17,9 @@ Wants=network-online.target
 Type=oneshot
 User=@@OWNER@@
 Group=@@OWNER@@
+# The UNHEALTHY mail quotes the last journal lines of home-warden-nginx.service; reading a system unit's journal needs
+# this group (or adm) for an operator who is in neither (#373).
+SupplementaryGroups=systemd-journal
 WorkingDirectory=@@REPO_DIR@@
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # %h resolves to the service *manager's* home (root, in system scope) not
