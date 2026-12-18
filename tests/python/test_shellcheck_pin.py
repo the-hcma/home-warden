@@ -11,6 +11,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 CI_SHELLCHECK = REPO / "scripts" / "ci-shellcheck"
 PIN_LIB = REPO / "scripts" / "lib" / "shellcheck-pin"
@@ -96,6 +98,36 @@ def test_an_unpackable_tarball_names_the_cause(tmp_path: Path) -> None:
     assert "could not unpack" in run.stderr
 
 
+# These two exercise the /usr/local/bin branch with a stub sudo; a real shellcheck already there would be reused instead.
+_no_usr_local_shellcheck = pytest.mark.skipif(
+    Path("/usr/local/bin/shellcheck").exists(), reason="/usr/local/bin/shellcheck exists on this host"
+)
+
+
+@_no_usr_local_shellcheck
+def test_in_ci_the_pinned_shellcheck_is_installed_into_usr_local_bin_with_sudo(tmp_path: Path) -> None:
+    tarball = _fake_release(tmp_path)
+    digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+
+    run = _source_and_ensure(tmp_path, tarball, digest, old_version="0.9.0", in_ci=True)
+
+    # The stub sudo records its arguments and does not install anything, so the run then reports the stale PATH.
+    assert (tmp_path / "sudo-args").read_text().split()[:4] == ["-n", "install", "-m", "0755"]
+    assert (tmp_path / "sudo-args").read_text().split()[-1] == "/usr/local/bin/shellcheck"
+    assert "is pinned but PATH resolves 0.9.0" in run.stderr
+
+
+@_no_usr_local_shellcheck
+def test_in_ci_a_sudo_that_fails_is_named(tmp_path: Path) -> None:
+    tarball = _fake_release(tmp_path)
+    digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+
+    run = _source_and_ensure(tmp_path, tarball, digest, old_version="0.9.0", in_ci=True, sudo_works=False)
+
+    assert run.returncode != 0
+    assert "SHELLCHECK_PIN_SUDO_UNAVAILABLE" in run.stderr
+
+
 def _fake_release(tmp_path: Path) -> Path:
     """A tarball laid out like a shellcheck release whose binary reports the pinned version."""
     root = tmp_path / "release" / f"shellcheck-v{_pinned_version()}"
@@ -119,7 +151,14 @@ def _shellcheck_stub(version: str, tmp_path: Path) -> str:
 
 
 def _source_and_ensure(
-    tmp_path: Path, tarball: Path, digest: str, *, old_version: str, download_works: bool = True
+    tmp_path: Path,
+    tarball: Path,
+    digest: str,
+    *,
+    old_version: str,
+    download_works: bool = True,
+    in_ci: bool = False,
+    sudo_works: bool = True,
 ) -> subprocess.CompletedProcess:
     stubs = tmp_path / "bin"
     stubs.mkdir()
@@ -128,6 +167,9 @@ def _source_and_ensure(
         "#!/usr/bin/env bash\n"
         'while [[ $# -gt 0 ]]; do [[ "$1" == "-o" ]] && out="$2"; shift; done\n'
         + (f'cp "{tarball}" "$out"\n' if download_works else "exit 22\n")
+    )
+    (stubs / "sudo").write_text(
+        f'#!/usr/bin/env bash\necho "$*" >"{tmp_path}/sudo-args"\n' + ("exit 0\n" if sudo_works else "exit 1\n")
     )
     for stub in stubs.iterdir():
         stub.chmod(0o755)
@@ -138,10 +180,10 @@ def _source_and_ensure(
         "command -v shellcheck\n"
     )
     env = {
-        **{k: v for k, v in os.environ.items() if k != "CI"},
+        **{k: v for k, v in os.environ.items() if k not in ("CI", "SHELLCHECK_PIN_BIN_DIR")},
         "HOME": str(tmp_path / "home"),
         "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
-        "SHELLCHECK_PIN_BIN_DIR": str(tmp_path / "install"),
+        **({"CI": "true"} if in_ci else {"SHELLCHECK_PIN_BIN_DIR": str(tmp_path / "install")}),
     }
     return subprocess.run(["bash", "-c", script], capture_output=True, env=env, text=True, timeout=60)
 

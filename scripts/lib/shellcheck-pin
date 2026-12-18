@@ -133,7 +133,7 @@ shellcheck_pin_install() {
     fi
   fi
   rm -rf "${tmpdir}"
-  # An older shellcheck earlier on PATH (apt's in /usr/bin, ahead of /usr/local/bin) must not win over the install.
+  # The install directory goes first, so an older shellcheck found in another PATH directory cannot win over it.
   PATH="${dest}:${PATH}"
   export PATH
   hash -r 2>/dev/null || true
