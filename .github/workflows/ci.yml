@@ -125,7 +125,7 @@ jobs:
           .github/ci/shellcheck
 
       - name: bash -n
-        # Its own step, so a shellcheck failure does not hide a syntax error (and the reverse).
+        # Its own step, so a shellcheck (or nginx -t) failure does not skip the syntax check.
         if: ${{ !cancelled() }}
         timeout-minutes: 2
         run: |
