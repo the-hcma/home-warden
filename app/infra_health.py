@@ -5,7 +5,7 @@
 `resend_seconds` while it keeps failing, and once when it recovers: the same transition and resend shape as
 `scripts/healthcheck` and `app.catalog_heal`. A dry run (`alert=False`) reports and writes nothing, not even the state.
 A problem reading the served-config repository is a failing result of its own (role `catalog`), so a broken or
-missing file is mailed like any other failure.
+missing file is mailed like any other failure. The changes of one pass are batched into one mail per kind (#385).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.catalog_health_settings import wardenette_reports_dir
@@ -38,12 +39,29 @@ from app.timefmt import format_timestamp
 # probes are skipped. Mail stops ALERT_RESERVE_SECONDS before the timeout: a notice not sent then is tried again by the
 # next run.
 ALERT_RESERVE_SECONDS = 60.0
+MAX_ROWS_PER_MAIL = 50
 REMOTE_PASS_BUDGET_SECONDS = 600.0
 ROLE_CATALOG = "catalog"
 RUN_TIMEOUT_ENV = "INFRA_HEALTH_RUN_TIMEOUT_SECONDS"
 RUN_TIMEOUT_SECONDS = 1800.0
 START_RESERVE_SECONDS = 300.0
 RUN_ALLOWANCE_SECONDS = RUN_TIMEOUT_SECONDS - START_RESERVE_SECONDS
+
+# The kinds of notice, in the order they are sent, with the subject of a mail that carries one row and of one that
+# carries several.
+_NOTICE_KINDS = ("failing", "recovered", "resolved", "resend")
+_BATCH_SUBJECTS = {
+    "failing": "home-warden infrastructure: {count} checks are failing",
+    "recovered": "home-warden infrastructure: {count} checks recovered",
+    "resend": "home-warden infrastructure: {count} checks are still failing",
+    "resolved": "home-warden infrastructure: {count} problems reading the served config are resolved",
+}
+_SINGLE_SUBJECTS = {
+    "failing": "home-warden infrastructure: {label} is failing",
+    "recovered": "home-warden infrastructure: {label} recovered",
+    "resend": "home-warden infrastructure: {label} is failing",
+    "resolved": "home-warden infrastructure: a problem reading the served config is resolved",
+}
 
 
 def remote_pass_budget(elapsed: float) -> float:
@@ -116,17 +134,14 @@ def _alert_on_changes(
     save: Callable[[], None] | None = None,
     smtp_config: SmtpConfig | None,
 ) -> None:
-    # Mail is bounded: past `deadline` (monotonic) nothing more is sent and the state stays as it was for what is left,
-    # so the next run sends it; each delivered notice is saved at once, so a unit stopped in the middle of a long batch
-    # does not repeat what already went out.
-    deferred = 0
-
-    def late() -> bool:
-        return deadline is not None and time.monotonic() > deadline
-
-    def delivered_note() -> None:
-        if save is not None:
-            save()
+    # Notices are batched: the changes of one pass go out as one mail per kind (new failures, recoveries, resolved
+    # catalog problems, failures still going), at most MAX_ROWS_PER_MAIL rows to a mail, so a burst of hundreds of
+    # changes is a handful of deliveries. A kind with a single row keeps its own subject. Mail is bounded: past
+    # `deadline` (monotonic) nothing more is sent and the state stays as it was for what is left, so the next run sends
+    # it; each delivered mail is saved at once, so a unit stopped in the middle of a long batch does not repeat what
+    # already went out. Kinds go in the order new failures, recoveries, resolved problems, resends, so a run that stops
+    # at its deadline never leaves a first notice behind for the sake of a repeat.
+    pending: dict[str, list[_Notice]] = {kind: [] for kind in _NOTICE_KINDS}
 
     def is_transition(result: InfraResult) -> bool:
         if result.status == "skip":
@@ -134,8 +149,7 @@ def _alert_on_changes(
         return (result.status == "fail") != (state.get(_key(result), {}).get("last_status") == "bad")
 
     seen: set[str] = set()
-    # A notice that has not gone out yet (a new failure or a recovery) is sent before a resend of one that has, so a
-    # run that stops at its deadline never leaves a first notice behind for the sake of a repeat.
+    stamp = format_timestamp(now)
     for result in sorted(results, key=lambda r: not is_transition(r)):
         key = _key(result)
         if result.status == "skip":
@@ -148,39 +162,17 @@ def _alert_on_changes(
         is_bad = result.status == "fail"
         entry["detail"] = result.detail
         label = f"{result.role} {result.address}".strip()
-        stamp = format_timestamp(now)
         # The recorded status moves only once the mail went out (or could only be logged, which is as far as an
         # unconfigured relay or recipient goes): a send that failed leaves the state as it was, so the next run tries
         # the same notice again instead of staying quiet for the resend interval.
         if is_bad:
             if was_bad and now - entry.get("last_alert_epoch", 0.0) < resend_seconds:
                 continue
-            if late():
-                deferred += 1
-                continue
-            delivered = _send_alert(
-                subject=f"home-warden infrastructure: {label} is failing",
-                body=f"{result.detail}\n\nChecked {stamp}.",
-                smtp_config=smtp_config,
-                alert_to=alert_to,
+            pending["resend" if was_bad else "failing"].append(
+                _Notice(label=label, detail=result.detail, apply=_mark_failing(entry, now))
             )
-            if delivered:
-                entry["last_alert_epoch"] = now
-                entry["last_status"] = "bad"
-                delivered_note()
         elif was_bad:
-            if late():
-                deferred += 1
-                continue
-            delivered = _send_alert(
-                subject=f"home-warden infrastructure: {label} recovered",
-                body=f"{result.detail}\n\nChecked {stamp}.",
-                smtp_config=smtp_config,
-                alert_to=alert_to,
-            )
-            if delivered:
-                entry["last_status"] = "good"
-                delivered_note()
+            pending["recovered"].append(_Notice(label=label, detail=result.detail, apply=_mark_good(entry)))
         else:
             entry["last_status"] = "good"
     # A service that is no longer declared is dropped, so a later return is a new failure. A catalog problem that is
@@ -197,26 +189,73 @@ def _alert_on_changes(
             # be read, so it is announced as resolved only by a run whose read of the catalog is complete.
             continue
         if key.startswith(f"{ROLE_CATALOG}:") and entry.get("last_status") == "bad":
-            if late():
-                deferred += 1
-                continue
-            delivered = _send_alert(
-                subject="home-warden infrastructure: a problem reading the served config is resolved",
-                body=f"{entry.get('detail', '')}\n\nChecked {format_timestamp(now)}.",
-                smtp_config=smtp_config,
-                alert_to=alert_to,
+            pending["resolved"].append(
+                _Notice(label=key, detail=str(entry.get("detail", "")), apply=_drop_key(state, key))
             )
-            if not delivered:
-                continue
-            del state[key]
-            delivered_note()
             continue
         del state[key]
+    deferred = 0
+    for kind in _NOTICE_KINDS:
+        notices = pending[kind]
+        for start in range(0, len(notices), MAX_ROWS_PER_MAIL):
+            batch = notices[start : start + MAX_ROWS_PER_MAIL]
+            if deadline is not None and time.monotonic() > deadline:
+                deferred += len(batch)
+                continue
+            subject, body = _compose_batch(kind, batch, stamp)
+            if not _send_alert(subject=subject, body=body, smtp_config=smtp_config, alert_to=alert_to):
+                continue
+            for notice in batch:
+                notice.apply()
+            if save is not None:
+                save()
     if deferred:
         print(
             f"infra-health-check: {deferred} notice(s) not sent before the run's time limit; the next run sends them",
             file=sys.stderr,
         )
+
+
+@dataclass(frozen=True)
+class _Notice:
+    """One row of a mail: what to call it, what to say, and the state change to make once the mail is out."""
+
+    apply: Callable[[], None]
+    detail: str
+    label: str
+
+
+def _compose_batch(kind: str, notices: list[_Notice], stamp: str) -> tuple[str, str]:
+    """Subject and body of one mail. A single row reads as it always did; several are listed in the body."""
+    if len(notices) == 1:
+        notice = notices[0]
+        subject = _SINGLE_SUBJECTS[kind].format(label=notice.label)
+        return subject, f"{notice.detail}\n\nChecked {stamp}."
+    subject = _BATCH_SUBJECTS[kind].format(count=len(notices))
+    lines = "\n\n".join(f"- {notice.label}: {notice.detail}" for notice in notices)
+    return subject, f"{lines}\n\nChecked {stamp}."
+
+
+def _drop_key(state: dict, key: str) -> Callable[[], None]:
+    def apply() -> None:
+        state.pop(key, None)
+
+    return apply
+
+
+def _mark_failing(entry: dict, now: float) -> Callable[[], None]:
+    def apply() -> None:
+        entry["last_alert_epoch"] = now
+        entry["last_status"] = "bad"
+
+    return apply
+
+
+def _mark_good(entry: dict) -> Callable[[], None]:
+    def apply() -> None:
+        entry["last_status"] = "good"
+
+    return apply
 
 
 def _key(result: InfraResult) -> str:
