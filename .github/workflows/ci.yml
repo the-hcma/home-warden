@@ -117,12 +117,19 @@ jobs:
           .github/ci/apt-install nginx
           nginx -t -c "$PWD/nginx/nginx.conf"
 
-      - name: shellcheck + bash -n
+      - name: shellcheck
         # The canonical wrapper downloads the pinned shellcheck: worst case 3 attempts x 120s plus backoff (about 6 minutes).
         timeout-minutes: 8
         run: |
           set -euo pipefail
           .github/ci/shellcheck
+
+      - name: bash -n
+        # Its own step, so a shellcheck failure does not hide a syntax error (and the reverse).
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
           for f in scripts/* scripts/lib/*; do
             [[ -f "$f" ]] || continue
             read -r first <"$f" || first=''
