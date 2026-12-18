@@ -694,6 +694,7 @@ class _HealthHandler(http.server.BaseHTTPRequestHandler):
     """Answers each path with the status (and Location, for a 3xx) configured on the server."""
 
     def do_GET(self) -> None:  # noqa: N802 - http.server's naming
+        self.server.hosts.append(self.headers.get("Host"))  # type: ignore[attr-defined]
         status, location = self.server.routes.get(self.path, (404, None))  # type: ignore[attr-defined]
         self.send_response(status)
         if location:
@@ -710,6 +711,7 @@ def health_server():
     """A real HTTP server on loopback; tests set `server.routes[path] = (status, location)`."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
     server.routes = {"/": (200, None)}  # type: ignore[attr-defined]
+    server.hosts = []  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -750,6 +752,25 @@ def test_check_upstream_probes_the_health_path(
 
     assert result.status == status
     assert detail in result.detail
+
+
+@pytest.mark.parametrize(("forward", "expected_host"), [(True, "db.example.com"), (False, None), (None, None)])
+def test_check_upstream_health_probe_forwards_the_public_host_only_when_nginx_does(
+    health_server, forward: bool | None, expected_host: str | None
+) -> None:
+    health_server.routes["/health"] = (200, None)
+    service = _upstream_with_health(health_server, {"path": "/health"})
+    service["server_name"] = "db.example.com"
+    if forward is not None:
+        service["forward_host_header"] = forward
+
+    assert check_upstream("svc", service, 2).status == "ok"
+
+    health_host = health_server.hosts[-1]
+    if expected_host is None:
+        assert health_host.startswith("127.0.0.1:")
+    else:
+        assert health_host == expected_host
 
 
 def test_check_upstream_health_defaults_to_two_hundreds(health_server) -> None:

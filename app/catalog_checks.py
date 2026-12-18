@@ -908,10 +908,20 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _http_status(url: str, timeout: float, ctx: ssl.SSLContext | None, *, follow_redirects: bool = True) -> int:
+def _http_status(
+    url: str,
+    timeout: float,
+    ctx: ssl.SSLContext | None,
+    *,
+    follow_redirects: bool = True,
+    host_header: str | None = None,
+) -> int:
     """GET `url` and return the HTTP status, an error status included. Anything else (a refused connection, a
-    listener that does not speak HTTP) raises."""
+    listener that does not speak HTTP) raises. `host_header` replaces the Host header, as nginx does for a
+    service with `forward_host_header`."""
     req = urllib.request.Request(url, method="GET")
+    if host_header:
+        req.add_header("Host", host_header)
     try:
         if follow_redirects:
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
@@ -982,7 +992,10 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
     health_url = f"{base}{health['path']}"
     expect = health.get("expect", "2xx")
     try:
-        health_code = _http_status(health_url, timeout, ctx, follow_redirects=False)
+        # nginx sends the public name as Host when forward_host_header is on, so a virtual-hosted backend answers
+        # the health path the way it does for real traffic.
+        forwarded_host = service.get("server_name") if service.get("forward_host_header") is True else None
+        health_code = _http_status(health_url, timeout, ctx, follow_redirects=False, host_header=forwarded_host)
     except Exception as e:
         return CheckResult(
             name, "upstream", "fail", f"{url} responded HTTP {code}, but health probe to {health_url} failed: {e}"
