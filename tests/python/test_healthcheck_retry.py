@@ -118,6 +118,15 @@ def test_the_attempt_count_is_capped_at_five(tmp_path: Path) -> None:
     assert run.mail is not None
 
 
+def test_no_retry_starts_when_it_could_end_past_the_budget(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "ok"], {"HEALTHCHECK_TIMEOUT_SEC": "80", "HEALTHCHECK_RETRY_DELAY_SEC": "10"})
+
+    assert run.curl_calls == 1
+    assert run.sleeps == []
+    assert run.mail is not None
+    assert "retry budget of 90s reached" in run.mail
+
+
 def test_an_http_200_that_curl_did_not_finish_is_retried(tmp_path: Path) -> None:
     run = _run(tmp_path, ["200stall", "ok"])
 
