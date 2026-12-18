@@ -979,7 +979,9 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
         ctx = ssl._create_unverified_context()  # internal-only probe, see comment above
 
     try:
-        code = _http_status(url, timeout, ctx)
+        # With a `health` block the root only has to answer: a redirect it returns is not followed, so one that points
+        # at an unreachable public name cannot fail the probe before the configured path is asked.
+        code = _http_status(url, timeout, ctx, follow_redirects=not health)
     except Exception as e:
         # Broad on purpose, mirroring check_dns: a listener that's up but
         # doesn't speak HTTP (e.g. a TLS port, or any non-HTTP service)

@@ -775,6 +775,15 @@ def test_check_upstream_health_probe_forwards_the_public_host_only_when_nginx_do
         assert health_host == expected_host
 
 
+def test_check_upstream_health_root_redirect_to_an_unreachable_name_does_not_fail_the_probe(health_server) -> None:
+    health_server.routes["/"] = (302, "http://127.0.0.1:1/unreachable")
+    health_server.routes["/health"] = (200, None)
+
+    result = check_upstream("svc", _upstream_with_health(health_server, {"path": "/health"}), 2)
+
+    assert result.status == "ok"
+
+
 def test_check_upstream_health_defaults_to_two_hundreds(health_server) -> None:
     health_server.routes["/health"] = (500, None)
 
