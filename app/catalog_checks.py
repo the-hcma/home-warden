@@ -904,8 +904,12 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
     """Hand a 3xx back as an HTTPError instead of following it, so the status a health path itself returns is the
     one that is judged (a redirect to a login page that answers 200 must not pass `expect: 2xx`, #380)."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+    def http_error_301(self, req, fp, code, msg, headers):
+        # Raised before the inherited handler parses `Location`, so a malformed target (`http://[`) cannot turn a
+        # 3xx answer into a ValueError and a spurious failure.
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_302 = http_error_303 = http_error_307 = http_error_308 = http_error_301
 
 
 def _http_status(

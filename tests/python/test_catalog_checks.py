@@ -739,6 +739,8 @@ def _upstream_with_health(server: http.server.HTTPServer, health: object) -> dic
         ((302, "/login"), "2xx", "fail", "responded HTTP 302, expected 2xx"),
         ((401, None), "non-5xx", "ok", "/v1/ui/state responded HTTP 401"),
         ((302, "/login"), "non-5xx", "ok", "responded HTTP 302"),
+        ((302, "http://["), "non-5xx", "ok", "responded HTTP 302"),
+        ((302, "http://["), "2xx", "fail", "responded HTTP 302, expected 2xx"),
         ((503, None), "non-5xx", "fail", "responded HTTP 503, expected non-5xx"),
     ],
 )
