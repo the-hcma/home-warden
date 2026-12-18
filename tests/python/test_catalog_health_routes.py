@@ -432,3 +432,22 @@ def test_health_infrastructure_runs_the_dynamic_dns_lookups_beside_the_catalog_p
     ):
         assert client.get("/health/infrastructure").status_code == 200
     assert seen_during_catalog == [True]
+
+
+def test_health_infrastructure_includes_the_remote_probes(tmp_path: Path) -> None:
+    from app.infra_probes import InfraResult
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    remote = [InfraResult("tcp:gateway", "accepted", "remote", "ok")]
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
+        patch("app.api.catalog_health_routes.probe_catalog", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_remote", return_value=remote) as probe,
+    ):
+        body = client.get("/health/infrastructure").json()
+    assert [c["address"] for c in body["checks"]] == ["tcp:gateway"]
+    assert probe.call_args.kwargs["budget"] == 40.0

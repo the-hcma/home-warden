@@ -490,6 +490,7 @@ def _resolve_via_authoritative_ns(
     timeout: float,
     *,
     port: int | None = None,
+    tcp: bool = False,
     tries: int | None = None,
 ) -> list[str] | None | DigUnavailable:
     """Query `nameserver` directly for `domain`'s `record_type` records via
@@ -503,6 +504,8 @@ def _resolve_via_authoritative_ns(
     dig's starts later), so either may end a slow query first; both give None. Omitted, dig keeps its own defaults
     (3 tries) and only the subprocess timeout bounds the call.
 
+    `tcp` asks over TCP (dig `+tcp`) instead of UDP.
+
     `port` targets a non-standard port (e.g. the local PowerDNS
     authoritative server's loopback:853, per #108) -- omitted (the
     default) for a real public nameserver, always on port 53.
@@ -512,6 +515,8 @@ def _resolve_via_authoritative_ns(
     (NXDOMAIN). Soft-skip callers use `_unverified`; dynamic DNS's verify_noop treats None as still failing.
     """
     cmd = ["dig", "+short"]
+    if tcp:
+        cmd.append("+tcp")
     if tries is not None:
         cmd += [f"+tries={tries}", f"+time={max(1, math.floor(timeout))}"]
     if port is not None:

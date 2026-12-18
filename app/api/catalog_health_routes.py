@@ -36,12 +36,15 @@ from app.infra_agreement import check_agreement
 from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
 from app.infra_probes import probe_catalog
+from app.infra_remote import probe_remote
 from app.infra_rpz_freshness import probe_rpz_feeds
 from app.infra_wardenette import probe_wardenette
 
 # The infrastructure page is read through nginx, whose proxy_read_timeout defaults to 60 s: the services are probed
 # concurrently so a full outage costs about the longest service's addresses x the probe timeout, not the sum.
 INFRA_PROBE_WORKERS = 8
+# The page gives up at 55 seconds (nginx at 60): the remote probes get what is left after the catalog probes start.
+INFRA_REMOTE_BUDGET_SECONDS = 40.0
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -142,13 +145,17 @@ def get_infrastructure_health() -> dict:
         catalog = read_infra_catalog(home_repo_dir())
         # The public-DNS lookups can take seconds when the resolver is blocked, so they run beside the catalog probes
         # and not after them: the page gives up at 55 seconds.
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             dynamic = pool.submit(probe_dynamic_dns)
+            remote = pool.submit(
+                probe_remote, home_dir=home_repo_dir(), timeout=timeout_seconds(), budget=INFRA_REMOTE_BUDGET_SECONDS
+            )
             results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
             results.extend(probe_rpz_feeds())
             results.extend(
                 probe_wardenette(home_dir=home_repo_dir(), now=time.time(), reports_dir=wardenette_reports_dir())
             )
+            results.extend(remote.result())
             results.extend(dynamic.result())
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e

@@ -16,19 +16,40 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from app.catalog_health_settings import wardenette_reports_dir
 from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
 from app.infra_probes import InfraResult, probe_catalog
+from app.infra_remote import held_key_prefixes as held_remote_prefixes
+from app.infra_remote import probe_remote
 from app.infra_rpz_freshness import probe_rpz_feeds
 from app.infra_wardenette import held_key_prefixes, probe_wardenette
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 from app.timefmt import format_timestamp
 
+# The scheduled unit stops at its `TimeoutStartSec` (30 minutes by default; a host that raises it in a drop-in sets
+# `INFRA_HEALTH_RUN_TIMEOUT_SECONDS` to the same number of seconds). The remote pass starts after the catalog, feed,
+# dynamic DNS and host-report probes, so its budget is what is left of the run's allowance (the timeout less
+# START_RESERVE_SECONDS, which is left for alerting) and at most REMOTE_PASS_BUDGET_SECONDS; with nothing left the
+# probes are skipped. Mail stops ALERT_RESERVE_SECONDS before the timeout: a notice not sent then is tried again by the
+# next run.
+ALERT_RESERVE_SECONDS = 60.0
+REMOTE_PASS_BUDGET_SECONDS = 600.0
 ROLE_CATALOG = "catalog"
+RUN_TIMEOUT_ENV = "INFRA_HEALTH_RUN_TIMEOUT_SECONDS"
+RUN_TIMEOUT_SECONDS = 1800.0
+START_RESERVE_SECONDS = 300.0
+RUN_ALLOWANCE_SECONDS = RUN_TIMEOUT_SECONDS - START_RESERVE_SECONDS
+
+
+def remote_pass_budget(elapsed: float) -> float:
+    """Seconds the remote probes may use when the run has already spent `elapsed`: what is left of the run's allowance,
+    at most `REMOTE_PASS_BUDGET_SECONDS` and zero once the allowance is gone."""
+    return max(0.0, min(REMOTE_PASS_BUDGET_SECONDS, run_timeout_seconds() - START_RESERVE_SECONDS - elapsed))
 
 
 def run_infra_health(
@@ -47,6 +68,7 @@ def run_infra_health(
     # mail the same transition, overwrite each other's state, or apply a result observed before the other run's
     # recovery. A busy lock fails the run, it never waits.
     with _state_lock(state_path) if alert else contextlib.nullcontext():
+        started = time.monotonic()
         catalog = read_infra_catalog(home_dir)
         results = [InfraResult("", problem, ROLE_CATALOG, "fail") for problem in catalog.problems]
         results.extend(probe_catalog(catalog, timeout=timeout))
@@ -54,13 +76,33 @@ def run_infra_health(
         results.extend(probe_rpz_feeds(now=moment))
         results.extend(probe_dynamic_dns(now=moment, record=alert))
         results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
+        results.extend(
+            probe_remote(home_dir=home_dir, timeout=timeout, budget=remote_pass_budget(time.monotonic() - started))
+        )
         if alert:
             state = _load_state(state_path)
             _alert_on_changes(
-                results, state, alert_to=alert_to, now=moment, resend_seconds=resend_seconds, smtp_config=smtp_config
+                results,
+                state,
+                alert_to=alert_to,
+                deadline=started + run_timeout_seconds() - ALERT_RESERVE_SECONDS,
+                now=moment,
+                resend_seconds=resend_seconds,
+                save=lambda: _save_state(state_path, state),
+                smtp_config=smtp_config,
             )
             _save_state(state_path, state)
     return results
+
+
+def run_timeout_seconds() -> float:
+    """The unit's start timeout in seconds: `INFRA_HEALTH_RUN_TIMEOUT_SECONDS` when it is a number between ten minutes
+    and a day, else the 30 minutes the shipped unit sets."""
+    try:
+        value = float(os.environ.get(RUN_TIMEOUT_ENV, ""))
+    except ValueError:
+        return RUN_TIMEOUT_SECONDS
+    return value if 600.0 < value < 86400.0 else RUN_TIMEOUT_SECONDS
 
 
 def _alert_on_changes(
@@ -68,12 +110,33 @@ def _alert_on_changes(
     state: dict,
     *,
     alert_to: str | None,
+    deadline: float | None = None,
     now: float,
     resend_seconds: float,
+    save: Callable[[], None] | None = None,
     smtp_config: SmtpConfig | None,
 ) -> None:
+    # Mail is bounded: past `deadline` (monotonic) nothing more is sent and the state stays as it was for what is left,
+    # so the next run sends it; each delivered notice is saved at once, so a unit stopped in the middle of a long batch
+    # does not repeat what already went out.
+    deferred = 0
+
+    def late() -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
+    def delivered_note() -> None:
+        if save is not None:
+            save()
+
+    def is_transition(result: InfraResult) -> bool:
+        if result.status == "skip":
+            return False
+        return (result.status == "fail") != (state.get(_key(result), {}).get("last_status") == "bad")
+
     seen: set[str] = set()
-    for result in results:
+    # A notice that has not gone out yet (a new failure or a recovery) is sent before a resend of one that has, so a
+    # run that stops at its deadline never leaves a first notice behind for the sake of a repeat.
+    for result in sorted(results, key=lambda r: not is_transition(r)):
         key = _key(result)
         if result.status == "skip":
             # Not probed this time: whatever was recorded for the address stays until a probe answers again.
@@ -92,6 +155,9 @@ def _alert_on_changes(
         if is_bad:
             if was_bad and now - entry.get("last_alert_epoch", 0.0) < resend_seconds:
                 continue
+            if late():
+                deferred += 1
+                continue
             delivered = _send_alert(
                 subject=f"home-warden infrastructure: {label} is failing",
                 body=f"{result.detail}\n\nChecked {stamp}.",
@@ -101,7 +167,11 @@ def _alert_on_changes(
             if delivered:
                 entry["last_alert_epoch"] = now
                 entry["last_status"] = "bad"
+                delivered_note()
         elif was_bad:
+            if late():
+                deferred += 1
+                continue
             delivered = _send_alert(
                 subject=f"home-warden infrastructure: {label} recovered",
                 body=f"{result.detail}\n\nChecked {stamp}.",
@@ -110,6 +180,7 @@ def _alert_on_changes(
             )
             if delivered:
                 entry["last_status"] = "good"
+                delivered_note()
         else:
             entry["last_status"] = "good"
     # A service that is no longer declared is dropped, so a later return is a new failure. A catalog problem that is
@@ -118,7 +189,7 @@ def _alert_on_changes(
     # While the catalog is incomplete a service or a problem may be missing only because its file could not be read, so
     # what the state holds is kept: the recovery or the still-failing notice then comes out right once the file reads.
     incomplete = any(result.role == ROLE_CATALOG for result in results)
-    held = held_key_prefixes(results)
+    held = held_key_prefixes(results) + held_remote_prefixes(results)
     for key in [k for k in state if k not in seen]:
         entry = state[key]
         if incomplete or key.startswith(held):
@@ -126,6 +197,9 @@ def _alert_on_changes(
             # be read, so it is announced as resolved only by a run whose read of the catalog is complete.
             continue
         if key.startswith(f"{ROLE_CATALOG}:") and entry.get("last_status") == "bad":
+            if late():
+                deferred += 1
+                continue
             delivered = _send_alert(
                 subject="home-warden infrastructure: a problem reading the served config is resolved",
                 body=f"{entry.get('detail', '')}\n\nChecked {format_timestamp(now)}.",
@@ -134,7 +208,15 @@ def _alert_on_changes(
             )
             if not delivered:
                 continue
+            del state[key]
+            delivered_note()
+            continue
         del state[key]
+    if deferred:
+        print(
+            f"infra-health-check: {deferred} notice(s) not sent before the run's time limit; the next run sends them",
+            file=sys.stderr,
+        )
 
 
 def _key(result: InfraResult) -> str:

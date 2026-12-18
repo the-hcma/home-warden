@@ -1,0 +1,43 @@
+# Remote probes
+
+home-warden probes what a client sees from the designated host: a host answering a ping, a TCP or UDP port, a page and its certificate, a resolver answering a query. The list is declared in the served-config repository, not in home-warden (#383, phase 4), so adding a probe is a reviewed change there and the host reads it on the next pass.
+
+## The file
+
+`hosts/<short host name>/home-warden/probes.yml` under `HOME_REPO_DIR` (for a host named `probe-host`, `hosts/probe-host/home-warden/probes.yml`). A host without the file declares nothing.
+
+```yaml
+probes:
+  - {id: ping:nas, kind: ping, host: nas.example.com}
+  - {id: tcp:gateway-ssh, kind: tcp, host: gateway.example.com, port: 22}
+  - {id: udp:vpn, kind: udp, host: vpn.example.com, port: 1194}
+  - {id: http:app, kind: http, url: "https://app.example.com", expect_status: 200, cert_days: 14}
+  - {id: dns:resolver-1, kind: dns, server: 192.0.2.9, name: google.com, type: A, tcp: false}
+```
+
+Every entry has a unique `id` (the alert address: a failure is mailed as `remote <id>`), a `kind` and an optional `timeout` in seconds (above 0, at most 60; the run's default is `CATALOG_HEALTH_TIMEOUT_SEC`). An unknown setting is an error, so a typo is not silently ignored.
+
+| Kind | Settings | Passes when |
+| --- | --- | --- |
+| `ping` | `host` | one ICMP echo is answered (an unprivileged datagram socket: needs `net.ipv4.ping_group_range` to include the service's group, no subprocess) |
+| `tcp` | `host`, `port` | a connection is accepted |
+| `udp` | `host`, `port`, `payload_hex` (a quoted string, default `"00"`), `expect_reply` (default false) | the datagram is not refused; with `expect_reply`, something answers. A silent UDP service cannot be told from a filtered port, so without a reply this catches a closed port and a down host with a refusal, not a firewall that drops packets |
+| `http` | `url` (http or https, no credentials, no query string or fragment: the URL is shown in alerts), `expect_status` (default 200), `cert_days` (default 14, `null` to skip; read from the connection that answered, at the final address, so an http URL that redirects to https is checked too) | the final status after redirects is the expected one and the verified certificate of the final https address outlasts `cert_days` |
+| `dns` | `server`, `name`, `type` (default `A`), `tcp` | the server returns any answer (a CNAME chain counts) for that name and type; `tcp: true` asks over TCP |
+
+## Results and alerts
+
+Each probe is one `remote` row in the infrastructure check, through the same alert state, mail, recovery and web page as the catalog roles. A list that exists and is valid, even an empty one, also has a `probes.yml` row ("read N probes"), so a list that stops parsing is mailed and its fix is mailed as a recovery. While the list cannot be read the state of every `remote` row is held: an unreadable list is never taken for every probe recovering. A malformed entry is a failing row of its own and does not stop the others. A probe that raises is that probe's failure.
+
+Probes run up to eight at a time. Every connection a probe opens has the probe's timeout (an http probe opens one per redirect hop), but a host name is looked up by the system resolver, which has no limit of its own here. The whole pass has a budget (for the scheduled pass at most 10 minutes and at most what is left of 25 minutes after the other probes, and nothing at all (the probes are skipped, keeping their recorded state) once the allowance is gone, since the scheduled unit stops at 30 minutes (a host that raises `TimeoutStartSec` sets `INFRA_HEALTH_RUN_TIMEOUT_SECONDS` to the same number of seconds, and the pass keeps back 5 minutes of it for alerting); 40 seconds for the web page, which gives up at 55): a probe still running when it ends is reported as a failure and its thread is abandoned, and a probe that never started (the budget ran out first, or no thread was free) is a skip that keeps its recorded state; each pass starts from a different probe so the same ones are not always left for last (it is a daemon thread, so it never holds the process open). At most 64 probe threads are alive across passes, so a hung resolver cannot pile threads up over repeated page loads; probes that cannot get a thread are skipped (they keep their recorded alert state), and when none of them could be started the `probes.yml` row fails, so the check does not read as healthy.
+
+## Checking the file offline
+
+`infra-agreement-check` (which the served-config repository's CI runs) includes a `probes-valid` check: every `hosts/*/home-warden/probes.yml` must parse and every entry must be well formed, with a unique `id`. Nothing is probed.
+
+## Not here
+
+A probe that needs a credential (the phone adapter) waits for a secret store; no credential is accepted in a URL. Checks of a host's own state (units, disks, UPS) are home-wardenette's (`docs/wardenette-reports.md`).
+
+
+A redirect is followed only within the declared host and port (the default ports of http and https count as one, so an upgrade to https is fine): a response that sends the probe to another host or port fails it, so an endpoint cannot make home-warden fetch another service. Mail for a pass is bounded as well: no notice is started in the last minute of the unit's time, each delivered notice is saved at once, and what was not sent is sent by the next run. The alert state lives in the shared infra-health state file, so rolling the scheduled runner back to a version before remote probes drops the recorded `remote:` history on its next pass (a probe still failing is then announced as new, and one that recovered meanwhile has no recovery notice); redeploy forward rather than leaving the older runner in place.
