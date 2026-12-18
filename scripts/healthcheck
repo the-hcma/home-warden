@@ -10,7 +10,7 @@
 #   HEALTHCHECK_CONNECT_TIMEOUT_SEC  default: 3 (TCP + TLS handshake to 127.0.0.1)
 #   HEALTHCHECK_OK_STATUSES  default: 200,204,301,302,303,307,308
 #   HEALTHCHECK_ATTEMPTS     default: 3 (probes before a connection-level failure counts as an outage)
-#   HEALTHCHECK_RETRY_DELAY_SEC  default: 5 (base pause between those probes: doubles up to 2x, plus jitter; 0 = none)
+#   HEALTHCHECK_RETRY_DELAY_SEC  default: 3 (base pause between those probes: doubles up to 2x, plus jitter; 0 = none)
 #   HEALTHCHECK_RESEND_SEC   default: 1800 (re-alert while still failing)
 #   HEALTHCHECK_SERVICE      default: home-warden-nginx.service
 #   HEALTHCHECK_SOCKET       default: home-warden-nginx.socket
@@ -62,7 +62,7 @@ connect_timeout_sec="${HEALTHCHECK_CONNECT_TIMEOUT_SEC:-3}"
 ok_statuses="${HEALTHCHECK_OK_STATUSES:-200,204,301,302,303,307,308}"
 resend_sec="${HEALTHCHECK_RESEND_SEC:-1800}"
 attempts="${HEALTHCHECK_ATTEMPTS:-3}"
-retry_delay_sec="${HEALTHCHECK_RETRY_DELAY_SEC:-5}"
+retry_delay_sec="${HEALTHCHECK_RETRY_DELAY_SEC:-3}"
 service_name="${HEALTHCHECK_SERVICE:-home-warden-nginx.service}"
 socket_name="${HEALTHCHECK_SOCKET:-home-warden-nginx.socket}"
 state_file="${scratch_dir}/healthcheck.state"
@@ -122,7 +122,13 @@ if ((attempts > 5)); then
   attempts=5
 fi
 if [[ ! "${retry_delay_sec}" =~ ^[0-9]+$ ]]; then
-  retry_delay_sec=5
+  retry_delay_sec=3
+fi
+# curl takes a fractional timeout; the retry budget below needs whole seconds, rounded up.
+if [[ "${timeout_sec}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  timeout_budget_sec=$((10#${timeout_sec%%.*} + 1))
+else
+  timeout_budget_sec=6
 fi
 retry_delay_sec=$((10#${retry_delay_sec}))
 if ((retry_delay_sec > 10)); then
@@ -243,8 +249,9 @@ probe() {
         -o /dev/null -w '%{http_code}' \
         "${url}" 2>"${err}"
     )" || rc=$?
-    # A response that curl then failed to finish (HTTP 200 followed by a stall, exit 28) is not a pass.
-    if ((rc == 0)) && [[ -n "${code}" && "${code}" != "000" ]]; then
+    # A response that curl then failed to finish (HTTP 200 followed by a stall, exit 28) is not a pass, but an HTTP
+    # status that is not accepted fails at once whatever curl's exit code says.
+    if [[ -n "${code}" && "${code}" != "000" ]] && { ((rc == 0)) || ! status_ok "${code}"; }; then
       break
     fi
     msg="$(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g; s/ $//')"
@@ -262,7 +269,7 @@ probe() {
       backoff=$((retry_delay_sec * 2))
     fi
     pause=$((backoff + RANDOM % (retry_delay_sec / 2 + 1)))
-    if ((SECONDS - started + pause + timeout_sec > retry_budget_sec)); then
+    if ((SECONDS - started + pause + timeout_budget_sec > retry_budget_sec)); then
       _ok=0
       _detail="HTTPS probe failed for ${url} via 127.0.0.1 after ${attempt} attempt(s): ${trail}"
       _detail+=" (retry budget of ${retry_budget_sec}s reached)"
@@ -468,6 +475,10 @@ if [[ "${prev_status}" != "fail" || "${first_fail}" -le 0 ]]; then
   first_fail_detail="${detail}"
 fi
 
+# Every failing run records what nginx was doing, so the state file never loses it while the outage lasts.
+evidence="$(collect_evidence)"
+state_evidence="Attempts: ${detail}"$'\n'"${evidence}"
+
 should_alert=0
 if [[ "${prev_status}" != "fail" ]]; then
   should_alert=1
@@ -482,12 +493,11 @@ if ((should_alert)); then
   fi
   # Save the outage start before trying to mail it, so a failed delivery cannot restart the clock; last_alert stays
   # old (0 for a new outage), so the next run tries the mail again.
-  evidence="$(collect_evidence)"
   pre_alert="${last_alert}"
   if [[ "${prev_status}" != "fail" ]]; then
     pre_alert=0
   fi
-  write_state "fail" "${pre_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" "${evidence}"
+  write_state "fail" "${pre_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}"
   if send_mail "${subject_prefix} UNHEALTHY" \
     "home-warden on ${host_short} failed its health check at $(fmt_time "${now_epoch}").
 
@@ -504,11 +514,11 @@ Check: systemctl status ${service_name} ${socket_name}
 
 You get a mail when this changes, and another every ${resend_sec}s while it keeps failing.
 "; then
-    write_state "fail" "${now_epoch}" "${detail}" "${first_fail}" "${first_fail_detail}" "${evidence}"
+    write_state "fail" "${now_epoch}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}"
   else
     log_out "WARN: the UNHEALTHY mail could not be sent; it will be tried again on the next check"
   fi
 else
-  write_state "fail" "${last_alert}" "${detail}" "${first_fail}" "${first_fail_detail}"
+  write_state "fail" "${last_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}"
 fi
 exit 0

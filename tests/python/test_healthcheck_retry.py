@@ -20,6 +20,7 @@ step="${{step:-fail}}"
 case "$step" in
   ok) printf 200 ;;
   503) printf 503 ;;
+  503stall) echo "curl: (28) Operation timed out" >&2; printf 503; exit 28 ;;
   200stall) echo "curl: (28) Operation timed out" >&2; printf 200; exit 28 ;;
   *) echo "curl: ($step) Send failure: Broken pipe" >&2; printf 000; exit "$step" ;;
 esac
@@ -105,10 +106,10 @@ def test_the_pause_doubles_up_to_twice_the_base_with_bounded_jitter(tmp_path: Pa
         assert floor <= pause <= floor + 2
 
 
-def test_a_non_numeric_delay_falls_back_to_five_seconds(tmp_path: Path) -> None:
+def test_a_non_numeric_delay_falls_back_to_three_seconds(tmp_path: Path) -> None:
     run = _run(tmp_path, ["35", "ok"], {"HEALTHCHECK_RETRY_DELAY_SEC": "soon"})
 
-    assert 5 <= int(run.sleeps[0]) <= 7
+    assert 3 <= int(run.sleeps[0]) <= 4
 
 
 def test_the_attempt_count_is_capped_at_five(tmp_path: Path) -> None:
@@ -125,6 +126,41 @@ def test_no_retry_starts_when_it_could_end_past_the_budget(tmp_path: Path) -> No
     assert run.sleeps == []
     assert run.mail is not None
     assert "retry budget of 90s reached" in run.mail
+
+
+def test_an_unaccepted_status_that_curl_did_not_finish_fails_at_once(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["503stall", "ok"])
+
+    assert run.curl_calls == 1
+    assert run.mail is not None
+    assert "returned HTTP 503" in run.mail
+
+
+def test_a_fractional_timeout_still_counts_against_the_budget(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "ok"], {"HEALTHCHECK_TIMEOUT_SEC": "85.5", "HEALTHCHECK_RETRY_DELAY_SEC": "10"})
+
+    assert run.curl_calls == 1
+    assert run.mail is not None
+    assert "retry budget of 90s reached" in run.mail
+
+
+def test_the_default_pauses_confirm_an_outage_within_about_fifteen_seconds(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_RETRY_DELAY_SEC": ""})
+
+    pauses = [int(p) for p in run.sleeps]
+    assert len(pauses) == 2
+    assert sum(pauses) <= 15
+
+
+def test_the_state_file_keeps_the_attempts_and_the_evidence_while_the_alert_is_suppressed(tmp_path: Path) -> None:
+    first = _run(tmp_path, ["35", "35", "35"])
+    second = _run(tmp_path, ["35", "35", "35"])
+
+    assert first.mail is not None
+    for state in (first.state, second.state):
+        assert "last_evidence=Attempts: HTTPS probe failed" in state
+        assert "curl exit 35" in state
+        assert "Unit state: ActiveState=active" in state
 
 
 def test_an_http_200_that_curl_did_not_finish_is_retried(tmp_path: Path) -> None:
@@ -153,7 +189,9 @@ class _Run:
 
 def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = None) -> _Run:
     stubs = tmp_path / "bin"
-    stubs.mkdir()
+    stubs.mkdir(exist_ok=True)
+    (tmp_path / "curl-calls").unlink(missing_ok=True)
+    (tmp_path / "sleeps").unlink(missing_ok=True)
     (tmp_path / "curl-script").write_text("\n".join(script) + "\n")
     (stubs / "curl").write_text(_CURL.format(dir=tmp_path))
     (stubs / "systemctl").write_text(_SYSTEMCTL)
