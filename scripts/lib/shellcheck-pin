@@ -17,9 +17,11 @@
 # Environment:
 #   SHELLCHECK_PIN_BIN_DIR   Install directory. Default: /usr/local/bin when CI is set (installed with `sudo -n`),
 #                            ~/.cache/home-warden/bin otherwise (no sudo is ever run on a developer host).
-#   SHELLCHECK_PIN_TIMEOUT   Seconds a download may take (default 60).
+#   SHELLCHECK_PIN_TIMEOUT   Seconds each download attempt may take (default 60; curl makes up to 3 attempts).
 #
 # Layout: the pin and its digests first, then the helpers in the order the flow uses them.
+
+set -euo pipefail
 
 shellcheck_pin_version='0.12.0'
 declare -rA shellcheck_pin_sha256=(
@@ -49,6 +51,12 @@ shellcheck_pin_platform() {
       ;;
   esac
   printf '%s.%s\n' "${os}" "${arch}"
+}
+
+# The recorded SHA-256 of the release asset for a platform (a function so a test can stand in a digest for a tarball it
+# builds; the table itself is read-only).
+shellcheck_pin_expected_sha256() {
+  printf '%s\n' "${shellcheck_pin_sha256[$1]:-}"
 }
 
 shellcheck_pin_installed_version() {
@@ -83,7 +91,7 @@ shellcheck_pin_sha256_of() {
 shellcheck_pin_install() {
   local platform url tmpdir tarball want got dest member
   platform="$(shellcheck_pin_platform)" || return 1
-  want="${shellcheck_pin_sha256[${platform}]:-}"
+  want="$(shellcheck_pin_expected_sha256 "${platform}")"
   if [[ -z "${want}" ]]; then
     echo "ERROR: no recorded SHA-256 for shellcheck ${shellcheck_pin_version} on ${platform}" >&2
     return 1
@@ -106,7 +114,11 @@ shellcheck_pin_install() {
       "${platform}" "${shellcheck_pin_version}" "${want}" "${got}" >&2
     return 1
   fi
-  tar -xJf "${tarball}" -C "${tmpdir}" "${member}"
+  if ! tar -xJf "${tarball}" -C "${tmpdir}" "${member}"; then
+    rm -rf "${tmpdir}"
+    echo "ERROR: could not unpack ${member} from the shellcheck tarball (is xz installed?)" >&2
+    return 1
+  fi
   if [[ "${dest}" == '/usr/local/bin' ]]; then
     if ! sudo -n install -m 0755 "${tmpdir}/${member}" "${dest}/shellcheck"; then
       rm -rf "${tmpdir}"
@@ -114,12 +126,16 @@ shellcheck_pin_install() {
       return 1
     fi
   else
-    mkdir -p "${dest}"
-    install -m 0755 "${tmpdir}/${member}" "${dest}/shellcheck"
-    PATH="${dest}:${PATH}"
-    export PATH
+    if ! mkdir -p "${dest}" || ! install -m 0755 "${tmpdir}/${member}" "${dest}/shellcheck"; then
+      rm -rf "${tmpdir}"
+      echo "ERROR: could not install shellcheck into ${dest}" >&2
+      return 1
+    fi
   fi
   rm -rf "${tmpdir}"
+  # An older shellcheck earlier on PATH (apt's in /usr/bin, ahead of /usr/local/bin) must not win over the install.
+  PATH="${dest}:${PATH}"
+  export PATH
   hash -r 2>/dev/null || true
 }
 
@@ -131,7 +147,7 @@ shellcheck_pin_ensure() {
   if [[ "${installed}" != "${shellcheck_pin_version}" ]]; then
     # A copy installed by an earlier run is reused before downloading again.
     dir="$(shellcheck_pin_bin_dir 2>/dev/null)" || dir=''
-    if [[ -n "${dir}" && "${dir}" != '/usr/local/bin' && -x "${dir}/shellcheck" ]]; then
+    if [[ -n "${dir}" && -x "${dir}/shellcheck" ]]; then
       PATH="${dir}:${PATH}"
       export PATH
       hash -r 2>/dev/null || true

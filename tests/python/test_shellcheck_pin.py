@@ -5,6 +5,7 @@ newer release knows (SC2337, new in 0.12.0) passed CI and failed locally. The wr
 (checked against a recorded SHA-256) when the one on PATH is another version, and refuses to run when it cannot.
 """
 
+import hashlib
 import os
 import re
 import subprocess
@@ -57,6 +58,92 @@ def test_a_shellcheck_that_reports_no_version_is_replaced_and_a_failed_download_
 
     assert run.returncode != 0
     assert "shellcheck download failed" in run.stderr
+
+
+def test_a_tarball_with_the_recorded_digest_is_installed_and_becomes_the_shellcheck_that_runs(tmp_path: Path) -> None:
+    tarball = _fake_release(tmp_path)
+    digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+
+    run = _source_and_ensure(tmp_path, tarball, digest, old_version="0.9.0")
+
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.splitlines()[0] == f"shellcheck {_pinned_version()} (pinned)"
+    assert (tmp_path / "install" / "shellcheck").exists()
+    assert run.stdout.splitlines()[1] == str(tmp_path / "install" / "shellcheck")  # the install is first on PATH
+
+
+def test_a_copy_installed_by_an_earlier_run_is_reused_without_a_download(tmp_path: Path) -> None:
+    tarball = _fake_release(tmp_path)
+    installed = tmp_path / "install"
+    installed.mkdir()
+    (installed / "shellcheck").write_text(_shellcheck_stub(_pinned_version(), tmp_path))
+    (installed / "shellcheck").chmod(0o755)
+
+    run = _source_and_ensure(tmp_path, tarball, "0" * 64, old_version="0.9.0", download_works=False)
+
+    assert run.returncode == 0, run.stderr
+    assert f"shellcheck {_pinned_version()} (pinned)" in run.stdout
+
+
+def test_an_unpackable_tarball_names_the_cause(tmp_path: Path) -> None:
+    junk = tmp_path / "junk.tar.xz"
+    junk.write_bytes(b"not a tarball")
+    digest = hashlib.sha256(junk.read_bytes()).hexdigest()
+
+    run = _source_and_ensure(tmp_path, junk, digest, old_version="0.9.0")
+
+    assert run.returncode != 0
+    assert "could not unpack" in run.stderr
+
+
+def _fake_release(tmp_path: Path) -> Path:
+    """A tarball laid out like a shellcheck release whose binary reports the pinned version."""
+    root = tmp_path / "release" / f"shellcheck-v{_pinned_version()}"
+    root.mkdir(parents=True)
+    (root / "shellcheck").write_text(_shellcheck_stub(_pinned_version(), tmp_path))
+    (root / "shellcheck").chmod(0o755)
+    tarball = tmp_path / "release.tar.xz"
+    subprocess.run(["tar", "-cJf", str(tarball), "-C", str(tmp_path / "release"), root.name], check=True)
+    return tarball
+
+
+def _shellcheck_stub(version: str, tmp_path: Path) -> str:
+    return (
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--version" ]]; then\n'
+        f'  printf "ShellCheck\\nversion: {version}\\n"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'echo "$*" >>"{tmp_path}/shellcheck-calls"\n'
+    )
+
+
+def _source_and_ensure(
+    tmp_path: Path, tarball: Path, digest: str, *, old_version: str, download_works: bool = True
+) -> subprocess.CompletedProcess:
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "shellcheck").write_text(_shellcheck_stub(old_version, tmp_path))
+    (stubs / "curl").write_text(
+        "#!/usr/bin/env bash\n"
+        'while [[ $# -gt 0 ]]; do [[ "$1" == "-o" ]] && out="$2"; shift; done\n'
+        + (f'cp "{tarball}" "$out"\n' if download_works else "exit 22\n")
+    )
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    script = (
+        f"source {PIN_LIB}\n"
+        f'shellcheck_pin_expected_sha256() {{ echo "{digest}"; }}\n'
+        "shellcheck_pin_ensure\n"
+        "command -v shellcheck\n"
+    )
+    env = {
+        **{k: v for k, v in os.environ.items() if k != "CI"},
+        "HOME": str(tmp_path / "home"),
+        "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+        "SHELLCHECK_PIN_BIN_DIR": str(tmp_path / "install"),
+    }
+    return subprocess.run(["bash", "-c", script], capture_output=True, env=env, text=True, timeout=60)
 
 
 def _pinned_version() -> str:
