@@ -124,7 +124,8 @@ fi
 if [[ ! "${retry_delay_sec}" =~ ^[0-9]+$ ]]; then
   retry_delay_sec=3
 fi
-# curl takes a fractional timeout; the retry budget below needs whole seconds, rounded up.
+# curl takes a fractional timeout; the retry budget below needs whole seconds: the integer part plus one, so a
+# fraction is never undercounted (a whole-number timeout of 5 counts as 6, on the safe side).
 if [[ "${timeout_sec}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   timeout_budget_sec=$((10#${timeout_sec%%.*} + 1))
 else
