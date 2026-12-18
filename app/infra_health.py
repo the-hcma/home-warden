@@ -139,7 +139,7 @@ def _alert_on_changes(
     # changes is a handful of deliveries. A kind with a single row keeps its own subject. Mail is bounded: past
     # `deadline` (monotonic) nothing more is sent and the state stays as it was for what is left, so the next run sends
     # it; each delivered mail is saved at once, so a unit stopped in the middle of a long batch does not repeat what
-    # already went out. Kinds go in the order new failures, recoveries, resolved problems, resends, so a run that stops
+    # a saved checkpoint covers (a stop after a mail went out and before its save can send that last batch again). Kinds go in the order new failures, recoveries, resolved problems, resends, so a run that stops
     # at its deadline never leaves a first notice behind for the sake of a repeat.
     pending: dict[str, list[_Notice]] = {kind: [] for kind in _NOTICE_KINDS}
 
