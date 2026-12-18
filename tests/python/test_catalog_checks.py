@@ -687,6 +687,103 @@ def test_check_upstream_ok() -> None:
     assert "responded HTTP 200" in result.detail
 
 
+class _StatusResponse:
+    def __init__(self, code: int) -> None:
+        self._code = code
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def getcode(self) -> int:
+        return self._code
+
+
+def _upstream_with_health(health: object) -> dict:
+    return {
+        "kind": "proxy",
+        "upstream": {"scheme": "http", "host": "10.0.0.5", "port": 8080, "path": "/"},
+        "health": health,
+    }
+
+
+def _urlopen_by_path(statuses: dict[str, int]):
+    """A urlopen stub answering with the status registered for the request's path (an error status raises, as urllib
+    does)."""
+
+    def _urlopen(req, timeout=None, context=None):
+        code = statuses[req.full_url.split(":8080", 1)[1]]
+        if code >= 400:
+            raise urllib.error.HTTPError(req.full_url, code, "error", email.message.Message(), None)
+        return _StatusResponse(code)
+
+    return _urlopen
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expect", "status", "detail"),
+    [
+        ({"/": 200, "/v1/ui/state": 200}, "2xx", "ok", "/v1/ui/state responded HTTP 200"),
+        ({"/": 200, "/v1/ui/state": 500}, "2xx", "fail", "/v1/ui/state responded HTTP 500, expected 2xx"),
+        ({"/": 200, "/v1/ui/state": 302}, "2xx", "fail", "responded HTTP 302, expected 2xx"),
+        ({"/": 200, "/v1/ui/state": 401}, "non-5xx", "ok", "/v1/ui/state responded HTTP 401"),
+        ({"/": 200, "/v1/ui/state": 503}, "non-5xx", "fail", "responded HTTP 503, expected non-5xx"),
+    ],
+)
+def test_check_upstream_probes_the_health_path(statuses: dict[str, int], expect: str, status: str, detail: str) -> None:
+    service = _upstream_with_health({"path": "/v1/ui/state", "expect": expect})
+    with patch("socket.create_connection"), patch("urllib.request.urlopen", side_effect=_urlopen_by_path(statuses)):
+        result = check_upstream("svc", service, timeout=1)
+
+    assert result.status == status
+    assert detail in result.detail
+
+
+def test_check_upstream_health_defaults_to_two_hundreds() -> None:
+    service = _upstream_with_health({"path": "/health"})
+    with (
+        patch("socket.create_connection"),
+        patch("urllib.request.urlopen", side_effect=_urlopen_by_path({"/": 200, "/health": 500})),
+    ):
+        assert check_upstream("svc", service, timeout=1).status == "fail"
+
+
+def test_check_upstream_health_probe_failure_is_a_fail() -> None:
+    service = _upstream_with_health({"path": "/health"})
+
+    def _urlopen(req, timeout=None, context=None):
+        if req.full_url.endswith("/health"):
+            raise urllib.error.URLError("timed out")
+        return _StatusResponse(200)
+
+    with patch("socket.create_connection"), patch("urllib.request.urlopen", side_effect=_urlopen):
+        result = check_upstream("svc", service, timeout=1)
+
+    assert result.status == "fail"
+    assert "health probe" in result.detail
+
+
+def test_check_upstream_without_health_still_counts_a_5xx_as_up() -> None:
+    service = {"kind": "proxy", "upstream": {"scheme": "http", "host": "10.0.0.5", "port": 8080, "path": "/"}}
+    with patch("socket.create_connection"), patch("urllib.request.urlopen", side_effect=_urlopen_by_path({"/": 500})):
+        result = check_upstream("svc", service, timeout=1)
+
+    assert result.status == "ok"
+    assert "responded HTTP 500" in result.detail
+
+
+@pytest.mark.parametrize("health", ["/health", {}, {"path": "health"}, {"path": "/h", "expect": "3xx"}])
+def test_check_upstream_reports_an_unusable_health_block(health: object) -> None:
+    with patch("socket.create_connection"), patch("urllib.request.urlopen") as mock_urlopen:
+        result = check_upstream("svc", _upstream_with_health(health), timeout=1)
+
+    assert result.status == "fail"
+    assert "health" in result.detail
+    mock_urlopen.assert_not_called()
+
+
 def test_check_upstream_ipv6_host_bracketed() -> None:
     service = {"kind": "proxy", "upstream": {"scheme": "http", "host": "::1", "port": 7990, "path": "/"}}
     with (

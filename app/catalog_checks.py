@@ -11,7 +11,10 @@ the-hcma/home-warden#57, #110, #160):
                    have an A/AAAA record for upstream.host (the private/
                    local name nginx's own proxy_pass depends on)?
   4. upstream   -- for proxy services, is upstream.host:port accepting
-                   connections and responding to an HTTP request?
+                   connections and responding to an HTTP request? With an
+                   optional `health` block ({"path", "expect"}), does the
+                   backend also answer that path with an acceptable status
+                   (#380)?
   5. client_cert -- for mTLS-gated vhosts, are the client CA bundle and
                    CRL nginx loads present, signed by each other, and not
                    about to expire?
@@ -879,6 +882,41 @@ def _addresses_to_connect(host: str, timeout: float) -> list[str]:
     return addresses
 
 
+HEALTH_EXPECTATIONS = ("2xx", "non-5xx")
+
+
+def health_problem(health: object) -> str | None:
+    """Why a service's optional `health` block cannot be used, or None when it is absent or valid (#380)."""
+    if health is None:
+        return None
+    if not isinstance(health, dict):
+        return f"health must be an object, got {type(health).__name__}"
+    path = health.get("path")
+    if not isinstance(path, str) or not path.startswith("/"):
+        return "health.path must be a string starting with '/'"
+    expect = health.get("expect", "2xx")
+    if expect not in HEALTH_EXPECTATIONS:
+        return f"health.expect must be one of {', '.join(HEALTH_EXPECTATIONS)}, got {expect!r}"
+    return None
+
+
+def _http_status(url: str, timeout: float, ctx: ssl.SSLContext | None) -> int:
+    """GET `url` and return the HTTP status, an error status included. Anything else (a refused connection, a
+    listener that does not speak HTTP) raises."""
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.getcode()
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def _status_matches(code: int, expect: str) -> bool:
+    if expect == "non-5xx":
+        return code < 500
+    return 200 <= code < 300
+
+
 def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
     if service.get("kind") != "proxy":
         return CheckResult(name, "upstream", "skip", f"kind={service.get('kind')!r}, no upstream to probe")
@@ -898,7 +936,13 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
     scheme = upstream.get("scheme", "http")
     path = upstream.get("path", "/")
     bracketed_host = f"[{host}]" if ":" in host else host
-    url = f"{scheme}://{bracketed_host}:{port}{path}"
+    base = f"{scheme}://{bracketed_host}:{port}"
+    url = f"{base}{path}"
+
+    health = service.get("health")
+    problem = health_problem(health)
+    if problem:
+        return CheckResult(name, "upstream", "fail", problem)
 
     ctx = None
     if scheme == "https":
@@ -908,14 +952,8 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
         # own proxy_pass already has toward this upstream.
         ctx = ssl._create_unverified_context()  # internal-only probe, see comment above
 
-    req = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            code = resp.getcode()
-    except urllib.error.HTTPError as e:
-        # Any HTTP response -- even an error status -- proves something is
-        # listening and answering, which is what this dimension checks for.
-        code = e.code
+        code = _http_status(url, timeout, ctx)
     except Exception as e:
         # Broad on purpose, mirroring check_dns: a listener that's up but
         # doesn't speak HTTP (e.g. a TLS port, or any non-HTTP service)
@@ -924,7 +962,27 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
         # what this dimension exists to catch), not an unhandled crash.
         return CheckResult(name, "upstream", "fail", f"TCP connect ok but HTTP probe to {url} failed: {e}")
 
-    return CheckResult(name, "upstream", "ok", f"{url} responded HTTP {code}")
+    if not health:
+        # Any HTTP response -- even an error status -- proves something is listening and answering, which is what
+        # this dimension checks for without a `health` block (#380).
+        return CheckResult(name, "upstream", "ok", f"{url} responded HTTP {code}")
+
+    health_url = f"{base}{health['path']}"
+    expect = health.get("expect", "2xx")
+    try:
+        health_code = _http_status(health_url, timeout, ctx)
+    except Exception as e:
+        return CheckResult(
+            name, "upstream", "fail", f"{url} responded HTTP {code}, but health probe to {health_url} failed: {e}"
+        )
+    if not _status_matches(health_code, expect):
+        return CheckResult(name, "upstream", "fail", f"{health_url} responded HTTP {health_code}, expected {expect}")
+    return CheckResult(
+        name,
+        "upstream",
+        "ok",
+        f"{url} responded HTTP {code}; {health_url} responded HTTP {health_code} (expected {expect})",
+    )
 
 
 def list_cloudflare_records(

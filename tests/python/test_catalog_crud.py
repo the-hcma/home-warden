@@ -123,6 +123,53 @@ def test_validate_service_accepts_a_valid_static_entry() -> None:
     assert validated["static"] == {"root": "/srv/site", "listing_path": "/browse"}
 
 
+def _proxy_with_health(health: object) -> dict:
+    return {
+        "kind": "proxy",
+        "name": "db",
+        "server_name": "db.example.com",
+        "upstream": {"host": "127.0.0.1", "port": 8000},
+        "health": health,
+    }
+
+
+def test_validate_service_accepts_a_health_block() -> None:
+    validated = validate_service(_proxy_with_health({"path": "/v1/ui/state", "expect": "non-5xx"}))
+
+    assert validated["health"] == {"path": "/v1/ui/state", "expect": "non-5xx"}
+
+
+def test_validate_service_accepts_a_health_block_without_expect() -> None:
+    assert validate_service(_proxy_with_health({"path": "/health"}))["health"] == {"path": "/health"}
+
+
+@pytest.mark.parametrize(
+    ("health", "message"),
+    [
+        ("/health", "health must be an object"),
+        ({}, "health.path must be a string starting with '/'"),
+        ({"path": "health"}, "health.path must be a string starting with '/'"),
+        ({"path": "/health", "expect": "3xx"}, "health.expect must be one of 2xx, non-5xx"),
+    ],
+)
+def test_validate_service_rejects_a_malformed_health_block(health: object, message: str) -> None:
+    with pytest.raises(CatalogValidationError, match=message):
+        validate_service(_proxy_with_health(health))
+
+
+def test_validate_service_rejects_a_health_block_on_a_static_entry() -> None:
+    service = {
+        "kind": "static",
+        "name": "assets",
+        "server_name": "assets.example.com",
+        "static": {"root": "/srv/site"},
+        "health": {"path": "/health"},
+    }
+
+    with pytest.raises(CatalogValidationError, match="only valid for kind 'proxy'"):
+        validate_service(service)
+
+
 def test_validate_service_rejects_a_static_entry_missing_root() -> None:
     service = {
         "kind": "static",
