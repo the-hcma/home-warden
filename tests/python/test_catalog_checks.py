@@ -784,6 +784,25 @@ def test_check_upstream_health_root_redirect_to_an_unreachable_name_does_not_fai
     assert result.status == "ok"
 
 
+@pytest.mark.parametrize(("forward", "expected_host"), [(True, "db.example.com"), (False, None), (None, None)])
+def test_check_upstream_root_probe_forwards_the_public_host_only_when_nginx_does(
+    health_server, forward: bool | None, expected_host: str | None
+) -> None:
+    service = _upstream_with_health(health_server, None)
+    service.pop("health")
+    service["server_name"] = "db.example.com"
+    if forward is not None:
+        service["forward_host_header"] = forward
+
+    assert check_upstream("svc", service, 2).status == "ok"
+
+    root_host = health_server.hosts[-1]
+    if expected_host is None:
+        assert root_host.startswith("127.0.0.1:")
+    else:
+        assert root_host == expected_host
+
+
 def test_check_upstream_health_defaults_to_two_hundreds(health_server) -> None:
     health_server.routes["/health"] = (500, None)
 

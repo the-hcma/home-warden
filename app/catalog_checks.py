@@ -978,10 +978,13 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
         # own proxy_pass already has toward this upstream.
         ctx = ssl._create_unverified_context()  # internal-only probe, see comment above
 
+    # nginx sends the public name as Host when forward_host_header is on, so a virtual-hosted backend (Sure rejects an
+    # unknown host with a blocked-host error) answers the probe the way it does for real traffic (#373).
+    forwarded_host = service.get("server_name") if service.get("forward_host_header") is True else None
     try:
         # With a `health` block the root only has to answer: a redirect it returns is not followed, so one that points
         # at an unreachable public name cannot fail the probe before the configured path is asked.
-        code = _http_status(url, timeout, ctx, follow_redirects=not health)
+        code = _http_status(url, timeout, ctx, follow_redirects=not health, host_header=forwarded_host)
     except Exception as e:
         # Broad on purpose, mirroring check_dns: a listener that's up but
         # doesn't speak HTTP (e.g. a TLS port, or any non-HTTP service)
@@ -998,9 +1001,6 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
     health_url = f"{base}{health['path']}"
     expect = health.get("expect", "2xx")
     try:
-        # nginx sends the public name as Host when forward_host_header is on, so a virtual-hosted backend answers
-        # the health path the way it does for real traffic.
-        forwarded_host = service.get("server_name") if service.get("forward_host_header") is True else None
         health_code = _http_status(health_url, timeout, ctx, follow_redirects=False, host_header=forwarded_host)
     except Exception as e:
         return CheckResult(
