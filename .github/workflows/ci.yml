@@ -89,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     # The work is ~15s, but the apt step below sits on a mirror that is sometimes slow: .github/ci/apt-install retries it
     # inside a 300s budget (a 20s `apt-get update` cap failed with exit 124 in the merge queue, #201), so the job and the
-    # step get that budget plus the work, and stay bounded; the shellcheck step adds its own 8 minutes for the pinned download, so the job keeps margin above both steps (7 + 8).
+    # step get that budget plus the work, and stay bounded; the shellcheck step adds its own 8 minutes for the pinned download, so the job keeps margin above its three bounded steps (7 + 8 + 2).
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
