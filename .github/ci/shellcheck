@@ -147,7 +147,7 @@ ci_shellcheck_bin_dir() {
 }
 
 ci_shellcheck_install() {
-  local arch os version url tmpdir tarball member dest_dir attempt http_code
+  local arch os version url tmpdir tarball member dest_dir attempt http_code curl_rc
   os="$(ci_shellcheck_release_os)"
   arch="$(ci_shellcheck_release_arch)"
   version="${SHELLCHECK_VERSION:-$ci_shellcheck_version}"
@@ -159,8 +159,14 @@ ci_shellcheck_install() {
 
   for attempt in $(seq 1 "$ci_shellcheck_download_retries"); do
     http_code=''
-    http_code="$(curl -fSL --retry 2 --retry-delay 1 -o "$tarball" -w '%{http_code}' "$url" 2>/dev/null || true)"
-    if [[ "$http_code" == '200' ]] \
+    curl_rc=0
+    # Bounded in time as well as in attempts: a stalled connection must fail the attempt, not hang the job.
+    # No curl-level --retry: this loop is the only retry layer, so the worst case is
+    # attempts x --max-time (3 x 120s) plus the backoff, not a multiple of it.
+    # A timeout after the 200 line leaves a partial file, so curl's own status must be 0 too.
+    http_code="$(curl -fSL --connect-timeout 20 --max-time 120 \
+      -o "$tarball" -w '%{http_code}' "$url" 2>/dev/null)" || curl_rc=$?
+    if (( curl_rc == 0 )) && [[ "$http_code" == '200' ]] \
       && [[ -s "$tarball" ]] \
       && grep -qi 'xz' < <(file -b "$tarball"); then
       # A checksum mismatch is not transient — fail immediately, do not retry.

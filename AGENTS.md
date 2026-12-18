@@ -64,7 +64,9 @@ Systemd-managed **nginx** reverse proxy + certbot runner for home services.
 
 ## Linting
 
-- **`shellcheck`** is mandatory for scripts under `scripts/` (and tests when present). CI and `pre-pr-checks` run it through `.github/ci/shellcheck`, a verbatim copy of the org canonical wrapper (`scripts/lib/ci-shellcheck` in repository-helpers) that installs the pinned release (SHA-256 verified) instead of apt's shellcheck; never edit it here, re-sync it with `github-repo-lint --apply-fix` (it covers `scripts/*`, `scripts/lib/*` and `tests/*`; `bash -n` stays in the `bash-n` job of `pre-pr-checks`).
+- **`shellcheck`** is mandatory for scripts under `scripts/` (and tests when present).
+- CI and `pre-pr-checks` run shellcheck through `.github/ci/shellcheck`, a verbatim copy of the org canonical wrapper (`scripts/lib/ci-shellcheck` in repository-helpers) that installs the pinned release with a verified SHA-256, never apt's. Do not edit it here: re-sync it with `github-repo-lint --apply-fix`.
+- The wrapper covers `scripts/*`, `scripts/lib/*` and `tests/*`; the CI step after it runs `bash -n` over the bash files in `scripts/` and `scripts/lib/`.
 - Zero findings at the `info` level (`shellcheck -S info`) is the bar.
 - No `# shellcheck disable=` suppressions unless unavoidable; every suppression needs a comment explaining why.
 - Key rules that are always errors:

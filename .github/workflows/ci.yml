@@ -117,6 +117,11 @@ jobs:
           .github/ci/apt-install nginx
           nginx -t -c "$PWD/nginx/nginx.conf"
           .github/ci/shellcheck
+          for f in scripts/* scripts/lib/*; do
+            [[ -f "$f" ]] || continue
+            read -r first <"$f" || first=''
+            [[ "$first" == '#!'*bash* ]] && bash -n "$f"
+          done
 
   python-static:
     name: Python lint & format checks
