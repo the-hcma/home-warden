@@ -11,6 +11,7 @@
 #   HEALTHCHECK_OK_STATUSES  default: 200,204,301,302,303,307,308
 #   HEALTHCHECK_ATTEMPTS     default: 3 (probes before a connection-level failure counts as an outage)
 #   HEALTHCHECK_RETRY_DELAY_SEC  default: 3 (base pause between those probes: doubles up to 2x, plus jitter; 0 = none)
+#   HEALTHCHECK_BUDGET_SEC   default: 20, at most 90 (no retry starts that could end past this many seconds)
 #   HEALTHCHECK_RESEND_SEC   default: 1800 (re-alert while still failing)
 #   HEALTHCHECK_SERVICE      default: home-warden-nginx.service
 #   HEALTHCHECK_SOCKET       default: home-warden-nginx.socket
@@ -26,8 +27,10 @@
 # one handshake while a worker exits or a reload runs. Only when every attempt fails is the host unhealthy. An HTTP
 # status that is not accepted, a failed unit and a missing socket fail at once. A probe that failed and then passed
 # prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to healthcheck.log, without mail. The retries are capped:
-# at most 5 attempts, a base pause of at most 10 seconds, and no new attempt that could end past a 90 second budget,
-# which keeps a full outage inside the unit's TimeoutStartSec (2 minutes) so the mail still goes out.
+# at most 5 attempts, a base pause of at most 10 seconds, and no new attempt that could end past
+# HEALTHCHECK_BUDGET_SEC (default 20, at most 90, which keeps a full outage inside the unit's TimeoutStartSec of
+# 2 minutes so the mail still goes out). With the defaults a refused or reset connection is confirmed in 9 to 13
+# seconds, and probes that each time out stop after two attempts, at about 13 to 15 seconds.
 # The UNHEALTHY mail carries every attempt's curl exit code and message, the nginx unit state and the last 20 lines
 # of its journal.
 #
@@ -63,6 +66,7 @@ ok_statuses="${HEALTHCHECK_OK_STATUSES:-200,204,301,302,303,307,308}"
 resend_sec="${HEALTHCHECK_RESEND_SEC:-1800}"
 attempts="${HEALTHCHECK_ATTEMPTS:-3}"
 retry_delay_sec="${HEALTHCHECK_RETRY_DELAY_SEC:-3}"
+retry_budget_sec="${HEALTHCHECK_BUDGET_SEC:-20}"
 service_name="${HEALTHCHECK_SERVICE:-home-warden-nginx.service}"
 socket_name="${HEALTHCHECK_SOCKET:-home-warden-nginx.socket}"
 state_file="${scratch_dir}/healthcheck.state"
@@ -135,7 +139,13 @@ retry_delay_sec=$((10#${retry_delay_sec}))
 if ((retry_delay_sec > 10)); then
   retry_delay_sec=10
 fi
-readonly retry_budget_sec=90
+if [[ ! "${retry_budget_sec}" =~ ^[0-9]+$ ]]; then
+  retry_budget_sec=20
+fi
+retry_budget_sec=$((10#${retry_budget_sec}))
+if ((retry_budget_sec > 90)); then
+  retry_budget_sec=90
+fi
 
 mkdir -p "${scratch_dir}"
 : >>"${log_file}" 2>/dev/null || true
@@ -253,6 +263,11 @@ probe() {
     # A response that curl then failed to finish (HTTP 200 followed by a stall, exit 28) is not a pass, but an HTTP
     # status that is not accepted fails at once whatever curl's exit code says.
     if [[ -n "${code}" && "${code}" != "000" ]] && { ((rc == 0)) || ! status_ok "${code}"; }; then
+      if ((rc != 0)); then
+        # The final answer is an unaccepted status that curl then failed to finish: keep its exit code and message.
+        msg="$(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g; s/ $//')"
+        trail+="${trail:+; }attempt ${attempt}: HTTP ${code}, curl exit ${rc}: ${msg}"
+      fi
       break
     fi
     msg="$(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g; s/ $//')"

@@ -120,7 +120,11 @@ def test_the_attempt_count_is_capped_at_five(tmp_path: Path) -> None:
 
 
 def test_no_retry_starts_when_it_could_end_past_the_budget(tmp_path: Path) -> None:
-    run = _run(tmp_path, ["35", "ok"], {"HEALTHCHECK_TIMEOUT_SEC": "85", "HEALTHCHECK_RETRY_DELAY_SEC": "10"})
+    run = _run(
+        tmp_path,
+        ["35", "ok"],
+        {"HEALTHCHECK_TIMEOUT_SEC": "85", "HEALTHCHECK_RETRY_DELAY_SEC": "10", "HEALTHCHECK_BUDGET_SEC": "90"},
+    )
 
     assert run.curl_calls == 1
     assert run.sleeps == []
@@ -136,8 +140,29 @@ def test_an_unaccepted_status_that_curl_did_not_finish_fails_at_once(tmp_path: P
     assert "returned HTTP 503" in run.mail
 
 
+def test_the_default_budget_stops_retries_that_each_time_out(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_TIMEOUT_SEC": "15", "HEALTHCHECK_RETRY_DELAY_SEC": "3"})
+
+    # The first pause (3 to 4) plus a 16 second allowance fits in 20 (the stub curl takes no time).
+    # The next pause (6 to 7) no longer does.
+    assert run.curl_calls == 2
+    assert run.mail is not None
+    assert "retry budget of 20s reached" in run.mail
+
+
+def test_the_final_attempts_curl_diagnostics_are_kept_with_an_unaccepted_status(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "503stall"])
+
+    assert run.mail is not None
+    assert "attempt 2: HTTP 503, curl exit 28: curl: (28) Operation timed out" in run.mail
+
+
 def test_a_fractional_timeout_still_counts_against_the_budget(tmp_path: Path) -> None:
-    run = _run(tmp_path, ["35", "ok"], {"HEALTHCHECK_TIMEOUT_SEC": "85.5", "HEALTHCHECK_RETRY_DELAY_SEC": "10"})
+    run = _run(
+        tmp_path,
+        ["35", "ok"],
+        {"HEALTHCHECK_TIMEOUT_SEC": "85.5", "HEALTHCHECK_RETRY_DELAY_SEC": "10", "HEALTHCHECK_BUDGET_SEC": "90"},
+    )
 
     assert run.curl_calls == 1
     assert run.mail is not None
