@@ -610,3 +610,44 @@ def test_new_failures_go_out_before_recoveries_and_resends() -> None:
         "ntp 192.0.2.1 recovered",
         "ntp 192.0.2.2 is failing",
     ]
+
+
+def test_several_resolved_catalog_problems_are_one_mail_with_a_readable_line_each() -> None:
+    from app import infra_health
+
+    state = {
+        "catalog::first problem": {"last_status": "bad", "detail": "first problem"},
+        "catalog::second problem": {"last_status": "bad", "detail": "second problem"},
+    }
+    with patch("app.infra_health._send_alert", return_value=True) as send:
+        infra_health._alert_on_changes(
+            [], state, alert_to="ops@example.test", now=1.0, resend_seconds=_RESEND, smtp_config=None
+        )
+
+    assert send.call_count == 1
+    assert (
+        send.call_args.kwargs["subject"]
+        == "home-warden infrastructure: 2 problems reading the served config are resolved"
+    )
+    body = send.call_args.kwargs["body"]
+    assert "- catalog: first problem" in body and "- catalog: second problem" in body
+    assert "catalog::" not in body
+    assert state == {}
+
+
+def test_several_resends_are_one_mail_that_says_they_are_still_failing() -> None:
+    from app import infra_health
+
+    state = {f"ntp:192.0.2.{i}": {"last_status": "bad", "last_alert_epoch": 0.0} for i in (1, 2)}
+    with patch("app.infra_health._send_alert", return_value=True) as send:
+        infra_health._alert_on_changes(
+            _results(("192.0.2.1", "fail"), ("192.0.2.2", "fail")),
+            state,
+            alert_to="ops@example.test",
+            now=_RESEND + 1,
+            resend_seconds=_RESEND,
+            smtp_config=None,
+        )
+
+    assert send.call_count == 1
+    assert send.call_args.kwargs["subject"] == "home-warden infrastructure: 2 checks are still failing"

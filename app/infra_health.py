@@ -189,8 +189,11 @@ def _alert_on_changes(
             # be read, so it is announced as resolved only by a run whose read of the catalog is complete.
             continue
         if key.startswith(f"{ROLE_CATALOG}:") and entry.get("last_status") == "bad":
+            role, address, _ = key.split(":", 2)
             pending["resolved"].append(
-                _Notice(label=key, detail=str(entry.get("detail", "")), apply=_drop_key(state, key))
+                _Notice(
+                    label=f"{role} {address}".strip(), detail=str(entry.get("detail", "")), apply=_drop_key(state, key)
+                )
             )
             continue
         del state[key]
