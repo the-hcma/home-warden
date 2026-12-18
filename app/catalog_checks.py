@@ -982,9 +982,11 @@ def check_upstream(name: str, service: dict, timeout: float) -> CheckResult:
     # unknown host with a blocked-host error) answers the probe the way it does for real traffic (#373).
     forwarded_host = service.get("server_name") if service.get("forward_host_header") is True else None
     try:
-        # With a `health` block the root only has to answer: a redirect it returns is not followed, so one that points
-        # at an unreachable public name cannot fail the probe before the configured path is asked.
-        code = _http_status(url, timeout, ctx, follow_redirects=not health, host_header=forwarded_host)
+        # With a `health` block, or a forwarded Host, the root only has to answer: a redirect is not followed, because a
+        # virtual-hosted backend builds it from the forwarded Host, so it points at the public name and would leave the
+        # internal upstream before the configured path is asked.
+        follow = not health and forwarded_host is None
+        code = _http_status(url, timeout, ctx, follow_redirects=follow, host_header=forwarded_host)
     except Exception as e:
         # Broad on purpose, mirroring check_dns: a listener that's up but
         # doesn't speak HTTP (e.g. a TLS port, or any non-HTTP service)

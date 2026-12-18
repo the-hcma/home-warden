@@ -83,6 +83,21 @@ def test_an_unaccepted_http_status_fails_at_once(tmp_path: Path) -> None:
     assert "returned HTTP 503" in run.mail
 
 
+def test_a_failed_attempt_is_kept_when_the_last_answer_is_an_unaccepted_status(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "503"])
+
+    assert run.mail is not None
+    assert "returned HTTP 503" in run.mail
+    assert "earlier: attempt 1: curl exit 35" in run.mail
+
+
+def test_an_attempt_count_with_a_leading_zero_is_decimal(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "35", "35", "35", "35", "35", "35", "35", "ok"], {"HEALTHCHECK_ATTEMPTS": "08"})
+
+    assert run.curl_calls == 8
+    assert run.mail is not None
+
+
 def test_the_attempt_count_follows_its_env_override(tmp_path: Path) -> None:
     run = _run(tmp_path, ["35", "35", "35", "ok"], {"HEALTHCHECK_ATTEMPTS": "4"})
 
@@ -112,7 +127,7 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
         stub.chmod(0o755)
     scratch = tmp_path / "scratch"
     env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if not k.startswith("HEALTHCHECK_") and k != "INVOCATION_ID"},
         "HEALTHCHECK_EMAIL_TO": "ops@example.com",
         "HEALTHCHECK_RETRY_DELAY_SEC": "0",
         "HOME_WARDEN_SKIP_HOST_GUARD": "1",

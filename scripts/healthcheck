@@ -10,7 +10,7 @@
 #   HEALTHCHECK_CONNECT_TIMEOUT_SEC  default: 3 (TCP + TLS handshake to 127.0.0.1)
 #   HEALTHCHECK_OK_STATUSES  default: 200,204,301,302,303,307,308
 #   HEALTHCHECK_ATTEMPTS     default: 3 (probes before a connection-level failure counts as an outage)
-#   HEALTHCHECK_RETRY_DELAY_SEC  default: 5 (pause between those probes)
+#   HEALTHCHECK_RETRY_DELAY_SEC  default: 5 (base pause between those probes: doubles up to 2x, plus jitter; 0 = none)
 #   HEALTHCHECK_RESEND_SEC   default: 1800 (re-alert while still failing)
 #   HEALTHCHECK_SERVICE      default: home-warden-nginx.service
 #   HEALTHCHECK_SOCKET       default: home-warden-nginx.socket
@@ -111,12 +111,15 @@ if [[ ! "${resend_sec}" =~ ^[0-9]+$ ]]; then
   resend_sec=1800
 fi
 
-if [[ ! "${attempts}" =~ ^[0-9]+$ ]] || ((attempts < 1)); then
+# 10# keeps a leading zero ("08") from being read as octal by the arithmetic below.
+if [[ ! "${attempts}" =~ ^[0-9]+$ ]] || ((10#${attempts} < 1)); then
   attempts=3
 fi
+attempts=$((10#${attempts}))
 if [[ ! "${retry_delay_sec}" =~ ^[0-9]+$ ]]; then
   retry_delay_sec=5
 fi
+retry_delay_sec=$((10#${retry_delay_sec}))
 
 mkdir -p "${scratch_dir}"
 : >>"${log_file}" 2>/dev/null || true
@@ -167,8 +170,8 @@ idle_start=0
 blip_attempts=0
 blip_code=""
 
-# curl exit codes that mean the connection broke, not that the server answered: couldn't connect, timed out, send
-# failure, empty reply, receive failure.
+# curl exit codes that mean the connection broke, not that the server answered: 7 couldn't connect, 28 timed out,
+# 35 TLS handshake failed, 52 empty reply, 56 receive failure.
 retryable_curl_exit() {
   case "$1" in
     7 | 28 | 35 | 52 | 56) return 0 ;;
@@ -218,7 +221,7 @@ probe() {
   fi
 
   local url="https://${probe_host}${url_path}"
-  local code err rc attempt=1 trail="" first_rc="" msg
+  local code err rc attempt=1 trail="" first_rc="" msg backoff
   err="$(mktemp)"
   blip_attempts=0
   blip_code=""
@@ -242,8 +245,13 @@ probe() {
       rm -f "${err}"
       return 0
     fi
+    # Backoff capped at twice the base, plus up to half the base of jitter; a base of 0 never sleeps.
+    backoff=$((retry_delay_sec * attempt))
+    if ((backoff > retry_delay_sec * 2)); then
+      backoff=$((retry_delay_sec * 2))
+    fi
     attempt=$((attempt + 1))
-    sleep "${retry_delay_sec}"
+    sleep "$((backoff + RANDOM % (retry_delay_sec / 2 + 1)))"
   done
   rm -f "${err}"
   if ((attempt > 1)); then
@@ -253,6 +261,9 @@ probe() {
   if ! status_ok "${code}"; then
     _ok=0
     _detail="HTTPS ${url} returned HTTP ${code} (ok statuses: ${ok_statuses})"
+    if [[ -n "${trail}" ]]; then
+      _detail+="; earlier: ${trail}"
+    fi
     return 0
   fi
   _detail="ok service=${service_name} https=${url} status=${code}"

@@ -784,6 +784,19 @@ def test_check_upstream_health_root_redirect_to_an_unreachable_name_does_not_fai
     assert result.status == "ok"
 
 
+def test_check_upstream_root_redirect_is_not_followed_without_a_health_block(health_server) -> None:
+    health_server.routes["/"] = (302, "http://127.0.0.1:1/unreachable")
+    service = _upstream_with_health(health_server, None)
+    service.pop("health")
+    service["server_name"] = "db.example.com"
+    service["forward_host_header"] = True
+
+    result = check_upstream("svc", service, 2)
+
+    assert result.status == "ok"
+    assert "responded HTTP 302" in result.detail
+
+
 @pytest.mark.parametrize(("forward", "expected_host"), [(True, "db.example.com"), (False, None), (None, None)])
 def test_check_upstream_root_probe_forwards_the_public_host_only_when_nginx_does(
     health_server, forward: bool | None, expected_host: str | None
