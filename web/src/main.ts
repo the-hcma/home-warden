@@ -648,7 +648,8 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
     } else {
       delete service.upstream;
     }
-    if (forUpdate && base?.health !== undefined) {
+    // A static service cannot carry a health policy (the server rejects one), so a switch to static always clears it.
+    if (forUpdate) {
       service.health = null;
     } else {
       delete service.health;
