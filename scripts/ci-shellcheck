@@ -31,5 +31,9 @@ if [[ ${#scripts[@]} -eq 0 ]]; then
   exit 1
 fi
 bash -n "${scripts[@]}"
+# The pinned shellcheck, never whatever the machine has (#371): see scripts/lib/shellcheck-pin.
+# shellcheck source=scripts/lib/shellcheck-pin
+source "${repo_dir}/scripts/lib/shellcheck-pin"
+shellcheck_pin_ensure
 shellcheck -S info "${scripts[@]}"
 echo "shellcheck OK (${#scripts[@]} scripts)"

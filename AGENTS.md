@@ -65,7 +65,7 @@ Systemd-managed **nginx** reverse proxy + certbot runner for home services.
 ## Linting
 
 - **`shellcheck`** is mandatory for scripts under `scripts/` (and tests when present).
-- Zero findings at the `info` level (`shellcheck -S info`) is the bar.
+- Zero findings at the `info` level (`shellcheck -S info`) is the bar. The shellcheck that runs is pinned (#371): `scripts/ci-shellcheck`, which CI and `.github/ci/shellcheck` (the pre-PR gate) both run, installs the release named in `scripts/lib/shellcheck-pin` (version plus a SHA-256 per platform, downloaded over HTTPS from github.com) when the one on `PATH` is another version, prints `shellcheck <version> (pinned)`, and refuses to lint with an unpinned one. CI no longer installs shellcheck from apt, whose version lagged and missed SC2337. Bump the version and all four digests together.
 - No `# shellcheck disable=` suppressions unless unavoidable; every suppression needs a comment explaining why.
 - Key rules that are always errors:
   - **SC2155** — never combine `local`/`readonly` with a command substitution assignment; declare separately to preserve the exit code.

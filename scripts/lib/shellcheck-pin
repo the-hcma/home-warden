@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# scripts/lib/shellcheck-pin — make the shellcheck that runs be the pinned release (#371).
+#
+# Sourced by scripts/ci-shellcheck, which CI (.github/workflows/ci.yml) and the local pre-PR gate
+# (.github/ci/shellcheck) both run, so a developer's shellcheck and the runner's can never disagree about a warning:
+# the runner's apt package lagged the version a developer had (SC2337 exists in 0.12.0 only), so CI said
+# "shellcheck OK" for code a current shellcheck rejects.
+#
+# Supply chain: the version is pinned (never "latest"), the download is HTTPS from github.com release assets and the
+# tarball is checked against the SHA-256 recorded below before it is installed. Bump shellcheck_pin_version and all
+# four digests together:
+#   for a in linux.x86_64 linux.aarch64 darwin.x86_64 darwin.aarch64; do
+#     curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v<VER>/shellcheck-v<VER>.$a.tar.xz" \
+#       | sha256sum | sed "s/-/$a/"
+#   done
+#
+# Environment:
+#   SHELLCHECK_PIN_BIN_DIR   Install directory. Default: /usr/local/bin when CI is set (installed with `sudo -n`),
+#                            ~/.cache/home-warden/bin otherwise (no sudo is ever run on a developer host).
+#   SHELLCHECK_PIN_TIMEOUT   Seconds a download may take (default 60).
+#
+# Layout: the pin and its digests first, then the helpers in the order the flow uses them.
+
+shellcheck_pin_version='0.12.0'
+declare -rA shellcheck_pin_sha256=(
+  [darwin.aarch64]='4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a'
+  [darwin.x86_64]='31b90f7479ff233e612e5a30b8120bd16194bc7453e9dfdbec40328ad791850a'
+  [linux.aarch64]='ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491'
+  [linux.x86_64]='28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754'
+)
+readonly shellcheck_pin_version
+
+shellcheck_pin_platform() {
+  local os arch
+  case "$(uname -s)" in
+    Darwin) os='darwin' ;;
+    Linux) os='linux' ;;
+    *)
+      echo "ERROR: unsupported OS for shellcheck: $(uname -s)" >&2
+      return 1
+      ;;
+  esac
+  case "$(uname -m)" in
+    aarch64 | arm64) arch='aarch64' ;;
+    x86_64 | amd64) arch='x86_64' ;;
+    *)
+      echo "ERROR: unsupported architecture for shellcheck: $(uname -m)" >&2
+      return 1
+      ;;
+  esac
+  printf '%s.%s\n' "${os}" "${arch}"
+}
+
+shellcheck_pin_installed_version() {
+  local output
+  command -v shellcheck >/dev/null 2>&1 || return 0
+  output="$(shellcheck --version 2>/dev/null)" || return 0
+  awk '/^version:/ { print $2 }' <<<"${output}"
+}
+
+shellcheck_pin_bin_dir() {
+  if [[ -n "${SHELLCHECK_PIN_BIN_DIR:-}" ]]; then
+    printf '%s\n' "${SHELLCHECK_PIN_BIN_DIR}"
+  elif [[ -n "${CI:-}" ]]; then
+    printf '%s\n' '/usr/local/bin'
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s\n' "${HOME}/.cache/home-warden/bin"
+  else
+    echo "ERROR: HOME is empty; set SHELLCHECK_PIN_BIN_DIR to an install directory" >&2
+    return 1
+  fi
+}
+
+shellcheck_pin_sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
+
+# Download, verify and install the pinned release into the install directory.
+shellcheck_pin_install() {
+  local platform url tmpdir tarball want got dest member
+  platform="$(shellcheck_pin_platform)" || return 1
+  want="${shellcheck_pin_sha256[${platform}]:-}"
+  if [[ -z "${want}" ]]; then
+    echo "ERROR: no recorded SHA-256 for shellcheck ${shellcheck_pin_version} on ${platform}" >&2
+    return 1
+  fi
+  dest="$(shellcheck_pin_bin_dir)" || return 1
+  url="https://github.com/koalaman/shellcheck/releases/download/v${shellcheck_pin_version}/shellcheck-v${shellcheck_pin_version}.${platform}.tar.xz"
+  member="shellcheck-v${shellcheck_pin_version}/shellcheck"
+  tmpdir="$(mktemp -d)"
+  tarball="${tmpdir}/shellcheck.tar.xz"
+  if ! curl -fsSL --connect-timeout 10 --max-time "${SHELLCHECK_PIN_TIMEOUT:-60}" --retry 2 --retry-delay 2 \
+    -o "${tarball}" "${url}"; then
+    rm -rf "${tmpdir}"
+    echo "ERROR: shellcheck download failed (url=${url})" >&2
+    return 1
+  fi
+  got="$(shellcheck_pin_sha256_of "${tarball}")"
+  if [[ "${got}" != "${want}" ]]; then
+    rm -rf "${tmpdir}"
+    printf 'ERROR: shellcheck tarball checksum mismatch (%s v%s)\n  expected %s\n  got      %s\n' \
+      "${platform}" "${shellcheck_pin_version}" "${want}" "${got}" >&2
+    return 1
+  fi
+  tar -xJf "${tarball}" -C "${tmpdir}" "${member}"
+  if [[ "${dest}" == '/usr/local/bin' ]]; then
+    if ! sudo -n install -m 0755 "${tmpdir}/${member}" "${dest}/shellcheck"; then
+      rm -rf "${tmpdir}"
+      echo "ERROR: SHELLCHECK_PIN_SUDO_UNAVAILABLE dir=${dest}: set SHELLCHECK_PIN_BIN_DIR to a directory you own" >&2
+      return 1
+    fi
+  else
+    mkdir -p "${dest}"
+    install -m 0755 "${tmpdir}/${member}" "${dest}/shellcheck"
+    PATH="${dest}:${PATH}"
+    export PATH
+  fi
+  rm -rf "${tmpdir}"
+  hash -r 2>/dev/null || true
+}
+
+# Make the pinned shellcheck the one `shellcheck` resolves to, and say which one that is. Fails when it cannot, so an
+# unpinned shellcheck never runs by default.
+shellcheck_pin_ensure() {
+  local dir installed
+  installed="$(shellcheck_pin_installed_version)"
+  if [[ "${installed}" != "${shellcheck_pin_version}" ]]; then
+    # A copy installed by an earlier run is reused before downloading again.
+    dir="$(shellcheck_pin_bin_dir 2>/dev/null)" || dir=''
+    if [[ -n "${dir}" && "${dir}" != '/usr/local/bin' && -x "${dir}/shellcheck" ]]; then
+      PATH="${dir}:${PATH}"
+      export PATH
+      hash -r 2>/dev/null || true
+      installed="$(shellcheck_pin_installed_version)"
+    fi
+  fi
+  if [[ "${installed}" != "${shellcheck_pin_version}" ]]; then
+    shellcheck_pin_install || return 1
+    installed="$(shellcheck_pin_installed_version)"
+  fi
+  if [[ "${installed}" != "${shellcheck_pin_version}" ]]; then
+    echo "ERROR: shellcheck ${shellcheck_pin_version} is pinned but PATH resolves ${installed:-none}" >&2
+    return 1
+  fi
+  echo "shellcheck ${installed} (pinned)"
+}

@@ -111,10 +111,11 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         # Step work was ~11s; the rest is apt, bounded by apt-install's 300s budget, so a hung mirror fails instead of hanging.
+        # shellcheck is not an apt package here: scripts/ci-shellcheck installs the pinned release (scripts/lib/shellcheck-pin).
         timeout-minutes: 7
         run: |
           set -euo pipefail
-          .github/ci/apt-install nginx shellcheck
+          .github/ci/apt-install nginx
           nginx -t -c "$PWD/nginx/nginx.conf"
           ./scripts/ci-shellcheck
 
