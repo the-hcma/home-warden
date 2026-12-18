@@ -635,7 +635,9 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
     };
     if (form.healthPath.trim()) {
       service.health = { expect: form.healthExpect, path: form.healthPath.trim() };
-    } else if (forUpdate) {
+    } else if (forUpdate && base?.health !== undefined) {
+      // Only an editor that opened a service with a health policy may delete it: a snapshot without the field must
+      // not send a deletion that would revoke a policy another operator saved since (#380).
       service.health = null;
     } else {
       delete service.health;
@@ -646,7 +648,7 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
     } else {
       delete service.upstream;
     }
-    if (forUpdate) {
+    if (forUpdate && base?.health !== undefined) {
       service.health = null;
     } else {
       delete service.health;
