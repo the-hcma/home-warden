@@ -397,7 +397,7 @@ def test_the_timeouts_are_clamped_to_the_budget_left(stubs: Path) -> None:
 def test_the_workflow_timeout_test_notices_a_job_that_lost_its_own_timeout() -> None:
     text = CI_WORKFLOW.read_text()
     # Drop only validate's job-level timeout: the next job's value must not stand in for it.
-    broken = text.replace("    timeout-minutes: 10\n", "", 1)
+    broken = text.replace("    timeout-minutes: 20\n", "", 1)
     jobs = yaml.safe_load(broken)["jobs"]
     assert "timeout-minutes" not in jobs["validate"]
 
