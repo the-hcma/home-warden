@@ -1,0 +1,505 @@
+"""Offline tests for the unprivileged RPZ fetcher setup check and provisioner (thehcma/home-warden#376).
+
+Every host lookup and command is injected through `System`, and the files are real ones under `tmp_path`, so the
+tests run as an unprivileged user and never touch the host's accounts.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from app import rpz_provision
+from app.infra_rpz_provision import probe_rpz_provision
+from app.rpz_provision import (
+    CHECK_COMPARE,
+    CHECK_FETCHER_USER,
+    CHECK_RPZ_DIR,
+    CHECK_SCRIPTS,
+    CHECK_SOCKET,
+    CHECK_ZONE_FILES,
+    STATUS_EXCEPTION,
+    STATUS_FAIL,
+    STATUS_FIX,
+    STATUS_OK,
+    STATUS_SKIP,
+    Check,
+    Config,
+    System,
+    build_arg_parser,
+    check,
+    config_from_env,
+    main,
+    provision,
+    render_report,
+    summarize,
+)
+
+UID = os.getuid()
+GID = os.getgid()
+FETCHER_GID = GID
+RECURSOR_UID = UID + 4242  # a different account, so zone files owned by the test user are not owner-readable for it
+
+
+class Host:
+    """A fake host: accounts, group membership and a record of the commands that were run."""
+
+    def __init__(self, *, euid: int = UID, root_uid: int = UID) -> None:
+        self.users: dict[str, Any] = {
+            "rpz-fetch": SimpleNamespace(pw_name="rpz-fetch", pw_uid=UID, pw_gid=FETCHER_GID),
+            "pdns": SimpleNamespace(pw_name="pdns", pw_uid=RECURSOR_UID, pw_gid=RECURSOR_UID),
+        }
+        self.groups: dict[str, Any] = {"rpz-fetch": SimpleNamespace(gr_name="rpz-fetch", gr_gid=FETCHER_GID, gr_mem=[])}
+        self.euid = euid
+        self.root_uid = root_uid
+        self.runs: list[list[str]] = []
+        self.run_kwargs: list[dict[str, Any]] = []
+        self.rec_control: Any = subprocess.CompletedProcess([], 0, "", "")
+
+    def system(self) -> System:
+        return System(
+            euid=self.euid,
+            getgrnam=self._getgrnam,
+            getgrouplist=lambda name, gid: [gid],
+            getpwnam=self._getpwnam,
+            run=self._run,
+            root_uid=self.root_uid,
+        )
+
+    def _getgrnam(self, name: str) -> Any:
+        return self.groups[name]
+
+    def _getpwnam(self, name: str) -> Any:
+        return self.users[name]
+
+    def _run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        self.runs.append(list(argv))
+        self.run_kwargs.append(kwargs)
+        if argv[0] == "groupadd":
+            self.groups[argv[-1]] = SimpleNamespace(gr_name=argv[-1], gr_gid=FETCHER_GID, gr_mem=[])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[0] == "useradd":
+            self.users[argv[-1]] = SimpleNamespace(pw_name=argv[-1], pw_uid=UID, pw_gid=FETCHER_GID)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[0] == "usermod":
+            self.groups[argv[-2]].gr_mem.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if isinstance(self.rec_control, BaseException):
+            raise self.rec_control
+        return self.rec_control
+
+
+def _config(tmp_path: Path, **overrides: Any) -> Config:
+    rpz_dir = tmp_path / "rpz"
+    rpz_dir.mkdir(exist_ok=True)
+    rpz_dir.chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    bin_dir.chmod(0o755)
+    scripts = []
+    for name in ("rpz-ads-fetch", "rpz-tif-fetch"):
+        script = bin_dir / name
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o755)
+        scripts.append(script)
+    base = Config(rpz_dir=rpz_dir, scripts=tuple(scripts), dir_mode=0o755)
+    return replace(base, **overrides)
+
+
+def _by_name(results: list[Check]) -> dict[str, Check]:
+    return {result.name: result for result in results}
+
+
+def _write_zone(config: Config, name: str = "ads.rpz", mode: int = 0o644) -> Path:
+    path = config.rpz_dir / name
+    path.write_text("$TTL 300\n")
+    path.chmod(mode)
+    return path
+
+
+def test_a_correct_setup_passes_every_check_it_can_judge(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _write_zone(config)
+    results = _by_name(check(config, Host().system()))
+    assert {name: result.status for name, result in results.items()} == {
+        CHECK_FETCHER_USER: STATUS_OK,
+        CHECK_RPZ_DIR: STATUS_OK,
+        CHECK_ZONE_FILES: STATUS_OK,
+        CHECK_SOCKET: STATUS_OK,
+        CHECK_SCRIPTS: STATUS_OK,
+        CHECK_COMPARE: STATUS_SKIP,
+    }
+
+
+def test_the_report_has_one_line_per_check_and_a_summary_infra_health_can_parse(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    report = render_report(check(config, Host().system())).splitlines()
+    assert len(report) == 7
+    assert report[0].startswith("OK        fetcher-user: rpz-fetch (uid ")
+    assert report[-1] == "RPZ_PROVISION_SUMMARY ok=5 fix=0 fail=0 skip=1 exception=0"
+    assert summarize([Check("a", STATUS_FIX, "x"), Check("b", STATUS_FAIL, "y")]).endswith(
+        "ok=0 fix=1 fail=1 skip=0 exception=0"
+    )
+
+
+def test_a_missing_group_and_user_are_reported_as_fixable(tmp_path: Path) -> None:
+    host = Host()
+    del host.users["rpz-fetch"]
+    del host.groups["rpz-fetch"]
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_FETCHER_USER]
+    assert result.status == STATUS_FIX
+    assert "group rpz-fetch does not exist" in result.detail and "user rpz-fetch does not exist" in result.detail
+
+
+def test_a_user_outside_the_fetcher_group_is_reported_as_fixable(tmp_path: Path) -> None:
+    host = Host()
+    host.users["rpz-fetch"].pw_gid = FETCHER_GID + 1
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_FETCHER_USER]
+    assert result.status == STATUS_FIX and "not in group rpz-fetch" in result.detail
+    host.groups["rpz-fetch"].gr_mem.append("rpz-fetch")
+    assert _by_name(check(_config(tmp_path), host.system()))[CHECK_FETCHER_USER].status == STATUS_OK
+
+
+def test_a_fetcher_that_is_root_is_a_failure_not_a_fix(tmp_path: Path) -> None:
+    host = Host()
+    host.users["rpz-fetch"].pw_uid = 0
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_FETCHER_USER]
+    assert result.status == STATUS_FAIL and "must not run as root" in result.detail
+
+
+def test_a_wrong_directory_owner_group_and_mode_are_each_named(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    host = Host()
+    host.users["rpz-fetch"].pw_uid = UID + 1
+    host.groups["rpz-fetch"].gr_gid = GID + 1
+    host.users["rpz-fetch"].pw_gid = GID + 1
+    config.rpz_dir.chmod(0o700)
+    result = _by_name(check(config, host.system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FIX
+    assert (
+        "owner is uid" in result.detail
+        and "group is gid" in result.detail
+        and "mode is 0700, want 0755" in result.detail
+    )
+
+
+def test_a_missing_directory_is_reported_as_fixable_and_a_file_in_its_place_as_a_failure(tmp_path: Path) -> None:
+    config = _config(tmp_path, rpz_dir=tmp_path / "gone")
+    assert _by_name(check(config, Host().system()))[CHECK_RPZ_DIR].status == STATUS_FIX
+    (tmp_path / "file").write_text("x")
+    config = _config(tmp_path, rpz_dir=tmp_path / "file")
+    assert _by_name(check(config, Host().system()))[CHECK_RPZ_DIR].status == STATUS_FAIL
+
+
+def test_the_setgid_bit_is_part_of_the_directory_mode(tmp_path: Path) -> None:
+    config = _config(tmp_path, dir_mode=0o2755)
+    config.rpz_dir.chmod(0o2755)
+    if stat.S_IMODE(config.rpz_dir.stat().st_mode) != 0o2755:
+        pytest.skip("this filesystem does not keep the setgid bit on a directory")
+    assert _by_name(check(config, Host().system()))[CHECK_RPZ_DIR].status == STATUS_OK
+    config.rpz_dir.chmod(0o755)
+    result = _by_name(check(config, Host().system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FIX and "want 2755" in result.detail
+
+
+def test_a_zone_file_the_recursor_cannot_read_is_named(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _write_zone(config, "ads.rpz")
+    _write_zone(config, "tif.rpz", mode=0o600)
+    result = _by_name(check(config, Host().system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FIX
+    assert "pdns cannot read: tif.rpz" in result.detail
+
+
+def test_a_directory_the_recursor_cannot_enter_is_reported(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _write_zone(config)
+    config.rpz_dir.chmod(0o700)
+    result = _by_name(check(config, Host().system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FIX and "cannot enter" in result.detail
+
+
+def test_a_missing_recursor_user_is_a_failure(tmp_path: Path) -> None:
+    host = Host()
+    del host.users["pdns"]
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and "recursor user pdns does not exist" in result.detail
+
+
+def test_the_control_socket_is_tested_as_the_fetcher_with_its_groups(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    config = _config(tmp_path, rec_control=("rec_control", "--config-name=chroot"), socket_dir="/run/pdns")
+    result = _by_name(check(config, host.system()))[CHECK_SOCKET]
+    assert result.status == STATUS_OK
+    assert host.runs == [["rec_control", "--config-name=chroot", "--socket-dir=/run/pdns", "ping"]]
+    assert host.run_kwargs[0]["uid"] == UID and host.run_kwargs[0]["groups"] == [FETCHER_GID]
+
+
+def test_a_refused_control_socket_is_fixable_and_shows_the_first_error_line(tmp_path: Path) -> None:
+    host = Host()
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "\nUnable to connect to remote\nmore\n")
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_SOCKET]
+    assert result.status == STATUS_FIX
+    assert "Unable to connect to remote" in result.detail and "--apply-recursor-config" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("error", "needle"),
+    [(FileNotFoundError("rec_control"), "not found"), (subprocess.TimeoutExpired(["rec_control"], 20), "timed out")],
+)
+def test_a_missing_or_hung_rec_control_is_a_failure(tmp_path: Path, error: BaseException, needle: str) -> None:
+    host = Host()
+    host.rec_control = error
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_SOCKET]
+    assert result.status == STATUS_FAIL and needle in result.detail
+
+
+def test_the_control_socket_is_skipped_when_it_cannot_be_tested_as_the_fetcher(tmp_path: Path) -> None:
+    host = Host(euid=UID + 1, root_uid=0)
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_SOCKET]
+    assert result.status == STATUS_SKIP and host.runs == []
+
+
+def test_scripts_that_the_fetcher_can_rewrite_are_a_failure(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.scripts[0].chmod(0o757)
+    result = _by_name(check(config, Host().system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and "rpz-ads-fetch is writable by the fetcher" in result.detail
+
+
+def test_a_writable_script_directory_is_a_failure_even_when_the_script_is_not(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.scripts[0].parent.chmod(0o777)
+    result = _by_name(check(config, Host().system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and "directory" in result.detail
+
+
+def test_scripts_not_owned_by_root_and_missing_scripts_are_failures(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    owned = _by_name(check(config, Host(root_uid=UID + 1).system()))[CHECK_SCRIPTS]
+    assert owned.status == STATUS_FAIL and "want root" in owned.detail
+    config.scripts[1].unlink()
+    missing = _by_name(check(config, Host().system()))[CHECK_SCRIPTS]
+    assert missing.status == STATUS_FAIL and "rpz-tif-fetch unreadable" in missing.detail
+
+
+def test_installed_copies_are_compared_with_the_checkout(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / "units").mkdir(parents=True)
+    (home / "units" / "ads.service").write_text("[Service]\nUser=rpz-fetch\n")
+    installed = tmp_path / "ads.service"
+    installed.write_text("[Service]\nUser=rpz-fetch\n")
+    config = _config(tmp_path, home_dir=home, compare=((installed, "units/ads.service"),))
+    assert _by_name(check(config, Host().system()))[CHECK_COMPARE].status == STATUS_OK
+    installed.write_text("[Service]\nUser=root\n")
+    result = _by_name(check(config, Host().system()))[CHECK_COMPARE]
+    assert result.status == STATUS_FAIL and "differs from units/ads.service" in result.detail
+    installed.unlink()
+    assert "unreadable" in _by_name(check(config, Host().system()))[CHECK_COMPARE].detail
+
+
+def test_a_documented_exception_shows_the_reason_and_does_not_fail(tmp_path: Path) -> None:
+    host = Host()
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "denied")
+    config = _config(tmp_path, exceptions={CHECK_SOCKET: "the chroot recursor keeps a root-only socket"})
+    results = check(config, host.system())
+    socket_result = _by_name(results)[CHECK_SOCKET]
+    assert socket_result.status == STATUS_EXCEPTION
+    assert "documented exception: the chroot recursor keeps a root-only socket" in socket_result.detail
+    assert rpz_provision._passed(results)
+    assert summarize(results).endswith("exception=1")
+
+
+def test_an_exception_does_not_hide_a_check_that_passes(tmp_path: Path) -> None:
+    config = _config(tmp_path, exceptions={CHECK_SOCKET: "chroot"})
+    assert _by_name(check(config, Host().system()))[CHECK_SOCKET].status == STATUS_OK
+
+
+def test_config_defaults_and_environment(tmp_path: Path) -> None:
+    args = build_arg_parser().parse_args([])
+    config = config_from_env(args, {})
+    assert (config.user, config.group, config.recursor_user) == ("rpz-fetch", "rpz-fetch", "pdns")
+    assert config.rpz_dir == Path("/var/lib/pdns-recursor/rpz") and config.dir_mode == 0o2755
+    assert config.rec_control == ("rec_control",) and config.exceptions == {}
+
+    env = {
+        "RPZ_FETCH_USER": "rf",
+        "RPZ_ADS_PATH": str(tmp_path / "feeds" / "ads.rpz"),
+        "RPZ_DIR_MODE": "750",
+        "RPZ_SCRIPTS": f"{tmp_path}/a:{tmp_path}/b",
+        "RPZ_REC_CONTROL": "rec_control --config-name=x",
+        "RPZ_PROVISION_EXCEPTIONS": f"{CHECK_SOCKET}=chroot; {CHECK_SCRIPTS}=packaged",
+        "RPZ_PROVISION_COMPARE": f"{tmp_path}/u.service=units/u.service",
+    }
+    config = config_from_env(args, env)
+    assert (config.user, config.group) == ("rf", "rf")
+    assert config.rpz_dir == tmp_path / "feeds" and config.dir_mode == 0o750
+    assert config.scripts == (tmp_path / "a", tmp_path / "b")
+    assert config.rec_control == ("rec_control", "--config-name=x")
+    assert config.exceptions == {CHECK_SOCKET: "chroot", CHECK_SCRIPTS: "packaged"}
+    assert config.compare == ((tmp_path / "u.service", "units/u.service"),)
+
+
+def test_an_option_wins_over_the_environment() -> None:
+    args = build_arg_parser().parse_args(["--user", "cli-user", "--rpz-dir", "/x", "--exception", f"{CHECK_RPZ_DIR}=r"])
+    config = config_from_env(args, {"RPZ_FETCH_USER": "env-user", "RPZ_DIR": "/y"})
+    assert config.user == "cli-user" and config.rpz_dir == Path("/x") and config.exceptions == {CHECK_RPZ_DIR: "r"}
+
+
+@pytest.mark.parametrize(
+    ("env", "needle"),
+    [
+        ({"RPZ_DIR_MODE": "rwx"}, "octal"),
+        ({"RPZ_DIR_MODE": "77777"}, "octal"),
+        ({"RPZ_PROVISION_EXCEPTIONS": "nonsense"}, "NAME=VALUE"),
+        ({"RPZ_PROVISION_EXCEPTIONS": "no-such-check=why"}, "no known check"),
+        ({"RPZ_PROVISION_COMPARE": "=x"}, "NAME=VALUE"),
+    ],
+)
+def test_bad_configuration_is_refused(env: dict[str, str], needle: str) -> None:
+    with pytest.raises(ValueError, match=needle):
+        config_from_env(build_arg_parser().parse_args([]), env)
+
+
+def test_provision_creates_the_account_and_directory_and_a_second_run_changes_nothing(tmp_path: Path) -> None:
+    host = Host()
+    del host.users["rpz-fetch"]
+    del host.groups["rpz-fetch"]
+    config = _config(tmp_path, rpz_dir=tmp_path / "new" / "rpz")
+    first = provision(config, host.system())
+    assert host.runs[0] == ["groupadd", "--system", "rpz-fetch"]
+    assert host.runs[1][:5] == ["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin"]
+    assert "changed: created group rpz-fetch" in first and "changed: created user rpz-fetch" in first
+    assert f"changed: created {config.rpz_dir}" in first
+    assert stat.S_IMODE(config.rpz_dir.stat().st_mode) == 0o755
+    runs_after_first = len(host.runs)
+    assert provision(config, host.system())[0] == "no changes"
+    assert len(host.runs) == runs_after_first
+
+
+def test_provision_adds_a_user_that_is_outside_the_group(tmp_path: Path) -> None:
+    host = Host()
+    host.users["rpz-fetch"].pw_gid = FETCHER_GID + 1
+    lines = provision(_config(tmp_path), host.system())
+    assert host.runs == [["usermod", "--append", "--groups", "rpz-fetch", "rpz-fetch"]]
+    assert "changed: added rpz-fetch to group rpz-fetch" in lines
+
+
+def test_provision_repairs_the_directory_mode_and_zone_file_readability(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.rpz_dir.chmod(0o700)
+    zone = _write_zone(config, mode=0o600)
+    lines = provision(config, Host().system())
+    assert stat.S_IMODE(config.rpz_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(zone.stat().st_mode) == 0o644
+    assert f"changed: set {config.rpz_dir} mode to 0755" in lines and f"changed: made {zone} readable" in lines
+    assert provision(config, Host().system())[0] == "no changes"
+
+
+def test_a_failing_account_command_stops_the_provisioning_with_its_error(tmp_path: Path) -> None:
+    host = Host()
+    del host.groups["rpz-fetch"]
+
+    def failing(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 9, "", "groupadd: cannot lock /etc/group\n")
+
+    system = replace(host.system(), run=failing)
+    with pytest.raises(RuntimeError, match="groupadd --system rpz-fetch failed: groupadd: cannot lock"):
+        provision(_config(tmp_path), system)
+
+
+def test_the_recursor_setting_is_only_reported_until_it_is_asked_for(tmp_path: Path) -> None:
+    conf = tmp_path / "recursor.conf"
+    conf.write_text("local-address=127.0.0.1\n")
+    config = _config(tmp_path, recursor_conf=conf)
+    lines = provision(config, Host().system())
+    assert any(
+        "needs socket-group=rpz-fetch, socket-mode=0660" in line and "--apply-recursor-config" in line for line in lines
+    )
+    assert conf.read_text() == "local-address=127.0.0.1\n"
+
+
+def test_applying_the_recursor_setting_replaces_and_appends_and_is_idempotent(tmp_path: Path) -> None:
+    conf = tmp_path / "recursor.conf"
+    conf.write_text("# keep\nlocal-address=127.0.0.1\nsocket-group=wheel\n")
+    conf.chmod(0o640)
+    config = _config(tmp_path, recursor_conf=conf)
+    lines = provision(config, Host().system(), apply_recursor_config=True)
+    assert conf.read_text() == "# keep\nlocal-address=127.0.0.1\nsocket-group=rpz-fetch\nsocket-mode=0660\n"
+    assert stat.S_IMODE(conf.stat().st_mode) == 0o640
+    assert f"changed: set socket-group=rpz-fetch, socket-mode=0660 in {conf}" in lines
+    assert any("restart the recursor" in line for line in lines)
+    again = provision(config, Host().system(), apply_recursor_config=True)
+    assert again == ["no changes"]
+
+
+def test_an_unset_recursor_conf_is_reported_not_guessed(tmp_path: Path) -> None:
+    lines = provision(_config(tmp_path), Host().system())
+    assert any("RPZ_RECURSOR_CONF is unset" in line for line in lines)
+
+
+def test_main_check_prints_the_report_and_exits_by_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = Host()
+    monkeypatch.setattr(rpz_provision, "system_from_os", host.system)
+    scripts = _config(tmp_path).scripts
+    monkeypatch.setenv("RPZ_DIR", str(tmp_path / "rpz"))
+    monkeypatch.setenv("RPZ_DIR_MODE", "755")
+    monkeypatch.setenv("RPZ_SCRIPTS", ":".join(str(script) for script in scripts))
+    assert main([]) == 0
+    assert "RPZ_PROVISION_SUMMARY ok=5 fix=0 fail=0 skip=1 exception=0" in capsys.readouterr().out
+    (tmp_path / "rpz").chmod(0o700)
+    assert main(["--check"]) == 1
+    assert "mode is 0700" in capsys.readouterr().out
+
+
+def test_main_refuses_to_provision_without_root_and_reports_a_bad_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(rpz_provision, "system_from_os", Host(euid=UID + 1, root_uid=0).system)
+    assert main(["--provision"]) == 2
+    assert "must run as root" in capsys.readouterr().err
+    assert main(["--dir-mode", "bad"]) == 2
+    assert "octal" in capsys.readouterr().err
+
+
+def test_infra_health_sees_nothing_until_the_fetcher_user_is_configured() -> None:
+    assert probe_rpz_provision(environ={}) == []
+
+
+def test_infra_health_maps_each_check_to_a_result_with_the_check_name_as_its_address(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.rpz_dir.chmod(0o700)
+    env = {
+        "RPZ_FETCH_USER": "rpz-fetch",
+        "RPZ_DIR": str(config.rpz_dir),
+        "RPZ_DIR_MODE": "755",
+        "RPZ_SCRIPTS": ":".join(str(script) for script in config.scripts),
+    }
+    results = probe_rpz_provision(environ=env, system=Host(euid=UID + 1, root_uid=0).system())
+    by_address = {result.address: result for result in results}
+    assert list(by_address) == [
+        CHECK_FETCHER_USER,
+        CHECK_RPZ_DIR,
+        CHECK_ZONE_FILES,
+        CHECK_SOCKET,
+        CHECK_SCRIPTS,
+        CHECK_COMPARE,
+    ]
+    assert by_address[CHECK_RPZ_DIR].status == "fail" and "mode is 0700" in by_address[CHECK_RPZ_DIR].detail
+    assert by_address[CHECK_FETCHER_USER].status == "ok"
+    assert by_address[CHECK_SOCKET].status == "skip" and by_address[CHECK_COMPARE].status == "skip"
+    assert {result.role for result in results} == {"rpz-provision"}
+
+
+def test_infra_health_reports_an_invalid_configuration_as_one_failure() -> None:
+    results = probe_rpz_provision(environ={"RPZ_FETCH_USER": "rpz-fetch", "RPZ_DIR_MODE": "rwx"})
+    assert len(results) == 1 and results[0].status == "fail" and "octal" in results[0].detail

@@ -27,6 +27,7 @@ from app.infra_probes import InfraResult, probe_catalog
 from app.infra_remote import held_key_prefixes as held_remote_prefixes
 from app.infra_remote import probe_remote
 from app.infra_rpz_freshness import probe_rpz_feeds
+from app.infra_rpz_provision import probe_rpz_provision
 from app.infra_wardenette import held_key_prefixes, probe_wardenette
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
@@ -76,6 +77,7 @@ def run_infra_health(
         results.extend(probe_catalog(catalog, timeout=timeout))
         moment = time.time() if now is None else now
         results.extend(probe_rpz_feeds(now=moment))
+        results.extend(probe_rpz_provision())
         results.extend(probe_dynamic_dns(now=moment, record=alert))
         results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
         results.extend(
