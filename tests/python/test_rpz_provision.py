@@ -384,6 +384,14 @@ def test_a_missing_rpz_directory_below_a_directory_the_fetcher_can_rewrite_is_re
     assert not (tmp_path / "fresh").exists()
 
 
+def test_a_missing_rpz_directory_in_a_world_writable_sticky_directory_is_refused(tmp_path: Path) -> None:
+    config = _config(tmp_path, rpz_dir=tmp_path / "fresh")
+    host = Host(modes={tmp_path: 0o1777})
+    with pytest.raises(RuntimeError, match="refusing to change"):
+        provision(config, host.system())
+    assert not (tmp_path / "fresh").exists()
+
+
 def test_a_rec_control_that_cannot_be_launched_is_a_failure(tmp_path: Path) -> None:
     host = Host()
     host.rec_control = PermissionError(13, "Permission denied")

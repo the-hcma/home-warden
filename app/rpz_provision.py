@@ -855,11 +855,13 @@ def _socket_hint(config: Config) -> str:
 
 
 def _sticky_protects(system: System, child: Path, user: Any) -> bool:
-    """Does a sticky parent keep the fetcher from replacing `child`? Only when the fetcher does not own it."""
+    """Does a sticky parent stop the fetcher replacing `child`? Only if it exists and the fetcher does not own it."""
     try:
         child_st = system.lstat(child)
     except FileNotFoundError:
-        return True  # not created yet: root creates it
+        # Not created yet: in a sticky directory the fetcher can still create it first (even as a symlink) and so
+        # decide where root's mkdir and repairs land, so an absent child is not protected.
+        return False
     except OSError:
         return False
     return not (user is not None and child_st.st_uid == user.pw_uid)
