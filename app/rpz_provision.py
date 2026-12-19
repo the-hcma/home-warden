@@ -315,7 +315,10 @@ def _ancestor_problem(script: Path, system: System, fetcher_uid: int | None, gro
     to search every directory on the way.
     """
     configured = script.absolute()
-    for link in (configured, *configured.parents):
+    pairs = _route_pairs(configured, system)
+    if pairs is None:
+        return f"the route to {script} has too many symlink hops (or a loop) to validate"
+    for _, link in pairs:
         try:
             link_st = system.lstat(link)
         except OSError:
@@ -323,9 +326,7 @@ def _ancestor_problem(script: Path, system: System, fetcher_uid: int | None, gro
         if stat.S_ISLNK(link_st.st_mode) and link_st.st_uid not in (system.root_uid, 0):
             return f"symlink {link} is owned by uid {link_st.st_uid}, want root (its owner can replace it)"
     seen: set[Path] = set()
-    hops = _route_directories(configured, system)
-    if hops is None:
-        return f"the route to {script} has too many symlink hops (or a loop) to validate"
+    hops = [directory for directory, _ in pairs]
     for directory in [*hops, *_resolve(script).parents[1:]]:
         if directory in seen:
             continue
@@ -779,11 +780,11 @@ def _route_problem(config: Config, system: System, user: Any) -> str:
         return f"the route to {config.rpz_dir} has too many symlink hops (or a loop) to validate"
     resolved = _resolve(config.rpz_dir)
     chain = [*reversed(resolved.parents), resolved]
-    seen: set[Path] = set()
+    seen: set[tuple[Path, Path]] = set()
     for directory, child in [*configured, *zip(chain, chain[1:], strict=False)]:
-        if directory in seen:
+        if (directory, child) in seen:
             continue
-        seen.add(directory)
+        seen.add((directory, child))
         try:
             st = system.stat(directory)
         except OSError:

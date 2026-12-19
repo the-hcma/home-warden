@@ -309,6 +309,19 @@ def test_a_failing_account_command_stops_the_provisioning_with_its_error(tmp_pat
         provision(_config(tmp_path), system)
 
 
+def test_a_fetcher_owned_link_met_while_expanding_another_link_fails_the_script_check(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "hop").symlink_to(config.scripts[0].parent)
+    entry = tmp_path / "bin-entry"
+    entry.symlink_to(shared / "hop")
+    scripts_config = replace(config, scripts=(entry / "rpz-ads-fetch",))
+    assert _by_name(check(scripts_config, Host().system()))[CHECK_SCRIPTS].status == STATUS_OK
+    result = _by_name(check(scripts_config, Host(link_owners={shared / "hop": UID + 9}).system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and f"symlink {shared / 'hop'}" in result.detail
+
+
 def test_a_fetcher_that_is_root_is_a_failure_not_a_fix(tmp_path: Path) -> None:
     host = Host()
     host.users["rpz-fetch"].pw_uid = 0
@@ -780,6 +793,28 @@ def test_config_defaults_and_environment(tmp_path: Path) -> None:
     assert config.rec_control == ("rec_control", "--config-name=x")
     assert config.exceptions == {CHECK_SOCKET: "chroot", CHECK_SCRIPTS: "packaged"}
     assert config.compare == ((tmp_path / "u.service", "units/u.service"),)
+
+
+def test_each_child_of_a_sticky_directory_on_the_route_is_judged_by_its_own_owner(tmp_path: Path) -> None:
+    real = tmp_path / "real-rpz"
+    real.mkdir()
+    real.chmod(0o755)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "b").symlink_to(real)
+    (shared / "a").symlink_to(shared / "b")
+    entry = tmp_path / "entry"
+    entry.symlink_to(shared / "a")
+    config = _config(tmp_path, rpz_dir=entry)
+    # Both links sit in the same sticky, world-writable directory; only `b` belongs to the fetcher.
+    root_links = {shared / "a": 0, shared / "b": 0, entry: 0}
+    assert (
+        _by_name(check(config, Host(modes={shared: 0o1777}, link_owners=root_links).system()))[CHECK_RPZ_DIR].status
+        != STATUS_FAIL
+    )
+    fetcher_owns_b = {**root_links, shared / "b": UID}
+    result = _by_name(check(config, Host(modes={shared: 0o1777}, link_owners=fetcher_owns_b).system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and "writable by the fetcher" in result.detail
 
 
 def test_every_symlink_hop_on_the_route_to_the_rpz_directory_is_validated(tmp_path: Path) -> None:
