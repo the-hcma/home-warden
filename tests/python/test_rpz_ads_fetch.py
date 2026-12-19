@@ -357,6 +357,22 @@ def test_with_no_reload_retries_a_failing_reload_is_tried_once_without_a_pause(t
     assert len(calls) == 1 and sleeps == []
 
 
+def test_the_pause_between_reload_attempts_never_exceeds_the_cap(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+
+    def dead_reload(cmd: tuple[str, ...]) -> None:
+        raise subprocess.CalledProcessError(1, cmd)
+
+    config = replace(
+        _config(tmp_path, reload_cmd=("rec_control", "reload-lua-config")), reload_retries=4, reload_retry_delay_sec=30
+    )
+    result = run_fetch(
+        config, fetch=lambda url, timeout: GOOD_ZONE, reload=dead_reload, mail=lambda s, b: True, sleep=sleeps.append
+    )
+    assert result.code == "RELOAD_FAILED" and "after 5 attempt(s)" in result.detail
+    assert sleeps == [30.0, 60.0, 60.0, 60.0]
+
+
 def test_the_reload_retry_settings_come_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RPZ_ADS_PATH", str(tmp_path / "ads.rpz"))
     default = config_from_env(build_arg_parser().parse_args([]))
@@ -376,6 +392,8 @@ def test_the_reload_retry_settings_come_from_the_environment(tmp_path: Path, mon
         ("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "-1"),
         ("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "nan"),
         ("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "inf"),
+        ("RPZ_ADS_RELOAD_RETRIES", "6"),
+        ("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "31"),
     ],
 )
 def test_a_bad_reload_retry_setting_is_refused(

@@ -38,6 +38,7 @@ from app.infra_dynamic_dns import probe_dynamic_dns
 from app.infra_probes import probe_catalog
 from app.infra_remote import probe_remote
 from app.infra_rpz_freshness import probe_rpz_feeds
+from app.infra_rpz_provision import probe_rpz_provision
 from app.infra_wardenette import probe_wardenette
 
 # The infrastructure page is read through nginx, whose proxy_read_timeout defaults to 60 s: the services are probed
@@ -152,6 +153,7 @@ def get_infrastructure_health() -> dict:
             )
             results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
             results.extend(probe_rpz_feeds())
+            results.extend(probe_rpz_provision())
             results.extend(
                 probe_wardenette(home_dir=home_repo_dir(), now=time.time(), reports_dir=wardenette_reports_dir())
             )
