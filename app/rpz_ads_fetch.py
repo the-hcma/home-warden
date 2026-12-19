@@ -13,6 +13,8 @@ Environment (all optional except the live path when not passed as a flag):
 - `RPZ_ADS_RETRIES` — extra attempts after the first for transient errors only (default 2).
 - `RPZ_ADS_MIN_RATIO` — reject a download smaller than this fraction of the last good size (default 0.5).
 - `RPZ_ADS_RELOAD_CMD` — optional shell-split command after a successful install (`rec_control reload-lua-config`).
+- `RPZ_ADS_RELOAD_RETRIES` — extra reload attempts after the first when the reload fails or times out (default 2).
+- `RPZ_ADS_RELOAD_RETRY_DELAY_SEC` — pause before the first retry, doubled for each later one (default 5; `0` for none).
 - `RPZ_ADS_MAIL_CMD` — `sendmail -t` argv for outage mail (default `/usr/sbin/sendmail -t`); empty disables mail.
 - `RPZ_ADS_ALERT_TO` — recipient for fetch-outage mail; unset skips mail.
 - `RPZ_ADS_STATE_FILE` — JSON state for once-per-outage mail and `last_ok_epoch` (infra-health freshness; default
@@ -43,6 +45,8 @@ DEFAULT_TIMEOUT = 60
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_RETRIES = 2
 DEFAULT_MIN_RATIO = 0.5
+DEFAULT_RELOAD_RETRIES = 2
+DEFAULT_RELOAD_RETRY_DELAY_SEC = 5.0
 DEFAULT_MAIL_CMD = "/usr/sbin/sendmail -t"
 # HaGeZi Multi NORMAL is a few MiB; refuse anything much larger so a runaway response cannot fill the disk.
 DEFAULT_MAX_BYTES = 32 * 1024 * 1024
@@ -76,6 +80,8 @@ class FetchConfig:
     feed_label: str = "ads"
     user_agent: str = "home-warden-rpz-ads-fetch/1"
     tmp_prefix: str = ".ads-rpz-"
+    reload_retries: int = DEFAULT_RELOAD_RETRIES
+    reload_retry_delay_sec: float = DEFAULT_RELOAD_RETRY_DELAY_SEC
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,13 @@ def config_from_env_prefix(
     retries = _non_negative_int(os.environ.get(f"{env_prefix}_RETRIES", str(DEFAULT_RETRIES)), f"{env_prefix}_RETRIES")
     min_ratio = _ratio(os.environ.get(f"{env_prefix}_MIN_RATIO", str(DEFAULT_MIN_RATIO)), f"{env_prefix}_MIN_RATIO")
     reload_raw = os.environ.get(f"{env_prefix}_RELOAD_CMD", "").strip()
+    reload_retries = _non_negative_int(
+        os.environ.get(f"{env_prefix}_RELOAD_RETRIES", str(DEFAULT_RELOAD_RETRIES)), f"{env_prefix}_RELOAD_RETRIES"
+    )
+    reload_retry_delay = _non_negative_float(
+        os.environ.get(f"{env_prefix}_RELOAD_RETRY_DELAY_SEC", str(DEFAULT_RELOAD_RETRY_DELAY_SEC)),
+        f"{env_prefix}_RELOAD_RETRY_DELAY_SEC",
+    )
     mail_raw = os.environ.get(f"{env_prefix}_MAIL_CMD", DEFAULT_MAIL_CMD).strip()
     alert_to = os.environ.get(f"{env_prefix}_ALERT_TO", "").strip()
     state_raw = os.environ.get(f"{env_prefix}_STATE_FILE", "").strip()
@@ -153,6 +166,8 @@ def config_from_env_prefix(
         feed_label=feed_label,
         user_agent=user_agent,
         tmp_prefix=tmp_prefix,
+        reload_retries=reload_retries,
+        reload_retry_delay_sec=reload_retry_delay,
     )
 
 
@@ -163,13 +178,15 @@ def run_fetch(
     fetch: Callable[[str, float], bytes] | None = None,
     reload: Callable[[tuple[str, ...]], None] | None = None,
     mail: Callable[[str, str], bool] | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> FetchResult:
-    """Download, validate, install. `fetch`/`reload`/`mail` are injectable for offline tests."""
+    """Download, validate, install. `fetch`/`reload`/`mail`/`sleep` are injectable for offline tests."""
     fetch_fn = fetch or (
         lambda url, timeout: _http_get(url, timeout, config.connect_timeout_sec, user_agent=config.user_agent)
     )
     reload_fn = reload or _run_reload
     mail_fn = mail or (lambda subject, body: _send_mail(config, subject, body))
+    sleep_fn = sleep or time.sleep
 
     previous_size = config.path.stat().st_size if config.path.is_file() else 0
     body: bytes | None = None
@@ -227,11 +244,16 @@ def run_fetch(
         return result
 
     if config.reload_cmd:
-        try:
-            reload_fn(config.reload_cmd)
-        except Exception as exc:
+        failure = _reload_with_retries(config, reload_fn, sleep_fn)
+        if failure is not None:
             # File is already replaced; surface the reload failure but do not roll back (last good is the new file).
-            result = FetchResult(False, "RELOAD_FAILED", f"installed but reload failed: {exc}", bytes_written=len(body))
+            attempts = config.reload_retries + 1
+            result = FetchResult(
+                False,
+                "RELOAD_FAILED",
+                f"installed but reload failed after {attempts} attempt(s): {failure}",
+                bytes_written=len(body),
+            )
             _handle_outage(config, result, mail_fn)
             return result
 
@@ -454,6 +476,38 @@ def _bind_response_timeout(response: object, timeout: float) -> None:
             sock.settimeout(max(timeout, 0.1))
     except (AttributeError, OSError, TypeError, ValueError):
         pass
+
+
+def _non_negative_float(raw: str, name: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a non-negative number, got {raw!r}") from exc
+    if not value >= 0 or value == float("inf"):
+        raise ValueError(f"{name} must be a non-negative number, got {raw!r}")
+    return value
+
+
+def _reload_with_retries(
+    config: FetchConfig, reload_fn: Callable[[tuple[str, ...]], None], sleep_fn: Callable[[float], None]
+) -> Exception | None:
+    """Run the reload up to `reload_retries + 1` times; the error of the last attempt, or None once one succeeds.
+
+    A reload that times out or exits non-zero is retried after a doubling pause (a recursor busy loading a large
+    zone can miss one `rec_control` call and answer the next); the budget is bounded, so a recursor that stays down
+    still ends in one RELOAD_FAILED outage mail instead of a hang.
+    """
+    failure: Exception | None = None
+    attempts = config.reload_retries + 1
+    for attempt in range(attempts):
+        try:
+            reload_fn(config.reload_cmd)
+            return None
+        except Exception as exc:
+            failure = exc
+        if attempt + 1 < attempts:
+            sleep_fn(config.reload_retry_delay_sec * (2**attempt))
+    return failure
 
 
 def _run_reload(cmd: tuple[str, ...]) -> None:

@@ -12,6 +12,8 @@ Environment (all optional except the live path when not passed as a flag):
 - `RPZ_TIF_RETRIES` — extra attempts after the first for transient errors only (default 2).
 - `RPZ_TIF_MIN_RATIO` — reject a download smaller than this fraction of the last good size (default 0.5).
 - `RPZ_TIF_RELOAD_CMD` — optional shell-split command after a successful install (`rec_control reload-lua-config`).
+- `RPZ_TIF_RELOAD_RETRIES` — extra reload attempts after the first when the reload fails or times out (default 2).
+- `RPZ_TIF_RELOAD_RETRY_DELAY_SEC` — pause before the first retry, doubled for each later one (default 5; `0` for none).
 - `RPZ_TIF_MAIL_CMD` — `sendmail -t` argv for outage mail (default `/usr/sbin/sendmail -t`); empty disables mail.
 - `RPZ_TIF_ALERT_TO` — recipient for fetch-outage mail; unset skips mail.
 - `RPZ_TIF_STATE_FILE` — JSON state for once-per-outage mail and `last_ok_epoch` (default `.tif-fetch-state.json`
