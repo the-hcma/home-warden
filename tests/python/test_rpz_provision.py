@@ -423,6 +423,19 @@ def test_a_root_owned_script_the_fetcher_cannot_run_is_a_failure(tmp_path: Path)
     assert result.status == STATUS_FAIL and "cannot be read and run by the fetcher" in result.detail
 
 
+def test_a_route_with_too_many_symlink_hops_is_refused_not_trusted(tmp_path: Path) -> None:
+    real = tmp_path / "real-rpz"
+    real.mkdir()
+    previous = real
+    for index in range(12):
+        link = tmp_path / f"hop{index}"
+        link.symlink_to(previous)
+        previous = link
+    config = _config(tmp_path, rpz_dir=previous)
+    result = _by_name(check(config, Host().system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and "too many symlink hops" in result.detail
+
+
 def test_a_script_below_a_directory_the_fetcher_can_rewrite_is_a_failure(tmp_path: Path) -> None:
     config = _config(tmp_path)
     result = _by_name(check(config, Host(modes={tmp_path: 0o777}).system()))[CHECK_SCRIPTS]
@@ -456,6 +469,16 @@ def test_a_script_reached_through_a_symlink_has_its_real_directory_checked(tmp_p
     real_dir.chmod(0o777)
     result = _by_name(check(scripts_config, Host().system()))[CHECK_SCRIPTS]
     assert result.status == STATUS_FAIL and f"directory {real_dir.resolve()} is writable" in result.detail
+
+
+def test_a_sticky_directory_the_fetcher_owns_does_not_protect_what_is_inside_it(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.rpz_dir.chmod(0o700)
+    protected = Host(modes={tmp_path: 0o1777})
+    assert _by_name(check(config, protected.system()))[CHECK_RPZ_DIR].status != STATUS_FAIL
+    owned = Host(modes={tmp_path: 0o1777}, owners={tmp_path: UID})
+    result = _by_name(check(config, owned.system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and "writable by the fetcher" in result.detail
 
 
 def test_a_sticky_parent_does_not_protect_a_directory_the_fetcher_owns(tmp_path: Path) -> None:
@@ -757,6 +780,21 @@ def test_config_defaults_and_environment(tmp_path: Path) -> None:
     assert config.rec_control == ("rec_control", "--config-name=x")
     assert config.exceptions == {CHECK_SOCKET: "chroot", CHECK_SCRIPTS: "packaged"}
     assert config.compare == ((tmp_path / "u.service", "units/u.service"),)
+
+
+def test_every_symlink_hop_on_the_route_to_the_rpz_directory_is_validated(tmp_path: Path) -> None:
+    real = tmp_path / "real-rpz"
+    real.mkdir()
+    real.chmod(0o755)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "hop").symlink_to(real)
+    entry = tmp_path / "entry"
+    entry.symlink_to(shared / "hop")
+    config = _config(tmp_path, rpz_dir=entry)
+    assert _by_name(check(config, Host().system()))[CHECK_RPZ_DIR].status != STATUS_FAIL
+    result = _by_name(check(config, Host(modes={shared: 0o777}).system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and f"directory {shared.resolve()}" in result.detail
 
 
 def test_infra_health_leaves_the_console_scripts_out_until_they_are_named(tmp_path: Path) -> None:

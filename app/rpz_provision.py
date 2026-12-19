@@ -283,6 +283,7 @@ def system_from_os() -> System:
     )
 
 
+_MAX_LINK_DEPTH = 8
 _NOLOGIN = "/usr/sbin/nologin"
 
 
@@ -322,24 +323,26 @@ def _ancestor_problem(script: Path, system: System, fetcher_uid: int | None, gro
         if stat.S_ISLNK(link_st.st_mode) and link_st.st_uid not in (system.root_uid, 0):
             return f"symlink {link} is owned by uid {link_st.st_uid}, want root (its owner can replace it)"
     seen: set[Path] = set()
-    for start in (configured, _resolve(script)):
-        for directory in start.parents[1:]:
-            if directory in seen:
-                continue
-            seen.add(directory)
-            try:
-                st = system.stat(directory)
-            except OSError as exc:
-                return f"{directory} unreadable ({exc.strerror or exc})"
-            if st.st_uid not in (system.root_uid, 0):
-                return f"directory {directory} is owned by uid {st.st_uid}, want root"
-            writable = st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and st.st_gid in groups)
-            if writable and not st.st_mode & stat.S_ISVTX:
-                return f"directory {directory} is writable by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
-            if fetcher_uid is not None and not _allows(
-                st, fetcher_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
-            ):
-                return f"directory {directory} cannot be searched by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
+    hops = _route_directories(configured, system)
+    if hops is None:
+        return f"the route to {script} has too many symlink hops (or a loop) to validate"
+    for directory in [*hops, *_resolve(script).parents[1:]]:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        try:
+            st = system.stat(directory)
+        except OSError as exc:
+            return f"{directory} unreadable ({exc.strerror or exc})"
+        if st.st_uid not in (system.root_uid, 0):
+            return f"directory {directory} is owned by uid {st.st_uid}, want root"
+        writable = st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and st.st_gid in groups)
+        if writable and not st.st_mode & stat.S_ISVTX:
+            return f"directory {directory} is writable by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
+        if fetcher_uid is not None and not _allows(
+            st, fetcher_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+        ):
+            return f"directory {directory} cannot be searched by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
     return ""
 
 
@@ -718,40 +721,87 @@ def _resolve(path: Path) -> Path:
         return path.absolute()
 
 
+def _route_directories(path: Path, system: System) -> list[Path] | None:
+    """Every directory a walk of `path` passes through, each symlink hop included; None past the hop limit."""
+    pairs = _route_pairs(path, system)
+    if pairs is None:
+        return None
+    return [directory for directory, _ in pairs]
+
+
+def _route_pairs(path: Path, system: System, depth: int = 0) -> list[tuple[Path, Path]] | None:
+    """(directory, next component) for each step of a walk of `path`, following every symlink the way the kernel does.
+
+    A symlink is expanded where it stands, so a link that sits in a directory the fetcher can write, or that points
+    through one, is seen. None when links nest deeper than eight levels (or loop): such a route is not validated.
+    """
+    if depth > _MAX_LINK_DEPTH:
+        return None
+    pairs: list[tuple[Path, Path]] = []
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        child = current / part
+        pairs.append((current, child))
+        try:
+            st = system.lstat(child)
+        except OSError:
+            current = child
+            continue
+        if not stat.S_ISLNK(st.st_mode):
+            current = child
+            continue
+        try:
+            target = Path(os.readlink(child))
+        except OSError:
+            return None
+        if not target.is_absolute():
+            target = current / target
+        expanded = _route_pairs(target, system, depth + 1)
+        if expanded is None:
+            return None
+        pairs.extend(expanded)
+        current = _resolve(target)
+    return pairs
+
+
 def _route_problem(config: Config, system: System, user: Any) -> str:
     """A directory on the way to the RPZ directory that the fetcher could rewrite (and so swap it for another).
 
-    Both routes are walked, the path as configured (it may be a symlink the fetcher could replace) and the one it
-    resolves to. A sticky bit stops the fetcher replacing entries it does not own, not an entry it owns: the next
-    component on the route counts as protected only when the fetcher does not own it (read without following a link,
-    since a link's own owner decides who may replace it). The fetcher must also be able to search each directory.
+    The route is walked step by step, through every symlink on the configured path and in each link's target, and then
+    the fully resolved path as well. A sticky bit stops the fetcher replacing entries it does not own, not an entry it
+    owns and not anything in a sticky directory the fetcher owns: the next component counts as protected only when
+    neither is the fetcher's (read without following a link, since a link's own owner decides who may replace it). The
+    fetcher must also be able to search each directory.
     """
     groups = set(system.getgrouplist(config.user, user.pw_gid)) if user is not None else set()
+    configured = _route_pairs(config.rpz_dir.absolute(), system)
+    if configured is None:
+        return f"the route to {config.rpz_dir} has too many symlink hops (or a loop) to validate"
+    resolved = _resolve(config.rpz_dir)
+    chain = [*reversed(resolved.parents), resolved]
     seen: set[Path] = set()
-    for route in (config.rpz_dir.absolute(), _resolve(config.rpz_dir)):
-        chain = [*reversed(route.parents), route]
-        for directory, child in zip(chain, chain[1:], strict=False):
-            if directory in seen:
-                continue
-            seen.add(directory)
-            try:
-                st = system.stat(directory)
-            except OSError:
-                continue
-            mode = stat.S_IMODE(st.st_mode)
-            if user is not None and not _allows(
-                st, user.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
-            ):
-                return (
-                    f"directory {directory} on the way to the RPZ directory cannot be searched by the fetcher "
-                    f"({mode:04o})"
-                )
-            if st.st_mode & stat.S_ISVTX and _sticky_protects(system, child, user):
-                continue
-            by_owner = user is not None and st.st_uid == user.pw_uid and st.st_mode & stat.S_IWUSR
-            by_group = st.st_mode & stat.S_IWGRP and st.st_gid in groups
-            if by_owner or by_group or st.st_mode & stat.S_IWOTH:
-                return f"directory {directory} on the way to the RPZ directory is writable by the fetcher ({mode:04o})"
+    for directory, child in [*configured, *zip(chain, chain[1:], strict=False)]:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        try:
+            st = system.stat(directory)
+        except OSError:
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if user is not None and not _allows(
+            st, user.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+        ):
+            return (
+                f"directory {directory} on the way to the RPZ directory cannot be searched by the fetcher ({mode:04o})"
+            )
+        owned = user is not None and st.st_uid == user.pw_uid
+        if st.st_mode & stat.S_ISVTX and not owned and _sticky_protects(system, child, user):
+            continue
+        by_owner = owned and st.st_mode & stat.S_IWUSR
+        by_group = st.st_mode & stat.S_IWGRP and st.st_gid in groups
+        if by_owner or by_group or st.st_mode & stat.S_IWOTH:
+            return f"directory {directory} on the way to the RPZ directory is writable by the fetcher ({mode:04o})"
     return ""
 
 
@@ -854,22 +904,22 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
     groups = set(system.getgrouplist(config.recursor_user, recursor.pw_gid))
     blocked = ""
     seen: set[Path] = set()
-    # The recursor reaches the directory by the path it is configured with, which may be a symlink: both routes count.
-    for route in (config.rpz_dir.absolute(), _resolve(config.rpz_dir)):
-        for directory in (*reversed(route.parents), route):
-            if directory in seen:
-                continue
-            seen.add(directory)
-            try:
-                st = system.stat(directory)
-            except OSError:
-                return None
-            if not _allows(
-                st, recursor.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
-            ):
-                blocked = str(directory)
-                break
-        if blocked:
+    # The recursor reaches the directory by the path it is configured with, which may be a symlink, through every hop
+    # of it, and the fully resolved path is the one it ends up in: all of them must be searchable.
+    hops = _route_directories(config.rpz_dir.absolute(), system)
+    resolved = _resolve(config.rpz_dir)
+    for directory in [*(hops or []), *reversed(resolved.parents), resolved]:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        try:
+            st = system.stat(directory)
+        except OSError:
+            return None
+        if not _allows(
+            st, recursor.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+        ):
+            blocked = str(directory)
             break
     try:
         names = sorted(entry.name for entry in config.rpz_dir.iterdir())
