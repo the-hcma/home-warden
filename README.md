@@ -73,7 +73,7 @@ sudo rpz-provision --provision                          # create the account, se
 sudo rpz-provision --provision --apply-recursor-config  # also write socket-group / socket-mode into an old-style recursor.conf
 ```
 
-`FIX` is drift that `--provision` repairs, `FAIL` needs a person (the control socket, the console scripts, a symlink or hard link in the RPZ directory), and a host that cannot be made unprivileged, such as the chroot recursor, lists the checks it cannot satisfy in `RPZ_PROVISION_EXCEPTIONS` so they show as `EXCEPTION` and never fail. The settings are the `RPZ_*` variables documented in the module docstring of `app/rpz_provision.py` and in `etc/home-warden-rpz-feeds.env.example`; with `RPZ_FETCH_USER` set, infra-health reports each check as a result of its own.
+`FIX` is drift that `--provision` repairs; a refused control socket is a `FIX` only when `RPZ_RECURSOR_CONF` names an old-style `key=value` file that `--apply-recursor-config` can edit, and a `FAIL` otherwise. `FAIL` needs a person (the console scripts, a symlink or hard link in the RPZ directory, a YAML recursor configuration), and a host that cannot be made unprivileged, such as the chroot recursor, lists the checks it cannot satisfy in `RPZ_PROVISION_EXCEPTIONS` so they show as `EXCEPTION` and never fail. The settings are the `RPZ_*` variables documented in the module docstring of `app/rpz_provision.py` and in `etc/home-warden-rpz-feeds.env.example`; with `RPZ_FETCH_USER` set, infra-health reports each check as a result of its own.
 
 ## Development
 

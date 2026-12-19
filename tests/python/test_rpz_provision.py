@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,22 +89,6 @@ class Host:
             root_uid=self.root_uid,
         )
 
-    def _stat(self, path: Path) -> os.stat_result:
-        """The real stat, except that directories are made searchable (the test tree sits under a 0700 pytest dir)
-        unless listed in `strict`, and a directory in `modes` gets that mode."""
-        real = os.stat(path)
-        resolved = Path(path).resolve()
-        if resolved in self.modes:
-            mode = stat.S_IFDIR | self.modes[resolved]
-        elif resolved in self.strict:
-            return real
-        else:
-            mode = real.st_mode | 0o111
-        # A directory the test does not own is shown as root's, so the fake fetcher (the runner's uid) never owns a
-        # directory above the RPZ directory.
-        uid = self.owners.get(resolved, real.st_uid if resolved in self.strict else 0)
-        return os.stat_result((mode, real.st_ino, real.st_dev, real.st_nlink, uid, real.st_gid, real.st_size, 0, 0, 0))
-
     def _getgrnam(self, name: str) -> Any:
         return self.groups[name]
 
@@ -125,6 +110,23 @@ class Host:
         if isinstance(self.rec_control, BaseException):
             raise self.rec_control
         return self.rec_control
+
+    def _stat(self, path: Path) -> os.stat_result:
+        """The real stat, except that directories are made searchable (the test tree sits under a 0700 pytest dir)
+        unless listed in `strict`, and a directory in `modes` gets that mode."""
+        real = os.stat(path)
+        resolved = Path(path).resolve()
+        if resolved in self.modes:
+            mode = stat.S_IFDIR | self.modes[resolved]
+        elif resolved in self.strict:
+            return real
+        else:
+            # Searchable, and never writable by group or other, whatever the directories above the test tree allow.
+            mode = (real.st_mode | 0o111) & ~0o022
+        # A directory the test does not own is shown as root's, so the fake fetcher (the runner's uid) never owns a
+        # directory above the RPZ directory.
+        uid = self.owners.get(resolved, real.st_uid if resolved in self.strict else 0)
+        return os.stat_result((mode, real.st_ino, real.st_dev, real.st_nlink, uid, real.st_gid, real.st_size, 0, 0, 0))
 
 
 @pytest.mark.parametrize("value", ["", "   "])
@@ -166,7 +168,9 @@ def test_a_directory_above_the_rpz_directory_that_the_fetcher_can_rewrite_is_ref
     config.rpz_dir.chmod(0o700)
     host = Host(modes={tmp_path: 0o777})
     result = _by_name(check(config, host.system()))[CHECK_RPZ_DIR]
-    assert result.status == STATUS_FAIL and "above the RPZ directory is writable by the fetcher" in result.detail
+    assert (
+        result.status == STATUS_FAIL and "on the way to the RPZ directory is writable by the fetcher" in result.detail
+    )
     with pytest.raises(RuntimeError, match="refusing to change"):
         provision(config, host.system())
     assert stat.S_IMODE(config.rpz_dir.stat().st_mode) == 0o700
@@ -395,6 +399,16 @@ def test_a_script_reached_through_a_symlink_has_its_real_directory_checked(tmp_p
     assert result.status == STATUS_FAIL and f"directory {real_dir.resolve()} is writable" in result.detail
 
 
+def test_a_sticky_parent_does_not_protect_a_directory_the_fetcher_owns(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.rpz_dir.chmod(0o700)
+    sticky = Host(modes={tmp_path: 0o1777})
+    assert _by_name(check(config, sticky.system()))[CHECK_RPZ_DIR].status != STATUS_FAIL
+    owned = Host(modes={tmp_path: 0o1777}, owners={config.rpz_dir: UID})
+    result = _by_name(check(config, owned.system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and "writable by the fetcher" in result.detail
+
+
 def test_a_symlink_in_the_rpz_directory_is_a_failure_and_provisioning_never_follows_it(tmp_path: Path) -> None:
     config = _config(tmp_path)
     secret = tmp_path / "secret"
@@ -460,6 +474,21 @@ def test_a_yaml_recursor_config_is_reported_and_never_edited(tmp_path: Path) -> 
     assert conf.read_text() == "recursor:\n  threads: 2\n"
 
 
+def test_a_yaml_recursor_config_that_was_asked_to_be_edited_is_unfinished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _config(tmp_path)
+    conf = tmp_path / "recursor.yml"
+    conf.write_text("recursor:\n  threads: 2\n")
+    monkeypatch.setattr(rpz_provision, "system_from_os", Host(euid=0, root_uid=0).system)
+    monkeypatch.setenv("RPZ_DIR", str(config.rpz_dir))
+    monkeypatch.setenv("RPZ_DIR_MODE", "755")
+    monkeypatch.setenv("RPZ_RECURSOR_CONF", str(conf))
+    assert main(["--provision", "--apply-recursor-config"]) == 1
+    assert "unfinished:" in capsys.readouterr().out
+    assert main(["--provision"]) == 0
+
+
 def test_a_zone_file_the_recursor_cannot_read_is_named(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _write_zone(config, "ads.rpz")
@@ -518,6 +547,26 @@ def test_an_entry_that_disappears_after_the_listing_is_skipped(tmp_path: Path, m
 def test_an_exception_does_not_hide_a_check_that_passes(tmp_path: Path) -> None:
     config = _config(tmp_path, exceptions={CHECK_SOCKET: "chroot"})
     assert _by_name(check(config, Host().system()))[CHECK_SOCKET].status == STATUS_OK
+
+
+def test_an_explicit_recursor_update_that_cannot_be_made_is_unfinished_and_exits_non_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _config(tmp_path)
+    unreadable = tmp_path / "recursor.conf"
+    unreadable.write_text("local-address=127.0.0.1\n")
+    unreadable.chmod(0o000)
+    monkeypatch.setattr(rpz_provision, "system_from_os", Host(euid=0, root_uid=0).system)
+    monkeypatch.setenv("RPZ_DIR", str(config.rpz_dir))
+    monkeypatch.setenv("RPZ_DIR_MODE", "755")
+    monkeypatch.setenv("RPZ_RECURSOR_CONF", str(unreadable))
+    try:
+        assert main(["--provision", "--apply-recursor-config"]) == 1
+        assert "unfinished: could not read" in capsys.readouterr().out
+        assert main(["--provision"]) == 0
+        assert "note: could not read" in capsys.readouterr().out
+    finally:
+        unreadable.chmod(0o644)
 
 
 def test_an_option_wins_over_the_environment() -> None:
@@ -581,6 +630,19 @@ def test_applying_the_recursor_setting_replaces_and_appends_and_is_idempotent(tm
 def test_bad_configuration_is_refused(env: dict[str, str], needle: str) -> None:
     with pytest.raises(ValueError, match=needle):
         config_from_env(build_arg_parser().parse_args([]), env)
+
+
+def test_both_the_configured_and_the_resolved_route_are_checked_for_a_replaceable_directory(tmp_path: Path) -> None:
+    real = tmp_path / "real-rpz"
+    real.mkdir()
+    real.chmod(0o755)
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (outer / "rpz").symlink_to(real)
+    config = _config(tmp_path, rpz_dir=outer / "rpz")
+    assert _by_name(check(config, Host().system()))[CHECK_RPZ_DIR].status != STATUS_FAIL
+    result = _by_name(check(config, Host(modes={outer: 0o777}).system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and f"directory {outer}" in result.detail
 
 
 def test_checks_that_crash_are_reported_as_one_unchecked_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -860,6 +922,19 @@ def test_the_fetchers_in_progress_dotfiles_are_not_judged_or_changed(tmp_path: P
     assert _by_name(check(config, Host().system()))[CHECK_ZONE_FILES].status == STATUS_OK
     assert provision(config, Host().system())[0] == "no changes"
     assert stat.S_IMODE(temp.stat().st_mode) == 0o600 and stat.S_IMODE(state.stat().st_mode) == 0o600
+
+
+def test_the_installed_command_runs_main_without_an_argument_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setattr(rpz_provision, "system_from_os", Host().system)
+    monkeypatch.setenv("RPZ_DIR", str(config.rpz_dir))
+    monkeypatch.setenv("RPZ_DIR_MODE", "755")
+    monkeypatch.setenv("RPZ_SCRIPTS", ":".join(str(script) for script in config.scripts))
+    monkeypatch.setattr(sys, "argv", ["rpz-provision", "--check"])
+    assert main() == 0
+    assert "RPZ_PROVISION_SUMMARY" in capsys.readouterr().out
 
 
 def test_the_recursor_must_be_able_to_search_the_configured_path_not_only_its_target(tmp_path: Path) -> None:

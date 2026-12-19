@@ -611,8 +611,9 @@ def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) ->
         return [f"note: RPZ_RECURSOR_CONF is unset; open the recursor control socket to group {config.group} yourself"]
     if config.recursor_conf.suffix.lower() in (".yml", ".yaml"):
         # The `key=value` editor below would append lines a YAML configuration does not understand (or breaks).
+        prefix = "unfinished" if apply else "note"
         return [
-            f"note: {config.recursor_conf} is YAML, which rpz-provision does not edit; set the recursor's "
+            f"{prefix}: {config.recursor_conf} is YAML, which rpz-provision does not edit; set the recursor's "
             f"control-socket group to {config.group} and its socket mode to {SOCKET_MODE} there yourself"
         ]
     try:
@@ -620,7 +621,9 @@ def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) ->
     except FileNotFoundError:
         text = ""
     except OSError as exc:
-        return [f"note: could not read {config.recursor_conf}: {exc.strerror or exc}"]
+        # An update that was asked for and cannot be made is unfinished, not a note.
+        prefix = "unfinished" if apply else "note"
+        return [f"{prefix}: could not read {config.recursor_conf}: {exc.strerror or exc}"]
     current = _conf_settings(text)
     missing = {key: value for key, value in wanted.items() if current.get(key) != value}
     if not missing:
@@ -668,20 +671,32 @@ def _resolve(path: Path) -> Path:
 
 
 def _route_problem(config: Config, system: System, user: Any) -> str:
-    """A directory above the RPZ directory that the fetcher could rewrite, and so swap the RPZ directory for another."""
+    """A directory on the way to the RPZ directory that the fetcher could rewrite (and so swap it for another).
+
+    Both routes are walked, the path as configured (it may be a symlink the fetcher could replace) and the one it
+    resolves to. A sticky bit stops the fetcher replacing entries it does not own, not an entry it owns: the next
+    component on the route counts as protected only when the fetcher does not own it.
+    """
     groups = set(system.getgrouplist(config.user, user.pw_gid)) if user is not None else set()
-    for directory in _resolve(config.rpz_dir).parents:
-        try:
-            st = system.stat(directory)
-        except OSError:
-            continue
-        if st.st_mode & stat.S_ISVTX:
-            continue
-        by_owner = user is not None and st.st_uid == user.pw_uid and st.st_mode & stat.S_IWUSR
-        by_group = st.st_mode & stat.S_IWGRP and st.st_gid in groups
-        if by_owner or by_group or st.st_mode & stat.S_IWOTH:
-            mode = stat.S_IMODE(st.st_mode)
-            return f"directory {directory} above the RPZ directory is writable by the fetcher ({mode:04o})"
+    seen: set[Path] = set()
+    for route in (config.rpz_dir.absolute(), _resolve(config.rpz_dir)):
+        chain = [*reversed(route.parents), route]
+        for directory, child in zip(chain, chain[1:], strict=False):
+            if directory in seen:
+                continue
+            seen.add(directory)
+            try:
+                st = system.stat(directory)
+                child_st = system.stat(child)
+            except OSError:
+                continue
+            if st.st_mode & stat.S_ISVTX and not (user is not None and child_st.st_uid == user.pw_uid):
+                continue
+            by_owner = user is not None and st.st_uid == user.pw_uid and st.st_mode & stat.S_IWUSR
+            by_group = st.st_mode & stat.S_IWGRP and st.st_gid in groups
+            if by_owner or by_group or st.st_mode & stat.S_IWOTH:
+                mode = stat.S_IMODE(st.st_mode)
+                return f"directory {directory} on the way to the RPZ directory is writable by the fetcher ({mode:04o})"
     return ""
 
 
