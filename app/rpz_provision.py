@@ -14,12 +14,16 @@ package install, which is root's). This module checks that setup and, as root, b
   recursor setting that opens the control socket to the fetcher group changes a file the recursor owns, so it is only
   reported, and written with `--apply-recursor-config`.
 
+The checks read permission bits and ownership; POSIX ACLs, file capabilities and security modules are not evaluated, so
+a host that relies on them should say so with `RPZ_PROVISION_EXCEPTIONS` rather than read an `OK` as proof.
+
 Configuration (a command-line option, else the environment, else the default; the repeatable `--compare` and
 `--exception` add to `RPZ_PROVISION_COMPARE` and `RPZ_PROVISION_EXCEPTIONS` instead of replacing them):
 
 - `RPZ_FETCH_USER` / `RPZ_FETCH_GROUP` — the fetcher account (default `rpz-fetch`, group = user).
 - `RPZ_RECURSOR_USER` — the account the recursor runs as (default `pdns`); it must be able to read every zone file.
-- `RPZ_DIR` — the RPZ directory (default: the parent of `RPZ_ADS_PATH`, else `/var/lib/pdns-recursor/rpz`).
+- `RPZ_DIR` — the RPZ directory (default: the directory of `RPZ_ADS_PATH` / `RPZ_TIF_PATH`, which must then agree, else
+  `/var/lib/pdns-recursor/rpz`).
 - `RPZ_DIR_MODE` — its octal mode, setgid included (default `2755`).
 - `RPZ_SCRIPTS` — `:`-separated console scripts that must be root-owned and not writable by the fetcher (default
   `rpz-ads-fetch` and `rpz-tif-fetch` beside the running Python).
@@ -102,6 +106,7 @@ class System:
     stat: Callable[[Path], os.stat_result]
     run: Callable[..., subprocess.CompletedProcess[str]]
     root_uid: int = 0  # the uid that must own the console scripts and that may run --provision (0 on a real host)
+    lstat: Callable[[Path], os.stat_result] = os.lstat
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -173,9 +178,15 @@ def config_from_env(
 
     user = pick(args.user, "RPZ_FETCH_USER", DEFAULT_USER)
     group = pick(args.group, "RPZ_FETCH_GROUP", user)
-    ads_path = env.get("RPZ_ADS_PATH", "").strip()
-    default_dir = str(Path(ads_path).parent) if ads_path else DEFAULT_DIR
+    feed_dirs = {
+        Path(value).parent
+        for value in (env.get("RPZ_ADS_PATH", "").strip(), env.get("RPZ_TIF_PATH", "").strip())
+        if value
+    }
     dir_raw = args.rpz_dir if args.rpz_dir is not None else env.get("RPZ_DIR")
+    if len(feed_dirs) > 1 and dir_raw is None:
+        raise ValueError("RPZ_ADS_PATH and RPZ_TIF_PATH are in different directories: set RPZ_DIR")
+    default_dir = str(next(iter(feed_dirs))) if feed_dirs else DEFAULT_DIR
     if dir_raw is not None and not dir_raw.strip():
         raise ValueError("RPZ_DIR (or --rpz-dir) must not be blank")
     rpz_dir = Path((dir_raw if dir_raw is not None else default_dir).strip())
@@ -294,14 +305,24 @@ def _allows(st: os.stat_result, uid: int, groups: set[int], *, group_bit: int, o
     return bool(st.st_mode & other_bit)
 
 
-def _ancestor_problem(script: Path, system: System, groups: set[int]) -> str:
+def _ancestor_problem(script: Path, system: System, fetcher_uid: int | None, groups: set[int]) -> str:
     """A directory above the script's own that the fetcher could rewrite (and so swap the directory for another).
 
     Both the path as configured and the one it resolves to are walked: a symlinked script is reached through the first
-    and runs from the second, and a fetcher-writable directory on either route lets it put its own file in place.
+    and runs from the second, and a fetcher-writable directory on either route lets it put its own file in place. A
+    symlink on the configured route must be root's too, because its owner can replace it. The fetcher must also be able
+    to search every directory on the way.
     """
+    configured = script.absolute()
+    for link in (configured, *configured.parents):
+        try:
+            link_st = system.lstat(link)
+        except OSError:
+            continue
+        if stat.S_ISLNK(link_st.st_mode) and link_st.st_uid not in (system.root_uid, 0):
+            return f"symlink {link} is owned by uid {link_st.st_uid}, want root (its owner can replace it)"
     seen: set[Path] = set()
-    for start in (script.absolute(), _resolve(script)):
+    for start in (configured, _resolve(script)):
         for directory in start.parents[1:]:
             if directory in seen:
                 continue
@@ -315,6 +336,10 @@ def _ancestor_problem(script: Path, system: System, groups: set[int]) -> str:
             writable = st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and st.st_gid in groups)
             if writable and not st.st_mode & stat.S_ISVTX:
                 return f"directory {directory} is writable by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
+            if fetcher_uid is not None and not _allows(
+                st, fetcher_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+            ):
+                return f"directory {directory} cannot be searched by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
     return ""
 
 
@@ -326,8 +351,19 @@ def _apply_exception(config: Config, result: Check) -> Check:
 
 
 def _check_compare(config: Config) -> Check:
-    if config.home_dir is None or not config.compare:
+    if config.home_dir is None and not config.compare:
         return Check(CHECK_COMPARE, STATUS_SKIP, "no checkout path or INSTALLED=REPO_RELATIVE pairs given")
+    if config.home_dir is None:
+        return Check(
+            CHECK_COMPARE, STATUS_FAIL, "INSTALLED=REPO_RELATIVE pairs are given but no checkout path (--home)"
+        )
+    if not config.compare:
+        return Check(
+            CHECK_COMPARE,
+            STATUS_FAIL,
+            f"checkout {config.home_dir} is given but no INSTALLED=REPO_RELATIVE pairs "
+            "(--compare, RPZ_PROVISION_COMPARE)",
+        )
     problems: list[str] = []
     for installed, rel in config.compare:
         source = config.home_dir / rel
@@ -402,13 +438,14 @@ def _check_scripts(config: Config, system: System) -> Check:
         return Check(CHECK_SCRIPTS, STATUS_SKIP, "RPZ_SCRIPTS is unset; the console scripts are not checked here")
     user = _lookup(system.getpwnam, config.user)
     groups = set(system.getgrouplist(config.user, user.pw_gid)) if user is not None else set()
+    uid = user.pw_uid if user is not None else None
     problems: list[str] = []
     for script in config.scripts:
         problem = (
-            _script_problem(script, "script", system.root_uid, groups)
-            or _script_problem(script.parent, "directory", system.root_uid, groups)
-            or _script_problem(_resolve(script).parent, "directory", system.root_uid, groups)
-            or _ancestor_problem(script, system, groups)
+            _script_problem(script, "script", system.root_uid, uid, groups)
+            or _script_problem(script.parent, "directory", system.root_uid, uid, groups)
+            or _script_problem(_resolve(script).parent, "directory", system.root_uid, uid, groups)
+            or _ancestor_problem(script, system, uid, groups)
         )
         if problem:
             problems.append(problem)
@@ -639,8 +676,19 @@ def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) ->
 def _provision_zone_files(config: Config, system: System, changes: list[str], notes: list[str]) -> None:
     recursor = _lookup(system.getpwnam, config.recursor_user)
     if recursor is None:
+        notes.append(f"unfinished: recursor user {config.recursor_user} does not exist, so zone access was not checked")
         return
     view = _zone_view(config, system, recursor)
+    if view is None or view.denied:
+        notes.append(f"unfinished: could not inspect the zone files in {config.rpz_dir} (run the check as root)")
+    elif view.blocked:
+        notes.append(
+            f"unfinished: {config.recursor_user} still cannot search {view.blocked}; provisioning cannot fix it"
+        )
+    elif view.links:
+        notes.append(
+            f"unfinished: symlink or hard link(s) in {config.rpz_dir} were not changed: {', '.join(view.links)}"
+        )
     for name in view.unreadable if view else []:
         path = config.rpz_dir / name
         # The fetcher owns this directory: open without following a link it may have swapped in, and change the
@@ -675,7 +723,8 @@ def _route_problem(config: Config, system: System, user: Any) -> str:
 
     Both routes are walked, the path as configured (it may be a symlink the fetcher could replace) and the one it
     resolves to. A sticky bit stops the fetcher replacing entries it does not own, not an entry it owns: the next
-    component on the route counts as protected only when the fetcher does not own it.
+    component on the route counts as protected only when the fetcher does not own it (read without following a link,
+    since a link's own owner decides who may replace it). The fetcher must also be able to search each directory.
     """
     groups = set(system.getgrouplist(config.user, user.pw_gid)) if user is not None else set()
     seen: set[Path] = set()
@@ -687,15 +736,21 @@ def _route_problem(config: Config, system: System, user: Any) -> str:
             seen.add(directory)
             try:
                 st = system.stat(directory)
-                child_st = system.stat(child)
             except OSError:
                 continue
-            if st.st_mode & stat.S_ISVTX and not (user is not None and child_st.st_uid == user.pw_uid):
+            mode = stat.S_IMODE(st.st_mode)
+            if user is not None and not _allows(
+                st, user.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+            ):
+                return (
+                    f"directory {directory} on the way to the RPZ directory cannot be searched by the fetcher "
+                    f"({mode:04o})"
+                )
+            if st.st_mode & stat.S_ISVTX and _sticky_protects(system, child, user):
                 continue
             by_owner = user is not None and st.st_uid == user.pw_uid and st.st_mode & stat.S_IWUSR
             by_group = st.st_mode & stat.S_IWGRP and st.st_gid in groups
             if by_owner or by_group or st.st_mode & stat.S_IWOTH:
-                mode = stat.S_IMODE(st.st_mode)
                 return f"directory {directory} on the way to the RPZ directory is writable by the fetcher ({mode:04o})"
     return ""
 
@@ -716,15 +771,26 @@ def _run_command(
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, **kwargs)
 
 
-def _script_problem(path: Path, kind: str, root_uid: int, groups: set[int]) -> str:
+def _script_problem(path: Path, kind: str, root_uid: int, fetcher_uid: int | None, groups: set[int]) -> str:
     try:
         st = path.stat()
     except OSError as exc:
         return f"{path} unreadable ({exc.strerror or exc})"
+    if kind == "script" and not stat.S_ISREG(st.st_mode):
+        return f"script {path} is not a regular file"
+    if kind != "script" and not stat.S_ISDIR(st.st_mode):
+        return f"{kind} {path} is not a directory"
     if st.st_uid != root_uid:
         return f"{kind} {path} is owned by uid {st.st_uid}, want root"
     if st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and st.st_gid in groups):
         return f"{kind} {path} is writable by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
+    if fetcher_uid is not None:
+        runs = _allows(st, fetcher_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR)
+        reads = _allows(st, fetcher_uid, groups, group_bit=stat.S_IRGRP, other_bit=stat.S_IROTH, owner_bit=stat.S_IRUSR)
+        if kind == "script" and not (runs and reads):
+            return f"script {path} cannot be read and run by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
+        if kind != "script" and not runs:
+            return f"{kind} {path} cannot be searched by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
     return ""
 
 
@@ -735,6 +801,17 @@ def _socket_hint(config: Config) -> str:
         return "--provision --apply-recursor-config"
     reason = "unset" if conf is None else "a YAML file"
     return f"RPZ_RECURSOR_CONF is {reason}, so set the recursor's control-socket group and mode yourself"
+
+
+def _sticky_protects(system: System, child: Path, user: Any) -> bool:
+    """Does a sticky parent keep the fetcher from replacing `child`? Only when the fetcher does not own it."""
+    try:
+        child_st = system.lstat(child)
+    except FileNotFoundError:
+        return True  # not created yet: root creates it
+    except OSError:
+        return False
+    return not (user is not None and child_st.st_uid == user.pw_uid)
 
 
 def _updated_conf(text: str, wanted: dict[str, str]) -> str:

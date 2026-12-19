@@ -63,7 +63,9 @@ class Host:
         strict: tuple[Path, ...] = (),
         modes: dict[Path, int] | None = None,
         owners: dict[Path, int] | None = None,
+        link_owners: dict[Path, int] | None = None,
     ) -> None:
+        self.link_owners = {path.absolute(): uid for path, uid in (link_owners or {}).items()}
         self.owners = {path.resolve(): uid for path, uid in (owners or {}).items()}
         self.strict = {path.resolve() for path in strict}
         self.modes = {path.resolve(): mode for path, mode in (modes or {}).items()}
@@ -86,6 +88,7 @@ class Host:
             getpwnam=self._getpwnam,
             run=self._run,
             stat=self._stat,
+            lstat=self._lstat,
             root_uid=self.root_uid,
         )
 
@@ -94,6 +97,18 @@ class Host:
 
     def _getpwnam(self, name: str) -> Any:
         return self.users[name]
+
+    def _lstat(self, path: Path) -> os.stat_result:
+        """`_stat` without following a link: a symlink keeps its real owner unless `link_owners` names one."""
+        real = os.lstat(path)
+        if stat.S_ISLNK(real.st_mode):
+            uid = self.link_owners.get(Path(path).absolute(), real.st_uid)
+        else:
+            resolved = Path(path).resolve()
+            uid = self.owners.get(resolved, real.st_uid if resolved in self.strict else 0)
+        return os.stat_result(
+            (real.st_mode, real.st_ino, real.st_dev, real.st_nlink, uid, real.st_gid, real.st_size, 0, 0, 0)
+        )
 
     def _run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.runs.append(list(argv))
@@ -149,6 +164,17 @@ def test_a_blocked_directory_is_only_fixable_when_the_configured_mode_lets_the_r
     assert stuck.status == STATUS_FAIL and "RPZ_DIR_MODE 0750 would not let it in either" in stuck.detail
 
 
+def test_a_checkout_without_comparison_pairs_is_a_failure_not_a_skip(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    only_home = _by_name(check(_config(tmp_path, home_dir=home), Host().system()))[CHECK_COMPARE]
+    assert only_home.status == STATUS_FAIL and "no INSTALLED=REPO_RELATIVE pairs" in only_home.detail
+    only_pairs = _by_name(check(_config(tmp_path, compare=((tmp_path / "u", "units/u"),)), Host().system()))[
+        CHECK_COMPARE
+    ]
+    assert only_pairs.status == STATUS_FAIL and "no checkout path" in only_pairs.detail
+
+
 def test_a_correct_setup_passes_every_check_it_can_judge(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _write_zone(config)
@@ -174,6 +200,12 @@ def test_a_directory_above_the_rpz_directory_that_the_fetcher_can_rewrite_is_ref
     with pytest.raises(RuntimeError, match="refusing to change"):
         provision(config, host.system())
     assert stat.S_IMODE(config.rpz_dir.stat().st_mode) == 0o700
+
+
+def test_a_directory_named_as_a_script_is_a_failure(tmp_path: Path) -> None:
+    config = _config(tmp_path, scripts=(tmp_path / "bin",))
+    result = _by_name(check(config, Host().system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and "is not a regular file" in result.detail
 
 
 def test_a_directory_the_account_cannot_list_is_skipped_not_reported_as_drift(
@@ -331,6 +363,14 @@ def test_a_missing_recursor_user_is_a_failure(tmp_path: Path) -> None:
     assert result.status == STATUS_FAIL and "recursor user pdns does not exist" in result.detail
 
 
+def test_a_missing_rpz_directory_below_a_directory_the_fetcher_can_rewrite_is_refused(tmp_path: Path) -> None:
+    config = _config(tmp_path, rpz_dir=tmp_path / "fresh")
+    host = Host(modes={tmp_path: 0o777})
+    with pytest.raises(RuntimeError, match="refusing to change"):
+        provision(config, host.system())
+    assert not (tmp_path / "fresh").exists()
+
+
 def test_a_rec_control_that_cannot_be_launched_is_a_failure(tmp_path: Path) -> None:
     host = Host()
     host.rec_control = PermissionError(13, "Permission denied")
@@ -373,12 +413,31 @@ def test_a_root_fetcher_is_refused_before_any_group_or_account_is_created(tmp_pa
     assert host.runs == []
 
 
+def test_a_root_owned_script_the_fetcher_cannot_run_is_a_failure(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    host = Host()
+    host.users["rpz-fetch"].pw_uid = UID + 5  # not the files' owner, so the "other" bits apply to it
+    assert _by_name(check(config, host.system()))[CHECK_SCRIPTS].status == STATUS_OK
+    config.scripts[0].chmod(0o700)
+    result = _by_name(check(config, host.system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and "cannot be read and run by the fetcher" in result.detail
+
+
 def test_a_script_below_a_directory_the_fetcher_can_rewrite_is_a_failure(tmp_path: Path) -> None:
     config = _config(tmp_path)
     result = _by_name(check(config, Host(modes={tmp_path: 0o777}).system()))[CHECK_SCRIPTS]
     assert result.status == STATUS_FAIL and f"directory {tmp_path.resolve()} is writable" in result.detail
     sticky = _by_name(check(config, Host(modes={tmp_path: 0o1777}).system()))[CHECK_SCRIPTS]
     assert sticky.status == STATUS_OK
+
+
+def test_a_script_directory_the_fetcher_cannot_search_is_a_failure(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    host = Host()
+    host.users["rpz-fetch"].pw_uid = UID + 5
+    config.scripts[0].parent.chmod(0o700)  # the fetcher is in the directory's group, whose bits are empty
+    result = _by_name(check(config, host.system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and "cannot be searched by the fetcher" in result.detail
 
 
 def test_a_script_reached_through_a_symlink_has_its_real_directory_checked(tmp_path: Path) -> None:
@@ -429,6 +488,16 @@ def test_a_symlink_loop_in_the_rpz_directory_is_a_failure_not_a_crash(tmp_path: 
     results = _by_name(check(config, Host().system()))
     assert results[CHECK_RPZ_DIR].status == STATUS_FAIL
     assert render_report(list(results.values())).splitlines()[-1].startswith("RPZ_PROVISION_SUMMARY")
+
+
+def test_a_symlink_on_the_configured_script_route_that_the_fetcher_owns_is_a_failure(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    link = tmp_path / "bin-link"
+    link.symlink_to(config.scripts[0].parent)
+    scripts_config = replace(config, scripts=(link / "rpz-ads-fetch",))
+    assert _by_name(check(scripts_config, Host().system()))[CHECK_SCRIPTS].status == STATUS_OK
+    result = _by_name(check(scripts_config, Host(link_owners={link: UID + 9}).system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and f"symlink {link}" in result.detail
 
 
 def test_a_user_outside_the_fetcher_group_is_reported_as_fixable(tmp_path: Path) -> None:
@@ -503,6 +572,13 @@ def test_an_ancestor_owned_by_someone_else_is_a_failure(tmp_path: Path) -> None:
     assert _by_name(check(config, Host().system()))[CHECK_SCRIPTS].status == STATUS_OK
     result = _by_name(check(config, Host(owners={tmp_path: UID + 7}).system()))[CHECK_SCRIPTS]
     assert result.status == STATUS_FAIL and f"directory {tmp_path.resolve()} is owned by uid {UID + 7}" in result.detail
+
+
+def test_an_ancestor_the_fetcher_cannot_search_is_a_failure_for_the_rpz_directory(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    host = Host(modes={tmp_path: 0o700})
+    result = _by_name(check(config, host.system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and "cannot be searched by the fetcher" in result.detail
 
 
 def test_an_ancestor_the_recursor_cannot_search_is_a_failure_that_provisioning_cannot_fix(tmp_path: Path) -> None:
@@ -818,6 +894,21 @@ def test_provision_repairs_the_directory_mode_and_zone_file_readability(tmp_path
     assert provision(config, Host().system())[0] == "no changes"
 
 
+def test_provisioning_is_unfinished_when_the_recursor_still_cannot_reach_the_zones(tmp_path: Path) -> None:
+    config = _config(tmp_path, dir_mode=0o750)
+    _write_zone(config)
+    host = Host(strict=(config.rpz_dir,))
+    lines = provision(config, host.system())
+    assert any(line.startswith("unfinished:") and "still cannot search" in line for line in lines)
+
+
+def test_provisioning_is_unfinished_when_the_recursor_user_is_missing(tmp_path: Path) -> None:
+    host = Host()
+    del host.users["pdns"]
+    lines = provision(_config(tmp_path), host.system())
+    assert any(line.startswith("unfinished:") and "recursor user pdns does not exist" in line for line in lines)
+
+
 def test_provisioning_refuses_a_fetcher_account_that_is_root(tmp_path: Path) -> None:
     host = Host()
     host.users["rpz-fetch"].pw_uid = 0
@@ -895,6 +986,19 @@ def test_the_control_socket_is_tested_as_the_fetcher_with_its_groups(tmp_path: P
     assert result.status == STATUS_OK
     assert host.runs == [["rec_control", "--config-name=chroot", "--socket-dir=/run/pdns", "ping"]]
     assert host.run_kwargs[0]["uid"] == UID and host.run_kwargs[0]["groups"] == [FETCHER_GID]
+
+
+def test_the_default_directory_comes_from_either_feed_path_and_the_two_must_agree() -> None:
+    args = build_arg_parser().parse_args([])
+    assert config_from_env(args, {"RPZ_TIF_PATH": "/srv/rpz/tif.rpz"}).rpz_dir == Path("/srv/rpz")
+    assert config_from_env(args, {"RPZ_ADS_PATH": "/srv/rpz/a.rpz", "RPZ_TIF_PATH": "/srv/rpz/t.rpz"}).rpz_dir == Path(
+        "/srv/rpz"
+    )
+    with pytest.raises(ValueError, match="different directories"):
+        config_from_env(args, {"RPZ_ADS_PATH": "/a/ads.rpz", "RPZ_TIF_PATH": "/b/tif.rpz"})
+    assert config_from_env(
+        args, {"RPZ_ADS_PATH": "/a/ads.rpz", "RPZ_TIF_PATH": "/b/tif.rpz", "RPZ_DIR": "/c"}
+    ).rpz_dir == Path("/c")
 
 
 def test_the_directories_above_the_configured_path_of_a_symlinked_script_are_checked_too(tmp_path: Path) -> None:
