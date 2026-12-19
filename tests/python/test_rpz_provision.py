@@ -186,6 +186,14 @@ def test_a_configured_feed_outside_the_rpz_directory_is_a_failure(tmp_path: Path
     assert result.status == STATUS_FAIL and "outside" in result.detail and str(feed) in result.detail
 
 
+def test_a_configured_feed_path_that_is_a_directory_is_a_failure(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    feed = config.rpz_dir / "ads.rpz"
+    feed.mkdir()
+    result = _by_name(check(replace(config, feeds=(feed,)), Host().system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and "not regular files" in result.detail and "ads.rpz" in result.detail
+
+
 def test_a_configured_feed_that_does_not_exist_yet_is_not_a_problem(tmp_path: Path) -> None:
     config = _config(tmp_path)
     config = replace(config, feeds=(config.rpz_dir / "ads.rpz",))
@@ -233,6 +241,30 @@ def test_a_directory_named_as_a_script_is_a_failure(tmp_path: Path) -> None:
     config = _config(tmp_path, scripts=(tmp_path / "bin",))
     result = _by_name(check(config, Host().system()))[CHECK_SCRIPTS]
     assert result.status == STATUS_FAIL and "is not a regular file" in result.detail
+
+
+def test_a_directory_swapped_for_a_symlink_during_repair_cannot_redirect_the_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    zone = _write_zone(config, mode=0o600)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    secret = target / "ads.rpz"
+    secret.write_text("root only\n")
+    secret.chmod(0o600)
+    moved = tmp_path / "moved"
+
+    def swapping_view(cfg: Config, system: System, recursor: Any) -> Any:
+        # The fetcher owns the directory by now: it renames it away and puts a symlink to another tree in its place.
+        cfg.rpz_dir.rename(moved)
+        cfg.rpz_dir.symlink_to(target)
+        return rpz_provision._ZoneView(blocked="", links=[], unreadable=["ads.rpz"])
+
+    monkeypatch.setattr(rpz_provision, "_zone_view", swapping_view)
+    provision(config, Host().system())
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600  # the symlink's target was not touched
+    assert stat.S_IMODE((moved / zone.name).stat().st_mode) == 0o644  # the directory that was verified was repaired
 
 
 def test_a_directory_the_account_cannot_list_is_skipped_not_reported_as_drift(
@@ -399,6 +431,12 @@ def test_a_missing_directory_is_reported_as_fixable_and_a_file_in_its_place_as_a
     (tmp_path / "file").write_text("x")
     config = _config(tmp_path, rpz_dir=tmp_path / "file")
     assert _by_name(check(config, Host().system()))[CHECK_RPZ_DIR].status == STATUS_FAIL
+
+
+def test_a_missing_feed_whose_directory_is_not_the_rpz_directory_is_a_failure(tmp_path: Path) -> None:
+    config = _config(tmp_path, feeds=(tmp_path / "not-yet" / "ads.rpz",))
+    result = _by_name(check(config, Host().system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and "outside" in result.detail
 
 
 def test_a_missing_group_and_user_are_reported_as_fixable(tmp_path: Path) -> None:
@@ -1074,6 +1112,16 @@ def test_provisioning_refuses_a_fetcher_account_that_is_root(tmp_path: Path) -> 
     assert stat.S_IMODE(config.rpz_dir.stat().st_mode) == 0o700
 
 
+def test_provisioning_reports_feeds_it_cannot_prepare_as_unfinished(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    directory_feed = config.rpz_dir / "tif.rpz"
+    directory_feed.mkdir()
+    outside_feed = tmp_path / "elsewhere" / "ads.rpz"
+    lines = provision(replace(config, feeds=(outside_feed, directory_feed)), Host().system())
+    assert any(line.startswith("unfinished:") and "outside" in line and str(outside_feed) in line for line in lines)
+    assert any(line.startswith("unfinished:") and "not regular files" in line and "tif.rpz" in line for line in lines)
+
+
 def test_provisioning_skips_a_file_that_gained_a_second_name_after_the_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1248,6 +1296,24 @@ def test_the_setgid_bit_is_part_of_the_directory_mode(tmp_path: Path) -> None:
     config.rpz_dir.chmod(0o755)
     result = _by_name(check(config, Host().system()))[CHECK_RPZ_DIR]
     assert result.status == STATUS_FIX and "want 2755" in result.detail
+
+
+def test_zone_files_are_opened_relative_to_the_verified_directory_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    _write_zone(config, mode=0o600)
+    calls: list[tuple[str, Any]] = []
+    real_open = os.open
+
+    def spying_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if str(path).endswith("ads.rpz"):
+            calls.append((str(path), kwargs.get("dir_fd")))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(rpz_provision.os, "open", spying_open)
+    provision(config, Host().system())
+    assert calls and calls[0][0] == "ads.rpz" and calls[0][1] is not None
 
 
 def _by_name(results: list[Check]) -> dict[str, Check]:

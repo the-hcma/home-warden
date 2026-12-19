@@ -256,8 +256,11 @@ def provision(config: Config, system: System | None = None, *, apply_recursor_co
     changes: list[str] = []
     notes: list[str] = []
     uid, gid = _provision_identity(config, host, changes)
-    _provision_dir(config, host, uid, gid, changes)
-    _provision_zone_files(config, host, changes, notes)
+    dir_fd = _provision_dir(config, host, uid, gid, changes)
+    try:
+        _provision_zone_files(config, host, changes, notes, dir_fd)
+    finally:
+        os.close(dir_fd)
     notes.extend(_provision_recursor_conf(config, apply_recursor_config, changes))
     lines = [f"changed: {change}" for change in changes] or ["no changes"]
     return [*lines, *notes]
@@ -301,6 +304,7 @@ class _ZoneView:
     unreadable: list[str]
     denied: bool = False
     outside: list[str] = field(default_factory=list)
+    invalid: list[str] = field(default_factory=list)
 
 
 def _allows(st: os.stat_result, uid: int, groups: set[int], *, group_bit: int, other_bit: int, owner_bit: int) -> bool:
@@ -394,31 +398,38 @@ def _check_compare(config: Config) -> Check:
     return Check(CHECK_COMPARE, STATUS_OK, f"{len(config.compare)} installed file(s) match the checkout")
 
 
-def _check_feeds(config: Config, groups: set[int], recursor: Any, links: list[str], unreadable: list[str]) -> list[str]:
-    """Judge each configured feed file by itself, whatever its name; the names of those outside the RPZ directory.
+def _check_feeds(
+    config: Config, groups: set[int], recursor: Any, links: list[str], unreadable: list[str]
+) -> tuple[list[str], list[str]]:
+    """Judge each configured feed file by itself, whatever its name; (those outside the RPZ directory, non-files).
 
     A feed named with a leading dot is skipped by the directory listing, and a feed in another directory is not in it
-    at all, so each configured file is looked at directly. A feed that does not exist yet is not a problem: the first
-    fetch creates it.
+    at all, so each configured file is looked at directly. A feed's directory is judged whether or not the feed exists
+    yet (the first fetch creates it), and a path that exists but is not a regular file cannot be replaced by the
+    fetcher's atomic install.
     """
     outside: list[str] = []
+    invalid: list[str] = []
     rpz_dir = _resolve(config.rpz_dir)
     for feed in config.feeds:
+        if _resolve(feed.parent) != rpz_dir:
+            outside.append(str(feed))
+            continue
         try:
             st = feed.lstat()
         except OSError:
             continue
-        if _resolve(feed.parent) != rpz_dir:
-            outside.append(str(feed))
-        elif stat.S_ISLNK(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
+        if stat.S_ISLNK(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
             if feed.name not in links:
                 links.append(feed.name)
-        elif stat.S_ISREG(st.st_mode) and not _allows(
+        elif not stat.S_ISREG(st.st_mode):
+            invalid.append(feed.name)
+        elif not _allows(
             st, recursor.pw_uid, groups, group_bit=stat.S_IRGRP, other_bit=stat.S_IROTH, owner_bit=stat.S_IRUSR
         ):
             if feed.name not in unreadable:
                 unreadable.append(feed.name)
-    return outside
+    return outside, invalid
 
 
 def _check_fetcher_user(config: Config, system: System) -> Check:
@@ -556,6 +567,13 @@ def _check_zone_files(config: Config, system: System) -> Check:
             f"feed file(s) outside {config.rpz_dir}: {', '.join(view.outside)} (the zone check covers only that "
             "directory; set RPZ_DIR to the directory they are in)",
         )
+    if view.invalid:
+        return Check(
+            CHECK_ZONE_FILES,
+            STATUS_FAIL,
+            f"configured feed path(s) exist but are not regular files: {', '.join(view.invalid)} "
+            "(the fetcher's install cannot replace them)",
+        )
     if view.links:
         names = ", ".join(view.links)
         return Check(
@@ -644,7 +662,12 @@ def _passed(results: list[Check]) -> bool:
     return not any(result.status in (STATUS_FIX, STATUS_FAIL) for result in results)
 
 
-def _provision_dir(config: Config, system: System, uid: int | None, gid: int | None, changes: list[str]) -> None:
+def _provision_dir(config: Config, system: System, uid: int | None, gid: int | None, changes: list[str]) -> int:
+    """Create and set up the RPZ directory; the open descriptor of the directory that was verified and changed.
+
+    The caller keeps working relative to this descriptor and closes it: once the fetcher owns the directory it can
+    swap the path for a symlink, so nothing after this may be looked up by path again.
+    """
     user = _lookup(system.getpwnam, config.user)
     route = _route_problem(config, system, user)
     if route:
@@ -663,8 +686,10 @@ def _provision_dir(config: Config, system: System, uid: int | None, gid: int | N
         if stat.S_IMODE(st.st_mode) != config.dir_mode:
             os.fchmod(fd, config.dir_mode)
             changes.append(f"set {config.rpz_dir} mode to {config.dir_mode:04o}")
-    finally:
+    except BaseException:
         os.close(fd)
+        raise
+    return fd
 
 
 def _provision_identity(config: Config, system: System, changes: list[str]) -> tuple[int | None, int | None]:
@@ -725,7 +750,7 @@ def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) ->
     return ["note: restart the recursor for the control-socket setting to take effect"]
 
 
-def _provision_zone_files(config: Config, system: System, changes: list[str], notes: list[str]) -> None:
+def _provision_zone_files(config: Config, system: System, changes: list[str], notes: list[str], dir_fd: int) -> None:
     recursor = _lookup(system.getpwnam, config.recursor_user)
     if recursor is None:
         notes.append(f"unfinished: recursor user {config.recursor_user} does not exist, so zone access was not checked")
@@ -741,12 +766,19 @@ def _provision_zone_files(config: Config, system: System, changes: list[str], no
         notes.append(
             f"unfinished: symlink or hard link(s) in {config.rpz_dir} were not changed: {', '.join(view.links)}"
         )
+    if view is not None and view.outside:
+        notes.append(
+            f"unfinished: configured feed(s) outside {config.rpz_dir} were not prepared: {', '.join(view.outside)}"
+        )
+    if view is not None and view.invalid:
+        notes.append(f"unfinished: configured feed path(s) are not regular files: {', '.join(view.invalid)}")
     for name in view.unreadable if view else []:
         path = config.rpz_dir / name
-        # The fetcher owns this directory: open without following a link it may have swapped in, and change the
-        # mode of the opened file, so a root-run repair can never reach a file outside the directory.
+        # The fetcher owns this directory: open each name relative to the directory descriptor that was verified
+        # (never by path, which it can swap for a symlink), without following a link it may have put there, and
+        # change the mode of the opened file, so a root-run repair can never reach a file outside the directory.
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         except OSError as exc:
             notes.append(f"unfinished: could not repair {path}: {exc.strerror or exc} (run the check again)")
             continue
@@ -1000,5 +1032,5 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
             st, recursor.pw_uid, groups, group_bit=stat.S_IRGRP, other_bit=stat.S_IROTH, owner_bit=stat.S_IRUSR
         ):
             unreadable.append(name)
-    outside = _check_feeds(config, groups, recursor, links, unreadable)
-    return _ZoneView(blocked=blocked, links=links, unreadable=unreadable, outside=outside)
+    outside, invalid = _check_feeds(config, groups, recursor, links, unreadable)
+    return _ZoneView(blocked=blocked, links=links, unreadable=unreadable, outside=outside, invalid=invalid)
