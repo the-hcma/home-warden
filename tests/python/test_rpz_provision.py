@@ -43,6 +43,9 @@ from app.rpz_provision import (
 )
 
 UID = os.getuid()
+pytestmark = pytest.mark.skipif(
+    os.getuid() == 0, reason="these tests model an unprivileged fetcher with the runner's own uid, which root cannot be"
+)
 GID = os.getgid()
 FETCHER_GID = GID
 RECURSOR_UID = UID + 4242  # a different account, so zone files owned by the test user are not owner-readable for it
@@ -96,7 +99,9 @@ class Host:
             return real
         else:
             mode = real.st_mode | 0o111
-        uid = self.owners.get(resolved, real.st_uid)
+        # A directory the test does not own is shown as root's, so the fake fetcher (the runner's uid) never owns a
+        # directory above the RPZ directory.
+        uid = self.owners.get(resolved, real.st_uid if resolved in self.strict else 0)
         return os.stat_result((mode, real.st_ino, real.st_dev, real.st_nlink, uid, real.st_gid, real.st_size, 0, 0, 0))
 
     def _getgrnam(self, name: str) -> Any:
@@ -120,6 +125,14 @@ class Host:
         if isinstance(self.rec_control, BaseException):
             raise self.rec_control
         return self.rec_control
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_a_blank_rpz_directory_is_refused_before_anything_can_change(value: str) -> None:
+    with pytest.raises(ValueError, match="must not be blank"):
+        config_from_env(build_arg_parser().parse_args([]), {"RPZ_DIR": value})
+    with pytest.raises(ValueError, match="must not be blank"):
+        config_from_env(build_arg_parser().parse_args(["--rpz-dir", value]), {})
 
 
 def test_a_blocked_directory_is_only_fixable_when_the_configured_mode_lets_the_recursor_in(tmp_path: Path) -> None:
@@ -148,12 +161,44 @@ def test_a_correct_setup_passes_every_check_it_can_judge(tmp_path: Path) -> None
     }
 
 
+def test_a_directory_above_the_rpz_directory_that_the_fetcher_can_rewrite_is_refused(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.rpz_dir.chmod(0o700)
+    host = Host(modes={tmp_path: 0o777})
+    result = _by_name(check(config, host.system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and "above the RPZ directory is writable by the fetcher" in result.detail
+    with pytest.raises(RuntimeError, match="refusing to change"):
+        provision(config, host.system())
+    assert stat.S_IMODE(config.rpz_dir.stat().st_mode) == 0o700
+
+
+def test_a_directory_the_account_cannot_list_is_skipped_not_reported_as_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    _write_zone(config)
+
+    def denied(self: Path) -> Any:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    result = _by_name(check(config, Host().system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_SKIP and "run as root" in result.detail
+
+
 def test_a_directory_the_recursor_cannot_enter_is_reported(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _write_zone(config)
     config.rpz_dir.chmod(0o700)
     result = _by_name(check(config, Host(strict=(config.rpz_dir,)).system()))[CHECK_ZONE_FILES]
     assert result.status == STATUS_FIX and "cannot search" in result.detail
+
+
+def test_a_documented_exception_also_covers_a_check_that_was_skipped(tmp_path: Path) -> None:
+    host = Host(euid=UID + 1, root_uid=0)
+    config = _config(tmp_path, exceptions={CHECK_SOCKET: "the chroot recursor keeps a root-only socket"})
+    result = _by_name(check(config, host.system()))[CHECK_SOCKET]
+    assert result.status == STATUS_EXCEPTION and "documented exception" in result.detail
 
 
 def test_a_documented_exception_is_an_ok_row_so_an_old_alert_can_resolve(tmp_path: Path) -> None:
@@ -300,14 +345,19 @@ def test_a_refused_control_socket_is_fixable_and_shows_the_first_error_line(tmp_
     host = Host()
     host.rec_control = subprocess.CompletedProcess([], 1, "", "\nUnable to connect to remote\nmore\n")
     result = _by_name(check(_config(tmp_path), host.system()))[CHECK_SOCKET]
-    assert result.status == STATUS_FIX
+    # No recursor configuration file is named, so provisioning cannot repair it: a failure, with a by-hand hint.
+    assert result.status == STATUS_FAIL
     assert "Unable to connect to remote" in result.detail
-    # No recursor configuration file is named, so the command cannot write the setting: the hint says to do it by hand.
     assert "RPZ_RECURSOR_CONF is unset" in result.detail and "--apply-recursor-config" not in result.detail
     keyed = _by_name(check(_config(tmp_path, recursor_conf=tmp_path / "recursor.conf"), host.system()))[CHECK_SOCKET]
-    assert "--provision --apply-recursor-config" in keyed.detail
+    assert keyed.status == STATUS_FIX and "--provision --apply-recursor-config" in keyed.detail
     yaml = _by_name(check(_config(tmp_path, recursor_conf=tmp_path / "recursor.yml"), host.system()))[CHECK_SOCKET]
-    assert "a YAML file" in yaml.detail and "--apply-recursor-config" not in yaml.detail
+    assert yaml.status == STATUS_FAIL and "a YAML file" in yaml.detail and "--apply-recursor-config" not in yaml.detail
+
+
+def test_a_relative_rpz_directory_is_refused() -> None:
+    with pytest.raises(ValueError, match="absolute path"):
+        config_from_env(build_arg_parser().parse_args(["--rpz-dir", "rpz"]), {})
 
 
 def test_a_root_fetcher_is_refused_before_any_group_or_account_is_created(tmp_path: Path) -> None:
@@ -355,6 +405,16 @@ def test_a_symlink_in_the_rpz_directory_is_a_failure_and_provisioning_never_foll
     assert result.status == STATUS_FAIL and "symlink or hard link(s)" in result.detail and "ads.rpz" in result.detail
     assert provision(config, Host().system())[0] == "no changes"
     assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+
+
+def test_a_symlink_loop_in_the_rpz_directory_is_a_failure_not_a_crash(tmp_path: Path) -> None:
+    loop_a, loop_b = tmp_path / "a", tmp_path / "b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    config = _config(tmp_path, rpz_dir=loop_a, scripts=())
+    results = _by_name(check(config, Host().system()))
+    assert results[CHECK_RPZ_DIR].status == STATUS_FAIL
+    assert render_report(list(results.values())).splitlines()[-1].startswith("RPZ_PROVISION_SUMMARY")
 
 
 def test_a_user_outside_the_fetcher_group_is_reported_as_fixable(tmp_path: Path) -> None:
@@ -423,6 +483,22 @@ def test_an_ancestor_the_recursor_cannot_search_is_a_failure_that_provisioning_c
     assert result.status == STATUS_FAIL and f"cannot search {tmp_path.resolve()}" in result.detail
 
 
+def test_an_entry_that_cannot_be_inspected_is_not_certified_as_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    _write_zone(config)
+    real_lstat = Path.lstat
+
+    def lstat(self: Path) -> os.stat_result:
+        if self.name == "ads.rpz":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    assert _by_name(check(config, Host().system()))[CHECK_ZONE_FILES].status == STATUS_SKIP
+
+
 def test_an_entry_that_disappears_after_the_listing_is_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config(tmp_path)
     _write_zone(config)
@@ -448,6 +524,27 @@ def test_an_option_wins_over_the_environment() -> None:
     args = build_arg_parser().parse_args(["--user", "cli-user", "--rpz-dir", "/x", "--exception", f"{CHECK_RPZ_DIR}=r"])
     config = config_from_env(args, {"RPZ_FETCH_USER": "env-user", "RPZ_DIR": "/y"})
     assert config.user == "cli-user" and config.rpz_dir == Path("/x") and config.exceptions == {CHECK_RPZ_DIR: "r"}
+
+
+def test_an_unfinished_repair_makes_the_command_exit_non_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _config(tmp_path)
+    _write_zone(config, mode=0o600)
+    host = Host(euid=0, root_uid=0)
+    monkeypatch.setattr(rpz_provision, "system_from_os", host.system)
+    monkeypatch.setenv("RPZ_DIR", str(config.rpz_dir))
+    monkeypatch.setenv("RPZ_DIR_MODE", "755")
+    real_open = os.open
+
+    def refusing_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path).name == "ads.rpz":
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(rpz_provision.os, "open", refusing_open)
+    assert main(["--provision"]) == 1
+    assert "unfinished: could not repair" in capsys.readouterr().out
 
 
 def test_an_unset_recursor_conf_is_reported_not_guessed(tmp_path: Path) -> None:
@@ -484,6 +581,19 @@ def test_applying_the_recursor_setting_replaces_and_appends_and_is_idempotent(tm
 def test_bad_configuration_is_refused(env: dict[str, str], needle: str) -> None:
     with pytest.raises(ValueError, match=needle):
         config_from_env(build_arg_parser().parse_args([]), env)
+
+
+def test_checks_that_crash_are_reported_as_one_unchecked_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(tmp_path)
+    env = {"RPZ_FETCH_USER": "rpz-fetch", "RPZ_DIR": str(config.rpz_dir), "RPZ_DIR_MODE": "755"}
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("app.infra_rpz_provision.check", broken)
+    results = probe_rpz_provision(environ=env, system=Host().system())
+    assert results[0].status == "fail" and "boom" in results[0].detail
+    assert {r.status for r in results[1:]} == {"skip"} and len(results) == 1 + len(rpz_provision.check_names())
 
 
 def test_config_defaults_and_environment(tmp_path: Path) -> None:
@@ -546,8 +656,9 @@ def test_infra_health_maps_each_check_to_a_result_with_the_check_name_as_its_add
 
 def test_infra_health_reports_an_invalid_configuration_as_one_failure() -> None:
     results = probe_rpz_provision(environ={"RPZ_FETCH_USER": "rpz-fetch", "RPZ_DIR_MODE": "rwx"})
-    assert len(results) == 1 and results[0].address == "configuration"
-    assert results[0].status == "fail" and "octal" in results[0].detail
+    assert results[0].address == "configuration" and results[0].status == "fail" and "octal" in results[0].detail
+    assert [r.address for r in results[1:]] == list(rpz_provision.check_names())
+    assert {r.status for r in results[1:]} == {"skip"}
 
 
 def test_infra_health_sees_nothing_until_the_fetcher_user_is_configured() -> None:
@@ -669,7 +780,8 @@ def test_provisioning_skips_a_file_that_gained_a_second_name_after_the_check(
         return replace(view, links=[], unreadable=["ads.rpz"]) if view else view
 
     monkeypatch.setattr(rpz_provision, "_zone_view", stale_view)
-    assert provision(config, Host().system())[0] == "no changes"
+    lines = provision(config, Host().system())
+    assert any(line.startswith("unfinished:") and "ads.rpz" in line for line in lines)
     assert stat.S_IMODE(zone.stat().st_mode) == 0o600
 
 
@@ -748,6 +860,20 @@ def test_the_fetchers_in_progress_dotfiles_are_not_judged_or_changed(tmp_path: P
     assert _by_name(check(config, Host().system()))[CHECK_ZONE_FILES].status == STATUS_OK
     assert provision(config, Host().system())[0] == "no changes"
     assert stat.S_IMODE(temp.stat().st_mode) == 0o600 and stat.S_IMODE(state.stat().st_mode) == 0o600
+
+
+def test_the_recursor_must_be_able_to_search_the_configured_path_not_only_its_target(tmp_path: Path) -> None:
+    real = tmp_path / "real-rpz"
+    real.mkdir()
+    real.chmod(0o755)
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (outer / "rpz").symlink_to(real)
+    config = _config(tmp_path, rpz_dir=outer / "rpz")
+    _write_zone(replace(config, rpz_dir=real))
+    assert _by_name(check(config, Host().system()))[CHECK_ZONE_FILES].status == STATUS_OK
+    result = _by_name(check(config, Host(modes={outer: 0o700}).system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and f"cannot search {outer}" in result.detail
 
 
 def test_the_recursor_setting_is_only_reported_until_it_is_asked_for(tmp_path: Path) -> None:

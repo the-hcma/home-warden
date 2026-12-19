@@ -175,6 +175,12 @@ def config_from_env(
     group = pick(args.group, "RPZ_FETCH_GROUP", user)
     ads_path = env.get("RPZ_ADS_PATH", "").strip()
     default_dir = str(Path(ads_path).parent) if ads_path else DEFAULT_DIR
+    dir_raw = args.rpz_dir if args.rpz_dir is not None else env.get("RPZ_DIR")
+    if dir_raw is not None and not dir_raw.strip():
+        raise ValueError("RPZ_DIR (or --rpz-dir) must not be blank")
+    rpz_dir = Path((dir_raw if dir_raw is not None else default_dir).strip())
+    if not rpz_dir.is_absolute():
+        raise ValueError(f"RPZ_DIR must be an absolute path, got {str(rpz_dir)!r}")
     scripts_raw = ":".join(args.script) if args.script else env.get("RPZ_SCRIPTS", "").strip()
     scripts = tuple(Path(item) for item in scripts_raw.split(":") if item)
     if not scripts and default_scripts:
@@ -187,7 +193,7 @@ def config_from_env(
     home_raw = pick(args.home, "RPZ_PROVISION_HOME")
     conf_raw = pick(args.recursor_conf, "RPZ_RECURSOR_CONF")
     return Config(
-        rpz_dir=Path(pick(args.rpz_dir, "RPZ_DIR", default_dir)),
+        rpz_dir=rpz_dir,
         scripts=scripts,
         compare=tuple((Path(installed), rel) for installed, rel in compare),
         dir_mode=_octal(pick(args.dir_mode, "RPZ_DIR_MODE", f"{DEFAULT_DIR_MODE:o}")),
@@ -221,7 +227,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         for line in lines:
             print(line)
-        return 0
+        # A repair that could not be finished is not success, even when nothing else changed.
+        return 1 if any(line.startswith("unfinished:") for line in lines) else 0
     results = check(config, system)
     print(render_report(results))
     return 0 if _passed(results) else 1
@@ -231,10 +238,11 @@ def provision(config: Config, system: System | None = None, *, apply_recursor_co
     """Bring the setup into shape (root); the lines say what changed, or `no changes`. Safe to run again."""
     host = system or system_from_os()
     changes: list[str] = []
+    notes: list[str] = []
     uid, gid = _provision_identity(config, host, changes)
-    _provision_dir(config, uid, gid, changes)
-    _provision_zone_files(config, host, changes)
-    notes = _provision_recursor_conf(config, apply_recursor_config, changes)
+    _provision_dir(config, host, uid, gid, changes)
+    _provision_zone_files(config, host, changes, notes)
+    notes.extend(_provision_recursor_conf(config, apply_recursor_config, changes))
     lines = [f"changed: {change}" for change in changes] or ["no changes"]
     return [*lines, *notes]
 
@@ -274,6 +282,7 @@ class _ZoneView:
     blocked: str
     links: list[str]
     unreadable: list[str]
+    denied: bool = False
 
 
 def _allows(st: os.stat_result, uid: int, groups: set[int], *, group_bit: int, other_bit: int, owner_bit: int) -> bool:
@@ -292,7 +301,7 @@ def _ancestor_problem(script: Path, system: System, groups: set[int]) -> str:
     and runs from the second, and a fetcher-writable directory on either route lets it put its own file in place.
     """
     seen: set[Path] = set()
-    for start in (script.absolute(), script.resolve()):
+    for start in (script.absolute(), _resolve(script)):
         for directory in start.parents[1:]:
             if directory in seen:
                 continue
@@ -311,7 +320,7 @@ def _ancestor_problem(script: Path, system: System, groups: set[int]) -> str:
 
 def _apply_exception(config: Config, result: Check) -> Check:
     reason = config.exceptions.get(result.name)
-    if reason is None or result.status in (STATUS_OK, STATUS_SKIP):
+    if reason is None or result.status == STATUS_OK:
         return result
     return Check(result.name, STATUS_EXCEPTION, f"{result.detail} (documented exception: {reason})")
 
@@ -373,6 +382,9 @@ def _check_rpz_dir(config: Config, system: System) -> Check:
         return Check(CHECK_RPZ_DIR, STATUS_FAIL, f"{config.rpz_dir} is not a directory")
     if user is None or group is None:
         return Check(CHECK_RPZ_DIR, STATUS_FIX, "cannot compare owner and group until the fetcher user exists")
+    route = _route_problem(config, system, user)
+    if route:
+        return Check(CHECK_RPZ_DIR, STATUS_FAIL, route)
     problems: list[str] = []
     if st.st_uid != user.pw_uid:
         problems.append(f"owner is uid {st.st_uid}, want {config.user} ({user.pw_uid})")
@@ -395,7 +407,7 @@ def _check_scripts(config: Config, system: System) -> Check:
         problem = (
             _script_problem(script, "script", system.root_uid, groups)
             or _script_problem(script.parent, "directory", system.root_uid, groups)
-            or _script_problem(script.resolve().parent, "directory", system.root_uid, groups)
+            or _script_problem(_resolve(script).parent, "directory", system.root_uid, groups)
             or _ancestor_problem(script, system, groups)
         )
         if problem:
@@ -427,9 +439,10 @@ def _check_socket(config: Config, system: System) -> Check:
     if done.returncode == 0:
         return Check(CHECK_SOCKET, STATUS_OK, f"rec_control ping as {config.user} answered")
     reason = _first_line(done.stderr or done.stdout) or f"exit {done.returncode}"
+    repairable = config.recursor_conf is not None and config.recursor_conf.suffix.lower() not in (".yml", ".yaml")
     return Check(
         CHECK_SOCKET,
-        STATUS_FIX,
+        STATUS_FIX if repairable else STATUS_FAIL,
         f"rec_control ping as {config.user} failed ({reason}); open the socket to group {config.group}"
         f" ({_socket_hint(config)})",
     )
@@ -442,12 +455,19 @@ def _check_zone_files(config: Config, system: System) -> Check:
     view = _zone_view(config, system, recursor)
     if view is None:
         return Check(CHECK_ZONE_FILES, STATUS_FIX, f"{config.rpz_dir} cannot be listed")
+    if view.denied:
+        return Check(
+            CHECK_ZONE_FILES,
+            STATUS_SKIP,
+            f"this account cannot list {config.rpz_dir}; run as root or {config.user} to judge the zone files",
+        )
     if view.blocked:
         # Only the RPZ directory's own mode is something --provision sets; a parent that blocks the recursor is not.
-        fixable = view.blocked == str(config.rpz_dir.resolve()) and _mode_admits(config, system, recursor)
+        resolved_dir = str(_resolve(config.rpz_dir))
+        fixable = view.blocked == resolved_dir and _mode_admits(config, system, recursor)
         status = STATUS_FIX if fixable else STATUS_FAIL
         detail = f"{config.recursor_user} cannot search {view.blocked}"
-        if view.blocked == str(config.rpz_dir.resolve()) and not fixable:
+        if view.blocked == resolved_dir and not fixable:
             detail += f"; RPZ_DIR_MODE {config.dir_mode:04o} would not let it in either"
         return Check(CHECK_ZONE_FILES, status, detail)
     if view.links:
@@ -538,17 +558,27 @@ def _passed(results: list[Check]) -> bool:
     return not any(result.status in (STATUS_FIX, STATUS_FAIL) for result in results)
 
 
-def _provision_dir(config: Config, uid: int | None, gid: int | None, changes: list[str]) -> None:
+def _provision_dir(config: Config, system: System, uid: int | None, gid: int | None, changes: list[str]) -> None:
+    user = _lookup(system.getpwnam, config.user)
+    route = _route_problem(config, system, user)
+    if route:
+        raise RuntimeError(f"refusing to change {config.rpz_dir}: {route}")
     if not config.rpz_dir.is_dir():
         config.rpz_dir.mkdir(parents=True, exist_ok=True)
         changes.append(f"created {config.rpz_dir}")
-    st = config.rpz_dir.stat()
-    if uid is not None and gid is not None and (st.st_uid, st.st_gid) != (uid, gid):
-        os.chown(config.rpz_dir, uid, gid)
-        changes.append(f"set {config.rpz_dir} owner to {config.user}:{config.group}")
-    if stat.S_IMODE(st.st_mode) != config.dir_mode:
-        os.chmod(config.rpz_dir, config.dir_mode)
-        changes.append(f"set {config.rpz_dir} mode to {config.dir_mode:04o}")
+    # Change the directory through a descriptor opened without following a link: the path is checked above, and the
+    # owner and mode then go to exactly the directory that was opened.
+    fd = os.open(_resolve(config.rpz_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if uid is not None and gid is not None and (st.st_uid, st.st_gid) != (uid, gid):
+            os.fchown(fd, uid, gid)
+            changes.append(f"set {config.rpz_dir} owner to {config.user}:{config.group}")
+        if stat.S_IMODE(st.st_mode) != config.dir_mode:
+            os.fchmod(fd, config.dir_mode)
+            changes.append(f"set {config.rpz_dir} mode to {config.dir_mode:04o}")
+    finally:
+        os.close(fd)
 
 
 def _provision_identity(config: Config, system: System, changes: list[str]) -> tuple[int | None, int | None]:
@@ -603,7 +633,7 @@ def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) ->
     return ["note: restart the recursor for the control-socket setting to take effect"]
 
 
-def _provision_zone_files(config: Config, system: System, changes: list[str]) -> None:
+def _provision_zone_files(config: Config, system: System, changes: list[str], notes: list[str]) -> None:
     recursor = _lookup(system.getpwnam, config.recursor_user)
     if recursor is None:
         return
@@ -614,17 +644,45 @@ def _provision_zone_files(config: Config, system: System, changes: list[str]) ->
         # mode of the opened file, so a root-run repair can never reach a file outside the directory.
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
+        except OSError as exc:
+            notes.append(f"unfinished: could not repair {path}: {exc.strerror or exc} (run the check again)")
             continue
         try:
             st = os.fstat(fd)
             # A hard link to a root-only file looks like a regular file; a zone file has exactly one name.
             if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                notes.append(f"unfinished: {path} is no longer a plain single-name file and was not changed")
                 continue
             os.fchmod(fd, stat.S_IMODE(st.st_mode) | stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
         finally:
             os.close(fd)
         changes.append(f"made {path} readable")
+
+
+def _resolve(path: Path) -> Path:
+    """`path.resolve()`, or the absolute path when it cannot be resolved (a symlink loop raises RuntimeError)."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path.absolute()
+
+
+def _route_problem(config: Config, system: System, user: Any) -> str:
+    """A directory above the RPZ directory that the fetcher could rewrite, and so swap the RPZ directory for another."""
+    groups = set(system.getgrouplist(config.user, user.pw_gid)) if user is not None else set()
+    for directory in _resolve(config.rpz_dir).parents:
+        try:
+            st = system.stat(directory)
+        except OSError:
+            continue
+        if st.st_mode & stat.S_ISVTX:
+            continue
+        by_owner = user is not None and st.st_uid == user.pw_uid and st.st_mode & stat.S_IWUSR
+        by_group = st.st_mode & stat.S_IWGRP and st.st_gid in groups
+        if by_owner or by_group or st.st_mode & stat.S_IWOTH:
+            mode = stat.S_IMODE(st.st_mode)
+            return f"directory {directory} above the RPZ directory is writable by the fetcher ({mode:04o})"
+    return ""
 
 
 def _run_checked(system: System, argv: list[str]) -> None:
@@ -702,20 +760,29 @@ def _write_atomic(path: Path, text: str) -> None:
 def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | None:
     """What the recursor can reach in the RPZ directory; None when the directory cannot be listed."""
     groups = set(system.getgrouplist(config.recursor_user, recursor.pw_gid))
-    resolved = config.rpz_dir.resolve()
     blocked = ""
-    for directory in (*reversed(resolved.parents), resolved):
-        try:
-            st = system.stat(directory)
-        except OSError:
-            return None
-        if not _allows(
-            st, recursor.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
-        ):
-            blocked = str(directory)
+    seen: set[Path] = set()
+    # The recursor reaches the directory by the path it is configured with, which may be a symlink: both routes count.
+    for route in (config.rpz_dir.absolute(), _resolve(config.rpz_dir)):
+        for directory in (*reversed(route.parents), route):
+            if directory in seen:
+                continue
+            seen.add(directory)
+            try:
+                st = system.stat(directory)
+            except OSError:
+                return None
+            if not _allows(
+                st, recursor.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+            ):
+                blocked = str(directory)
+                break
+        if blocked:
             break
     try:
         names = sorted(entry.name for entry in config.rpz_dir.iterdir())
+    except PermissionError:
+        return _ZoneView(blocked=blocked, links=[], unreadable=[], denied=True)
     except OSError:
         return None
     links: list[str] = []
@@ -725,8 +792,11 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
             continue  # the fetcher's in-progress temp and state files, which it creates and renames at will
         try:
             st = (config.rpz_dir / name).lstat()
-        except OSError:
+        except FileNotFoundError:
             continue  # gone since the listing: the fetcher replaced it
+        except OSError:
+            # Present but not inspectable from here (this account cannot search the directory): do not call it fine.
+            return _ZoneView(blocked=blocked, links=links, unreadable=unreadable, denied=True)
         if stat.S_ISLNK(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
             links.append(name)
         elif stat.S_ISREG(st.st_mode) and not _allows(

@@ -28,6 +28,7 @@ from app.rpz_provision import (
     System,
     build_arg_parser,
     check,
+    check_names,
     config_from_env,
 )
 
@@ -47,15 +48,14 @@ def probe_rpz_provision(*, environ: Mapping[str, str] | None = None, system: Sys
     try:
         config = config_from_env(build_arg_parser().parse_args([]), env, default_scripts=False)
     except (ValueError, argparse.ArgumentError) as exc:
-        return [
-            InfraResult(CONFIG_ADDRESS, f"rpz-provision configuration is invalid: {exc}", ROLE_RPZ_PROVISION, "fail")
-        ]
+        return _unchecked(f"rpz-provision configuration is invalid: {exc}")
+    try:
+        results = check(config, system)
+    except (OSError, RuntimeError) as exc:
+        return _unchecked(f"rpz-provision could not run its checks: {exc}")
     return [
         InfraResult(CONFIG_ADDRESS, "rpz-provision configuration is valid", ROLE_RPZ_PROVISION, "ok"),
-        *(
-            InfraResult(result.name, result.detail, ROLE_RPZ_PROVISION, _STATUS[result.status])
-            for result in check(config, system)
-        ),
+        *(InfraResult(result.name, result.detail, ROLE_RPZ_PROVISION, _STATUS[result.status]) for result in results),
     ]
 
 
@@ -66,3 +66,18 @@ _STATUS = {
     STATUS_OK: "ok",
     STATUS_SKIP: "skip",
 }
+
+
+def _unchecked(reason: str) -> list[InfraResult]:
+    """The configuration failure and a `skip` row per check.
+
+    The alert pass keeps the stored state of a skipped row, so an earlier incident is neither forgotten nor announced
+    again once the settings are fixed.
+    """
+    return [
+        InfraResult(CONFIG_ADDRESS, reason, ROLE_RPZ_PROVISION, "fail"),
+        *(
+            InfraResult(name, "not checked while rpz-provision cannot run", ROLE_RPZ_PROVISION, "skip")
+            for name in check_names()
+        ),
+    ]

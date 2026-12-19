@@ -37,18 +37,33 @@ def _isolated_wardenette_reports(monkeypatch: pytest.MonkeyPatch, tmp_path_facto
 
 
 @pytest.fixture(autouse=True)
-def _no_host_rpz_provision(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_host_rpz_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     # The rpz-provision probe (thehcma/home-warden#376) turns itself on when RPZ_FETCH_USER is set and then reads the
-    # host's accounts and runs rec_control: an operator's environment must not make unrelated tests do that.
-    for name in (
-        "RPZ_FETCH_USER",
-        "RPZ_FETCH_GROUP",
-        "RPZ_RECURSOR_USER",
+    # host's accounts and runs rec_control, and the fetchers read their retry and state settings from the same kind of
+    # variables: an operator's environment must not change what unrelated tests do or expect, or let one write the
+    # operator's real state file.
+    names = [
         "RPZ_DIR",
         "RPZ_DIR_MODE",
-        "RPZ_SCRIPTS",
+        "RPZ_FETCH_GROUP",
+        "RPZ_FETCH_USER",
         "RPZ_PROVISION_COMPARE",
         "RPZ_PROVISION_EXCEPTIONS",
         "RPZ_PROVISION_HOME",
-    ):
+        "RPZ_REC_CONTROL",
+        "RPZ_RECURSOR_CONF",
+        "RPZ_RECURSOR_USER",
+        "RPZ_SCRIPTS",
+        "RPZ_SOCKET_DIR",
+    ]
+    for prefix in ("RPZ_ADS", "RPZ_TIF"):
+        names += [
+            f"{prefix}_ALERT_TO",
+            f"{prefix}_MAIL_CMD",
+            f"{prefix}_RELOAD_CMD",
+            f"{prefix}_RELOAD_RETRIES",
+            f"{prefix}_RELOAD_RETRY_DELAY_SEC",
+            f"{prefix}_STATE_FILE",
+        ]
+    for name in names:
         monkeypatch.delenv(name, raising=False)
