@@ -1,13 +1,14 @@
 """Verify and provision the unprivileged RPZ fetcher setup (thehcma/home-warden#376, thehcma/home#164).
 
 `rpz-ads-fetch` and `rpz-tif-fetch` run as an unprivileged user that owns the RPZ directory, reloads the recursor
-through its control socket and must not be able to change the code it runs. This module checks that setup and, as
-root, brings it into shape. Two modes:
+through its control socket and must not be able to rewrite the console scripts it is started through (the check
+covers those scripts and every directory above them; the interpreter and the installed package files belong to the
+package install, which is root's). This module checks that setup and, as root, brings it into shape. Two modes:
 
 - `--check` (default): read-only. One line per check, `OK`, `FIX` (drift that `--provision` repairs), `FAIL` (needs a
   person), `SKIP` (could not be judged here) or `EXCEPTION` (documented, does not fail), then one summary line,
-  `RPZ_PROVISION_SUMMARY ok=N fix=N fail=N skip=N exception=N`, which infra-health parses. Exit 1 on any `FIX` or
-  `FAIL`.
+  `RPZ_PROVISION_SUMMARY ok=N fix=N fail=N skip=N exception=N`, for a script or monitor to read. Exit 1 on any `FIX`
+  or `FAIL`. Infra-health runs the same checks in-process (`app.infra_rpz_provision`) and does not parse that line.
 - `--provision` (root, idempotent): create the system group and user when missing, set the RPZ directory owner, group,
   mode and setgid bit, and let the recursor read every zone file. It prints what it changed, or `no changes`. The
   recursor setting that opens the control socket to the fetcher group changes a file the recursor owns, so it is only
@@ -23,6 +24,7 @@ Configuration (command-line option, else environment, else default):
   `rpz-ads-fetch` and `rpz-tif-fetch` beside the running Python).
 - `RPZ_REC_CONTROL` — the `rec_control` command (default `rec_control`); `RPZ_SOCKET_DIR` adds `--socket-dir=`.
 - `RPZ_RECURSOR_CONF` — the recursor configuration file `--apply-recursor-config` edits (unset: only reported).
+- `RPZ_PROVISION_HOME` — the served-config checkout the installed-copies check compares against (`--home`).
 - `RPZ_PROVISION_COMPARE` — `;`-separated `INSTALLED=REPO_RELATIVE` pairs compared with the copies under `--home`.
 - `RPZ_PROVISION_EXCEPTIONS` — `;`-separated `CHECK=reason` pairs: a host that cannot be made unprivileged (the arm64
   chroot recursor) names the checks it cannot satisfy and why; they show as `EXCEPTION` and never fail.
@@ -537,6 +539,8 @@ def _provision_identity(config: Config, system: System, changes: list[str]) -> t
     user = _lookup(system.getpwnam, config.user)
     if group is None or user is None:
         return None, None
+    if user.pw_uid == 0:
+        raise RuntimeError(f"{config.user} is root; the fetchers must not run as root, so nothing was changed")
     if user.pw_gid != group.gr_gid and config.user not in group.gr_mem:
         _run_checked(system, ["usermod", "--append", "--groups", config.group, config.user])
         changes.append(f"added {config.user} to group {config.group}")

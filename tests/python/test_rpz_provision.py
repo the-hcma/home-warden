@@ -58,7 +58,9 @@ class Host:
         root_uid: int = UID,
         strict: tuple[Path, ...] = (),
         modes: dict[Path, int] | None = None,
+        owners: dict[Path, int] | None = None,
     ) -> None:
+        self.owners = {path.resolve(): uid for path, uid in (owners or {}).items()}
         self.strict = {path.resolve() for path in strict}
         self.modes = {path.resolve(): mode for path, mode in (modes or {}).items()}
         self.users: dict[str, Any] = {
@@ -94,9 +96,8 @@ class Host:
             return real
         else:
             mode = real.st_mode | 0o111
-        return os.stat_result(
-            (mode, real.st_ino, real.st_dev, real.st_nlink, real.st_uid, real.st_gid, real.st_size, 0, 0, 0)
-        )
+        uid = self.owners.get(resolved, real.st_uid)
+        return os.stat_result((mode, real.st_ino, real.st_dev, real.st_nlink, uid, real.st_gid, real.st_size, 0, 0, 0))
 
     def _getgrnam(self, name: str) -> Any:
         return self.groups[name]
@@ -366,8 +367,9 @@ def test_a_zone_file_the_recursor_cannot_read_is_named(tmp_path: Path) -> None:
 
 def test_an_ancestor_owned_by_someone_else_is_a_failure(tmp_path: Path) -> None:
     config = _config(tmp_path)
-    result = _by_name(check(config, Host(root_uid=UID + 1).system()))[CHECK_SCRIPTS]
-    assert result.status == STATUS_FAIL
+    assert _by_name(check(config, Host().system()))[CHECK_SCRIPTS].status == STATUS_OK
+    result = _by_name(check(config, Host(owners={tmp_path: UID + 7}).system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and f"directory {tmp_path.resolve()} is owned by uid {UID + 7}" in result.detail
 
 
 def test_an_ancestor_the_recursor_cannot_search_is_a_failure_that_provisioning_cannot_fix(tmp_path: Path) -> None:
@@ -599,6 +601,16 @@ def test_provision_repairs_the_directory_mode_and_zone_file_readability(tmp_path
     assert provision(config, Host().system())[0] == "no changes"
 
 
+def test_provisioning_refuses_a_fetcher_account_that_is_root(tmp_path: Path) -> None:
+    host = Host()
+    host.users["rpz-fetch"].pw_uid = 0
+    config = _config(tmp_path)
+    config.rpz_dir.chmod(0o700)
+    with pytest.raises(RuntimeError, match="must not run as root, so nothing was changed"):
+        provision(config, host.system())
+    assert stat.S_IMODE(config.rpz_dir.stat().st_mode) == 0o700
+
+
 def test_provisioning_skips_a_file_that_gained_a_second_name_after_the_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -688,7 +700,7 @@ def test_the_recursor_setting_is_only_reported_until_it_is_asked_for(tmp_path: P
     assert conf.read_text() == "local-address=127.0.0.1\n"
 
 
-def test_the_report_has_one_line_per_check_and_a_summary_infra_health_can_parse(tmp_path: Path) -> None:
+def test_the_report_has_one_line_per_check_and_a_summary_line_a_monitor_can_parse(tmp_path: Path) -> None:
     config = _config(tmp_path)
     report = render_report(check(config, Host().system())).splitlines()
     assert len(report) == 7
