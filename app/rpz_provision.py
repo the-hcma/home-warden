@@ -430,8 +430,8 @@ def _check_socket(config: Config, system: System) -> Check:
     return Check(
         CHECK_SOCKET,
         STATUS_FIX,
-        f"rec_control ping as {config.user} failed ({reason}); open the socket to group {config.group} "
-        "(--provision --apply-recursor-config)",
+        f"rec_control ping as {config.user} failed ({reason}); open the socket to group {config.group}"
+        f" ({_socket_hint(config)})",
     )
 
 
@@ -492,6 +492,19 @@ def _lookup(getter: Callable[[str], Any], name: str) -> Any | None:
         return getter(name)
     except KeyError:
         return None
+
+
+def _mode_admits(config: Config, system: System, recursor: Any) -> bool:
+    """Would the configured directory owner, group and mode let the recursor search it (what --provision sets)?"""
+    user = _lookup(system.getpwnam, config.user)
+    group = _lookup(system.getgrnam, config.group)
+    if user is None or group is None:
+        return True
+    expected = os.stat_result((stat.S_IFDIR | config.dir_mode, 0, 0, 1, user.pw_uid, group.gr_gid, 0, 0, 0, 0))
+    groups = set(system.getgrouplist(config.recursor_user, recursor.pw_gid))
+    return _allows(
+        expected, recursor.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+    )
 
 
 def _octal(raw: str) -> int:
@@ -642,6 +655,15 @@ def _script_problem(path: Path, kind: str, root_uid: int, groups: set[int]) -> s
     return ""
 
 
+def _socket_hint(config: Config) -> str:
+    """How to open the control socket: the command, when it can write the setting; otherwise what to do by hand."""
+    conf = config.recursor_conf
+    if conf is not None and conf.suffix.lower() not in (".yml", ".yaml"):
+        return "--provision --apply-recursor-config"
+    reason = "unset" if conf is None else "a YAML file"
+    return f"RPZ_RECURSOR_CONF is {reason}, so set the recursor's control-socket group and mode yourself"
+
+
 def _updated_conf(text: str, wanted: dict[str, str]) -> str:
     """`text` with each wanted key set once: the first line is rewritten, later duplicates (which would win) dropped."""
     written: set[str] = set()
@@ -712,16 +734,3 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
         ):
             unreadable.append(name)
     return _ZoneView(blocked=blocked, links=links, unreadable=unreadable)
-
-
-def _mode_admits(config: Config, system: System, recursor: Any) -> bool:
-    """Would the configured directory owner, group and mode let the recursor search it (what --provision sets)?"""
-    user = _lookup(system.getpwnam, config.user)
-    group = _lookup(system.getgrnam, config.group)
-    if user is None or group is None:
-        return True
-    expected = os.stat_result((stat.S_IFDIR | config.dir_mode, 0, 0, 1, user.pw_uid, group.gr_gid, 0, 0, 0, 0))
-    groups = set(system.getgrouplist(config.recursor_user, recursor.pw_gid))
-    return _allows(
-        expected, recursor.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
-    )

@@ -156,6 +156,24 @@ def test_a_directory_the_recursor_cannot_enter_is_reported(tmp_path: Path) -> No
     assert result.status == STATUS_FIX and "cannot search" in result.detail
 
 
+def test_a_documented_exception_is_an_ok_row_so_an_old_alert_can_resolve(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.rpz_dir.chmod(0o700)
+    env = {
+        "RPZ_FETCH_USER": "rpz-fetch",
+        "RPZ_DIR": str(config.rpz_dir),
+        "RPZ_DIR_MODE": "755",
+        "RPZ_SCRIPTS": ":".join(str(script) for script in config.scripts),
+    }
+    host = Host()
+    before = {r.address: r for r in probe_rpz_provision(environ=env, system=host.system())}
+    assert before[CHECK_RPZ_DIR].status == "fail"
+    excused = {**env, "RPZ_PROVISION_EXCEPTIONS": f"{CHECK_RPZ_DIR}=chroot recursor keeps its own mode"}
+    after = {r.address: r for r in probe_rpz_provision(environ=excused, system=host.system())}
+    assert after[CHECK_RPZ_DIR].status == "ok"
+    assert "documented exception: chroot recursor keeps its own mode" in after[CHECK_RPZ_DIR].detail
+
+
 def test_a_documented_exception_shows_the_reason_and_does_not_fail(tmp_path: Path) -> None:
     host = Host()
     host.rec_control = subprocess.CompletedProcess([], 1, "", "denied")
@@ -283,7 +301,13 @@ def test_a_refused_control_socket_is_fixable_and_shows_the_first_error_line(tmp_
     host.rec_control = subprocess.CompletedProcess([], 1, "", "\nUnable to connect to remote\nmore\n")
     result = _by_name(check(_config(tmp_path), host.system()))[CHECK_SOCKET]
     assert result.status == STATUS_FIX
-    assert "Unable to connect to remote" in result.detail and "--apply-recursor-config" in result.detail
+    assert "Unable to connect to remote" in result.detail
+    # No recursor configuration file is named, so the command cannot write the setting: the hint says to do it by hand.
+    assert "RPZ_RECURSOR_CONF is unset" in result.detail and "--apply-recursor-config" not in result.detail
+    keyed = _by_name(check(_config(tmp_path, recursor_conf=tmp_path / "recursor.conf"), host.system()))[CHECK_SOCKET]
+    assert "--provision --apply-recursor-config" in keyed.detail
+    yaml = _by_name(check(_config(tmp_path, recursor_conf=tmp_path / "recursor.yml"), host.system()))[CHECK_SOCKET]
+    assert "a YAML file" in yaml.detail and "--apply-recursor-config" not in yaml.detail
 
 
 def test_a_root_fetcher_is_refused_before_any_group_or_account_is_created(tmp_path: Path) -> None:

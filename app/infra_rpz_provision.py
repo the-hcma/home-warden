@@ -7,8 +7,9 @@ drift after an install is a finding with the same alert, resolve and resend beha
 Not adopted (no results at all) while `RPZ_FETCH_USER` is unset, so a host that does not run the fetchers unprivileged
 sees nothing. The checks use the same `RPZ_*` environment as `rpz-provision`, except that the console-scripts check
 runs only when `RPZ_SCRIPTS` is set (infra-health runs from its own virtualenv, so a default path would be a guess).
-A check that cannot be judged from here (the control-socket test needs root or the fetcher user) is a `skip`, and a
-documented exception (`RPZ_PROVISION_EXCEPTIONS`) is a `skip` too, never a failure.
+A check that cannot be judged from here (the control-socket test needs root or the fetcher user) is a `skip`. A
+documented exception (`RPZ_PROVISION_EXCEPTIONS`) is an `ok` row that says so: it is an accepted state, and a `skip`
+would freeze the stored alert of a check that was already failing instead of resolving it.
 """
 
 from __future__ import annotations
@@ -59,7 +60,7 @@ def probe_rpz_provision(*, environ: Mapping[str, str] | None = None, system: Sys
 
 
 _STATUS = {
-    STATUS_EXCEPTION: "skip",
+    STATUS_EXCEPTION: "ok",
     STATUS_FAIL: "fail",
     STATUS_FIX: "fail",
     STATUS_OK: "ok",
