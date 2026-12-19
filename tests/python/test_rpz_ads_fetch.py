@@ -373,6 +373,27 @@ def test_the_pause_between_reload_attempts_never_exceeds_the_cap(tmp_path: Path)
     assert sleeps == [30.0, 60.0, 60.0, 60.0]
 
 
+def test_a_reload_that_cannot_be_started_is_not_retried(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+    sleeps: list[float] = []
+    mails: list[tuple[str, str]] = []
+
+    def missing_command(cmd: tuple[str, ...]) -> None:
+        calls.append(cmd)
+        raise FileNotFoundError("rec_control")
+
+    config = replace(_config(tmp_path, reload_cmd=("rec_control", "reload-lua-config")), reload_retries=4)
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        reload=missing_command,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+        sleep=sleeps.append,
+    )
+    assert result.code == "RELOAD_FAILED" and "after 1 attempt(s)" in result.detail
+    assert len(calls) == 1 and sleeps == [] and len(mails) == 1
+
+
 def test_the_reload_retry_settings_come_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RPZ_ADS_PATH", str(tmp_path / "ads.rpz"))
     default = config_from_env(build_arg_parser().parse_args([]))

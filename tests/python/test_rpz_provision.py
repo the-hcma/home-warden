@@ -365,6 +365,17 @@ def test_a_wrong_directory_owner_group_and_mode_are_each_named(tmp_path: Path) -
     )
 
 
+def test_a_yaml_recursor_config_is_reported_and_never_edited(tmp_path: Path) -> None:
+    conf = tmp_path / "recursor.yml"
+    conf.write_text("recursor:\n  threads: 2\n")
+    config = _config(tmp_path, recursor_conf=conf)
+    for apply in (False, True):
+        lines = provision(config, Host().system(), apply_recursor_config=apply)
+        assert any("is YAML" in line and "does not edit" in line for line in lines)
+        assert lines[0] == "no changes"
+    assert conf.read_text() == "recursor:\n  threads: 2\n"
+
+
 def test_a_zone_file_the_recursor_cannot_read_is_named(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _write_zone(config, "ads.rpz")

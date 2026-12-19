@@ -252,10 +252,9 @@ def run_fetch(
         return result
 
     if config.reload_cmd:
-        failure = _reload_with_retries(config, reload_fn, sleep_fn)
+        failure, attempts = _reload_with_retries(config, reload_fn, sleep_fn)
         if failure is not None:
             # File is already replaced; surface the reload failure but do not roll back (last good is the new file).
-            attempts = config.reload_retries + 1
             result = FetchResult(
                 False,
                 "RELOAD_FAILED",
@@ -498,26 +497,29 @@ def _non_negative_float(raw: str, name: str, *, maximum: float) -> float:
 
 def _reload_with_retries(
     config: FetchConfig, reload_fn: Callable[[tuple[str, ...]], None], sleep_fn: Callable[[float], None]
-) -> Exception | None:
-    """Run the reload up to `reload_retries + 1` times; the error of the last attempt, or None once one succeeds.
+) -> tuple[Exception | None, int]:
+    """Run the reload; (the error of the last attempt or None once one succeeds, the attempts made).
 
-    A reload that times out or exits non-zero is retried after a doubling pause (a recursor busy loading a large
-    zone can miss one `rec_control` call and answer the next). The budget is bounded: at most MAX_RELOAD_RETRIES
-    retries, a first pause of at most MAX_RELOAD_RETRY_DELAY_SEC and no single pause above MAX_RELOAD_PAUSE_SEC, so
-    the worst case is about ten minutes of reload attempts and pauses, and a recursor that stays down still ends in
-    one RELOAD_FAILED outage mail instead of a hang.
+    A reload that times out or exits non-zero is retried after a doubling pause: a recursor busy loading a large zone
+    can miss one `rec_control` call and answer the next. Any other error (the command cannot be started at all, such
+    as a missing `rec_control`) is not transient and ends the attempts at once. The budget is bounded: at most
+    MAX_RELOAD_RETRIES retries, a first pause of at most MAX_RELOAD_RETRY_DELAY_SEC and no single pause above
+    MAX_RELOAD_PAUSE_SEC, so the worst case is about ten minutes of reload attempts and pauses, and a recursor that
+    stays down still ends in one RELOAD_FAILED outage mail instead of a hang.
     """
     failure: Exception | None = None
-    attempts = config.reload_retries + 1
-    for attempt in range(attempts):
+    total = config.reload_retries + 1
+    for attempt in range(1, total + 1):
         try:
             reload_fn(config.reload_cmd)
-            return None
-        except Exception as exc:
+            return None, attempt
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             failure = exc
-        if attempt + 1 < attempts:
-            sleep_fn(min(config.reload_retry_delay_sec * (2**attempt), MAX_RELOAD_PAUSE_SEC))
-    return failure
+        except Exception as exc:
+            return exc, attempt
+        if attempt < total:
+            sleep_fn(min(config.reload_retry_delay_sec * (2 ** (attempt - 1)), MAX_RELOAD_PAUSE_SEC))
+    return failure, total
 
 
 def _run_reload(cmd: tuple[str, ...]) -> None:

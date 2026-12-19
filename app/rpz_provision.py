@@ -24,7 +24,8 @@ Configuration (a command-line option, else the environment, else the default; th
 - `RPZ_SCRIPTS` — `:`-separated console scripts that must be root-owned and not writable by the fetcher (default
   `rpz-ads-fetch` and `rpz-tif-fetch` beside the running Python).
 - `RPZ_REC_CONTROL` — the `rec_control` command (default `rec_control`); `RPZ_SOCKET_DIR` adds `--socket-dir=`.
-- `RPZ_RECURSOR_CONF` — the recursor configuration file `--apply-recursor-config` edits (unset: only reported).
+- `RPZ_RECURSOR_CONF` — the old-style `key=value` recursor configuration file `--apply-recursor-config` edits (unset, or
+  a `.yml` / `.yaml` file: only reported).
 - `RPZ_PROVISION_HOME` — the served-config checkout the installed-copies check compares against (`--home`).
 - `RPZ_PROVISION_COMPARE` — `;`-separated `INSTALLED=REPO_RELATIVE` pairs compared with the copies under `--home`.
 - `RPZ_PROVISION_EXCEPTIONS` — `;`-separated `CHECK=reason` pairs: a host that cannot be made unprivileged (the arm64
@@ -565,6 +566,12 @@ def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) ->
     wanted = {"socket-group": config.group, "socket-mode": SOCKET_MODE}
     if config.recursor_conf is None:
         return [f"note: RPZ_RECURSOR_CONF is unset; open the recursor control socket to group {config.group} yourself"]
+    if config.recursor_conf.suffix.lower() in (".yml", ".yaml"):
+        # The `key=value` editor below would append lines a YAML configuration does not understand (or breaks).
+        return [
+            f"note: {config.recursor_conf} is YAML, which rpz-provision does not edit; set the recursor's "
+            f"control-socket group to {config.group} and its socket mode to {SOCKET_MODE} there yourself"
+        ]
     try:
         text = config.recursor_conf.read_text(encoding="utf-8")
     except FileNotFoundError:
