@@ -451,3 +451,24 @@ def test_health_infrastructure_includes_the_remote_probes(tmp_path: Path) -> Non
         body = client.get("/health/infrastructure").json()
     assert [c["address"] for c in body["checks"]] == ["tcp:gateway"]
     assert probe.call_args.kwargs["budget"] == 40.0
+
+
+def test_the_infrastructure_page_includes_the_rpz_provision_results(tmp_path) -> None:
+    from app.infra_probes import InfraResult
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    finding = InfraResult("rpz-directory", "mode is 0700, want 2755", "rpz-provision", "fail")
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
+        patch("app.api.catalog_health_routes.probe_catalog", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_rpz_provision", return_value=[finding]),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", return_value=[]),
+    ):
+        body = client.get("/health/infrastructure").json()
+    assert body["healthy"] is False
+    assert {"address": "rpz-directory", "detail": finding.detail, "role": "rpz-provision", "status": "fail"} in body[
+        "checks"
+    ]

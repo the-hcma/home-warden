@@ -679,6 +679,23 @@ def test_the_control_socket_is_tested_as_the_fetcher_with_its_groups(tmp_path: P
     assert host.run_kwargs[0]["uid"] == UID and host.run_kwargs[0]["groups"] == [FETCHER_GID]
 
 
+def test_the_directories_above_the_configured_path_of_a_symlinked_script_are_checked_too(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    real_dir = tmp_path / "venv" / "bin"
+    real_dir.mkdir(parents=True)
+    real_script = real_dir / "rpz-ads-fetch"
+    real_script.write_text("#!/bin/sh\n")
+    real_script.chmod(0o755)
+    route = tmp_path / "srv" / "f"
+    (route / "bin").mkdir(parents=True)
+    link = route / "bin" / "rpz-ads-fetch"
+    link.symlink_to(real_script)
+    scripts_config = replace(config, scripts=(link,))
+    assert _by_name(check(scripts_config, Host().system()))[CHECK_SCRIPTS].status == STATUS_OK
+    result = _by_name(check(scripts_config, Host(modes={route: 0o777}).system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and f"directory {route.resolve()} is writable" in result.detail
+
+
 def test_the_fetchers_in_progress_dotfiles_are_not_judged_or_changed(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _write_zone(config)

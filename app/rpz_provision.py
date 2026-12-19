@@ -14,7 +14,8 @@ package install, which is root's). This module checks that setup and, as root, b
   recursor setting that opens the control socket to the fetcher group changes a file the recursor owns, so it is only
   reported, and written with `--apply-recursor-config`.
 
-Configuration (command-line option, else environment, else default):
+Configuration (a command-line option, else the environment, else the default; the repeatable `--compare` and
+`--exception` add to `RPZ_PROVISION_COMPARE` and `RPZ_PROVISION_EXCEPTIONS` instead of replacing them):
 
 - `RPZ_FETCH_USER` / `RPZ_FETCH_GROUP` — the fetcher account (default `rpz-fetch`, group = user).
 - `RPZ_RECURSOR_USER` — the account the recursor runs as (default `pdns`); it must be able to read every zone file.
@@ -284,17 +285,26 @@ def _allows(st: os.stat_result, uid: int, groups: set[int], *, group_bit: int, o
 
 
 def _ancestor_problem(script: Path, system: System, groups: set[int]) -> str:
-    """A directory above the script's own that the fetcher could rewrite (and so swap the directory for another)."""
-    for directory in script.resolve().parents[1:]:
-        try:
-            st = system.stat(directory)
-        except OSError as exc:
-            return f"{directory} unreadable ({exc.strerror or exc})"
-        if st.st_uid not in (system.root_uid, 0):
-            return f"directory {directory} is owned by uid {st.st_uid}, want root"
-        writable = st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and st.st_gid in groups)
-        if writable and not st.st_mode & stat.S_ISVTX:
-            return f"directory {directory} is writable by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
+    """A directory above the script's own that the fetcher could rewrite (and so swap the directory for another).
+
+    Both the path as configured and the one it resolves to are walked: a symlinked script is reached through the first
+    and runs from the second, and a fetcher-writable directory on either route lets it put its own file in place.
+    """
+    seen: set[Path] = set()
+    for start in (script.absolute(), script.resolve()):
+        for directory in start.parents[1:]:
+            if directory in seen:
+                continue
+            seen.add(directory)
+            try:
+                st = system.stat(directory)
+            except OSError as exc:
+                return f"{directory} unreadable ({exc.strerror or exc})"
+            if st.st_uid not in (system.root_uid, 0):
+                return f"directory {directory} is owned by uid {st.st_uid}, want root"
+            writable = st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and st.st_gid in groups)
+            if writable and not st.st_mode & stat.S_ISVTX:
+                return f"directory {directory} is writable by the fetcher ({stat.S_IMODE(st.st_mode):04o})"
     return ""
 
 

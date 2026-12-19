@@ -34,3 +34,21 @@ def _isolated_wardenette_reports(monkeypatch: pytest.MonkeyPatch, tmp_path_facto
     # Host reports (#383) live under the scratch directory: no test reads or writes the operator's real ones.
     monkeypatch.setenv("WARDENETTE_REPORTS_DIR", str(tmp_path_factory.mktemp("wardenette-reports")))
     monkeypatch.delenv("WARDENETTE_GRACE_SEC", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_host_rpz_provision(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The rpz-provision probe (thehcma/home-warden#376) turns itself on when RPZ_FETCH_USER is set and then reads the
+    # host's accounts and runs rec_control: an operator's environment must not make unrelated tests do that.
+    for name in (
+        "RPZ_FETCH_USER",
+        "RPZ_FETCH_GROUP",
+        "RPZ_RECURSOR_USER",
+        "RPZ_DIR",
+        "RPZ_DIR_MODE",
+        "RPZ_SCRIPTS",
+        "RPZ_PROVISION_COMPARE",
+        "RPZ_PROVISION_EXCEPTIONS",
+        "RPZ_PROVISION_HOME",
+    ):
+        monkeypatch.delenv(name, raising=False)
