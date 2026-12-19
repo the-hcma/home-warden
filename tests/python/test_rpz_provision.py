@@ -286,6 +286,15 @@ def test_a_refused_control_socket_is_fixable_and_shows_the_first_error_line(tmp_
     assert "Unable to connect to remote" in result.detail and "--apply-recursor-config" in result.detail
 
 
+def test_a_root_fetcher_is_refused_before_any_group_or_account_is_created(tmp_path: Path) -> None:
+    host = Host()
+    host.users["rpz-fetch"].pw_uid = 0
+    del host.groups["rpz-fetch"]
+    with pytest.raises(RuntimeError, match="nothing was changed"):
+        provision(_config(tmp_path), host.system())
+    assert host.runs == []
+
+
 def test_a_script_below_a_directory_the_fetcher_can_rewrite_is_a_failure(tmp_path: Path) -> None:
     config = _config(tmp_path)
     result = _by_name(check(config, Host(modes={tmp_path: 0o777}).system()))[CHECK_SCRIPTS]

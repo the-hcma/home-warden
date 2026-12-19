@@ -538,6 +538,10 @@ def _provision_dir(config: Config, uid: int | None, gid: int | None, changes: li
 
 
 def _provision_identity(config: Config, system: System, changes: list[str]) -> tuple[int | None, int | None]:
+    existing = _lookup(system.getpwnam, config.user)
+    if existing is not None and existing.pw_uid == 0:
+        # Before anything is created or changed, so the message is true.
+        raise RuntimeError(f"{config.user} is root; the fetchers must not run as root, so nothing was changed")
     if _lookup(system.getgrnam, config.group) is None:
         _run_checked(system, ["groupadd", "--system", config.group])
         changes.append(f"created group {config.group}")
