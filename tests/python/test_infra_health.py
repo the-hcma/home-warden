@@ -668,3 +668,27 @@ def test_identical_catalog_problems_are_one_notice() -> None:
     assert send.call_count == 1
     assert send.call_args.kwargs["subject"] == "home-warden infrastructure: catalog is failing"
     assert len(state) == 1
+
+
+def test_the_rpz_provision_results_are_part_of_the_pass(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    finding = InfraResult("rpz-directory", "mode is 0700, want 2755", "rpz-provision", "fail")
+    with (
+        patch("app.infra_health.probe_catalog", return_value=[]),
+        patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+        patch("app.infra_health.probe_rpz_provision", return_value=[finding]) as provisioning,
+        patch("app.infra_health.probe_dynamic_dns", return_value=[]),
+        patch("app.infra_health.probe_wardenette", return_value=[]),
+    ):
+        results = run_infra_health(
+            home,
+            alert=False,
+            alert_to=None,
+            now=1000.0,
+            resend_seconds=_RESEND,
+            smtp_config=None,
+            state_path=state,
+            timeout=1.0,
+        )
+    assert provisioning.call_count == 1
+    assert finding in results

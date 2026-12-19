@@ -57,6 +57,7 @@ infra-agreement-check = "app.infra_agreement_cli:main"
 infra-health-check = "app.infra_health_cli:main"
 render-catalog = "app.catalog_render_cli:main"
 rpz-ads-fetch = "app.rpz_ads_fetch_cli:main"
+rpz-provision = "app.rpz_provision:main"
 rpz-tif-fetch = "app.rpz_tif_fetch_cli:main"
 
 [project.urls]

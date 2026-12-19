@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import email.message
 import json
+import subprocess
 import urllib.error
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from app.rpz_ads_fetch import FetchConfig, _reject_incomplete_body, run_fetch, validate_ads_rpz
+from app.rpz_ads_fetch import (
+    FetchConfig,
+    _reject_incomplete_body,
+    build_arg_parser,
+    config_from_env,
+    run_fetch,
+    validate_ads_rpz,
+)
 
 GOOD_ZONE = b"""\
 ; HaGeZi's Multi NORMAL
@@ -271,6 +280,175 @@ def test_run_fetch_runs_reload_after_install(tmp_path: Path) -> None:
     )
     assert result.ok
     assert seen == [("rec_control", "reload-lua-config")]
+
+
+def test_a_reload_that_times_out_once_is_retried_after_a_pause_and_the_run_succeeds(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+    sleeps: list[float] = []
+    mails: list[tuple[str, str]] = []
+
+    def flaky_reload(cmd: tuple[str, ...]) -> None:
+        calls.append(cmd)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+    config = replace(
+        _config(tmp_path, reload_cmd=("rec_control", "reload-lua-config")), reload_retries=2, reload_retry_delay_sec=0.5
+    )
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        reload=flaky_reload,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+        sleep=sleeps.append,
+    )
+    assert result.ok and result.code == "UPDATED"
+    assert len(calls) == 2
+    assert sleeps == [0.5]
+    assert mails == []
+
+
+def test_a_reload_that_keeps_failing_stops_at_the_budget_and_mails_one_outage(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+    sleeps: list[float] = []
+    mails: list[tuple[str, str]] = []
+
+    def dead_reload(cmd: tuple[str, ...]) -> None:
+        calls.append(cmd)
+        raise subprocess.CalledProcessError(1, cmd)
+
+    config = replace(
+        _config(tmp_path, reload_cmd=("rec_control", "reload-lua-config")), reload_retries=2, reload_retry_delay_sec=0.5
+    )
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        reload=dead_reload,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+        sleep=sleeps.append,
+    )
+    assert not result.ok and result.code == "RELOAD_FAILED"
+    assert "after 3 attempt(s)" in result.detail
+    assert len(calls) == 3
+    assert sleeps == [0.5, 1.0]
+    assert len(mails) == 1
+    assert json.loads(config.state_file.read_text()) == {"outage": True, "mailed": True, "code": "RELOAD_FAILED"}
+    # The new feed is already installed; a failed reload does not roll it back.
+    assert config.path.read_bytes() == GOOD_ZONE
+
+
+def test_with_no_reload_retries_a_failing_reload_is_tried_once_without_a_pause(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+    sleeps: list[float] = []
+
+    def dead_reload(cmd: tuple[str, ...]) -> None:
+        calls.append(cmd)
+        raise subprocess.CalledProcessError(1, cmd)
+
+    config = replace(_config(tmp_path, reload_cmd=("rec_control", "reload-lua-config")), reload_retries=0)
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        reload=dead_reload,
+        mail=lambda subject, body: True,
+        sleep=sleeps.append,
+    )
+    assert result.code == "RELOAD_FAILED" and "after 1 attempt(s)" in result.detail
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_the_pause_between_reload_attempts_never_exceeds_the_cap(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+
+    def dead_reload(cmd: tuple[str, ...]) -> None:
+        raise subprocess.CalledProcessError(1, cmd)
+
+    config = replace(
+        _config(tmp_path, reload_cmd=("rec_control", "reload-lua-config")), reload_retries=4, reload_retry_delay_sec=30
+    )
+    result = run_fetch(
+        config, fetch=lambda url, timeout: GOOD_ZONE, reload=dead_reload, mail=lambda s, b: True, sleep=sleeps.append
+    )
+    assert result.code == "RELOAD_FAILED" and "after 5 attempt(s)" in result.detail
+    assert sleeps == [30.0, 60.0, 60.0, 60.0]
+
+
+def test_a_reload_that_cannot_be_started_is_not_retried(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+    sleeps: list[float] = []
+    mails: list[tuple[str, str]] = []
+
+    def missing_command(cmd: tuple[str, ...]) -> None:
+        calls.append(cmd)
+        raise FileNotFoundError("rec_control")
+
+    config = replace(_config(tmp_path, reload_cmd=("rec_control", "reload-lua-config")), reload_retries=4)
+    result = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        reload=missing_command,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+        sleep=sleeps.append,
+    )
+    assert result.code == "RELOAD_FAILED" and "after 1 attempt(s)" in result.detail
+    assert len(calls) == 1 and sleeps == [] and len(mails) == 1
+
+
+def test_the_next_fetch_reinstalls_and_reloads_after_a_failed_reload_and_clears_the_outage(tmp_path: Path) -> None:
+    mails: list[tuple[str, str]] = []
+    config = replace(
+        _config(tmp_path, reload_cmd=("rec_control", "reload-lua-config")), reload_retries=0, reload_retry_delay_sec=0
+    )
+
+    def dead_reload(cmd: tuple[str, ...]) -> None:
+        raise subprocess.CalledProcessError(1, cmd)
+
+    failed = run_fetch(
+        config,
+        fetch=lambda url, timeout: GOOD_ZONE,
+        reload=dead_reload,
+        mail=lambda subject, body: mails.append((subject, body)) or True,
+    )
+    assert failed.code == "RELOAD_FAILED" and config.path.read_bytes() == GOOD_ZONE
+    reloads: list[tuple[str, ...]] = []
+    # The upstream feed returns the very same bytes the next day: the run still installs and reloads them.
+    again = run_fetch(
+        config, fetch=lambda url, timeout: GOOD_ZONE, reload=reloads.append, mail=lambda subject, body: True
+    )
+    assert again.ok and again.code == "UPDATED" and reloads == [("rec_control", "reload-lua-config")]
+    assert json.loads(config.state_file.read_text())["outage"] is False
+
+
+def test_the_reload_retry_settings_come_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RPZ_ADS_PATH", str(tmp_path / "ads.rpz"))
+    default = config_from_env(build_arg_parser().parse_args([]))
+    assert (default.reload_retries, default.reload_retry_delay_sec) == (2, 5.0)
+
+    monkeypatch.setenv("RPZ_ADS_RELOAD_RETRIES", "4")
+    monkeypatch.setenv("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "0")
+    tuned = config_from_env(build_arg_parser().parse_args([]))
+    assert (tuned.reload_retries, tuned.reload_retry_delay_sec) == (4, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("RPZ_ADS_RELOAD_RETRIES", "-1"),
+        ("RPZ_ADS_RELOAD_RETRIES", "two"),
+        ("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "-1"),
+        ("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "nan"),
+        ("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "inf"),
+        ("RPZ_ADS_RELOAD_RETRIES", "6"),
+        ("RPZ_ADS_RELOAD_RETRY_DELAY_SEC", "31"),
+    ],
+)
+def test_a_bad_reload_retry_setting_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv("RPZ_ADS_PATH", str(tmp_path / "ads.rpz"))
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        config_from_env(build_arg_parser().parse_args([]))
 
 
 def test_run_fetch_retries_transient_then_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
