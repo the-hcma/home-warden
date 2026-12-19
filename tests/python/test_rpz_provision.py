@@ -175,6 +175,33 @@ def test_a_checkout_without_comparison_pairs_is_a_failure_not_a_skip(tmp_path: P
     assert only_pairs.status == STATUS_FAIL and "no checkout path" in only_pairs.detail
 
 
+def test_a_configured_feed_outside_the_rpz_directory_is_a_failure(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    feed = elsewhere / "ads.rpz"
+    feed.write_text("$TTL 300\n")
+    feed.chmod(0o644)
+    config = _config(tmp_path, feeds=(feed,))
+    result = _by_name(check(config, Host().system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and "outside" in result.detail and str(feed) in result.detail
+
+
+def test_a_configured_feed_that_does_not_exist_yet_is_not_a_problem(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config = replace(config, feeds=(config.rpz_dir / "ads.rpz",))
+    assert _by_name(check(config, Host().system()))[CHECK_ZONE_FILES].status == STATUS_OK
+
+
+def test_a_configured_feed_with_a_dot_name_is_still_judged(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    feed = _write_zone(config, ".hidden.rpz", mode=0o600)
+    config = replace(config, feeds=(feed,))
+    result = _by_name(check(config, Host().system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FIX and ".hidden.rpz" in result.detail
+    assert provision(config, Host().system())[0] == "changed: made " + str(feed) + " readable"
+    assert stat.S_IMODE(feed.stat().st_mode) == 0o644
+
+
 def test_a_correct_setup_passes_every_check_it_can_judge(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _write_zone(config)
@@ -1144,6 +1171,13 @@ def test_the_directories_above_the_configured_path_of_a_symlinked_script_are_che
     assert _by_name(check(scripts_config, Host().system()))[CHECK_SCRIPTS].status == STATUS_OK
     result = _by_name(check(scripts_config, Host(modes={route: 0o777}).system()))[CHECK_SCRIPTS]
     assert result.status == STATUS_FAIL and f"directory {route.resolve()} is writable" in result.detail
+
+
+def test_the_feed_files_come_from_the_feed_path_variables(tmp_path: Path) -> None:
+    args = build_arg_parser().parse_args([])
+    config = config_from_env(args, {"RPZ_ADS_PATH": "/srv/rpz/ads.rpz", "RPZ_TIF_PATH": "/srv/rpz/tif.rpz"})
+    assert config.feeds == (Path("/srv/rpz/ads.rpz"), Path("/srv/rpz/tif.rpz"))
+    assert config_from_env(args, {}).feeds == ()
 
 
 def test_the_fetchers_in_progress_dotfiles_are_not_judged_or_changed(tmp_path: Path) -> None:

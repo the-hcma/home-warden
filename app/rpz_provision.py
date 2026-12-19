@@ -86,6 +86,7 @@ class Config:
     compare: tuple[tuple[Path, str], ...] = ()
     dir_mode: int = DEFAULT_DIR_MODE
     exceptions: dict[str, str] = field(default_factory=dict)
+    feeds: tuple[Path, ...] = ()
     group: str = DEFAULT_USER
     home_dir: Path | None = None
     rec_control: tuple[str, ...] = ("rec_control",)
@@ -183,6 +184,9 @@ def config_from_env(
         for value in (env.get("RPZ_ADS_PATH", "").strip(), env.get("RPZ_TIF_PATH", "").strip())
         if value
     }
+    feeds = tuple(
+        Path(value) for value in (env.get("RPZ_ADS_PATH", "").strip(), env.get("RPZ_TIF_PATH", "").strip()) if value
+    )
     dir_raw = args.rpz_dir if args.rpz_dir is not None else env.get("RPZ_DIR")
     if len(feed_dirs) > 1 and dir_raw is None:
         raise ValueError("RPZ_ADS_PATH and RPZ_TIF_PATH are in different directories: set RPZ_DIR")
@@ -209,6 +213,7 @@ def config_from_env(
         compare=tuple((Path(installed), rel) for installed, rel in compare),
         dir_mode=_octal(pick(args.dir_mode, "RPZ_DIR_MODE", f"{DEFAULT_DIR_MODE:o}")),
         exceptions=exceptions,
+        feeds=feeds,
         group=group,
         home_dir=Path(home_raw) if home_raw else None,
         rec_control=tuple(shlex.split(pick(args.rec_control, "RPZ_REC_CONTROL", "rec_control"))),
@@ -295,6 +300,7 @@ class _ZoneView:
     links: list[str]
     unreadable: list[str]
     denied: bool = False
+    outside: list[str] = field(default_factory=list)
 
 
 def _allows(st: os.stat_result, uid: int, groups: set[int], *, group_bit: int, other_bit: int, owner_bit: int) -> bool:
@@ -386,6 +392,33 @@ def _check_compare(config: Config) -> Check:
     if problems:
         return Check(CHECK_COMPARE, STATUS_FAIL, "; ".join(problems))
     return Check(CHECK_COMPARE, STATUS_OK, f"{len(config.compare)} installed file(s) match the checkout")
+
+
+def _check_feeds(config: Config, groups: set[int], recursor: Any, links: list[str], unreadable: list[str]) -> list[str]:
+    """Judge each configured feed file by itself, whatever its name; the names of those outside the RPZ directory.
+
+    A feed named with a leading dot is skipped by the directory listing, and a feed in another directory is not in it
+    at all, so each configured file is looked at directly. A feed that does not exist yet is not a problem: the first
+    fetch creates it.
+    """
+    outside: list[str] = []
+    rpz_dir = _resolve(config.rpz_dir)
+    for feed in config.feeds:
+        try:
+            st = feed.lstat()
+        except OSError:
+            continue
+        if _resolve(feed.parent) != rpz_dir:
+            outside.append(str(feed))
+        elif stat.S_ISLNK(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
+            if feed.name not in links:
+                links.append(feed.name)
+        elif stat.S_ISREG(st.st_mode) and not _allows(
+            st, recursor.pw_uid, groups, group_bit=stat.S_IRGRP, other_bit=stat.S_IROTH, owner_bit=stat.S_IRUSR
+        ):
+            if feed.name not in unreadable:
+                unreadable.append(feed.name)
+    return outside
 
 
 def _check_fetcher_user(config: Config, system: System) -> Check:
@@ -515,6 +548,13 @@ def _check_zone_files(config: Config, system: System) -> Check:
             CHECK_ZONE_FILES,
             STATUS_SKIP,
             f"this account cannot list {config.rpz_dir}; run as root or {config.user} to judge the zone files",
+        )
+    if view.outside:
+        return Check(
+            CHECK_ZONE_FILES,
+            STATUS_FAIL,
+            f"feed file(s) outside {config.rpz_dir}: {', '.join(view.outside)} (the zone check covers only that "
+            "directory; set RPZ_DIR to the directory they are in)",
         )
     if view.links:
         names = ", ".join(view.links)
@@ -960,4 +1000,5 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
             st, recursor.pw_uid, groups, group_bit=stat.S_IRGRP, other_bit=stat.S_IROTH, owner_bit=stat.S_IRUSR
         ):
             unreadable.append(name)
-    return _ZoneView(blocked=blocked, links=links, unreadable=unreadable)
+    outside = _check_feeds(config, groups, recursor, links, unreadable)
+    return _ZoneView(blocked=blocked, links=links, unreadable=unreadable, outside=outside)
