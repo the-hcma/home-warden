@@ -480,7 +480,12 @@ def _check_socket(config: Config, system: System) -> Check:
     if done.returncode == 0:
         return Check(CHECK_SOCKET, STATUS_OK, f"rec_control ping as {config.user} answered")
     reason = _first_line(done.stderr or done.stdout) or f"exit {done.returncode}"
-    repairable = config.recursor_conf is not None and config.recursor_conf.suffix.lower() not in (".yml", ".yaml")
+    # --apply-recursor-config changes socket-group and socket-mode only: it cannot repair a wrong socket directory.
+    repairable = (
+        config.recursor_conf is not None
+        and config.recursor_conf.suffix.lower() not in (".yml", ".yaml")
+        and not config.socket_dir
+    )
     return Check(
         CHECK_SOCKET,
         STATUS_FIX if repairable else STATUS_FAIL,
@@ -496,12 +501,6 @@ def _check_zone_files(config: Config, system: System) -> Check:
     view = _zone_view(config, system, recursor)
     if view is None:
         return Check(CHECK_ZONE_FILES, STATUS_FIX, f"{config.rpz_dir} cannot be listed")
-    if view.denied:
-        return Check(
-            CHECK_ZONE_FILES,
-            STATUS_SKIP,
-            f"this account cannot list {config.rpz_dir}; run as root or {config.user} to judge the zone files",
-        )
     if view.blocked:
         # Only the RPZ directory's own mode is something --provision sets; a parent that blocks the recursor is not.
         resolved_dir = str(_resolve(config.rpz_dir))
@@ -511,6 +510,12 @@ def _check_zone_files(config: Config, system: System) -> Check:
         if view.blocked == resolved_dir and not fixable:
             detail += f"; RPZ_DIR_MODE {config.dir_mode:04o} would not let it in either"
         return Check(CHECK_ZONE_FILES, status, detail)
+    if view.denied:
+        return Check(
+            CHECK_ZONE_FILES,
+            STATUS_SKIP,
+            f"this account cannot list {config.rpz_dir}; run as root or {config.user} to judge the zone files",
+        )
     if view.links:
         names = ", ".join(view.links)
         return Check(
@@ -649,7 +654,10 @@ def _provision_identity(config: Config, system: System, changes: list[str]) -> t
 def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) -> list[str]:
     wanted = {"socket-group": config.group, "socket-mode": SOCKET_MODE}
     if config.recursor_conf is None:
-        return [f"note: RPZ_RECURSOR_CONF is unset; open the recursor control socket to group {config.group} yourself"]
+        prefix = "unfinished" if apply else "note"
+        return [
+            f"{prefix}: RPZ_RECURSOR_CONF is unset; open the recursor control socket to group {config.group} yourself"
+        ]
     if config.recursor_conf.suffix.lower() in (".yml", ".yaml"):
         # The `key=value` editor below would append lines a YAML configuration does not understand (or breaks).
         prefix = "unfinished" if apply else "note"
@@ -769,10 +777,10 @@ def _route_problem(config: Config, system: System, user: Any) -> str:
     """A directory on the way to the RPZ directory that the fetcher could rewrite (and so swap it for another).
 
     The route is walked step by step, through every symlink on the configured path and in each link's target, and then
-    the fully resolved path as well. A sticky bit stops the fetcher replacing entries it does not own, not an entry it
-    owns and not anything in a sticky directory the fetcher owns: the next component counts as protected only when
-    neither is the fetcher's (read without following a link, since a link's own owner decides who may replace it). The
-    fetcher must also be able to search each directory.
+    the fully resolved path as well. A directory the fetcher owns is refused outright (it can chmod it). A sticky bit
+    stops the fetcher replacing entries it does not own, not an entry it owns: the next component counts as protected
+    only when the fetcher does not own it (read without following a link, since a link's own owner decides who may
+    replace it). The fetcher must also be able to search each directory.
     """
     groups = set(system.getgrouplist(config.user, user.pw_gid)) if user is not None else set()
     configured = _route_pairs(config.rpz_dir.absolute(), system)
@@ -797,11 +805,13 @@ def _route_problem(config: Config, system: System, user: Any) -> str:
                 f"directory {directory} on the way to the RPZ directory cannot be searched by the fetcher ({mode:04o})"
             )
         owned = user is not None and st.st_uid == user.pw_uid
-        if st.st_mode & stat.S_ISVTX and not owned and _sticky_protects(system, child, user):
+        if owned:
+            # Its owner can chmod it writable (and replace the RPZ directory) whatever its mode is right now.
+            return f"directory {directory} on the way to the RPZ directory is owned by the fetcher ({mode:04o})"
+        if st.st_mode & stat.S_ISVTX and _sticky_protects(system, child, user):
             continue
-        by_owner = owned and st.st_mode & stat.S_IWUSR
         by_group = st.st_mode & stat.S_IWGRP and st.st_gid in groups
-        if by_owner or by_group or st.st_mode & stat.S_IWOTH:
+        if by_group or st.st_mode & stat.S_IWOTH:
             return f"directory {directory} on the way to the RPZ directory is writable by the fetcher ({mode:04o})"
     return ""
 
@@ -848,6 +858,8 @@ def _script_problem(path: Path, kind: str, root_uid: int, fetcher_uid: int | Non
 def _socket_hint(config: Config) -> str:
     """How to open the control socket: the command, when it can write the setting; otherwise what to do by hand."""
     conf = config.recursor_conf
+    if config.socket_dir:
+        return f"RPZ_SOCKET_DIR is {config.socket_dir}: check that the recursor really listens there"
     if conf is not None and conf.suffix.lower() not in (".yml", ".yaml"):
         return "--provision --apply-recursor-config"
     reason = "unset" if conf is None else "a YAML file"

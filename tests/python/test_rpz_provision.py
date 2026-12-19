@@ -276,6 +276,16 @@ def test_a_duplicated_recursor_setting_is_collapsed_to_one_line_and_stays_collap
     assert provision(config, Host().system(), apply_recursor_config=True) == ["no changes"]
 
 
+def test_a_failed_ping_with_a_custom_socket_directory_is_a_failure_not_a_fix(tmp_path: Path) -> None:
+    host = Host()
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "Unable to connect to remote")
+    conf = tmp_path / "recursor.conf"
+    config = _config(tmp_path, recursor_conf=conf, socket_dir="/run/pdns")
+    result = _by_name(check(config, host.system()))[CHECK_SOCKET]
+    assert result.status == STATUS_FAIL and "RPZ_SOCKET_DIR is /run/pdns" in result.detail
+    assert "Unable to connect to remote" in result.detail
+
+
 def test_a_failed_provisioning_exits_two_with_a_message_not_a_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -339,6 +349,21 @@ def test_a_hard_link_in_the_rpz_directory_is_a_failure_and_provisioning_leaves_i
     assert result.status == STATUS_FAIL and "ads.rpz" in result.detail
     assert provision(config, Host().system())[0] == "no changes"
     assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+
+
+def test_a_known_recursor_search_block_is_reported_before_a_denied_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path, dir_mode=0o750)
+    _write_zone(config)
+
+    def denied(self: Path) -> Any:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    host = Host(modes={tmp_path: 0o700})
+    result = _by_name(check(config, host.system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and "cannot search" in result.detail
 
 
 def test_a_missing_directory_is_reported_as_fixable_and_a_file_in_its_place_as_a_failure(tmp_path: Path) -> None:
@@ -499,7 +524,7 @@ def test_a_sticky_directory_the_fetcher_owns_does_not_protect_what_is_inside_it(
     assert _by_name(check(config, protected.system()))[CHECK_RPZ_DIR].status != STATUS_FAIL
     owned = Host(modes={tmp_path: 0o1777}, owners={tmp_path: UID})
     result = _by_name(check(config, owned.system()))[CHECK_RPZ_DIR]
-    assert result.status == STATUS_FAIL and "writable by the fetcher" in result.detail
+    assert result.status == STATUS_FAIL and "owned by the fetcher" in result.detail
 
 
 def test_a_sticky_parent_does_not_protect_a_directory_the_fetcher_owns(tmp_path: Path) -> None:
@@ -625,6 +650,15 @@ def test_an_ancestor_the_fetcher_cannot_search_is_a_failure_for_the_rpz_director
     assert result.status == STATUS_FAIL and "cannot be searched by the fetcher" in result.detail
 
 
+def test_an_ancestor_the_fetcher_owns_is_refused_even_when_it_is_not_writable_now(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    host = Host(modes={tmp_path: 0o555}, owners={tmp_path: UID})
+    result = _by_name(check(config, host.system()))[CHECK_RPZ_DIR]
+    assert result.status == STATUS_FAIL and "owned by the fetcher" in result.detail
+    with pytest.raises(RuntimeError, match="refusing to change"):
+        provision(config, host.system())
+
+
 def test_an_ancestor_the_recursor_cannot_search_is_a_failure_that_provisioning_cannot_fix(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _write_zone(config)
@@ -687,6 +721,19 @@ def test_an_explicit_recursor_update_that_cannot_be_made_is_unfinished_and_exits
         assert "note: could not read" in capsys.readouterr().out
     finally:
         unreadable.chmod(0o644)
+
+
+def test_an_explicit_recursor_update_with_no_configuration_file_named_is_unfinished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setattr(rpz_provision, "system_from_os", Host(euid=0, root_uid=0).system)
+    monkeypatch.setenv("RPZ_DIR", str(config.rpz_dir))
+    monkeypatch.setenv("RPZ_DIR_MODE", "755")
+    assert main(["--provision", "--apply-recursor-config"]) == 1
+    assert "unfinished: RPZ_RECURSOR_CONF is unset" in capsys.readouterr().out
+    assert main(["--provision"]) == 0
+    assert "note: RPZ_RECURSOR_CONF is unset" in capsys.readouterr().out
 
 
 def test_an_option_wins_over_the_environment() -> None:
