@@ -121,6 +121,18 @@ class Host:
         return self.rec_control
 
 
+def test_a_blocked_directory_is_only_fixable_when_the_configured_mode_lets_the_recursor_in(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _write_zone(config)
+    config.rpz_dir.chmod(0o700)
+    host = Host(strict=(config.rpz_dir,))
+    fixable = _by_name(check(config, host.system()))[CHECK_ZONE_FILES]
+    assert fixable.status == STATUS_FIX
+    closed = replace(config, dir_mode=0o750)
+    stuck = _by_name(check(closed, host.system()))[CHECK_ZONE_FILES]
+    assert stuck.status == STATUS_FAIL and "RPZ_DIR_MODE 0750 would not let it in either" in stuck.detail
+
+
 def test_a_correct_setup_passes_every_check_it_can_judge(tmp_path: Path) -> None:
     config = _config(tmp_path)
     _write_zone(config)
@@ -204,6 +216,18 @@ def test_a_fetcher_that_is_root_is_a_failure_not_a_fix(tmp_path: Path) -> None:
     assert result.status == STATUS_FAIL and "must not run as root" in result.detail
 
 
+def test_a_hard_link_in_the_rpz_directory_is_a_failure_and_provisioning_leaves_its_target_alone(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    secret = tmp_path / "secret"
+    secret.write_text("root only\n")
+    secret.chmod(0o600)
+    os.link(secret, config.rpz_dir / "ads.rpz")
+    result = _by_name(check(config, Host().system()))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and "ads.rpz" in result.detail
+    assert provision(config, Host().system())[0] == "no changes"
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+
+
 def test_a_missing_directory_is_reported_as_fixable_and_a_file_in_its_place_as_a_failure(tmp_path: Path) -> None:
     config = _config(tmp_path, rpz_dir=tmp_path / "gone")
     assert _by_name(check(config, Host().system()))[CHECK_RPZ_DIR].status == STATUS_FIX
@@ -246,6 +270,13 @@ def test_a_rec_control_that_cannot_be_launched_is_a_failure(tmp_path: Path) -> N
     assert result.status == STATUS_FAIL and "could not run rec_control as rpz-fetch: Permission denied" in result.detail
 
 
+def test_a_recursor_config_created_by_provisioning_is_readable_by_the_recursor(tmp_path: Path) -> None:
+    conf = tmp_path / "recursor.conf"
+    provision(_config(tmp_path, recursor_conf=conf), Host().system(), apply_recursor_config=True)
+    assert conf.read_text() == "socket-group=rpz-fetch\nsocket-mode=0660\n"
+    assert stat.S_IMODE(conf.stat().st_mode) == 0o644
+
+
 def test_a_refused_control_socket_is_fixable_and_shows_the_first_error_line(tmp_path: Path) -> None:
     host = Host()
     host.rec_control = subprocess.CompletedProcess([], 1, "", "\nUnable to connect to remote\nmore\n")
@@ -262,6 +293,24 @@ def test_a_script_below_a_directory_the_fetcher_can_rewrite_is_a_failure(tmp_pat
     assert sticky.status == STATUS_OK
 
 
+def test_a_script_reached_through_a_symlink_has_its_real_directory_checked(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    real_dir = tmp_path / "venv" / "bin"
+    real_dir.mkdir(parents=True)
+    real_script = real_dir / "rpz-ads-fetch"
+    real_script.write_text("#!/bin/sh\n")
+    real_script.chmod(0o755)
+    link_dir = tmp_path / "usr-local-bin"
+    link_dir.mkdir()
+    link = link_dir / "rpz-ads-fetch"
+    link.symlink_to(real_script)
+    scripts_config = replace(config, scripts=(link,))
+    assert _by_name(check(scripts_config, Host().system()))[CHECK_SCRIPTS].status == STATUS_OK
+    real_dir.chmod(0o777)
+    result = _by_name(check(scripts_config, Host().system()))[CHECK_SCRIPTS]
+    assert result.status == STATUS_FAIL and f"directory {real_dir.resolve()} is writable" in result.detail
+
+
 def test_a_symlink_in_the_rpz_directory_is_a_failure_and_provisioning_never_follows_it(tmp_path: Path) -> None:
     config = _config(tmp_path)
     secret = tmp_path / "secret"
@@ -269,7 +318,7 @@ def test_a_symlink_in_the_rpz_directory_is_a_failure_and_provisioning_never_foll
     secret.chmod(0o600)
     (config.rpz_dir / "ads.rpz").symlink_to(secret)
     result = _by_name(check(config, Host().system()))[CHECK_ZONE_FILES]
-    assert result.status == STATUS_FAIL and "symlink(s)" in result.detail and "ads.rpz" in result.detail
+    assert result.status == STATUS_FAIL and "symlink or hard link(s)" in result.detail and "ads.rpz" in result.detail
     assert provision(config, Host().system())[0] == "no changes"
     assert stat.S_IMODE(secret.stat().st_mode) == 0o600
 
@@ -435,6 +484,7 @@ def test_infra_health_maps_each_check_to_a_result_with_the_check_name_as_its_add
     results = probe_rpz_provision(environ=env, system=Host(euid=UID + 1, root_uid=0).system())
     by_address = {result.address: result for result in results}
     assert list(by_address) == [
+        "configuration",
         CHECK_FETCHER_USER,
         CHECK_RPZ_DIR,
         CHECK_ZONE_FILES,
@@ -450,7 +500,8 @@ def test_infra_health_maps_each_check_to_a_result_with_the_check_name_as_its_add
 
 def test_infra_health_reports_an_invalid_configuration_as_one_failure() -> None:
     results = probe_rpz_provision(environ={"RPZ_FETCH_USER": "rpz-fetch", "RPZ_DIR_MODE": "rwx"})
-    assert len(results) == 1 and results[0].status == "fail" and "octal" in results[0].detail
+    assert len(results) == 1 and results[0].address == "configuration"
+    assert results[0].status == "fail" and "octal" in results[0].detail
 
 
 def test_infra_health_sees_nothing_until_the_fetcher_user_is_configured() -> None:
@@ -546,6 +597,24 @@ def test_provision_repairs_the_directory_mode_and_zone_file_readability(tmp_path
     assert stat.S_IMODE(zone.stat().st_mode) == 0o644
     assert f"changed: set {config.rpz_dir} mode to 0755" in lines and f"changed: made {zone} readable" in lines
     assert provision(config, Host().system())[0] == "no changes"
+
+
+def test_provisioning_skips_a_file_that_gained_a_second_name_after_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    zone = _write_zone(config, mode=0o600)
+    other = tmp_path / "elsewhere"
+    os.link(zone, other)
+    real_view = rpz_provision._zone_view
+
+    def stale_view(cfg: Config, system: System, recursor: Any) -> Any:
+        view = real_view(cfg, system, recursor)
+        return replace(view, links=[], unreadable=["ads.rpz"]) if view else view
+
+    monkeypatch.setattr(rpz_provision, "_zone_view", stale_view)
+    assert provision(config, Host().system())[0] == "no changes"
+    assert stat.S_IMODE(zone.stat().st_mode) == 0o600
 
 
 def test_rewriting_the_recursor_config_keeps_its_owner_and_group(

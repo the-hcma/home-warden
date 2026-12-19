@@ -30,21 +30,31 @@ from app.rpz_provision import (
     config_from_env,
 )
 
+CONFIG_ADDRESS = "configuration"
 ROLE_RPZ_PROVISION = "rpz-provision"
 
 
 def probe_rpz_provision(*, environ: Mapping[str, str] | None = None, system: System | None = None) -> list[InfraResult]:
-    """One result per provisioning check, in a fixed order; none when `RPZ_FETCH_USER` is unset."""
+    """A `configuration` result, then one per provisioning check; none when `RPZ_FETCH_USER` is unset.
+
+    The configuration row is always present once adopted, so a failure to read the settings turns `ok` again (and
+    resolves its alert) when they are fixed instead of leaving a failing row that never reappears.
+    """
     env = dict(os.environ if environ is None else environ)
     if not env.get("RPZ_FETCH_USER", "").strip():
         return []
     try:
         config = config_from_env(build_arg_parser().parse_args([]), env, default_scripts=False)
     except (ValueError, argparse.ArgumentError) as exc:
-        return [InfraResult("", f"rpz-provision configuration is invalid: {exc}", ROLE_RPZ_PROVISION, "fail")]
+        return [
+            InfraResult(CONFIG_ADDRESS, f"rpz-provision configuration is invalid: {exc}", ROLE_RPZ_PROVISION, "fail")
+        ]
     return [
-        InfraResult(result.name, result.detail, ROLE_RPZ_PROVISION, _STATUS[result.status])
-        for result in check(config, system)
+        InfraResult(CONFIG_ADDRESS, "rpz-provision configuration is valid", ROLE_RPZ_PROVISION, "ok"),
+        *(
+            InfraResult(result.name, result.detail, ROLE_RPZ_PROVISION, _STATUS[result.status])
+            for result in check(config, system)
+        ),
     ]
 
 

@@ -268,7 +268,7 @@ class _ZoneView:
     """What the recursor can reach in the RPZ directory (see `_zone_view`)."""
 
     blocked: str
-    symlinks: list[str]
+    links: list[str]
     unreadable: list[str]
 
 
@@ -382,6 +382,7 @@ def _check_scripts(config: Config, system: System) -> Check:
         problem = (
             _script_problem(script, "script", system.root_uid, groups)
             or _script_problem(script.parent, "directory", system.root_uid, groups)
+            or _script_problem(script.resolve().parent, "directory", system.root_uid, groups)
             or _ancestor_problem(script, system, groups)
         )
         if problem:
@@ -430,14 +431,19 @@ def _check_zone_files(config: Config, system: System) -> Check:
         return Check(CHECK_ZONE_FILES, STATUS_FIX, f"{config.rpz_dir} cannot be listed")
     if view.blocked:
         # Only the RPZ directory's own mode is something --provision sets; a parent that blocks the recursor is not.
-        status = STATUS_FIX if view.blocked == str(config.rpz_dir.resolve()) else STATUS_FAIL
-        return Check(CHECK_ZONE_FILES, status, f"{config.recursor_user} cannot search {view.blocked}")
-    if view.symlinks:
-        names = ", ".join(view.symlinks)
+        fixable = view.blocked == str(config.rpz_dir.resolve()) and _mode_admits(config, system, recursor)
+        status = STATUS_FIX if fixable else STATUS_FAIL
+        detail = f"{config.recursor_user} cannot search {view.blocked}"
+        if view.blocked == str(config.rpz_dir.resolve()) and not fixable:
+            detail += f"; RPZ_DIR_MODE {config.dir_mode:04o} would not let it in either"
+        return Check(CHECK_ZONE_FILES, status, detail)
+    if view.links:
+        names = ", ".join(view.links)
         return Check(
             CHECK_ZONE_FILES,
             STATUS_FAIL,
-            f"symlink(s) in {config.rpz_dir}: {names} (the fetcher could redirect a repair run as root)",
+            f"symlink or hard link(s) in {config.rpz_dir}: {names} (the fetcher could aim a repair run as root at "
+            "another file)",
         )
     if view.unreadable:
         return Check(CHECK_ZONE_FILES, STATUS_FIX, f"{config.recursor_user} cannot read: {', '.join(view.unreadable)}")
@@ -574,7 +580,8 @@ def _provision_zone_files(config: Config, system: System, changes: list[str]) ->
             continue
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            # A hard link to a root-only file looks like a regular file; a zone file has exactly one name.
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
                 continue
             os.fchmod(fd, stat.S_IMODE(st.st_mode) | stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
         finally:
@@ -636,6 +643,9 @@ def _write_atomic(path: Path, text: str) -> None:
             st = path.stat()
             os.chmod(tmp_name, stat.S_IMODE(st.st_mode))
             os.chown(tmp_name, st.st_uid, st.st_gid)
+        else:
+            # A new file would keep mkstemp's 0600; the recursor reads its configuration as another user.
+            os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, path)
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
@@ -661,7 +671,7 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
         names = sorted(entry.name for entry in config.rpz_dir.iterdir())
     except OSError:
         return None
-    symlinks: list[str] = []
+    links: list[str] = []
     unreadable: list[str] = []
     for name in names:
         if name.startswith("."):
@@ -670,10 +680,23 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
             st = (config.rpz_dir / name).lstat()
         except OSError:
             continue  # gone since the listing: the fetcher replaced it
-        if stat.S_ISLNK(st.st_mode):
-            symlinks.append(name)
+        if stat.S_ISLNK(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
+            links.append(name)
         elif stat.S_ISREG(st.st_mode) and not _allows(
             st, recursor.pw_uid, groups, group_bit=stat.S_IRGRP, other_bit=stat.S_IROTH, owner_bit=stat.S_IRUSR
         ):
             unreadable.append(name)
-    return _ZoneView(blocked=blocked, symlinks=symlinks, unreadable=unreadable)
+    return _ZoneView(blocked=blocked, links=links, unreadable=unreadable)
+
+
+def _mode_admits(config: Config, system: System, recursor: Any) -> bool:
+    """Would the configured directory owner, group and mode let the recursor search it (what --provision sets)?"""
+    user = _lookup(system.getpwnam, config.user)
+    group = _lookup(system.getgrnam, config.group)
+    if user is None or group is None:
+        return True
+    expected = os.stat_result((stat.S_IFDIR | config.dir_mode, 0, 0, 1, user.pw_uid, group.gr_gid, 0, 0, 0, 0))
+    groups = set(system.getgrouplist(config.recursor_user, recursor.pw_gid))
+    return _allows(
+        expected, recursor.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+    )
