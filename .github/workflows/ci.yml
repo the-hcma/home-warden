@@ -3,28 +3,29 @@ name: CI
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review, edited]
-    branches-ignore:
-      - '**/graphite-base/**'
-
-  push:
-    branches-ignore:
-      - main
-      - '**/graphite-base/**'
-      # GitHub merge queue temporary branches — use merge_group, not push.
-      - 'gh-readonly-queue/**'
   merge_group:
   workflow_dispatch:
 
-# Cancel in-progress reruns for the same trigger only. push and pull_request must
-# not share a group: cancel-in-progress would leave CANCELLED required checks on
-# the PR commit and block merge even when pull_request CI passed. pull_request
-# actions are also split (opened/synchronize vs edited) so review-bot description
-# patches do not cancel an in-flight test run for the same commit.
+# Cancel in-progress reruns for the same trigger only. pull_request actions are
+# split (opened/synchronize vs edited) so review-bot description patches do not
+# cancel an in-flight test run for the same commit.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}-${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}-${{ github.event.action || github.event_name }}
   cancel-in-progress: true
 
 jobs:
+  signed-commits:
+    name: Signed commits
+    permissions:
+      contents: read
+      pull-requests: read
+    # Pinned image (never -latest) recognized natively by actionlint 1.7.12 without
+    # requiring a consumer .github/actionlint.yaml allowlist entry (#928).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: the-hcma/repository-helpers/actions/check-signed-commits@612748d0daee7517097fdbb5bee7b4a00643f49f
+
   guard:
     permissions:
       contents: read
@@ -35,7 +36,7 @@ jobs:
       skip: ${{ steps.set-skip.outputs.skip }}
     steps:
       - id: pr-state
-        uses: nick-fields/retry@v4
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -51,34 +52,13 @@ jobs:
 
       - id: set-skip
         env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_REF: ${{ github.head_ref || github.ref_name }}
           PR_STATE: ${{ steps.pr-state.outputs.state }}
         run: |
-          # Skip Graphite merge-queue staging branches if present.
-          # Skip when the PR is already merged — restack pushes would otherwise
+          # Skip when the PR is already merged — a later event would otherwise
           # trigger a redundant CI run on an already-validated diff.
-          if [[ "$HEAD_REF" == gtmq_merge_* ]] || [[ "$PR_STATE" == "MERGED" ]]; then
+          if [[ "$PR_STATE" == "MERGED" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-
-          # Skip push CI when an open PR already covers this branch.
-          # GitHub always delivers pull_request synchronize for PR-head pushes;
-          # the push trigger is only for restacks without an open PR.
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            BRANCH="${GITHUB_REF#refs/heads/}"
-            PR_COUNT=0
-            if count="$(gh pr list --repo "$GITHUB_REPOSITORY" \
-                --head "$BRANCH" --state open \
-                --json number --jq 'length' 2>/dev/null)"; then
-              PR_COUNT="$count"
-            fi
-            if [[ "$PR_COUNT" -gt 0 ]]; then
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "Push CI skipped: open PR exists; pull_request handles this push"
-              exit 0
-            fi
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
@@ -92,7 +72,7 @@ jobs:
     # step get that budget plus the work, and stay bounded; the shellcheck step adds its own 8 minutes for the pinned download, so the job keeps margin above its three bounded steps (7 + 8 + 2).
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Required files
         run: |
@@ -145,7 +125,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
@@ -160,7 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
@@ -175,7 +155,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
@@ -192,7 +172,7 @@ jobs:
     # budget plus the fixture run.
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
@@ -227,7 +207,7 @@ jobs:
     # fixture run.
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
@@ -250,7 +230,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
@@ -265,9 +245,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
 
@@ -290,7 +270,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}

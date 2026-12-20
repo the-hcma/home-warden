@@ -34,6 +34,7 @@ EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns-watch.env
 ExecStart="@@REPO_DIR@@/scripts/catalog-health-server"
 Restart=on-failure
 RestartSec=5
+# needs-setgid-helper
 # Deliberately no NoNewPrivileges=: the web UI's PAM login runs the setgid unix_chkpwd helper, which a
 # no-new-privileges unit would block (every login would fail).
 StandardOutput=append:@@SCRATCH_DIR@@/web.log
