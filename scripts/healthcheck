@@ -114,7 +114,9 @@ if [[ -z "${email_from}" ]]; then
 fi
 mail_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
 mail_host="${mail_host%%.*}"
+readonly mail_host
 from_header="\"Home Warden (${mail_host})\" <${email_from}>"
+readonly from_header
 
 if [[ ! "${resend_sec}" =~ ^[0-9]+$ ]]; then
   resend_sec=1800

@@ -164,6 +164,25 @@ def test_a_failing_send_never_raises(capsys) -> None:
     assert "ALERT SEND FAILED" in capsys.readouterr().err
 
 
+def test_a_from_address_without_a_mailbox_never_raises(capsys) -> None:
+    from app.infra_health import _send_alert
+
+    config = SmtpConfig(
+        from_address="warden",
+        host="smtp.example.test",
+        mail_domain="example.test",
+        password="x",
+        port=587,
+        username="u",
+    )
+    with patch("app.infra_health.smtp_send_ready", return_value=True):
+        assert (
+            _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test", trigger="failing")
+            is False
+        )
+    assert "ALERT SEND FAILED" in capsys.readouterr().err
+
+
 def _run_with_send(home: Path, state: Path, results: list[InfraResult], *, now: float, delivered: bool):
     with (
         patch("app.infra_health.probe_catalog", return_value=results),

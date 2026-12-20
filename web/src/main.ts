@@ -3809,7 +3809,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       const { from_address: from, from_display_name: displayName, host, port, send_ready: ready, username } =
         state.existing;
       const login = username ? ` as ${username}` : " with no username";
-      const shownName = displayName === "" ? "Home Warden (<host>)" : displayName;
+      const shownName = displayName === "" ? "the default Home Warden name for this host" : displayName;
       currentHost.textContent =
         `Current setting: ${host}:${port}${login}, sending from ${shownName} <${from}>. ` +
         (ready

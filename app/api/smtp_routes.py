@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from app.catalog_health_settings import enforce_host_guard
 from app.home_warden_config import load_config
-from app.mail_identity import short_hostname, with_provenance
+from app.mail_identity import bare_from_address, short_hostname, with_provenance
 from app.smtp_config import (
     SmtpConfig,
     SmtpConfigStorageError,
@@ -265,6 +265,12 @@ def _validate_smtp_body(body: SmtpConfigIn) -> None:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Expected from address, got empty value"
         )
+    try:
+        bare_from_address(body.from_address)
+    except ValueError:
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Expected a bare from address"
+        ) from None
     if "\r" in body.from_display_name or "\n" in body.from_display_name:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,

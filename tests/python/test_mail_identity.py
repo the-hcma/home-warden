@@ -39,8 +39,9 @@ def test_format_from_header_rejects_a_display_name_with_a_line_break() -> None:
 
 def test_default_display_name_uses_the_short_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.mail_identity.socket.gethostname", lambda: "kitchen.example.com")
+    monkeypatch.setattr("app.mail_identity.socket.getfqdn", lambda: "kitchen.example.com")
     assert default_from_display_name() == "Home Warden (kitchen)"
-    assert default_sendmail_from_address() == "home-warden@kitchen"
+    assert default_sendmail_from_address() == "home-warden@kitchen.example.com"
 
 
 def test_resolve_from_display_name_defaults_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,3 +67,9 @@ def test_with_provenance_appends_the_footer_once() -> None:
     assert body.endswith("Sent by: Home Warden on kitchen · healthcheck (UNHEALTHY)\n")
     again = with_provenance(body, host="kitchen", subsystem="healthcheck", trigger="UNHEALTHY")
     assert again == body
+
+
+def test_with_provenance_keeps_a_trailing_carriage_return() -> None:
+    body = with_provenance("changed\r", host="kitchen", subsystem="declared DNS", trigger="change")
+    assert body.startswith("changed\r\n\n")
+    assert body.endswith("Sent by: Home Warden on kitchen · declared DNS (change)\n")

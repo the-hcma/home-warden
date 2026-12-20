@@ -234,7 +234,7 @@ def send(mail: ChangeMail, to: str, mail_cmd: str) -> bool:
     message = email.message.EmailMessage()
     message["From"] = format_from_header(
         display_name=default_from_display_name(hostname=host),
-        from_address=default_sendmail_from_address(hostname=host),
+        from_address=default_sendmail_from_address(),
     )
     message["To"], message["Subject"] = to, mail.subject
     # Bytes with an explicit charset and quoted-printable: a str would be normalised (a lone \r would become a newline).

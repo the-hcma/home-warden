@@ -1,8 +1,9 @@
 """Display-name From headers and provenance lines for every home-warden mail.
 
-A relay can rewrite the envelope mailbox and still keep a display name, so every
-sender uses ``"Home Warden (<host>)" <from_address>`` unless SMTP settings store
-another display name. ``from_address`` stays the bare envelope sender. Every
+A relay can rewrite the envelope mailbox and still keep a display name. SMTP
+senders use ``"Home Warden (<host>)" <from_address>`` unless SMTP settings store
+another display name, and ``from_address`` stays the bare envelope sender.
+Sendmail senders use the default display name and their own mailbox. Every
 alert body ends with a line naming the service, host, and trigger.
 """
 
@@ -35,7 +36,11 @@ def default_from_display_name(*, hostname: str | None = None) -> str:
 
 def default_sendmail_from_address(*, hostname: str | None = None) -> str:
     """Return the bare From mailbox used when a sendmail sender has no saved address."""
-    return f"home-warden@{short_hostname(hostname)}"
+    raw_host = hostname if hostname is not None else socket.getfqdn()
+    host = raw_host.strip()
+    if host == "":
+        host = "localhost"
+    return f"home-warden@{host}"
 
 
 def format_from_header(*, display_name: str, from_address: str) -> str:
@@ -96,7 +101,7 @@ def short_hostname(hostname: str | None = None) -> str:
 def with_provenance(body: str, *, host: str, subsystem: str, trigger: str) -> str:
     """Append the provenance line unless the body already ends with it."""
     footer = provenance_footer(host=host, subsystem=subsystem, trigger=trigger)
-    stripped = body.rstrip()
+    stripped = body.rstrip("\n")
     if stripped.endswith(footer):
         return stripped + "\n"
     if stripped == "":

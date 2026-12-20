@@ -5,6 +5,7 @@ entry per call: `ok` answers HTTP 200, `35` fails with curl exit 35 (broken pipe
 """
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -276,8 +277,12 @@ def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(
     (stubs / "mail").write_text(
         f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >"{tmp_path}/mail-args"\ncat >"{tmp_path}/mail"\n'
     )
+    bash = shutil.which("bash")
+    assert bash is not None
+    (stubs / "bash").symlink_to(bash)
     for stub in stubs.iterdir():
-        stub.chmod(0o755)
+        if stub.name != "bash":
+            stub.chmod(0o755)
     scratch = tmp_path / "scratch"
     path_without_sendmail = [
         part for part in os.environ["PATH"].split(os.pathsep) if not (Path(part) / "sendmail").exists()

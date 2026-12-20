@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from app.catalog_checks import CheckResult, SyncResult
 from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
-from app.catalog_heal import HealStepResult, _heal_dns, _load_state, _save_state, heal_catalog
+from app.catalog_heal import HealStepResult, _heal_dns, _load_state, _save_state, _send_alert, heal_catalog
 from app.catalog_register import RegisterStepResult
 from app.dynamic_dns import DynamicDnsStorageError
 from app.smtp_config import SmtpConfig
@@ -1486,6 +1486,18 @@ def test_alert_send_exception_does_not_propagate(tmp_path: Path, capsys) -> None
             smtp_config=SMTP_READY,
         )
     assert results == [HealStepResult("svc", "local_dns", "alert-only", "no local record")]
+    assert "ALERT SEND FAILED" in capsys.readouterr().err
+
+
+def test_alert_with_a_from_address_that_has_no_mailbox_does_not_raise(capsys) -> None:
+    config = SmtpConfig(from_address="warden", host="smtp.example.com", mail_domain="example.com", port=587)
+    _send_alert(
+        subject="s",
+        body="b",
+        smtp_config=config,
+        alert_to="ops@example.com",
+        trigger="needs attention",
+    )
     assert "ALERT SEND FAILED" in capsys.readouterr().err
 
 

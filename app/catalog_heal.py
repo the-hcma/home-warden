@@ -545,14 +545,14 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
         port=smtp_config.port,
         username=smtp_config.username,
     )
-    message = build_message(
-        from_address=params.from_address,
-        from_display_name=smtp_config.from_display_name,
-        subject=subject,
-        body=body,
-        to_address=alert_to,
-    )
     try:
+        message = build_message(
+            from_address=params.from_address,
+            from_display_name=smtp_config.from_display_name,
+            subject=subject,
+            body=body,
+            to_address=alert_to,
+        )
         send_email(params, message)
     except Exception as e:
         friendly = smtp_friendly_error(e, host=params.host)

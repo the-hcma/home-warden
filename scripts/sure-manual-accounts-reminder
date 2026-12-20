@@ -30,7 +30,9 @@ fi
 fqdn="${fqdn:-example.com}"
 FROM="${SURE_REMINDER_FROM:-sure-reminder@${fqdn}}"
 short_host="${fqdn%%.*}"
+readonly short_host
 from_header="\"Home Warden (${short_host})\" <${FROM}>"
+readonly from_header
 
 # Default sendmail -t; override with SURE_REMINDER_MAIL_CMD (space-separated argv).
 read -r -a mail_cmd <<< "${SURE_REMINDER_MAIL_CMD:-/usr/sbin/sendmail -t}"

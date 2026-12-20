@@ -811,6 +811,13 @@ def _format_from_header(display_name: str, from_address: str) -> str:
     return "%s<%s>" % (formatted[: -len(suffix)], address)
 
 
+def _fqdn() -> str:
+    fqdn = socket.getfqdn().strip()
+    if fqdn == "":
+        return "localhost"
+    return fqdn
+
+
 def _short_hostname() -> str:
     short_host = socket.gethostname().strip().split(".", 1)[0]
     if short_host == "":
@@ -830,13 +837,13 @@ def send_mail(
     helper that keeps a pipe open cannot outlive the send; flush_mail reserves `_MAIL_SEND_CLEANUP_SEC` for that kill."""
     host = _short_hostname()
     footer = "Sent by: Home Warden on %s · home-wardenette (%s)" % (host, subject)
-    stripped = body.rstrip()
+    stripped = body.rstrip("\n")
     if not stripped.endswith(footer):
         body = footer if stripped == "" else stripped + "\n\n" + footer
     if rich and footer not in rich:
         rich = rich + "<p>%s</p>" % html.escape(footer)
     msg = email.message.EmailMessage()
-    msg["From"] = _format_from_header("Home Warden (%s)" % host, "home-warden@%s" % host)
+    msg["From"] = _format_from_header("Home Warden (%s)" % host, "home-warden@%s" % _fqdn())
     msg["To"], msg["Subject"] = cfg["mail_to"], subject
     if rich:
         # Bytes with an explicit charset and quoted-printable: a str would be normalised (a lone \r in a changed line would become a newline).
