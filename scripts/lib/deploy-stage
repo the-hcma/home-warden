@@ -51,15 +51,25 @@ hw_deploy_cert_tree_ok() {
 }
 
 # hw_deploy_copy_regular <src> <dest> — copy a regular file without following a
-# symlink. cp -P copies a replacement symlink as a symlink; the copy is then
-# refused unless it is a regular file, so a swap after the check cannot make
-# the caller read the link target.
+# symlink. The parent directory must itself be a real directory: otherwise a
+# staged name can resolve through a replaced parent into a file the operator
+# cannot read. cp -P copies a replacement symlink as a symlink; the copy is
+# then refused unless it is a regular file, so a swap after the check cannot
+# make the caller read the link target.
 hw_deploy_copy_regular() {
   local -r src="${1:-}"
   local -r dest="${2:-}"
+  local parent=""
+  local parent_real=""
+  local src_real=""
 
   [[ -n "${src}" && -n "${dest}" ]] || return 1
+  parent="$(dirname -- "${src}")"
+  [[ ! -L "${parent}" && -d "${parent}" ]] || return 1
   [[ ! -L "${src}" && -f "${src}" ]] || return 1
+  parent_real="$(realpath --canonicalize-existing -- "${parent}")" || return 1
+  src_real="$(realpath --canonicalize-existing -- "${src}")" || return 1
+  [[ "${src_real}" == "${parent_real}/$(basename -- "${src}")" ]] || return 1
   cp -P -- "${src}" "${dest}" || return 1
   if [[ -L "${dest}" || ! -f "${dest}" ]]; then
     rm -f -- "${dest}"

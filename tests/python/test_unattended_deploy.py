@@ -40,15 +40,23 @@ def test_deploy_entry_runs_setup_service() -> None:
     assert DEPLOY_ENTRY.stat().st_mode & stat.S_IXUSR
 
 
+def _helper_command(*args: str) -> list[str]:
+    command = ["bash", str(HELPER_SOURCE), *args]
+    if os.geteuid() != 0:
+        return command
+    setpriv = ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", "--"]
+    return [*setpriv, *command]
+
+
 def test_helper_refuses_arguments_and_non_root() -> None:
     refused_args = subprocess.run(
-        ["bash", str(HELPER_SOURCE), "apply"],
+        _helper_command("apply"),
         capture_output=True,
         text=True,
     )
     assert refused_args.returncode == 2
     refused_user = subprocess.run(
-        ["bash", str(HELPER_SOURCE)],
+        _helper_command(),
         capture_output=True,
         text=True,
     )
@@ -174,6 +182,15 @@ def test_copy_regular_refuses_a_symlink_and_does_not_copy_its_target(tmp_path: P
     regular.write_text("User=example-operator\n")
     assert bash(f'hw_deploy_copy_regular "{regular}" "{copied}"').returncode == 0
     assert copied.read_text() == "User=example-operator\n"
+    outside = base / "outside"
+    outside.mkdir()
+    (outside / "shadow").write_text("secret\n")
+    parent = base / "files"
+    parent.symlink_to(outside)
+    swapped = base / "swapped"
+    refused_parent = bash(f'hw_deploy_copy_regular "{parent}/shadow" "{swapped}"')
+    assert refused_parent.returncode != 0
+    assert not swapped.exists()
 
 
 def test_nginx_pid_repair_refuses_a_symlink_pid_file(tmp_path: Path) -> None:
@@ -217,6 +234,14 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "hw_deploy_copy_regular" in helper
     assert "umask 022" in helper
     assert "require_staged_identity" in helper
+    assert "require_logrotate_file" in helper
+    assert "refusing nginx load_module" in helper
+    assert "refusing a command in" in helper
+    assert "mv -fT" in helper
+    assert 'chmod 644 "${dest}"' not in helper
+    assert "chattr +i" in helper
+    assert "nginx config changed after the staged drop-ins were rendered" in helper
+    assert "home-warden-deploy-pending" in helper
     assert "is not a locked system account" in helper
     setup = SETUP_SERVICE.read_text()
     assert "is not a locked system account" in setup
@@ -224,6 +249,9 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'realpath --canonicalize-missing "${scratch_dir}"' in setup
     assert 'realpath --canonicalize-missing "${conf_dir}"' in setup
     assert 'realpath --canonicalize-missing "${resolved}"' in setup
+    assert 'remove_generated_dropin "${resolved_dropin_dest}"' in setup
+    assert 'remove_generated_dropin "${pdns_dropin_dest}"' in setup
+    assert "nginx_dump_sha256=${nginx_dump_sha256}" in setup
     assert 'deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"' in setup
     assert "s|@@DEPLOY_HELPER@@|${deploy_helper_dest}|g" in setup
     assert "stage_dir=${stage_dir}" in setup

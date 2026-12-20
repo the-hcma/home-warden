@@ -17,6 +17,7 @@ readonly host_guard_lib="@@HOST_GUARD_LIB@@"
 readonly deploy_stage_lib="@@DEPLOY_STAGE_LIB@@"
 readonly nginx_pid_lib="@@NGINX_PID_LIB@@"
 readonly stage_path_file="@@STAGE_PATH_FILE@@"
+readonly pending_activation_file="/usr/local/etc/home-warden-deploy-pending"
 
 usage() {
   echo "Usage: setup-service-apply" >&2
@@ -117,6 +118,49 @@ require_stage_regular "${stage_dir}/phase"
 require_stage_regular "${stage_dir}/plan"
 require_stage_regular "${stage_dir}/install.list"
 
+# freeze_stage — immutable flags stop the operator replacing a staged entry
+# between the symlink check and the root copy. The owner cannot clear the flag.
+freeze_stage() {
+  local entry=""
+
+  if ! command -v chattr >/dev/null; then
+    echo "setup-service-apply: chattr is required to freeze the deploy stage" >&2
+    exit 2
+  fi
+  if ! chattr +i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
+    "${stage_dir}/plan" "${stage_dir}/install.list"; then
+    echo "setup-service-apply: could not freeze the deploy stage" >&2
+    exit 2
+  fi
+  stage_frozen=1
+  for entry in "${stage_dir}/files/"*; do
+    [[ -e "${entry}" || -L "${entry}" ]] || continue
+    if [[ -L "${entry}" || ! -f "${entry}" ]]; then
+      echo "setup-service-apply: staged file missing or a symlink: ${entry}" >&2
+      exit 2
+    fi
+    if ! chattr +i "${entry}"; then
+      echo "setup-service-apply: could not freeze staged file ${entry}" >&2
+      exit 2
+    fi
+  done
+}
+
+thaw_stage() {
+  local entry=""
+
+  if ((stage_frozen == 0)); then
+    return 0
+  fi
+  chattr -i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
+    "${stage_dir}/plan" "${stage_dir}/install.list" 2>/dev/null || true
+  for entry in "${stage_dir}/files/"*; do
+    [[ -e "${entry}" || -L "${entry}" ]] || continue
+    chattr -i "${entry}" 2>/dev/null || true
+  done
+  stage_frozen=0
+}
+
 # snapshot_stage — copy the operator-writable stage into a root-owned directory
 # before any privileged read. Later swaps of the original stage cannot change
 # what this run installs.
@@ -124,6 +168,7 @@ snapshot_stage() {
   local entry=""
   local name=""
 
+  freeze_stage
   snapshot_dir="$(mktemp -d)"
   chmod 700 "${snapshot_dir}"
   mkdir -m 700 "${snapshot_dir}/files"
@@ -143,7 +188,19 @@ snapshot_stage() {
   done
 }
 
+thaw_nginx_scan() {
+  local path=""
+
+  for path in "${nginx_scan_frozen[@]}"; do
+    [[ -n "${path}" ]] || continue
+    chattr -i "${path}" 2>/dev/null || true
+  done
+  nginx_scan_frozen=()
+}
+
 cleanup_snapshot() {
+  thaw_stage
+  thaw_nginx_scan
   if [[ -n "${snapshot_dir}" && -d "${snapshot_dir}" && ! -L "${snapshot_dir}" ]]; then
     rm -rf -- "${snapshot_dir}"
   fi
@@ -223,6 +280,53 @@ refuse_unit_privilege_escape() {
   done <"${file}"
 }
 
+# require_logrotate_file <file> — only the directives the template emits.
+# A later su or a compresscmd would run as root when logrotate rotates.
+require_logrotate_file() {
+  local -r file="$1"
+  local directive=""
+  local line=""
+  local su_count=0
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    if [[ "${line}" == "}" ]]; then
+      continue
+    fi
+    if [[ "${line}" == *"{" ]]; then
+      if [[ "${line}" != "${plan_scratch_dir}/"* ]]; then
+        echo "setup-service-apply: logrotate paths must stay under ${plan_scratch_dir}" >&2
+        exit 2
+      fi
+      continue
+    fi
+    directive="${line%%[[:space:]]*}"
+    case "${directive}" in
+      compress | copytruncate | daily | delaycompress | missingok | notifempty)
+        ;;
+      maxsize | rotate)
+        ;;
+      su)
+        if [[ "${line}" != "su ${plan_owner} ${plan_owner}" ]]; then
+          echo "setup-service-apply: logrotate file must rotate as ${plan_owner}" >&2
+          exit 2
+        fi
+        su_count=$((su_count + 1))
+        ;;
+      *)
+        echo "setup-service-apply: refusing logrotate directive ${directive}" >&2
+        exit 2
+        ;;
+    esac
+  done <"${file}"
+  if ((su_count != 1)); then
+    echo "setup-service-apply: logrotate file must rotate as ${plan_owner}" >&2
+    exit 2
+  fi
+}
+
 require_staged_identity() {
   local -r dest="$1"
   local -r src="$2"
@@ -233,16 +337,7 @@ require_staged_identity() {
 
   case "${dest}" in
     /etc/logrotate.d/home-warden)
-      if grep --extended-regexp --quiet \
-        '^[[:space:]]*(prerotate|postrotate|firstaction|lastaction|endscript)\b' "${src}"; then
-        echo "setup-service-apply: refusing logrotate script hook" >&2
-        exit 2
-      fi
-      if ! grep --extended-regexp --quiet \
-        "^[[:space:]]*su[[:space:]]+${plan_owner}[[:space:]]+${plan_owner}[[:space:]]*$" "${src}"; then
-        echo "setup-service-apply: logrotate file must rotate as ${plan_owner}" >&2
-        exit 2
-      fi
+      require_logrotate_file "${src}"
       return 0
       ;;
     *.conf)
@@ -305,6 +400,11 @@ require_staged_identity() {
         echo "setup-service-apply: refusing service identity on ${dest}" >&2
         exit 2
       fi
+      # Socket units run as root. Any Exec* line is a root command.
+      if grep --extended-regexp --quiet '^[[:space:]]*Exec[A-Za-z]*=' "${src}"; then
+        echo "setup-service-apply: refusing a command in ${dest}" >&2
+        exit 2
+      fi
       ;;
     *)
       echo "setup-service-apply: refusing unrecognized staged destination ${dest}" >&2
@@ -314,6 +414,8 @@ require_staged_identity() {
 }
 
 snapshot_dir=""
+stage_frozen=0
+nginx_scan_frozen=()
 trap cleanup_snapshot EXIT
 snapshot_stage
 phase="$(hw_first_line "${snapshot_dir}/phase")"
@@ -412,9 +514,102 @@ if [[ ! -x "${nginx_bin}" ]]; then
 fi
 readonly nginx_bin
 
+# refuse_nginx_module_load — nginx loads load_module while parsing, including
+# during nginx -T. Freeze each file before reading it so a later edit cannot
+# add a module the scan already passed.
+refuse_nginx_module_load() {
+  local -a pending=("${plan_home_nginx_conf}")
+  local -a seen=()
+  local file=""
+  local include=""
+  local line=""
+  local match=""
+  local resolved=""
+  local scan_copy=""
+
+  while ((${#pending[@]})); do
+    file="${pending[0]}"
+    pending=("${pending[@]:1}")
+    if [[ " ${seen[*]} " == *" ${file} "* ]]; then
+      continue
+    fi
+    seen+=("${file}")
+    if ((${#seen[@]} > 64)); then
+      echo "setup-service-apply: nginx include tree is too large to scan" >&2
+      exit 2
+    fi
+    if [[ -L "${file}" || ! -f "${file}" ]]; then
+      echo "setup-service-apply: nginx include missing or a symlink: ${file}" >&2
+      exit 2
+    fi
+    if ! chattr +i "${file}"; then
+      echo "setup-service-apply: could not freeze nginx config ${file}" >&2
+      exit 2
+    fi
+    nginx_scan_frozen+=("${file}")
+    scan_copy="${snapshot_dir}/nginx-scan-${#seen[@]}"
+    if ! hw_deploy_copy_regular "${file}" "${scan_copy}"; then
+      echo "setup-service-apply: could not snapshot nginx config ${file}" >&2
+      exit 2
+    fi
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line="${line%%#*}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      [[ -z "${line}" ]] && continue
+      if [[ "${line}" == load_module[[:space:]]* || "${line}" == load_module$'\t'* ]]; then
+        echo "setup-service-apply: refusing nginx load_module in ${file}" >&2
+        exit 2
+      fi
+      if [[ "${line}" == include[[:space:]]* ]]; then
+        include="${line#include}"
+        include="${include#"${include%%[![:space:]]*}"}"
+        include="${include%;}"
+        include="${include%"${include##*[![:space:]]}"}"
+        include="${include#\"}"
+        include="${include%\"}"
+        if [[ "${include}" != /* ]]; then
+          resolved="${plan_scratch_dir}/${include}"
+          if [[ ! -e "${resolved}" && ! -L "${resolved}" ]]; then
+            resolved="$(dirname -- "${file}")/${include}"
+          fi
+        else
+          resolved="${include}"
+        fi
+        if [[ "${resolved}" == *[\*\?\[]* ]]; then
+          # Word splitting is the glob expansion. A pattern with no match stays literal and is skipped.
+          # shellcheck disable=SC2086 # nginx include masks are expanded here, not passed as one path.
+          for match in ${resolved}; do
+            [[ -e "${match}" || -L "${match}" ]] || continue
+            pending+=("${match}")
+          done
+        elif [[ -e "${resolved}" || -L "${resolved}" ]]; then
+          pending+=("${resolved}")
+        fi
+      fi
+    done <"${scan_copy}"
+  done
+}
+
+require_apply_dump_matches_plan() {
+  local actual=""
+  local expected=""
+
+  expected="$(plan_value nginx_dump_sha256)"
+  if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "setup-service-apply: plan nginx dump hash is missing or unsafe" >&2
+    exit 2
+  fi
+  actual="$(sha256sum "${stage_dir}/nginx.dump" | awk '{ print $1 }')"
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "setup-service-apply: nginx config changed after the staged drop-ins were rendered" >&2
+    exit 2
+  fi
+}
+
 validate_nginx() {
   local dump
 
+  refuse_nginx_module_load
   if ! dump="$("${nginx_bin}" -p "${plan_scratch_dir}/" -T -c "${plan_home_nginx_conf}")"; then
     echo "setup-service-apply: nginx -t failed — refusing to install" >&2
     exit 1
@@ -445,22 +640,29 @@ write_client_pki_secret_presence() {
 }
 
 # write_stage_result <dest> <content> — write through a root-owned temp and
-# rename over the destination. mv replaces a symlink instead of following it,
-# and mode 644 keeps the unprivileged reader able to open the result.
+# rename over the destination. The temp is already mode 644. A pathname chmod
+# after the rename would follow a symlink swapped in by the operator. mv -T
+# refuses to treat the destination as a directory to move into.
 write_stage_result() {
   local -r dest="$1"
   local -r content="$2"
   local tmp
 
+  # The stage directory stays immutable while the snapshot is copied. Root
+  # clears that flag only to publish the result files setup-service reads.
+  chattr -i "${stage_dir}" 2>/dev/null || true
+  if [[ -L "${stage_dir}" || ! -d "${stage_dir}" ]]; then
+    echo "setup-service-apply: stage directory missing or a symlink" >&2
+    exit 2
+  fi
   tmp="$(mktemp "${snapshot_dir}/result.XXXXXX")"
   printf '%s' "${content}" >"${tmp}"
   chmod 644 "${tmp}"
-  mv -f -- "${tmp}" "${dest}"
+  mv -fT -- "${tmp}" "${dest}"
   if [[ -L "${dest}" || ! -f "${dest}" ]]; then
     echo "setup-service-apply: stage result is not a regular file: ${dest}" >&2
     exit 2
   fi
-  chmod 644 "${dest}"
 }
 
 write_preview_conf_path() {
@@ -582,6 +784,8 @@ grant_service_access() {
   fi
 }
 
+resume_pending_activation=0
+
 flag() {
   local -r key="$1"
   local value
@@ -590,7 +794,27 @@ flag() {
     echo "setup-service-apply: plan flag ${key} is not 0 or 1" >&2
     exit 2
   fi
+  if ((resume_pending_activation)); then
+    case "${key}" in
+      ipv6_socket_dropins_changed | nginx_account_changed | nginx_conf_changed | \
+        on_deploy_changed | pdns_dropin_changed | reload_watch_dropin_changed | \
+        resolved_dropin_changed)
+        return 0
+        ;;
+    esac
+  fi
   [[ "${value}" == "1" ]]
+}
+
+mark_pending_activation() {
+  install -d -o root -g root -m 755 "$(dirname "${pending_activation_file}")"
+  printf 'pending\n' >"${pending_activation_file}"
+  chown root:root "${pending_activation_file}"
+  chmod 644 "${pending_activation_file}"
+}
+
+clear_pending_activation() {
+  rm -f -- "${pending_activation_file}"
 }
 
 apply_units() {
@@ -701,17 +925,28 @@ confirm_running() {
 
 load_plan
 
+if [[ -e "${pending_activation_file}" || -L "${pending_activation_file}" ]]; then
+  if [[ -L "${pending_activation_file}" || ! -f "${pending_activation_file}" ]]; then
+    echo "setup-service-apply: pending activation marker is not a regular file" >&2
+    exit 2
+  fi
+  resume_pending_activation=1
+fi
+
 case "${phase}" in
   validate)
     validate_nginx
     ;;
   apply)
     validate_nginx
+    require_apply_dump_matches_plan
+    mark_pending_activation
     install_staged_files
     grant_service_access
     write_preview_conf_path
     apply_units
     confirm_running
+    clear_pending_activation
     ;;
   *)
     echo "setup-service-apply: stage phase must be validate or apply" >&2
