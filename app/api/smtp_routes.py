@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from app.catalog_health_settings import enforce_host_guard
 from app.home_warden_config import load_config
-from app.mail_identity import bare_from_address, short_hostname, with_provenance
+from app.mail_identity import bare_from_address, has_line_break, short_hostname, with_provenance
 from app.smtp_config import (
     SmtpConfig,
     SmtpConfigStorageError,
@@ -168,19 +168,19 @@ def post_smtp_test_email(body: SmtpTestEmailIn) -> SmtpTestEmailOut:
         port=body.port,
         username=body.username.strip(),
     )
-    message = build_message(
-        from_address=params.from_address,
-        from_display_name=body.from_display_name,
-        subject="home-warden SMTP test",
-        body=with_provenance(
-            f"This is a test email from home-warden ({params.mail_domain}). SMTP settings are working.",
-            host=short_hostname(),
-            subsystem="Settings → Mail",
-            trigger="test email",
-        ),
-        to_address=body.to_address.strip(),
-    )
     try:
+        message = build_message(
+            from_address=params.from_address,
+            from_display_name=body.from_display_name,
+            subject="home-warden SMTP test",
+            body=with_provenance(
+                f"This is a test email from home-warden ({params.mail_domain}). SMTP settings are working.",
+                host=short_hostname(),
+                subsystem="Settings → Mail",
+                trigger="test email",
+            ),
+            to_address=body.to_address.strip(),
+        )
         send_email(params, message)
     except Exception as exc:
         return SmtpTestEmailOut(ok=False, message=smtp_friendly_error(exc, host=params.host))
@@ -266,12 +266,14 @@ def _validate_smtp_body(body: SmtpConfigIn) -> None:
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Expected from address, got empty value"
         )
     try:
-        bare_from_address(body.from_address)
+        bare = bare_from_address(body.from_address)
     except ValueError:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Expected a bare from address"
         ) from None
-    if "\r" in body.from_display_name or "\n" in body.from_display_name:
+    if bare != body.from_address.strip():
+        raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Expected a bare from address")
+    if has_line_break(body.from_display_name):
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             detail="Expected from display name without line breaks",

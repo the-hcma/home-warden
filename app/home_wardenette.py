@@ -811,13 +811,6 @@ def _format_from_header(display_name: str, from_address: str) -> str:
     return "%s<%s>" % (formatted[: -len(suffix)], address)
 
 
-def _fqdn() -> str:
-    fqdn = socket.getfqdn().strip()
-    if fqdn == "":
-        return "localhost"
-    return fqdn
-
-
 def _short_hostname() -> str:
     short_host = socket.gethostname().strip().split(".", 1)[0]
     if short_host == "":
@@ -843,7 +836,8 @@ def send_mail(
     if rich and footer not in rich:
         rich = rich + "<p>%s</p>" % html.escape(footer)
     msg = email.message.EmailMessage()
-    msg["From"] = _format_from_header("Home Warden (%s)" % host, "home-warden@%s" % _fqdn())
+    mailbox_host = socket.gethostname().strip() or "localhost"
+    msg["From"] = _format_from_header("Home Warden (%s)" % host, "home-warden@%s" % mailbox_host)
     msg["To"], msg["Subject"] = cfg["mail_to"], subject
     if rich:
         # Bytes with an explicit charset and quoted-printable: a str would be normalised (a lone \r in a changed line would become a newline).

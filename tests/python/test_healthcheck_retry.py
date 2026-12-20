@@ -277,11 +277,12 @@ def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(
     (stubs / "mail").write_text(
         f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >"{tmp_path}/mail-args"\ncat >"{tmp_path}/mail"\n'
     )
-    bash = shutil.which("bash")
-    assert bash is not None
-    (stubs / "bash").symlink_to(bash)
+    for tool in ("bash", "cat", "date", "hostname", "mkdir", "mv", "rm"):
+        resolved = shutil.which(tool)
+        assert resolved is not None
+        (stubs / tool).symlink_to(resolved)
     for stub in stubs.iterdir():
-        if stub.name != "bash":
+        if not stub.is_symlink():
             stub.chmod(0o755)
     scratch = tmp_path / "scratch"
     path_without_sendmail = [

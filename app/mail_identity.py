@@ -35,8 +35,12 @@ def default_from_display_name(*, hostname: str | None = None) -> str:
 
 
 def default_sendmail_from_address(*, hostname: str | None = None) -> str:
-    """Return the bare From mailbox used when a sendmail sender has no saved address."""
-    raw_host = hostname if hostname is not None else socket.getfqdn()
+    """Return the bare From mailbox used when a sendmail sender has no saved address.
+
+    Uses the kernel hostname and does not call ``socket.getfqdn()``, which can
+    block on a resolver lookup with no timeout.
+    """
+    raw_host = hostname if hostname is not None else socket.gethostname()
     host = raw_host.strip()
     if host == "":
         host = "localhost"
@@ -49,7 +53,7 @@ def format_from_header(*, display_name: str, from_address: str) -> str:
     name = display_name.strip()
     if name == "":
         raise ValueError("Expected from display name, got empty value")
-    if "\r" in name or "\n" in name:
+    if has_line_break(name):
         raise ValueError("Expected from display name without line breaks")
     formatted = str(
         Address(
@@ -61,6 +65,13 @@ def format_from_header(*, display_name: str, from_address: str) -> str:
     if not formatted.endswith(suffix):
         raise ValueError("Expected a formatted from display name")
     return f"{formatted[: -len(suffix)]}<{address}>"
+
+
+def has_line_break(value: str) -> bool:
+    """True when ``value`` contains a character that ``str.splitlines()`` treats as a break."""
+    if value == "":
+        return False
+    return value.splitlines() != [value]
 
 
 def provenance_footer(*, host: str, subsystem: str, trigger: str) -> str:
@@ -84,7 +95,7 @@ def resolve_from_display_name(stored: str | None, *, hostname: str | None = None
     trimmed = stored.strip()
     if trimmed == "":
         return default_from_display_name(hostname=hostname)
-    if "\r" in trimmed or "\n" in trimmed:
+    if has_line_break(trimmed):
         raise ValueError("Expected from display name without line breaks")
     return trimmed
 
