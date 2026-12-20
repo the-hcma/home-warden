@@ -77,17 +77,23 @@ def has_line_break(value: str) -> bool:
 def is_bare_from_address(value: str) -> bool:
     """True when ``value`` is a mailbox with no display name and no angle brackets.
 
-    ``parseaddr`` may rewrite a quoted pair, so a bare mailbox is not required to
-    equal the parser output. Angle-addr forms such as ``<alerts@example.com>``
-    parse with an empty display name and are rejected here.
+    ``parseaddr`` may rewrite a quoted pair, and it also drops unquoted whitespace,
+    so ``alerts@example.com garbage`` would otherwise be saved and later sent as
+    ``alerts@example.comgarbage``. A bare mailbox must match the parser output, or
+    differ from it only by quoted-pair unescaping. Angle-addr forms such as
+    ``<alerts@example.com>`` parse with an empty display name and are rejected here.
     """
     trimmed = value.strip()
     if trimmed == "" or has_line_break(trimmed):
         return False
     if "<" in trimmed or ">" in trimmed:
         return False
+    if _has_unquoted_whitespace(trimmed):
+        return False
     parsed_name, parsed_address = parseaddr(trimmed)
-    return parsed_name == "" and parsed_address != "" and "@" in parsed_address
+    if parsed_name != "" or parsed_address == "" or "@" not in parsed_address:
+        return False
+    return parsed_address == trimmed or parsed_address == _unescape_quoted_pairs(trimmed)
 
 
 def provenance_footer(*, host: str, subsystem: str, trigger: str) -> str:
@@ -137,3 +143,43 @@ def with_provenance(body: str, *, host: str, subsystem: str, trigger: str) -> st
 
 
 _FROM_HEADER_PLACEHOLDER_ADDRESS = "noreply@example.com"
+
+
+def _has_unquoted_whitespace(value: str) -> bool:
+    """True when ``value`` has whitespace outside a quoted local part."""
+    in_quotes = False
+    escaped = False
+    for char in value:
+        if escaped:
+            escaped = False
+            continue
+        if in_quotes and char == "\\":
+            escaped = True
+            continue
+        if char == '"':
+            in_quotes = not in_quotes
+            continue
+        if not in_quotes and char.isspace():
+            return True
+    return False
+
+
+def _unescape_quoted_pairs(value: str) -> str:
+    """Return ``value`` with quoted-pair backslashes removed."""
+    unescaped: list[str] = []
+    in_quotes = False
+    escaped = False
+    for char in value:
+        if escaped:
+            unescaped.append(char)
+            escaped = False
+            continue
+        if in_quotes and char == "\\":
+            escaped = True
+            continue
+        if char == '"':
+            in_quotes = not in_quotes
+        unescaped.append(char)
+    if escaped:
+        unescaped.append("\\")
+    return "".join(unescaped)

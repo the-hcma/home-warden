@@ -64,6 +64,14 @@ def test_is_bare_from_address_accepts_a_quoted_pair_and_rejects_display_names() 
     assert is_bare_from_address("Home Warden") is False
 
 
+def test_is_bare_from_address_rejects_text_parseaddr_would_collapse() -> None:
+    assert is_bare_from_address("alerts@example.com garbage") is False
+    assert is_bare_from_address("alerts @example.com") is False
+    assert is_bare_from_address("alerts@ example.com") is False
+    assert is_bare_from_address("alerts@example.com,") is False
+    assert bare_from_address("alerts@example.com garbage") == "alerts@example.comgarbage"
+
+
 def test_bare_from_address_rejects_a_value_without_a_mailbox() -> None:
     with pytest.raises(ValueError, match="bare from address"):
         bare_from_address("Home Warden")
