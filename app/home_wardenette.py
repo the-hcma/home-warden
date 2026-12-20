@@ -828,6 +828,8 @@ def send_mail(
     """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first.
     `timeout` is the per-message sendmail wait. On expiry the whole process group is ended (same as pull git), so a forked
     helper that keeps a pipe open cannot outlive the send; flush_mail reserves `_MAIL_SEND_CLEANUP_SEC` for that kill."""
+    if not isinstance(body, str):
+        raise TypeError("Expected a string body, got %s" % type(body).__name__)
     host = _short_hostname()
     footer = "Sent by: Home Warden on %s · home-wardenette (%s)" % (host, subject)
     stripped = body.rstrip("\n")

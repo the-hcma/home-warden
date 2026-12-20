@@ -333,6 +333,21 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
+    def test_a_queued_non_string_body_is_dropped_and_later_mail_still_sends(self):
+        import json
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "damaged", "body": None}) + "\n")
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertEqual(self.mail_count(), 1)
+        with open(self.mails) as handle:
+            self.assertIn("retry me", handle.read())
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
     def test_mail_flush_stops_when_the_budget_is_exhausted(self) -> None:
         # #328 finding 2: a long queue must not hold the lock for minutes; leftover mails stay for the next run.
         # Drive the clock in-process: no sleep stubs (those race CI load and orphan pipe holders on timeout).

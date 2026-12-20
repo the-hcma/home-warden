@@ -69,11 +69,7 @@ def test_hostname_timeout_falls_back_to_example_com(tmp_path: Path) -> None:
     )
     # Hang the FQDN lookup until timeout(1) kills it. The short host still answers.
     (stubs / "hostname").write_text(
-        "#!/usr/bin/env bash\n"
-        'if [[ "${1:-}" == "-f" ]]; then\n'
-        "  while true; do sleep 60; done\n"
-        "fi\n"
-        "echo reminder\n"
+        '#!/usr/bin/env bash\nif [[ "${1:-}" == "-f" ]]; then\n  while true; do sleep 60; done\nfi\necho reminder\n'
     )
     for stub in stubs.iterdir():
         stub.chmod(0o755)
