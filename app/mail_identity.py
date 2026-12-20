@@ -74,6 +74,22 @@ def has_line_break(value: str) -> bool:
     return value.splitlines() != [value]
 
 
+def is_bare_from_address(value: str) -> bool:
+    """True when ``value`` is a mailbox with no display name and no angle brackets.
+
+    ``parseaddr`` may rewrite a quoted pair, so a bare mailbox is not required to
+    equal the parser output. Angle-addr forms such as ``<alerts@example.com>``
+    parse with an empty display name and are rejected here.
+    """
+    trimmed = value.strip()
+    if trimmed == "" or has_line_break(trimmed):
+        return False
+    if "<" in trimmed or ">" in trimmed:
+        return False
+    parsed_name, parsed_address = parseaddr(trimmed)
+    return parsed_name == "" and parsed_address != "" and "@" in parsed_address
+
+
 def provenance_footer(*, host: str, subsystem: str, trigger: str) -> str:
     """Return the line that names the service, host, and trigger."""
     host_label = host.strip()

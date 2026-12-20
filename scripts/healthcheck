@@ -113,8 +113,11 @@ if [[ -z "${email_from}" ]]; then
   email_from="home-warden@${host_f}"
 fi
 # A display-name From still yields the bare mailbox for the envelope and the header.
-if [[ "${email_from}" =~ \<([^[:space:]\<\>]+)\> ]]; then
-  email_from="${BASH_REMATCH[1]}"
+# Use the last angle pair so a display name that itself contains <legacy@example.com>
+# does not become the sender. A quoted local part with no angle brackets stays unchanged.
+if [[ "${email_from}" == *"<"*">"* ]]; then
+  email_from="${email_from##*<}"
+  email_from="${email_from%%>*}"
 fi
 readonly email_from
 mail_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
@@ -407,6 +410,22 @@ write_state() {
   mv -f "${tmp}" "${state_file}"
 }
 
+send_mail_with_display_name() {
+  local -r subject="${1}"
+  local -r body="${2}"
+  local mail_help
+  mail_help="$(mail --help 2>&1 || true)"
+  if [[ "${mail_help}" == *"--append"* || "${mail_help}" == *"--return-address"* ]]; then
+    # mailutils: -r is the envelope return address; -a appends the From header.
+    printf '%s\n' "${body}" \
+      | mail -s "${subject}" -r "${email_from}" -a "From: ${from_header}" "${email_to}"
+    return
+  fi
+  # bsd-mailx: -r sets the message From and a stripped envelope. -a would add a second From.
+  printf '%s\n' "${body}" \
+    | mail -s "${subject}" -r "${from_header}" "${email_to}"
+}
+
 send_mail() {
   local subject=$1
   local body=$2
@@ -436,9 +455,12 @@ EOF
     return 1
   fi
   if command -v mail >/dev/null 2>&1; then
-    # -r keeps the envelope bare; -a sets the display-name From on mailutils and bsd-mailx.
+    if send_mail_with_display_name "${subject}" "${body}"; then
+      return 0
+    fi
+    # Keep the older bare send when the display-name invocation is rejected.
     if printf '%s\n' "${body}" \
-      | mail -s "${subject}" -r "${email_from}" -a "From: ${from_header}" "${email_to}"; then
+      | mail -s "${subject}" -r "${email_from}" "${email_to}"; then
       return 0
     fi
     return 1

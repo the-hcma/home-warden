@@ -35,6 +35,30 @@ esac
 exit 0
 """
 
+_MAIL_PATH_TOOLS = (
+    "bash",
+    "cat",
+    "cut",
+    "date",
+    "dirname",
+    "hostname",
+    "mkdir",
+    "mktemp",
+    "mv",
+    "rm",
+    "sed",
+    "tr",
+)
+
+_MAILUTILS_HELP = """Usage: mail [OPTION...] [address...]
+  -a, --append=HEADER: VALUE     append given header
+  -r, --return-address=ADDR      return address
+"""
+
+_BSD_MAILX_HELP = """usage: mail [-dEIinv] [-a header] [-b bcc-addr] [-c cc-addr] [-r from-addr]
+            [-s subject] to-addr ...
+"""
+
 
 def test_a_single_dropped_handshake_is_a_blip_not_an_alert(tmp_path: Path) -> None:
     run = _run(tmp_path, ["35", "ok"])
@@ -265,7 +289,13 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
     return run
 
 
-def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(tmp_path: Path) -> None:
+def _run_mail_fallback(
+    tmp_path: Path,
+    *,
+    help_text: str,
+    fail_first_send: bool = False,
+    email_from: str = "home-warden@example.com",
+) -> tuple[list[list[str]], str]:
     stubs = tmp_path / "bin"
     stubs.mkdir()
     (tmp_path / "curl-script").write_text("35\n35\n35\n")
@@ -274,10 +304,32 @@ def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(
     (stubs / "journalctl").write_text("#!/usr/bin/env bash\nexit 0\n")
     (stubs / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
     (stubs / "logger").write_text("#!/usr/bin/env bash\nexit 0\n")
+    fail_flag = "1" if fail_first_send else "0"
     (stubs / "mail").write_text(
-        f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >"{tmp_path}/mail-args"\ncat >"{tmp_path}/mail"\n'
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"help_text={help_text!r}\n"
+        f'fail_first="{fail_flag}"\n'
+        f'calls="{tmp_path}/mail-calls"\n'
+        f'body="{tmp_path}/mail"\n'
+        'if [[ "${1:-}" == "--help" ]]; then\n'
+        '  printf "%s" "${help_text}"\n'
+        "  exit 0\n"
+        "fi\n"
+        'n=$(( $(cat "${calls}.n" 2>/dev/null || echo 0) + 1 ))\n'
+        'echo "${n}" >"${calls}.n"\n'
+        "{\n"
+        '  printf "CALL %s\\n" "${n}"\n'
+        '  printf "%s\\n" "$@"\n'
+        '  printf "END\\n"\n'
+        '} >>"${calls}"\n'
+        'if [[ "${fail_first}" == "1" && "${n}" == "1" ]]; then\n'
+        "  cat >/dev/null\n"
+        "  exit 1\n"
+        "fi\n"
+        'cat >"${body}"\n'
     )
-    for tool in ("bash", "cat", "date", "hostname", "mkdir", "mv", "rm"):
+    for tool in _MAIL_PATH_TOOLS:
         resolved = shutil.which(tool)
         assert resolved is not None
         (stubs / tool).symlink_to(resolved)
@@ -285,22 +337,38 @@ def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(
         if not stub.is_symlink():
             stub.chmod(0o755)
     scratch = tmp_path / "scratch"
-    path_without_sendmail = [
-        part for part in os.environ["PATH"].split(os.pathsep) if not (Path(part) / "sendmail").exists()
-    ]
     env = {
         **{k: v for k, v in os.environ.items() if not k.startswith("HEALTHCHECK_") and k != "INVOCATION_ID"},
-        "HEALTHCHECK_EMAIL_FROM": "home-warden@example.com",
+        "HEALTHCHECK_EMAIL_FROM": email_from,
         "HEALTHCHECK_EMAIL_TO": "ops@example.com",
         "HEALTHCHECK_RETRY_DELAY_SEC": "0",
         "HOME_WARDEN_SKIP_HOST_GUARD": "1",
-        "PATH": os.pathsep.join([str(stubs), *path_without_sendmail]),
+        "PATH": str(stubs),
         "SCRATCH_DIR": str(scratch),
     }
     result = subprocess.run([str(HEALTHCHECK)], capture_output=True, env=env, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
-    args = (tmp_path / "mail-args").read_text().splitlines()
+    calls: list[list[str]] = []
+    current: list[str] | None = None
+    for line in (tmp_path / "mail-calls").read_text().splitlines():
+        if line.startswith("CALL "):
+            current = []
+            continue
+        if line == "END":
+            assert current is not None
+            calls.append(current)
+            current = None
+            continue
+        assert current is not None
+        current.append(line)
     mail = (tmp_path / "mail").read_text()
+    return calls, mail
+
+
+def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(tmp_path: Path) -> None:
+    calls, mail = _run_mail_fallback(tmp_path, help_text=_MAILUTILS_HELP)
+    assert len(calls) == 1
+    args = calls[0]
     assert "-r" in args
     assert args[args.index("-r") + 1] == "home-warden@example.com"
     assert "-a" in args
@@ -311,9 +379,52 @@ def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(
     assert "healthcheck (UNHEALTHY)" in mail
 
 
+def test_bsd_mailx_sets_the_display_name_with_dash_r_and_does_not_append_from(tmp_path: Path) -> None:
+    calls, mail = _run_mail_fallback(tmp_path, help_text=_BSD_MAILX_HELP)
+    assert len(calls) == 1
+    args = calls[0]
+    assert "-a" not in args
+    assert "-r" in args
+    from_header = args[args.index("-r") + 1]
+    assert from_header.startswith('"Home Warden (')
+    assert from_header.endswith("<home-warden@example.com>")
+    assert "Sent by: Home Warden on " in mail
+    assert "healthcheck (UNHEALTHY)" in mail
+
+
+def test_a_rejected_display_name_mail_retries_the_bare_envelope_send(tmp_path: Path) -> None:
+    calls, mail = _run_mail_fallback(tmp_path, help_text=_MAILUTILS_HELP, fail_first_send=True)
+    assert len(calls) == 2
+    first, second = calls
+    assert "-a" in first
+    assert "-r" in second
+    assert second[second.index("-r") + 1] == "home-warden@example.com"
+    assert "-a" not in second
+    assert "Sent by: Home Warden on " in mail
+    assert "healthcheck (UNHEALTHY)" in mail
+
+
 def test_a_display_name_email_from_keeps_only_the_bare_mailbox(tmp_path: Path) -> None:
     run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_EMAIL_FROM": "Ops <ops@example.com>"})
     assert run.mail is not None
     assert 'From: "Home Warden (' in run.mail
     assert "<ops@example.com>" in run.mail
     assert "Ops <ops@example.com>" not in run.mail
+
+
+def test_a_display_name_that_contains_a_mailbox_keeps_the_last_mailbox(tmp_path: Path) -> None:
+    run = _run(
+        tmp_path,
+        ["35", "35", "35"],
+        {"HEALTHCHECK_EMAIL_FROM": '"Ops <legacy@example.com>" <alerts@example.com>'},
+    )
+    assert run.mail is not None
+    assert "<alerts@example.com>" in run.mail
+    assert "legacy@example.com" not in run.mail
+
+
+def test_a_quoted_local_part_survives_from_extraction(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_EMAIL_FROM": 'Ops <"ops team"@example.com>'})
+    assert run.mail is not None
+    assert '<"ops team"@example.com>' in run.mail
+    assert "Ops <" not in run.mail

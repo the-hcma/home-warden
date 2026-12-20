@@ -12,6 +12,7 @@ from app.mail_identity import (
     default_sendmail_from_address,
     format_from_header,
     has_line_break,
+    is_bare_from_address,
     provenance_footer,
     resolve_from_display_name,
     with_provenance,
@@ -52,6 +53,15 @@ def test_resolve_from_display_name_defaults_when_unset(monkeypatch: pytest.Monke
     monkeypatch.setattr("app.mail_identity.socket.gethostname", lambda: "kitchen.local")
     assert resolve_from_display_name("") == "Home Warden (kitchen)"
     assert resolve_from_display_name("House Warden") == "House Warden"
+
+
+def test_is_bare_from_address_accepts_a_quoted_pair_and_rejects_display_names() -> None:
+    assert is_bare_from_address('"a\\ b"@example.com') is True
+    assert is_bare_from_address("alerts@example.com") is True
+    assert is_bare_from_address('"ops team"@example.com') is True
+    assert is_bare_from_address("Ops <alerts@example.com>") is False
+    assert is_bare_from_address("<alerts@example.com>") is False
+    assert is_bare_from_address("Home Warden") is False
 
 
 def test_bare_from_address_rejects_a_value_without_a_mailbox() -> None:

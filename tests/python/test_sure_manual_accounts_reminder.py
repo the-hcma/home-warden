@@ -117,6 +117,59 @@ def test_a_hung_short_hostname_falls_back_without_naming_example(tmp_path: Path)
     assert "Home Warden (example)" not in mailed
 
 
+def test_a_display_name_that_contains_a_mailbox_keeps_the_last_mailbox(tmp_path: Path) -> None:
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    captured = tmp_path / "mail.out"
+    (stubs / "sendmail").write_text(
+        f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{shlex.quote(str(captured))}\nexit 0\n"
+    )
+    (stubs / "hostname").write_text("#!/usr/bin/env bash\necho reminder.host.test\n")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+
+    result = subprocess.run(
+        [str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=_base_env(
+            stubs,
+            {"SURE_REMINDER_FROM": '"Ops <legacy@example.com>" <alerts@example.com>'},
+        ),
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    mailed = captured.read_text()
+    assert 'From: "Home Warden (reminder)" <alerts@example.com>' in mailed
+    assert "legacy@example.com" not in mailed
+
+
+def test_a_quoted_local_part_survives_from_extraction(tmp_path: Path) -> None:
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    captured = tmp_path / "mail.out"
+    (stubs / "sendmail").write_text(
+        f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{shlex.quote(str(captured))}\nexit 0\n"
+    )
+    (stubs / "hostname").write_text("#!/usr/bin/env bash\necho reminder.host.test\n")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+
+    result = subprocess.run(
+        [str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=_base_env(stubs, {"SURE_REMINDER_FROM": 'Ops <"ops team"@example.com>'}),
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    mailed = captured.read_text()
+    assert '<"ops team"@example.com>' in mailed
+    assert "Ops <" not in mailed
+
+
 def test_a_display_name_from_override_keeps_only_the_bare_mailbox(tmp_path: Path) -> None:
     stubs = tmp_path / "bin"
     stubs.mkdir()

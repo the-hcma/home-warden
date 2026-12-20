@@ -41,8 +41,11 @@ fi
 readonly short_host
 FROM="${SURE_REMINDER_FROM:-sure-reminder@${fqdn}}"
 # A display-name From still yields the bare mailbox for the header.
-if [[ "${FROM}" =~ \<([^[:space:]\<\>]+)\> ]]; then
-  FROM="${BASH_REMATCH[1]}"
+# Use the last angle pair so a display name that itself contains <legacy@example.com>
+# does not become the sender. A quoted local part with no angle brackets stays unchanged.
+if [[ "${FROM}" == *"<"*">"* ]]; then
+  FROM="${FROM##*<}"
+  FROM="${FROM%%>*}"
 fi
 readonly FROM
 from_header="\"Home Warden (${short_host})\" <${FROM}>"
