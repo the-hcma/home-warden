@@ -61,6 +61,9 @@ def test_every_attempt_failing_sends_one_mail_with_the_evidence(tmp_path: Path) 
     assert run.curl_calls == 3
     assert run.mail is not None
     assert "UNHEALTHY" in run.mail
+    assert 'From: "Home Warden (' in run.mail
+    assert "Sent by: Home Warden on " in run.mail
+    assert "healthcheck (UNHEALTHY)" in run.mail
     assert "after 3 attempt(s)" in run.mail
     assert "attempt 1: curl exit 35: curl: (35) Send failure: Broken pipe" in run.mail
     assert "attempt 3: curl exit 35" in run.mail
@@ -259,3 +262,44 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
     logged = tmp_path / "logger"
     run.journal = logged.read_text().splitlines() if logged.exists() else []
     return run
+
+
+def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(tmp_path: Path) -> None:
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (tmp_path / "curl-script").write_text("35\n35\n35\n")
+    (stubs / "curl").write_text(_CURL.format(dir=tmp_path))
+    (stubs / "systemctl").write_text(_SYSTEMCTL)
+    (stubs / "journalctl").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (stubs / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (stubs / "logger").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (stubs / "mail").write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >"{tmp_path}/mail-args"\ncat >"{tmp_path}/mail"\n'
+    )
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    scratch = tmp_path / "scratch"
+    path_without_sendmail = [
+        part for part in os.environ["PATH"].split(os.pathsep) if not (Path(part) / "sendmail").exists()
+    ]
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("HEALTHCHECK_") and k != "INVOCATION_ID"},
+        "HEALTHCHECK_EMAIL_FROM": "home-warden@example.com",
+        "HEALTHCHECK_EMAIL_TO": "ops@example.com",
+        "HEALTHCHECK_RETRY_DELAY_SEC": "0",
+        "HOME_WARDEN_SKIP_HOST_GUARD": "1",
+        "PATH": os.pathsep.join([str(stubs), *path_without_sendmail]),
+        "SCRATCH_DIR": str(scratch),
+    }
+    result = subprocess.run([str(HEALTHCHECK)], capture_output=True, env=env, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = (tmp_path / "mail-args").read_text().splitlines()
+    mail = (tmp_path / "mail").read_text()
+    assert "-r" in args
+    assert args[args.index("-r") + 1] == "home-warden@example.com"
+    assert "-a" in args
+    from_header = args[args.index("-a") + 1]
+    assert from_header.startswith('From: "Home Warden (')
+    assert from_header.endswith("<home-warden@example.com>")
+    assert "Sent by: Home Warden on " in mail
+    assert "healthcheck (UNHEALTHY)" in mail

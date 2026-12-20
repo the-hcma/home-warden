@@ -26,6 +26,7 @@ Environment (all optional except the live path when not passed as a flag):
 from __future__ import annotations
 
 import argparse
+import email.message
 import json
 import os
 import re
@@ -41,6 +42,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
+
+from app.mail_identity import (
+    default_from_display_name,
+    default_sendmail_from_address,
+    format_from_header,
+    short_hostname,
+    with_provenance,
+)
 
 DEFAULT_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/rpz/multi.txt"
 DEFAULT_TIMEOUT = 60
@@ -529,11 +538,19 @@ def _run_reload(cmd: tuple[str, ...]) -> None:
 def _send_mail(config: FetchConfig, subject: str, body: str) -> bool:
     if not config.alert_to or not config.mail_cmd:
         return False
-    message = f"To: {config.alert_to}\nSubject: {subject}\nContent-Type: text/plain; charset=UTF-8\n\n{body}\n"
+    host = short_hostname()
+    message = email.message.EmailMessage()
+    message["From"] = format_from_header(
+        display_name=default_from_display_name(hostname=host),
+        from_address=default_sendmail_from_address(hostname=host),
+    )
+    message["To"] = config.alert_to
+    message["Subject"] = subject
+    message.set_content(with_provenance(body, host=host, subsystem="RPZ fetch", trigger="outage"))
     try:
         subprocess.run(
             config.mail_cmd,
-            input=message.encode(),
+            input=message.as_bytes(),
             check=True,
             timeout=30,
         )

@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from app.catalog_health_settings import enforce_host_guard
 from app.home_warden_config import load_config
+from app.mail_identity import short_hostname, with_provenance
 from app.smtp_config import (
     SmtpConfig,
     SmtpConfigStorageError,
@@ -27,6 +28,7 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 
 class SmtpConfigIn(BaseModel):
     from_address: str
+    from_display_name: str = ""
     host: str
     mail_domain: str
     password: str | None = None
@@ -36,6 +38,7 @@ class SmtpConfigIn(BaseModel):
 
 class SmtpConfigOut(BaseModel):
     from_address: str
+    from_display_name: str
     host: str
     mail_domain: str
     password_configured: bool
@@ -134,6 +137,7 @@ def put_smtp_settings(body: SmtpConfigIn) -> SmtpConfigOut:
         saved = save_smtp_config(
             SmtpConfigUpdate(
                 from_address=body.from_address,
+                from_display_name=body.from_display_name,
                 host=body.host,
                 mail_domain=body.mail_domain,
                 password=password,
@@ -166,8 +170,14 @@ def post_smtp_test_email(body: SmtpTestEmailIn) -> SmtpTestEmailOut:
     )
     message = build_message(
         from_address=params.from_address,
+        from_display_name=body.from_display_name,
         subject="home-warden SMTP test",
-        body=f"This is a test email from home-warden ({params.mail_domain}). SMTP settings are working.",
+        body=with_provenance(
+            f"This is a test email from home-warden ({params.mail_domain}). SMTP settings are working.",
+            host=short_hostname(),
+            subsystem="Settings → Mail",
+            trigger="test email",
+        ),
         to_address=body.to_address.strip(),
     )
     try:
@@ -236,6 +246,7 @@ def _resolve_test_password(body: SmtpTestEmailIn) -> str:
 def _to_schema(config: SmtpConfig) -> SmtpConfigOut:
     return SmtpConfigOut(
         from_address=config.from_address,
+        from_display_name=config.from_display_name,
         host=config.host,
         mail_domain=config.mail_domain,
         password_configured=bool(config.password.strip()),
@@ -253,6 +264,11 @@ def _validate_smtp_body(body: SmtpConfigIn) -> None:
     if body.from_address.strip() == "":
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Expected from address, got empty value"
+        )
+    if "\r" in body.from_display_name or "\n" in body.from_display_name:
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail="Expected from display name without line breaks",
         )
     if not 1 <= body.port <= 65535:
         raise HTTPException(

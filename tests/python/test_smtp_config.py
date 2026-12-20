@@ -52,6 +52,16 @@ def test_save_and_load_round_trips(tmp_path: Path) -> None:
     assert load_smtp_config(path) == saved
 
 
+def test_save_and_load_round_trips_the_display_name(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    saved = save_smtp_config(_update(from_display_name="House Warden"), path)
+    assert saved.from_display_name == "House Warden"
+    loaded = load_smtp_config(path)
+    assert loaded is not None
+    assert loaded.from_display_name == "House Warden"
+    assert loaded.from_address == "alerts@example.com"
+
+
 def test_save_smtp_config_is_chmod_600(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     save_smtp_config(_update(), path)

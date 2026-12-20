@@ -32,6 +32,7 @@ from app.dns_cutover import take_snapshot, write_snapshot
 from app.dns_declared import AUTO_TTL, TTL_MAX, TTL_MIN
 from app.dynamic_dns_peer import PeerResult, parse_peer, resolve_peer_ipv6
 from app.home_warden_config import config_path
+from app.mail_identity import short_hostname, with_provenance
 from app.smtp_config import (
     SmtpConfigStorageError,
     _read_toml_dict,
@@ -654,6 +655,12 @@ def _alert(message: str, alert_to: str | None) -> bool:
     subject = "home-warden dynamic DNS recovered" if recovered else "home-warden dynamic DNS check failed"
     text = "The dynamic DNS check is succeeding again." if recovered else message
     body = f"{text}\n\nChecked at {format_timestamp(to_utc_iso(datetime.datetime.now(datetime.timezone.utc)))}.\n"
+    body = with_provenance(
+        body,
+        host=short_hostname(),
+        subsystem="dynamic DNS",
+        trigger="recovered" if recovered else "check failed",
+    )
     if not alert_to:
         print(f"dynamic-dns: ALERT (no DYNAMIC_DNS_ALERT_TO configured): {subject}\n{body}", file=sys.stderr)
         return True
@@ -672,7 +679,13 @@ def _alert(message: str, alert_to: str | None) -> bool:
     try:
         send_email(
             params,
-            build_message(from_address=smtp.from_address, subject=subject, body=body, to_address=alert_to),
+            build_message(
+                from_address=smtp.from_address,
+                from_display_name=smtp.from_display_name,
+                subject=subject,
+                body=body,
+                to_address=alert_to,
+            ),
         )
     except Exception as exc:
         print(

@@ -7,6 +7,7 @@ import ipaddress
 import json
 import sys
 import urllib.request
+from email.utils import parseaddr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,7 +35,7 @@ from app.dynamic_dns import (
     select_stable_ipv6,
 )
 from app.dynamic_dns_cli import main as dynamic_dns_main
-from app.smtp_config import SmtpConfigUpdate, load_smtp_config, save_smtp_config
+from app.smtp_config import SmtpConfig, SmtpConfigUpdate, load_smtp_config, save_smtp_config
 
 IPV4 = "1.2.3.4"
 OTHER_IPV4 = "1.2.3.5"
@@ -887,6 +888,31 @@ def test_turning_the_job_off_does_not_mail_that_it_recovered(tmp_path: Path) -> 
 def test_alert_is_logged_when_there_is_no_recipient(capsys: pytest.CaptureFixture[str]) -> None:
     assert _alert("the check failed", None) is True
     assert "no DYNAMIC_DNS_ALERT_TO configured" in capsys.readouterr().err
+
+
+def test_alert_mail_uses_the_display_name_from_and_a_provenance_line() -> None:
+    config = SmtpConfig(
+        from_address="hw@example.test",
+        from_display_name="House Warden",
+        host="smtp.example.test",
+        mail_domain="example.test",
+        password="x",
+        port=587,
+        username="u",
+    )
+    with (
+        patch("app.dynamic_dns.load_smtp_config", return_value=config),
+        patch("app.dynamic_dns.smtp_send_ready", return_value=True),
+        patch("app.dynamic_dns.send_email") as send_mock,
+    ):
+        assert _alert("the check failed", "ops@example.test") is True
+    sent = send_mock.call_args.args[1]
+    display_name, envelope = parseaddr(str(sent["From"]))
+    assert display_name == "House Warden"
+    assert envelope == "hw@example.test"
+    assert send_mock.call_args.args[0].from_address == "hw@example.test"
+    assert "Sent by: Home Warden on " in sent.get_content()
+    assert "dynamic DNS (check failed)" in sent.get_content()
 
 
 def test_the_router_address_is_used_when_the_fallback_does_not_answer() -> None:

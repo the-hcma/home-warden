@@ -52,7 +52,8 @@ def test_reminder_mails_via_stub_sendmail(tmp_path: Path) -> None:
     assert "NOTE: REMINDER_SENT to=operator@example.test" in result.stdout
     mailed = captured.read_text()
     assert "To: operator@example.test" in mailed
-    assert "From: sure-reminder@reminder.host.test" in mailed
+    assert 'From: "Home Warden (reminder)" <sure-reminder@reminder.host.test>' in mailed
+    assert "Sent by: Home Warden on reminder · sure reminder (monthly)" in mailed
     assert "Merrill" in mailed
     assert "disable or delete" in mailed
     assert "activity/trade" in mailed
@@ -81,7 +82,9 @@ def test_hostname_timeout_falls_back_to_example_com(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "NOTE: REMINDER_SENT" in result.stdout
-    assert "From: sure-reminder@example.com" in captured.read_text()
+    mailed = captured.read_text()
+    assert 'From: "Home Warden (example)" <sure-reminder@example.com>' in mailed
+    assert "Sent by: Home Warden on example · sure reminder (monthly)" in mailed
 
 
 def test_missing_recipient_fails(tmp_path: Path) -> None:

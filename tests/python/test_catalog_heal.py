@@ -12,6 +12,7 @@ import os
 import subprocess
 import threading
 import time
+from email.utils import parseaddr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -205,9 +206,15 @@ def test_coverage_failures_in_one_run_share_one_notice(tmp_path: Path) -> None:
     with patch("app.catalog_heal.send_email") as mock_send:
         results = _heal(missing, apply_cert=True, apply_dns=False, state_path=state_path, smtp_config=SMTP_READY)
     mock_send.assert_called_once()
-    body = mock_send.call_args.args[1].get_content()
+    sent = mock_send.call_args.args[1]
+    body = sent.get_content()
+    display_name, envelope = parseaddr(str(sent["From"]))
+    assert display_name.startswith("Home Warden (")
+    assert envelope == "warden@example.com"
     assert "a.example.com" in body
     assert "b.example.com" in body
+    assert "Sent by: Home Warden on " in body
+    assert "catalog-heal (needs attention)" in body
     assert [result.service for result in results] == ["a.example.com", "b.example.com"]
     state = _load_state(state_path)
     assert state["a.example.com:coverage:alert"]["last_status"] == "bad"

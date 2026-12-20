@@ -3,7 +3,7 @@
 #
 # Env (override via ~/.config/home-warden-healthcheck.env):
 #   HEALTHCHECK_EMAIL_TO     required for mail (no default — set locally)
-#   HEALTHCHECK_EMAIL_FROM   default: home-warden@$(hostname -f)
+#   HEALTHCHECK_EMAIL_FROM   default: home-warden@$(hostname -f); the From header adds the display name Home Warden (<host>)
 #   HEALTHCHECK_HOST         default: app.example.com (SNI / Host for local probe)
 #   HEALTHCHECK_URL_PATH     default: /
 #   HEALTHCHECK_TIMEOUT_SEC  default: 5 (whole HTTPS probe)
@@ -112,6 +112,9 @@ if [[ -z "${email_from}" ]]; then
   host_f="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo localhost)"
   email_from="home-warden@${host_f}"
 fi
+mail_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
+mail_host="${mail_host%%.*}"
+from_header="\"Home Warden (${mail_host})\" <${email_from}>"
 
 if [[ ! "${resend_sec}" =~ ^[0-9]+$ ]]; then
   resend_sec=1800
@@ -400,13 +403,20 @@ write_state() {
 send_mail() {
   local subject=$1
   local body=$2
+  local trigger="alert"
+  if [[ "${subject}" == *" RECOVERED" ]]; then
+    trigger="RECOVERED"
+  elif [[ "${subject}" == *" UNHEALTHY" ]]; then
+    trigger="UNHEALTHY"
+  fi
+  body="${body}"$'\n'"Sent by: Home Warden on ${mail_host} · healthcheck (${trigger})"
   if [[ -z "${email_to}" ]]; then
     log_out "WARN: HEALTHCHECK_EMAIL_TO unset — skip mail: ${subject}"
     return 0
   fi
   if command -v sendmail >/dev/null 2>&1; then
     if sendmail -t <<EOF
-From: ${email_from}
+From: ${from_header}
 To: ${email_to}
 Subject: ${subject}
 Content-Type: text/plain; charset=UTF-8
@@ -419,7 +429,9 @@ EOF
     return 1
   fi
   if command -v mail >/dev/null 2>&1; then
-    if printf '%s\n' "${body}" | mail -s "${subject}" -r "${email_from}" "${email_to}"; then
+    # -r keeps the envelope bare; -a sets the display-name From on mailutils and bsd-mailx.
+    if printf '%s\n' "${body}" \
+      | mail -s "${subject}" -r "${email_from}" -a "From: ${from_header}" "${email_to}"; then
       return 0
     fi
     return 1

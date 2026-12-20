@@ -3288,7 +3288,11 @@ class Apply(GateCase):
             raw = handle.read().split("\n----\n")[0]
         message = email.message_from_string(raw)
         self.assertEqual(message.get_content_type(), "multipart/alternative")
+        self.assertIn("Home Warden (", message["From"])
+        self.assertIn("<home-warden@", message["From"])
         parts = {part.get_content_type(): payload_text(part) for part in parts_of(message)}
+        self.assertIn("Sent by: Home Warden on ", parts["text/plain"])
+        self.assertIn("home-wardenette (", parts["text/plain"])
         self.assertIn("+ok <2> & more", parts["text/plain"])
         self.assertNotIn("index ", parts["text/plain"])
         self.assertIn("### dhcp/dhcpd.conf", parts["text/plain"])

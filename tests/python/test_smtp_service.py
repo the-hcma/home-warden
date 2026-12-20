@@ -5,10 +5,12 @@ from __future__ import annotations
 import smtplib
 import socket
 import ssl
+from email.utils import parseaddr
 from unittest.mock import MagicMock
 
 import pytest
 
+from app.mail_identity import default_from_display_name
 from app.smtp_service import (
     SmtpConnectionParams,
     SmtpNotEncryptedError,
@@ -38,10 +40,25 @@ def test_build_message_sets_headers_and_body() -> None:
         body="world",
         to_address="ops@example.com",
     )
-    assert message["From"] == "alerts@example.com"
+    display_name, envelope = parseaddr(str(message["From"]))
+    assert display_name == default_from_display_name()
+    assert envelope == "alerts@example.com"
     assert message["To"] == "ops@example.com"
     assert message["Subject"] == "hello"
     assert message.get_content().strip() == "world"
+
+
+def test_build_message_uses_the_saved_display_name() -> None:
+    message = build_message(
+        from_address="alerts@example.com",
+        from_display_name="House Warden",
+        subject="hello",
+        body="world",
+        to_address="ops@example.com",
+    )
+    display_name, envelope = parseaddr(str(message["From"]))
+    assert display_name == "House Warden"
+    assert envelope == "alerts@example.com"
 
 
 def test_send_email_starttls_on_587(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -60,8 +77,35 @@ def test_send_email_starttls_on_587(monkeypatch: pytest.MonkeyPatch) -> None:
 
     fake_smtp.starttls.assert_called_once()
     fake_smtp.login.assert_called_once_with("alerts", "s3cret")
+    fake_smtp.send_message.assert_called_once()
+    assert fake_smtp.send_message.call_args.kwargs["from_addr"] == "alerts@example.com"
     assert result.smtp_code == 250
     assert result.recipients == ("ops@example.com",)
+
+
+def test_send_email_keeps_the_envelope_bare_when_a_display_name_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_smtp = MagicMock()
+    fake_smtp.__enter__.return_value = fake_smtp
+    fake_smtp.send_message.return_value = {}
+    fake_smtp.smtp_data_code = 250
+    fake_smtp.smtp_data_response = "OK"
+    fake_smtp.has_extn.return_value = True
+    fake_smtp.sock = MagicMock(spec=ssl.SSLSocket)
+    monkeypatch.setattr("app.smtp_service._LoggingSMTP", MagicMock(return_value=fake_smtp))
+
+    message = build_message(
+        from_address="alerts@example.com",
+        from_display_name="House Warden",
+        subject="s",
+        body="b",
+        to_address="ops@example.com",
+    )
+    send_email(_params(port=587), message)
+
+    display_name, envelope = parseaddr(str(message["From"]))
+    assert display_name == "House Warden"
+    assert envelope == "alerts@example.com"
+    assert fake_smtp.send_message.call_args.kwargs["from_addr"] == "alerts@example.com"
 
 
 def test_send_email_attempts_starttls_on_any_advertised_port(monkeypatch: pytest.MonkeyPatch) -> None:

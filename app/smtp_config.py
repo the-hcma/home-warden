@@ -48,6 +48,7 @@ class SmtpConfigStorageError(RuntimeError):
 @dataclass(frozen=True)
 class SmtpConfig:
     from_address: str = ""
+    from_display_name: str = ""
     host: str = ""
     mail_domain: str = ""
     password: str = ""
@@ -72,6 +73,7 @@ class SmtpConfigUpdate:
     password: str | None
     port: int
     username: str
+    from_display_name: str = ""
 
 
 def delete_smtp_config(path: Path | None = None) -> None:
@@ -121,6 +123,7 @@ def save_smtp_config(update: SmtpConfigUpdate, path: Path | None = None) -> Smtp
             password = current.password if current is not None and same_relay else ""
         config = SmtpConfig(
             from_address=update.from_address.strip(),
+            from_display_name=update.from_display_name.strip(),
             host=update.host.strip(),
             mail_domain=update.mail_domain.strip(),
             password=password,
@@ -129,6 +132,7 @@ def save_smtp_config(update: SmtpConfigUpdate, path: Path | None = None) -> Smtp
         )
         data[SMTP_TABLE] = {
             "from_address": config.from_address,
+            "from_display_name": config.from_display_name,
             "host": config.host,
             "mail_domain": config.mail_domain,
             "password": config.password,
@@ -285,6 +289,7 @@ def _smtp_config_from(data: dict[str, object]) -> SmtpConfig | None:
         return None
     return SmtpConfig(
         from_address=_str(table, "from_address"),
+        from_display_name=_str(table, "from_display_name"),
         host=_str(table, "host"),
         mail_domain=_str(table, "mail_domain"),
         password=_str(table, "password"),

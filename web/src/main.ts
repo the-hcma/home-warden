@@ -90,6 +90,7 @@ type ApplyResponse = {
 };
 type SmtpConfigOut = {
   from_address: string;
+  from_display_name: string;
   host: string;
   mail_domain: string;
   password_configured: boolean;
@@ -99,6 +100,7 @@ type SmtpConfigOut = {
 };
 type SmtpConfigIn = {
   from_address: string;
+  from_display_name: string;
   host: string;
   mail_domain: string;
   password: null | string;
@@ -3521,6 +3523,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   passwordInput.autocomplete = "new-password";
   const mailDomainInput = appendTextInput(form, "Mail domain", "", markDirty);
   const fromAddressInput = appendTextInput(form, "From address", "", markDirty);
+  const fromDisplayNameInput = appendTextInput(form, "From display name", "", markDirty);
+  fromDisplayNameInput.placeholder = "Home Warden (<host>) when blank";
 
   const actions = document.createElement("div");
   const saveHint = document.createElement("p");
@@ -3572,12 +3576,14 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       : "leave blank if not required";
     mailDomainInput.value = config?.mail_domain ?? "";
     fromAddressInput.value = config?.from_address ?? "";
+    fromDisplayNameInput.value = config?.from_display_name ?? "";
   }
 
   function buildDraft(): SmtpConfigIn {
     const password = passwordInput.value;
     return {
       from_address: fromAddressInput.value.trim(),
+      from_display_name: fromDisplayNameInput.value.trim(),
       host: hostInput.value.trim(),
       mail_domain: mailDomainInput.value.trim(),
       password: password === "" ? null : password,
@@ -3800,10 +3806,12 @@ function mountSettingsPanel(root: HTMLElement): () => void {
       return;
     }
     if (state.existing) {
-      const { from_address: from, host, port, send_ready: ready, username } = state.existing;
+      const { from_address: from, from_display_name: displayName, host, port, send_ready: ready, username } =
+        state.existing;
       const login = username ? ` as ${username}` : " with no username";
+      const shownName = displayName === "" ? "Home Warden (<host>)" : displayName;
       currentHost.textContent =
-        `Current setting: ${host}:${port}${login}, sending from ${from}. ` +
+        `Current setting: ${host}:${port}${login}, sending from ${shownName} <${from}>. ` +
         (ready
           ? "The settings are complete; the relay itself is not checked until mail is sent."
           : "Not enough to send mail yet: it needs a host, a from address and a mail domain, and a username and password that are either both set or both empty.");

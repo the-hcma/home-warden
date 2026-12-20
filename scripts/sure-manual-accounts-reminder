@@ -29,6 +29,8 @@ if command -v timeout >/dev/null 2>&1; then
 fi
 fqdn="${fqdn:-example.com}"
 FROM="${SURE_REMINDER_FROM:-sure-reminder@${fqdn}}"
+short_host="${fqdn%%.*}"
+from_header="\"Home Warden (${short_host})\" <${FROM}>"
 
 # Default sendmail -t; override with SURE_REMINDER_MAIL_CMD (space-separated argv).
 read -r -a mail_cmd <<< "${SURE_REMINDER_MAIL_CMD:-/usr/sbin/sendmail -t}"
@@ -54,6 +56,7 @@ Refresh Sure manual and CSV accounts for this month (thehcma/home#110).
 Upstream CSV guide: https://docs.sure.am/guides/app-features/csv-imports
 EOF
 )
+body="${body}"$'\n\n'"Sent by: Home Warden on ${short_host} · sure reminder (monthly)"
 
 if ! command -v timeout >/dev/null 2>&1; then
   echo "ERROR: MISSING_TIMEOUT timeout(1) required" >&2
@@ -61,7 +64,7 @@ if ! command -v timeout >/dev/null 2>&1; then
 fi
 
 if ! printf 'To: %s\nFrom: %s\nSubject: Sure: refresh manual/CSV accounts\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \
-  "$TO" "$FROM" "$body" \
+  "$TO" "$from_header" "$body" \
   | timeout --kill-after=5 "${TIMEOUT_SEC}" "${mail_cmd[@]}"; then
   echo "ERROR: MAIL_FAILED to=${TO}" >&2
   exit 1

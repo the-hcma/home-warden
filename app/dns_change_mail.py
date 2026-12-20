@@ -19,6 +19,15 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.mail_identity import (
+    default_from_display_name,
+    default_sendmail_from_address,
+    format_from_header,
+    provenance_footer,
+    short_hostname,
+    with_provenance,
+)
+
 
 @dataclass
 class ChangeMail:
@@ -218,7 +227,15 @@ def render(mail: ChangeMail) -> tuple[str, str]:
 def send(mail: ChangeMail, to: str, mail_cmd: str) -> bool:
     """Hand the mail to sendmail: multipart/alternative, the plain text first. False when sendmail fails or hangs."""
     plain, rich = render(mail)
+    host = short_hostname()
+    plain = with_provenance(plain, host=host, subsystem="declared DNS", trigger="change")
+    footer = provenance_footer(host=host, subsystem="declared DNS", trigger="change")
+    rich = rich + '<p style="margin:14px 0 0;color:#1f2328">%s</p>' % html.escape(footer)
     message = email.message.EmailMessage()
+    message["From"] = format_from_header(
+        display_name=default_from_display_name(hostname=host),
+        from_address=default_sendmail_from_address(hostname=host),
+    )
     message["To"], message["Subject"] = to, mail.subject
     # Bytes with an explicit charset and quoted-printable: a str would be normalised (a lone \r would become a newline).
     message.set_content(
