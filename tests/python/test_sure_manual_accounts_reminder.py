@@ -67,8 +67,14 @@ def test_hostname_timeout_falls_back_to_example_com(tmp_path: Path) -> None:
     (stubs / "sendmail").write_text(
         f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{shlex.quote(str(captured))}\nexit 0\n"
     )
-    # Hang until killed by timeout(1); script must still mail with @example.com.
-    (stubs / "hostname").write_text("#!/usr/bin/env bash\nwhile true; do sleep 60; done\n")
+    # Hang the FQDN lookup until timeout(1) kills it. The short host still answers.
+    (stubs / "hostname").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "-f" ]]; then\n'
+        "  while true; do sleep 60; done\n"
+        "fi\n"
+        "echo reminder\n"
+    )
     for stub in stubs.iterdir():
         stub.chmod(0o755)
 
@@ -83,8 +89,36 @@ def test_hostname_timeout_falls_back_to_example_com(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "NOTE: REMINDER_SENT" in result.stdout
     mailed = captured.read_text()
-    assert 'From: "Home Warden (example)" <sure-reminder@example.com>' in mailed
-    assert "Sent by: Home Warden on example · sure reminder (monthly)" in mailed
+    assert 'From: "Home Warden (reminder)" <sure-reminder@example.com>' in mailed
+    assert "Sent by: Home Warden on reminder · sure reminder (monthly)" in mailed
+    assert "Home Warden (example)" not in mailed
+    assert "Home Warden on example" not in mailed
+
+
+def test_a_hung_short_hostname_falls_back_without_naming_example(tmp_path: Path) -> None:
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    captured = tmp_path / "mail.out"
+    (stubs / "sendmail").write_text(
+        f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{shlex.quote(str(captured))}\nexit 0\n"
+    )
+    (stubs / "hostname").write_text("#!/usr/bin/env bash\nwhile true; do sleep 60; done\n")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+
+    result = subprocess.run(
+        [str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=_base_env(stubs, {"HOSTNAME": "reminder.host.test"}),
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    mailed = captured.read_text()
+    assert 'From: "Home Warden (reminder)" <sure-reminder@example.com>' in mailed
+    assert "Sent by: Home Warden on reminder · sure reminder (monthly)" in mailed
+    assert "Home Warden (example)" not in mailed
 
 
 def test_a_display_name_from_override_keeps_only_the_bare_mailbox(tmp_path: Path) -> None:

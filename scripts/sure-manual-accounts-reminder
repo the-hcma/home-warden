@@ -22,20 +22,29 @@ if [[ ! "${HOSTNAME_TIMEOUT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 # Bound hostname lookup so a stalled resolver cannot burn TimeoutStartSec without mailing.
-# Fallback is an RFC 2606 placeholder — never a real house hostname.
+# The mailbox domain falls back to an RFC 2606 placeholder. The display name and footer
+# use the short host, which does not need that resolver lookup.
 fqdn=""
+short_host=""
 if command -v timeout >/dev/null 2>&1; then
   fqdn="$(timeout --kill-after=1 "${HOSTNAME_TIMEOUT_SEC}" hostname -f 2>/dev/null || true)"
+  short_host="$(timeout --kill-after=1 "${HOSTNAME_TIMEOUT_SEC}" hostname -s 2>/dev/null || true)"
 fi
 fqdn="${fqdn:-example.com}"
+if [[ -z "${short_host}" ]]; then
+  short_host="${HOSTNAME:-}"
+fi
+short_host="${short_host%%.*}"
+if [[ -z "${short_host}" ]]; then
+  short_host="localhost"
+fi
+readonly short_host
 FROM="${SURE_REMINDER_FROM:-sure-reminder@${fqdn}}"
 # A display-name From still yields the bare mailbox for the header.
 if [[ "${FROM}" =~ \<([^[:space:]\<\>]+)\> ]]; then
   FROM="${BASH_REMATCH[1]}"
 fi
 readonly FROM
-short_host="${fqdn%%.*}"
-readonly short_host
 from_header="\"Home Warden (${short_host})\" <${FROM}>"
 readonly from_header
 
