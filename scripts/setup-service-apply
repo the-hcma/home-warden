@@ -1,0 +1,505 @@
+#!/usr/bin/env bash
+# Privileged deploy helper for home-warden.
+#
+# Source template installed by scripts/setup-service --install-sudoers as the
+# root-owned /usr/local/libexec/home-warden/setup-service-apply helper. The
+# installed copy accepts no arguments. It reads the stage directory and the
+# operator home from root-owned marker files, re-validates nginx, and installs
+# only allowlisted destinations.
+
+set -euo pipefail
+
+readonly owner_home="@@OWNER_HOME@@"
+readonly host_guard_lib="@@HOST_GUARD_LIB@@"
+readonly deploy_stage_lib="@@DEPLOY_STAGE_LIB@@"
+readonly nginx_pid_lib="@@NGINX_PID_LIB@@"
+readonly stage_path_file="@@STAGE_PATH_FILE@@"
+
+usage() {
+  echo "Usage: setup-service-apply" >&2
+}
+
+if ((EUID != 0)); then
+  echo "setup-service-apply: run via sudo/root" >&2
+  exit 2
+fi
+
+if [[ $# -ne 0 ]]; then
+  usage
+  exit 2
+fi
+
+export HOME="${owner_home}"
+
+if [[ ! -r "${host_guard_lib}" || ! -r "${deploy_stage_lib}" || ! -r "${nginx_pid_lib}" ]]; then
+  echo "setup-service-apply: installed library missing" >&2
+  exit 2
+fi
+
+# shellcheck disable=SC1090 # setup-service installs these absolute root-owned paths.
+source "${host_guard_lib}"
+# shellcheck disable=SC1090
+source "${deploy_stage_lib}"
+# shellcheck disable=SC1090
+source "${nginx_pid_lib}"
+
+if ! hw_host_guard_enforce "setup-service-apply"; then
+  exit 1
+fi
+
+marker_value() {
+  local -r key="$1"
+  local value
+  if ! value="$(hw_deploy_plan_get "${stage_path_file}" "${key}")"; then
+    echo "setup-service-apply: deploy marker is missing ${key}" >&2
+    exit 2
+  fi
+  if [[ -z "${value}" ]] || ! hw_deploy_abs_path_ok "${value}"; then
+    echo "setup-service-apply: deploy marker ${key} is empty or unsafe" >&2
+    exit 2
+  fi
+  printf '%s\n' "${value}"
+}
+
+require_symlink_free() {
+  local -r path="$1"
+  local -r label="$2"
+  if ! hw_deploy_path_symlink_free "${path}"; then
+    echo "setup-service-apply: refusing symlink or unsafe ${label}" >&2
+    exit 2
+  fi
+}
+
+require_stage_regular() {
+  local -r path="$1"
+  if [[ -L "${path}" || ! -f "${path}" ]]; then
+    echo "setup-service-apply: stage file missing or a symlink: ${path}" >&2
+    exit 2
+  fi
+}
+
+stage_dir="$(marker_value stage_dir)"
+readonly stage_dir
+marker_scratch_dir="$(marker_value scratch_dir)"
+readonly marker_scratch_dir
+marker_conf_dir="$(marker_value conf_dir)"
+readonly marker_conf_dir
+marker_client_pki_key_secret="$(marker_value client_pki_key_secret)"
+readonly marker_client_pki_key_secret
+if [[ "${stage_dir}" != "${marker_scratch_dir}/deploy-stage" ]]; then
+  echo "setup-service-apply: stage directory is not the recorded scratch deploy-stage" >&2
+  exit 2
+fi
+case "${stage_dir}" in
+  "${owner_home}"/*) ;;
+  *)
+    echo "setup-service-apply: stage directory is outside the operator home" >&2
+    exit 2
+    ;;
+esac
+require_symlink_free "${owner_home}" "operator home"
+require_symlink_free "${stage_dir}" "stage directory"
+require_symlink_free "${marker_scratch_dir}" "scratch directory"
+require_symlink_free "${marker_conf_dir}" "conf directory"
+require_symlink_free "${marker_client_pki_key_secret}" "client CA secret"
+if [[ ! -d "${stage_dir}" ]]; then
+  echo "setup-service-apply: stage directory missing: ${stage_dir}" >&2
+  exit 2
+fi
+if [[ -L "${stage_dir}/files" || ! -d "${stage_dir}/files" ]]; then
+  echo "setup-service-apply: stage files directory missing or a symlink" >&2
+  exit 2
+fi
+require_stage_regular "${stage_dir}/phase"
+require_stage_regular "${stage_dir}/plan"
+require_stage_regular "${stage_dir}/install.list"
+
+phase="$(hw_first_line "${stage_dir}/phase")"
+readonly phase
+plan="${stage_dir}/plan"
+readonly plan
+
+plan_value() {
+  local -r key="$1"
+  local value
+  if ! value="$(hw_deploy_plan_get "${plan}" "${key}")"; then
+    echo "setup-service-apply: plan is missing ${key}" >&2
+    exit 2
+  fi
+  printf '%s\n' "${value}"
+}
+
+plan_owner=""
+plan_service_user=""
+plan_service_group=""
+plan_scratch_dir=""
+plan_conf_dir=""
+plan_home_nginx_conf=""
+
+load_plan() {
+  local owner_home_of_plan=""
+
+  plan_owner="$(plan_value owner)"
+  plan_service_user="$(plan_value service_user)"
+  plan_service_group="$(plan_value service_group)"
+  plan_scratch_dir="$(plan_value scratch_dir)"
+  plan_conf_dir="$(plan_value conf_dir)"
+  plan_home_nginx_conf="$(plan_value home_nginx_conf)"
+  if ! hw_deploy_account_ok "${plan_owner}" || ! hw_deploy_account_ok "${plan_service_user}" ||
+    ! hw_deploy_account_ok "${plan_service_group}"; then
+    echo "setup-service-apply: plan account name is unsafe" >&2
+    exit 2
+  fi
+  owner_home_of_plan="$(getent passwd "${plan_owner}" | cut -d: -f6 || true)"
+  if [[ "${owner_home_of_plan}" != "${owner_home}" ]]; then
+    echo "setup-service-apply: plan owner is not the account whose home was installed" >&2
+    exit 2
+  fi
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "${plan_owner}" ]]; then
+    echo "setup-service-apply: plan owner does not match the sudo caller" >&2
+    exit 2
+  fi
+  if ! hw_deploy_abs_path_ok "${plan_scratch_dir}" || ! hw_deploy_abs_path_ok "${plan_conf_dir}" ||
+    ! hw_deploy_abs_path_ok "${plan_home_nginx_conf}"; then
+    echo "setup-service-apply: plan path is unsafe" >&2
+    exit 2
+  fi
+  if [[ "${plan_scratch_dir}" != "${marker_scratch_dir}" ]]; then
+    echo "setup-service-apply: plan scratch dir does not match the install marker" >&2
+    exit 2
+  fi
+  if [[ "${plan_conf_dir}" != "${marker_conf_dir}" ]]; then
+    echo "setup-service-apply: plan conf dir does not match the install marker" >&2
+    exit 2
+  fi
+  case "${plan_scratch_dir}" in
+    "${owner_home}"/*) ;;
+    *)
+      echo "setup-service-apply: scratch dir is outside the operator home" >&2
+      exit 2
+      ;;
+  esac
+  case "${plan_conf_dir}" in
+    "${owner_home}"/*) ;;
+    *)
+      echo "setup-service-apply: conf dir is outside the operator home" >&2
+      exit 2
+      ;;
+  esac
+  case "${plan_home_nginx_conf}" in
+    "${owner_home}"/*) ;;
+    *)
+      echo "setup-service-apply: nginx conf is outside the operator home" >&2
+      exit 2
+      ;;
+  esac
+  require_symlink_free "${plan_scratch_dir}" "plan scratch directory"
+  require_symlink_free "${plan_conf_dir}" "plan conf directory"
+  require_symlink_free "${plan_home_nginx_conf}" "nginx conf"
+  if [[ -L "${plan_home_nginx_conf}" || ! -f "${plan_home_nginx_conf}" ]]; then
+    echo "setup-service-apply: nginx conf missing or a symlink" >&2
+    exit 2
+  fi
+}
+
+nginx_bin="/usr/sbin/nginx"
+if [[ ! -x "${nginx_bin}" ]]; then
+  echo "setup-service-apply: nginx binary not found: ${nginx_bin}" >&2
+  exit 2
+fi
+readonly nginx_bin
+
+validate_nginx() {
+  local dump
+
+  if ! dump="$("${nginx_bin}" -p "${plan_scratch_dir}/" -T -c "${plan_home_nginx_conf}")"; then
+    echo "setup-service-apply: nginx -t failed — refusing to install" >&2
+    exit 1
+  fi
+  hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}"
+  if [[ -L "${stage_dir}/nginx.dump" ]]; then
+    echo "setup-service-apply: refusing symlink nginx dump" >&2
+    exit 2
+  fi
+  printf '%s\n' "${dump}" >"${stage_dir}/nginx.dump"
+  write_client_pki_secret_presence
+  echo "setup-service-apply: nginx -t OK"
+}
+
+write_client_pki_secret_presence() {
+  local secret
+  secret="$(hw_deploy_plan_get "${plan}" client_pki_key_secret || true)"
+  if [[ "${secret}" != "${marker_client_pki_key_secret}" ]]; then
+    echo "setup-service-apply: plan client CA secret path does not match the install marker" >&2
+    exit 2
+  fi
+  if ! hw_deploy_abs_path_ok "${secret}"; then
+    echo "setup-service-apply: client CA secret path is unsafe" >&2
+    exit 2
+  fi
+  require_symlink_free "${secret}" "client CA secret"
+  if [[ -L "${stage_dir}/client-pki-key-secret-present" ]]; then
+    echo "setup-service-apply: refusing symlink client CA presence file" >&2
+    exit 2
+  fi
+  if [[ -f "${secret}" && ! -L "${secret}" ]]; then
+    printf '1\n' >"${stage_dir}/client-pki-key-secret-present"
+  else
+    printf '0\n' >"${stage_dir}/client-pki-key-secret-present"
+  fi
+}
+
+write_preview_conf_path() {
+  local preview_path_file="/usr/local/etc/home-warden-preview-conf-path"
+
+  install -d -o root -g root -m 755 "$(dirname "${preview_path_file}")"
+  printf '%s\n' "${plan_scratch_dir}/web-ui-preview/nginx.conf" >"${preview_path_file}"
+  chown root:root "${preview_path_file}"
+  chmod 644 "${preview_path_file}"
+}
+
+install_staged_files() {
+  local action=""
+  local dest=""
+  local line=""
+  local name=""
+  local parsed=""
+  local src=""
+  local tmp=""
+  local -r list="${stage_dir}/install.list"
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ -n "${line}" ]] || continue
+    if ! parsed="$(hw_deploy_parse_list_line "${line}")"; then
+      echo "setup-service-apply: refusing stage list line" >&2
+      exit 2
+    fi
+    IFS=$'\t' read -r action _ dest name <<<"${parsed}"
+    if [[ -L "${dest}" ]]; then
+      echo "setup-service-apply: refusing symlink destination ${dest}" >&2
+      exit 2
+    fi
+    case "${action}" in
+      remove)
+        rm -f "${dest}"
+        ;;
+      install)
+        src="${stage_dir}/files/${name}"
+        if [[ ! -f "${src}" || -L "${src}" ]]; then
+          echo "setup-service-apply: staged file missing: ${src}" >&2
+          exit 2
+        fi
+        tmp="$(mktemp)"
+        cp "${src}" "${tmp}"
+        install -d -o root -g root -m 755 "$(dirname "${dest}")"
+        install -o root -g root -m 644 "${tmp}" "${dest}"
+        rm -f "${tmp}"
+        ;;
+      *)
+        echo "setup-service-apply: unknown stage action ${action}" >&2
+        exit 2
+        ;;
+    esac
+  done <"${list}"
+}
+
+grant_service_access() {
+  local path
+  local -a cert_paths=()
+  local -a writable_dirs=()
+  local -a writable_files=()
+
+  if [[ "${plan_service_user}" == "${plan_owner}" ]]; then
+    return 0
+  fi
+  if ! hw_deploy_tree_symlink_free "${plan_conf_dir}/certs"; then
+    echo "setup-service-apply: refusing symlink under the certificate directory" >&2
+    exit 2
+  fi
+  for path in "${plan_conf_dir}/certs/archive" "${plan_conf_dir}/certs/live"; do
+    if [[ -L "${path}" ]]; then
+      echo "setup-service-apply: refusing symlink certificate directory" >&2
+      exit 2
+    fi
+    if [[ -d "${path}" ]]; then
+      cert_paths+=("${path}")
+    fi
+  done
+  chgrp "${plan_service_group}" "${plan_conf_dir}" "${plan_scratch_dir}"
+  chmod g=x "${plan_conf_dir}" "${plan_scratch_dir}"
+  if [[ -L "${plan_conf_dir}/certs" ]]; then
+    echo "setup-service-apply: refusing symlink certificate directory" >&2
+    exit 2
+  fi
+  if [[ -d "${plan_conf_dir}/certs" ]]; then
+    chgrp "${plan_service_group}" "${plan_conf_dir}/certs"
+    chmod g+rx "${plan_conf_dir}/certs"
+  fi
+  if ((${#cert_paths[@]})); then
+    chgrp -R --no-dereference "${plan_service_group}" "${cert_paths[@]}"
+    chmod -R g+rX,o-rwx "${cert_paths[@]}"
+  fi
+  for path in logs client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
+    if [[ -L "${plan_scratch_dir}/${path}" ]]; then
+      echo "setup-service-apply: refusing symlink scratch directory" >&2
+      exit 2
+    fi
+    if [[ -d "${plan_scratch_dir}/${path}" ]]; then
+      writable_dirs+=("${plan_scratch_dir}/${path}")
+    fi
+  done
+  for path in logs/access.log logs/error.log logs/nginx.pid; do
+    if [[ -L "${plan_scratch_dir}/${path}" ]]; then
+      echo "setup-service-apply: refusing symlink scratch file" >&2
+      exit 2
+    fi
+    if [[ -e "${plan_scratch_dir}/${path}" ]]; then
+      writable_files+=("${plan_scratch_dir}/${path}")
+    fi
+  done
+  if ((${#writable_dirs[@]})); then
+    chgrp "${plan_service_group}" "${writable_dirs[@]}"
+    chmod g+rwxs "${writable_dirs[@]}"
+  fi
+  if ((${#writable_files[@]})); then
+    chgrp --no-dereference "${plan_service_group}" "${writable_files[@]}"
+    chmod g+rw "${writable_files[@]}"
+  fi
+}
+
+flag() {
+  local -r key="$1"
+  local value
+  value="$(plan_value "${key}")"
+  if ! hw_deploy_flag_ok "${value}"; then
+    echo "setup-service-apply: plan flag ${key} is not 0 or 1" >&2
+    exit 2
+  fi
+  [[ "${value}" == "1" ]]
+}
+
+apply_units() {
+  local on_deploy_changed=0
+
+  if systemctl list-unit-files nginx.service >/dev/null 2>&1; then
+    systemctl disable --now nginx.service 2>/dev/null || true
+    systemctl mask nginx.service 2>/dev/null || true
+  fi
+
+  systemctl daemon-reload
+  systemctl reset-failed home-warden-nginx.service home-warden-nginx.socket 2>/dev/null || true
+  if flag ipv6_socket_dropins_changed; then
+    systemctl stop home-warden-nginx.service home-warden-nginx.socket
+  fi
+  systemctl enable --now home-warden-nginx.socket
+  systemctl enable home-warden-nginx.service
+  systemctl enable --now home-warden-certbot.timer
+  systemctl enable --now home-warden-reload.path
+  if flag reload_watch_dropin_changed; then
+    systemctl restart home-warden-reload.path
+  fi
+  if flag pdns_enabled; then
+    systemctl enable --now home-warden-pdns-reload.path
+    if flag pdns_dropin_changed; then
+      systemctl try-restart pdns.service
+    fi
+  fi
+  if flag resolved_dropin_changed; then
+    systemctl restart systemd-resolved.service
+  fi
+  systemctl enable --now home-warden-healthcheck.timer
+  systemctl enable --now home-warden-dynamic-dns.timer
+  if flag catalog_heal_enabled; then
+    systemctl enable --now home-warden-catalog-heal.timer
+  fi
+  if flag infra_health_enabled; then
+    systemctl enable --now home-warden-infra-health.timer
+  fi
+  if flag declared_dns_enabled; then
+    if flag declared_dns_activate; then
+      systemctl enable --now home-warden-declared-dns.path
+      systemctl enable --now home-warden-declared-dns.timer
+    else
+      systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+      systemctl stop home-warden-declared-dns.service
+    fi
+  elif ! flag declared_dns_activate; then
+    if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 ||
+      systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then
+      systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+      systemctl stop home-warden-declared-dns.service
+    fi
+  fi
+  if flag client_pki_crl_enabled; then
+    systemctl enable --now home-warden-client-pki-crl.timer
+  fi
+  if flag web_ui_enabled; then
+    systemctl enable home-warden.service
+    systemctl restart home-warden.service
+  elif systemctl is-enabled --quiet home-warden.service 2>/dev/null ||
+    systemctl is-active --quiet home-warden.service 2>/dev/null; then
+    systemctl disable --now home-warden.service 2>/dev/null || true
+  fi
+
+  if flag on_deploy_changed; then
+    on_deploy_changed=1
+  fi
+  if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
+    if ((on_deploy_changed)); then
+      systemctl restart home-warden-nginx.service
+    elif flag nginx_conf_changed || flag nginx_account_changed; then
+      systemctl restart home-warden-nginx.service
+    fi
+  else
+    systemctl start home-warden-nginx.service
+  fi
+}
+
+confirm_running() {
+  local expected_ids running_ids
+  local i state restarts initial_restarts
+  local main_pid
+  local -r settle_seconds=10
+
+  initial_restarts="$(systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0)"
+  for ((i = 0; i < settle_seconds; i++)); do
+    sleep 1
+    state="$(systemctl is-active home-warden-nginx.service 2>/dev/null || true)"
+    restarts="$(systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0)"
+    if [[ "${state}" != "active" || "${restarts}" != "${initial_restarts}" ]]; then
+      echo "setup-service-apply: home-warden-nginx.service is not staying up" >&2
+      exit 1
+    fi
+  done
+  expected_ids="$(id -u "${plan_service_user}"):$(getent group "${plan_service_group}" | cut -d: -f3)"
+  running_ids=""
+  main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
+  if [[ -n "${main_pid}" && "${main_pid}" != 0 ]]; then
+    running_ids="$(ps -o uid=,gid= -p "${main_pid}" 2>/dev/null | awk '{ print $1 ":" $2 }' || true)"
+  fi
+  if [[ "${running_ids}" != "${expected_ids}" ]]; then
+    echo "setup-service-apply: nginx master runs as ${running_ids:-?}, expected ${expected_ids}" >&2
+    exit 1
+  fi
+  echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
+}
+
+load_plan
+
+case "${phase}" in
+  validate)
+    validate_nginx
+    ;;
+  apply)
+    validate_nginx
+    install_staged_files
+    grant_service_access
+    write_preview_conf_path
+    apply_units
+    confirm_running
+    ;;
+  *)
+    echo "setup-service-apply: stage phase must be validate or apply" >&2
+    exit 2
+    ;;
+esac

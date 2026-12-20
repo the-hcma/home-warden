@@ -27,7 +27,7 @@ Systemd-managed **nginx** reverse proxy + certbot runner for home services.
 ~/work/ai/repository-helpers/scripts/dev/start-development --worktree <stack-name> --no-interactive
 ```
 
-- **`--refresh`** (first): syncs `main` (marker-aware; this repo is `gh-stack`), prunes merged worktrees and branches, pulls latest `main`, then exits.
+- **`--refresh`** (first): syncs `main` (marker-aware; this repo is `gh-stack`), prunes merged worktrees and branches, pulls latest `main`, then exits. Calling this repository's `scripts/deploy` from that refresh is [repository-helpers#1026](https://github.com/the-hcma/repository-helpers/issues/1026); until that lands, `--refresh` pulls and does not deploy.
 - **plain / `--worktree`** (second): repeats sync/cleanup, then creates or resumes a worktree under `.worktrees/<stack-name>-wt`.
 - AI agents must always pass **`--no-interactive`** and an explicit **`--worktree`** name.
 - Do not manually create worktrees — `start-development` is the single entry point for new work.
@@ -264,8 +264,12 @@ Client certificates for mTLS (the catalog's `client_cert` fields) come from a CA
 # Config syntax (when nginx is installed):
 nginx -t -c "$PWD/nginx/nginx.conf"
 
-# Host install (prompts for sudo; validates nginx -t before start):
+# One-time privileged install (interactive sudo): service account, root-owned deploy helper, sudoers rule.
+./scripts/setup-service --install-sudoers
+
+# Later deploys need no password. A missing helper or sudoers rule fails fast and names --install-sudoers.
 ./scripts/setup-service
+./scripts/deploy
 
 # Org practices:
 ~/work/ai/repository-helpers/scripts/github-repo-lint --repo the-hcma/home-warden --suggest

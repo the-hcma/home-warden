@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# scripts/lib/deploy-stage — checks the unprivileged deploy stage before the
+# root helper installs it. Sourced by scripts/setup-service and by the installed
+# copy of scripts/setup-service-apply. The stage is writable by the operator, so
+# every path and name is checked here before root touches /etc or systemd.
+
+# hw_deploy_abs_path_ok <path> — absolute, canonical, no newline, no shell
+# metacharacters that setup-service already refuses in unit paths. Rejects ".",
+# "..", empty segments, and a trailing slash so a home-prefix check cannot be
+# escaped with a path the kernel would resolve elsewhere.
+hw_deploy_abs_path_ok() {
+  local -r path="${1:-}"
+  local segment
+  local -a segments=()
+
+  [[ "${path}" == /* ]] || return 1
+  [[ "${path}" != *$'\n'* ]] || return 1
+  [[ "${path}" != */ ]] || return 1
+  [[ "${path}" != *//* ]] || return 1
+  [[ "${path}" =~ ^[A-Za-z0-9._/@:+,=~\ -]+$ ]] || return 1
+  IFS=/ read -r -a segments <<<"${path#/}"
+  for segment in "${segments[@]}"; do
+    [[ -n "${segment}" ]] || return 1
+    [[ "${segment}" != "." && "${segment}" != ".." ]] || return 1
+  done
+}
+
+# hw_deploy_account_ok <name>
+hw_deploy_account_ok() {
+  local -r name="${1:-}"
+  [[ "${name}" =~ ^[a-z_][a-z0-9_-]*$ ]]
+}
+
+# Destinations the apply helper may write or remove. Unit basenames must also
+# match home-warden-*. Drop-ins and the logrotate file are exact paths.
+hw_deploy_dest_allowed() {
+  local -r dest="${1:-}"
+
+  case "${dest}" in
+    /etc/systemd/system/home-warden-nginx.service.d/home-warden-ipv6.conf) return 0 ;;
+    /etc/systemd/system/home-warden-nginx.socket.d/home-warden-ipv6.conf) return 0 ;;
+    /etc/systemd/system/home-warden-reload.path.d/home-warden-client-pki.conf) return 0 ;;
+    /etc/systemd/system/pdns.service.d/home-warden.conf) return 0 ;;
+    /etc/systemd/resolved.conf.d/home-warden-local-zones.conf) return 0 ;;
+    /etc/logrotate.d/home-warden) return 0 ;;
+  esac
+  if [[ "${dest}" =~ ^/etc/systemd/system/home-warden-[A-Za-z0-9@._-]+\.(service|socket|timer|path)$ ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# hw_deploy_flag_ok <value> — plan flags are 0 or 1.
+hw_deploy_flag_ok() {
+  [[ "${1:-}" == "0" || "${1:-}" == "1" ]]
+}
+
+# hw_deploy_parse_list_line <line> — print action, mode, dest and name.
+# Install records are "install<TAB>644<TAB>dest<TAB>name". Remove records are
+# "remove<TAB>-<TAB>dest<TAB>-". Returns 1 when the line is not one of those.
+hw_deploy_parse_list_line() {
+  local -r line="${1:-}"
+  local action=""
+  local dest=""
+  local extra=""
+  local mode=""
+  local name=""
+
+  IFS=$'\t' read -r action mode dest name extra <<<"${line}"
+  [[ -z "${extra}" ]] || return 1
+  case "${action}" in
+    install)
+      [[ "${mode}" == "644" ]] || return 1
+      hw_deploy_dest_allowed "${dest}" || return 1
+      hw_deploy_stage_name_ok "${name}" || return 1
+      ;;
+    remove)
+      [[ "${mode}" == "-" && "${name}" == "-" ]] || return 1
+      hw_deploy_dest_allowed "${dest}" || return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  printf '%s\t%s\t%s\t%s\n' "${action}" "${mode}" "${dest}" "${name}"
+}
+
+# hw_deploy_path_symlink_free <path> — 0 when the path is canonical and no
+# existing component, including the path itself, is a symlink. A missing tail
+# is allowed so a not-yet-created directory can still be checked.
+hw_deploy_path_symlink_free() {
+  local -r path="${1:-}"
+  local prefix=""
+  local segment
+  local -a segments=()
+
+  hw_deploy_abs_path_ok "${path}" || return 1
+  IFS=/ read -r -a segments <<<"${path#/}"
+  for segment in "${segments[@]}"; do
+    prefix="${prefix}/${segment}"
+    [[ ! -L "${prefix}" ]] || return 1
+  done
+}
+
+# hw_deploy_plan_get <plan-file> <key> — print the value of the first matching
+# key. Returns 1 when the key is absent. Does not evaluate the file. A symlink
+# is refused: the caller would otherwise read whatever the link points at.
+hw_deploy_plan_get() {
+  local -r plan="$1"
+  local -r key="$2"
+  local line
+  local name
+  local value
+
+  [[ -f "${plan}" && ! -L "${plan}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ "${line}" == *=* ]] || continue
+    name="${line%%=*}"
+    value="${line#*=}"
+    if [[ "${name}" == "${key}" ]]; then
+      printf '%s\n' "${value}"
+      return 0
+    fi
+  done <"${plan}"
+  return 1
+}
+
+# hw_deploy_stage_name_ok <name> — a single path segment inside the stage.
+hw_deploy_stage_name_ok() {
+  local -r name="${1:-}"
+  [[ "${name}" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+# hw_deploy_tree_symlink_free <path> — 0 when the path and every entry under it
+# are free of symlinks. A missing path is free. find -P does not follow links.
+hw_deploy_tree_symlink_free() {
+  local -r root="${1:-}"
+  local found=""
+
+  hw_deploy_path_symlink_free "${root}" || return 1
+  [[ -d "${root}" ]] || return 0
+  found="$(find -P "${root}" -type l -print -quit)"
+  [[ -z "${found}" ]]
+}

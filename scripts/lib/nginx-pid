@@ -6,9 +6,8 @@
 # only *creation* sets the owner — a later root-run `-t` just truncates an
 # existing file and keeps root ownership. Several call sites run `nginx -t` as
 # root against the same ${scratch_dir}/logs/nginx.pid the live, unprivileged
-# home-warden-nginx.service writes on every start: scripts/setup-service's
-# validate_nginx_config, scripts/on-deploy's sudo -n nginx -t, and
-# home-warden-reload.service's whole-process-as-root nginx -t (via
+# home-warden-nginx.service writes on every start: the deploy helper's
+# nginx -T, and home-warden-reload.service's whole-process-as-root nginx -t (via
 # scripts/nginx-test-and-reload). Left root-owned, the next home-warden-nginx.service
 # start hits "permission denied" on its own pid file and crash-loops
 # (Restart=on-failure). Call this right after every such nginx -t succeeds.
@@ -19,12 +18,19 @@
 # service's Group= (defaults to OWNER when the service still runs as OWNER).
 
 # hw_fix_nginx_pid_ownership <scratch_dir> <owner> [group]
+# Refuses a symlink scratch directory, logs directory, or pid file: chown and
+# chmod follow a symlink and would change whatever it points at.
 hw_fix_nginx_pid_ownership() {
   local -r scratch_dir="$1"
   local -r owner="$2"
   local -r group="${3:-$2}"
-  local -r pid_file="${scratch_dir}/logs/nginx.pid"
+  local -r logs_dir="${scratch_dir}/logs"
+  local -r pid_file="${logs_dir}/nginx.pid"
 
+  if [[ -L "${scratch_dir}" || -L "${logs_dir}" || -L "${pid_file}" ]]; then
+    echo "nginx-pid: refusing symlink pid path ${pid_file}" >&2
+    return 1
+  fi
   [[ -f "${pid_file}" ]] || return 0
   if [[ "$(id -u)" -eq 0 ]]; then
     chown "${owner}:${group}" "${pid_file}"

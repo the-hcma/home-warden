@@ -6,7 +6,7 @@ Target: **Ubuntu 26**, **nginx 1.28.3**, systemd **259+** (machine-id `Condition
 
 ## One-shot install
 
-`scripts/setup-service` owns the full bring-up: designated-host check, sudo prompt, package/conf checks, scratch layout, **`sudo nginx -t`**, optional `scripts/on-deploy`, unit install, mask distro nginx, enable socket + certbot/healthcheck timers + conf watch, and start the service (refuses to start if validation fails).
+`scripts/setup-service` owns the full bring-up: designated-host check, package/conf checks, scratch layout, nginx validation through the root-owned deploy helper, optional `scripts/on-deploy`, unit install, mask distro nginx, enable socket + certbot/healthcheck timers + conf watch, and start the service (refuses to start if validation fails). The first install is interactive: `./scripts/setup-service --install-sudoers` creates the service account, installs the helper outside the checkout, and writes a sudoers rule that grants exactly that no-argument helper. Later runs, including `scripts/deploy`, stage the units and call the helper with `sudo -n`. A missing helper or rule fails fast, names `--install-sudoers`, and changes nothing under `/etc`.
 
 home-warden only ever acts on the one host it has been explicitly pinned to (see [Designated host](#designated-host) below). On the intended host, for the first install:
 
@@ -16,23 +16,25 @@ home-warden only ever acts on the one host it has been explicitly pinned to (see
    ./scripts/bootstrap
    ```
 
-2. **Create the nginx service account.** nginx runs as its own locked `home-warden-nginx` system account, never as you. `setup-service` creates it for you in the next step; read [nginx service account](#nginx-service-account) for why, and for the exact commands if you'd rather create and inspect it by hand first.
+2. **Create the nginx service account.** nginx runs as its own locked `home-warden-nginx` system account, never as you. `setup-service --install-sudoers` creates it for you in the next step; read [nginx service account](#nginx-service-account) for why, and for the exact commands if you'd rather create and inspect it by hand first.
 
 3. **Install and start:**
 
    ```bash
    # Optional: set conf path if not at ~/home/nginx/conf/nginx.conf
    # export HOME_NGINX_CONF=/path/to/nginx/conf/nginx.conf
-   ./scripts/setup-service --confirm-host   # or omit and answer the interactive prompt
+   ./scripts/setup-service --confirm-host --install-sudoers   # or omit --confirm-host and answer the interactive prompt
    ```
 
 4. **Verify** as in [nginx service account](#verify).
 
-Subsequent runs on the same host need no flag:
+Subsequent runs on the same host need no flag and no password, once `--install-sudoers` has been done:
 
 ```bash
 ./scripts/setup-service
 ```
+
+Upgrading the privileged helper, its libraries, or the sudoers rule is the same interactive step: re-run `./scripts/setup-service --install-sudoers`. An unattended deploy does not rewrite those root-owned files. Changing `SCRATCH_DIR`, `CONF_DIR`, or `CLIENT_PKI_KEY_SECRET_FILE` also needs that step again, because the helper trusts only the paths recorded in the root-owned deploy marker. Those paths are stored canonical, and the helper refuses a `.` or `..` segment and refuses a symlink on the scratch directory, the conf directory, the nginx config, the stage, or a certificate directory it would otherwise chown.
 
 ## Designated host
 
@@ -333,7 +335,7 @@ systemctl status home-warden-nginx.socket home-warden-nginx.service \
 | `home-warden-client-pki-crl.timer` | Daily 04:45 → re-sign the client CA's CRL; installed once the store has a CA ([docs/client-pki.md](./client-pki.md)) | `systemctl list-timers home-warden-client-pki-crl.timer`; `sudo systemctl start home-warden-client-pki-crl.service` |
 | `home-warden-client-pki-crl.service` | Oneshot `scripts/client-pki crl` (no `[Install]`) | Activated by the timer or manual `start` |
 
-`setup-service` also installs a root-owned `/usr/local/sbin/home-warden-nginx-test-candidate` helper, `/usr/local/libexec/home-warden/host-guard`, the matching `/etc/sudoers.d/home-warden-nginx-test` rule, and the root-owned `/usr/local/etc/home-warden-preview-conf-path` marker that records the one preview candidate path the helper is allowed to test. The web UI backend may only run that exact command via `sudo -n`; both the backend and the helper read the candidate path from the same marker file, so changing `SCRATCH_DIR` means re-running `setup-service` to refresh that single source of truth. Until `setup-service` installs or refreshes those files on the designated host, the UI can still render diffs but `nginx -t` remains unavailable and Apply stays blocked.
+`setup-service --install-sudoers` also installs a root-owned `/usr/local/sbin/home-warden-nginx-test-candidate` helper, `/usr/local/libexec/home-warden/host-guard`, the matching `/etc/sudoers.d/home-warden-nginx-test` rule, the deploy helper `/usr/local/libexec/home-warden/setup-service-apply`, `/etc/sudoers.d/home-warden-deploy`, and the root-owned `/usr/local/etc/home-warden-preview-conf-path` marker that records the one preview candidate path the helper is allowed to test. The web UI backend may only run that exact command via `sudo -n`; both the backend and the helper read the candidate path from the same marker file, so changing `SCRATCH_DIR` means re-running `setup-service` to refresh that single source of truth. Until `setup-service` installs or refreshes those files on the designated host, the UI can still render diffs but `nginx -t` remains unavailable and Apply stays blocked.
 
 Logs (also listed above):
 

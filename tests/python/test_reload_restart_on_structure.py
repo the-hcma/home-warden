@@ -289,9 +289,9 @@ def test_saving_creates_a_missing_directory_and_an_unwritable_state_file_is_a_fa
 
 def test_setup_service_records_the_listens_once_the_service_runs_and_the_unit_carries_scratch_dir() -> None:
     text = (ROOT / "scripts" / "setup-service").read_text()
-    assert text.index("    confirm_running\n") < text.index("hw_nginx_record_listens")
-    assert "if ! sudo nginx -p" in text and "-T -c" in text, (
-        "needs sudo for the served config, and must not abort setup"
+    assert text.index("run_deploy_helper apply") < text.index("hw_nginx_record_listens")
+    assert 'hw_nginx_record_listens "${scratch_dir}" <"${stage_dir}/nginx.dump"' in text, (
+        "records the dump the deploy helper already validated, and must not abort setup"
     )
     unit = (ROOT / "etc" / "systemd" / "home-warden-pdns-reload.service").read_text()
     assert "Environment=SCRATCH_DIR=@@SCRATCH_DIR@@" in unit

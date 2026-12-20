@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Unattended deploy entry for home-warden.
+#
+# start-development --refresh calls this once the repository opts out of the
+# generic setup-service (the-hcma/repository-helpers#1026). It runs the same
+# scripts/setup-service path an operator uses after the one-time
+# --install-sudoers step: no prompt, and a missing sudoers rule fails fast.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+exec "${script_dir}/setup-service" "$@"
