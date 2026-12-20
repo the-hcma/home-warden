@@ -834,7 +834,7 @@ def send_mail(
     if not stripped.endswith(footer):
         body = footer if stripped == "" else stripped + "\n\n" + footer
     if rich and footer not in rich:
-        rich = rich + "<p>%s</p>" % html.escape(footer)
+        rich = rich + '<p style="background:#ffffff;color:#1f2328">%s</p>' % html.escape(footer)
     msg = email.message.EmailMessage()
     mailbox_host = socket.gethostname().strip() or "localhost"
     msg["From"] = _format_from_header("Home Warden (%s)" % host, "home-warden@%s" % mailbox_host)

@@ -422,6 +422,7 @@ def test_the_mail_is_multipart_with_plain_text_first_and_a_coloured_diff(tmp_pat
     assert "Host: host1" in text and "Pull request: #88 https://x/pull/88" in text and "+192.0.2.2" in text
     assert "Sent by: Home Warden on " in text and "declared DNS (change)" in text
     assert "declared DNS (change)" in page
+    assert 'background:#ffffff;color:#1f2328">Sent by: Home Warden on ' in page
     assert "background:#e6ffec;color:#116329" in page and "background:#ffebe9;color:#82071e" in page
     assert "background:#fff8c5;color:#1f2328" in page and "&lt;boom&gt; &amp; more" in page
     assert '<a href="https://x/pull/88"' not in text and '<a href="https://x/pull/88">#88</a>' in page

@@ -29,6 +29,11 @@ if command -v timeout >/dev/null 2>&1; then
 fi
 fqdn="${fqdn:-example.com}"
 FROM="${SURE_REMINDER_FROM:-sure-reminder@${fqdn}}"
+# A display-name From still yields the bare mailbox for the header.
+if [[ "${FROM}" =~ \<([^[:space:]\<\>]+)\> ]]; then
+  FROM="${BASH_REMATCH[1]}"
+fi
+readonly FROM
 short_host="${fqdn%%.*}"
 readonly short_host
 from_header="\"Home Warden (${short_host})\" <${FROM}>"

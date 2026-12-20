@@ -87,6 +87,31 @@ def test_hostname_timeout_falls_back_to_example_com(tmp_path: Path) -> None:
     assert "Sent by: Home Warden on example · sure reminder (monthly)" in mailed
 
 
+def test_a_display_name_from_override_keeps_only_the_bare_mailbox(tmp_path: Path) -> None:
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    captured = tmp_path / "mail.out"
+    (stubs / "sendmail").write_text(
+        f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{shlex.quote(str(captured))}\nexit 0\n"
+    )
+    (stubs / "hostname").write_text("#!/usr/bin/env bash\necho reminder.host.test\n")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+
+    result = subprocess.run(
+        [str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=_base_env(stubs, {"SURE_REMINDER_FROM": "Ops <ops@example.com>"}),
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    mailed = captured.read_text()
+    assert 'From: "Home Warden (reminder)" <ops@example.com>' in mailed
+    assert "Ops <ops@example.com>" not in mailed
+
+
 def test_missing_recipient_fails(tmp_path: Path) -> None:
     stubs = tmp_path / "bin"
     stubs.mkdir()

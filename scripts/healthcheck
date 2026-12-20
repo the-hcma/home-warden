@@ -112,6 +112,11 @@ if [[ -z "${email_from}" ]]; then
   host_f="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo localhost)"
   email_from="home-warden@${host_f}"
 fi
+# A display-name From still yields the bare mailbox for the envelope and the header.
+if [[ "${email_from}" =~ \<([^[:space:]\<\>]+)\> ]]; then
+  email_from="${BASH_REMATCH[1]}"
+fi
+readonly email_from
 mail_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
 mail_host="${mail_host%%.*}"
 readonly mail_host

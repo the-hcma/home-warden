@@ -309,3 +309,11 @@ def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(
     assert from_header.endswith("<home-warden@example.com>")
     assert "Sent by: Home Warden on " in mail
     assert "healthcheck (UNHEALTHY)" in mail
+
+
+def test_a_display_name_email_from_keeps_only_the_bare_mailbox(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_EMAIL_FROM": "Ops <ops@example.com>"})
+    assert run.mail is not None
+    assert 'From: "Home Warden (' in run.mail
+    assert "<ops@example.com>" in run.mail
+    assert "Ops <ops@example.com>" not in run.mail

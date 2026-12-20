@@ -3301,6 +3301,7 @@ class Apply(GateCase):
         self.assertNotIn("<2>", page)
         self.assertIn("background:#e6ffec", page)  # an added line
         self.assertIn("background:#ffebe9", page)  # a removed line
+        self.assertIn('background:#ffffff;color:#1f2328">Sent by: Home Warden on ', page)
 
     def test_a_removed_line_that_starts_with_two_dashes_is_kept_in_the_diff(self):
         self.change({"dhcp/dhcpd.conf": "ok 1\n-- two dashes\n"})
