@@ -139,7 +139,7 @@ def put_smtp_settings(body: SmtpConfigIn) -> SmtpConfigOut:
         saved = save_smtp_config(
             SmtpConfigUpdate(
                 from_address=body.from_address,
-                from_display_name=_resolved_display_name(body),
+                from_display_name=body.from_display_name,
                 host=body.host,
                 mail_domain=body.mail_domain,
                 password=password,

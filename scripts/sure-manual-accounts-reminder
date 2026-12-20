@@ -39,14 +39,54 @@ if [[ -z "${short_host}" ]]; then
   short_host="localhost"
 fi
 readonly short_host
+
+bare_mailbox_from() {
+  local -r value="$1"
+  local char
+  local close_at=-1
+  local escaped=0
+  local i
+  local in_quotes=0
+  local open_at=-1
+  local -r length="${#value}"
+
+  for ((i = 0; i < length; i++)); do
+    char="${value:i:1}"
+    if ((escaped)); then
+      escaped=0
+      continue
+    fi
+    if ((in_quotes)) && [[ "${char}" == "\\" ]]; then
+      escaped=1
+      continue
+    fi
+    if [[ "${char}" == '"' ]]; then
+      if ((in_quotes)); then
+        in_quotes=0
+      else
+        in_quotes=1
+      fi
+      continue
+    fi
+    if ((!in_quotes)) && [[ "${char}" == "<" ]]; then
+      open_at="${i}"
+      close_at=-1
+    elif ((!in_quotes)) && [[ "${char}" == ">" ]] && ((open_at >= 0)); then
+      close_at="${i}"
+    fi
+  done
+
+  if ((open_at >= 0 && close_at > open_at)); then
+    printf '%s' "${value:open_at + 1:close_at - open_at - 1}"
+  else
+    printf '%s' "${value}"
+  fi
+}
+
 FROM="${SURE_REMINDER_FROM:-sure-reminder@${fqdn}}"
 # A display-name From still yields the bare mailbox for the header.
-# Use the last angle pair so a display name that itself contains <legacy@example.com>
-# does not become the sender. A quoted local part with no angle brackets stays unchanged.
-if [[ "${FROM}" == *"<"*">"* ]]; then
-  FROM="${FROM##*<}"
-  FROM="${FROM%%>*}"
-fi
+# Only an unquoted angle pair is the wrapper, so a quoted local part may contain < or >.
+FROM="$(bare_mailbox_from "${FROM}")"
 readonly FROM
 from_header="\"Home Warden (${short_host})\" <${FROM}>"
 readonly from_header

@@ -140,6 +140,28 @@ def test_put_smtp_settings_accepts_a_quoted_bare_mailbox(tmp_path: Path) -> None
     assert response.json()["from_address"] == quoted
 
 
+def test_put_smtp_settings_accepts_a_quoted_mailbox_with_angle_brackets(tmp_path: Path) -> None:
+    client = make_client()
+    quoted = '"ops<team>"@example.com'
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        response = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": quoted,
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert response.status_code == 200
+    assert response.json()["from_address"] == quoted
+
+
 def test_put_smtp_settings_rejects_a_from_address_with_trailing_text(tmp_path: Path) -> None:
     client = make_client()
     with (

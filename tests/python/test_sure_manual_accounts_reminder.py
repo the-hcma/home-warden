@@ -167,6 +167,30 @@ def test_a_quoted_local_part_survives_from_extraction(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     mailed = captured.read_text()
     assert '<"ops team"@example.com>' in mailed
+
+
+def test_a_quoted_local_part_with_angle_brackets_survives_from_extraction(tmp_path: Path) -> None:
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    captured = tmp_path / "mail.out"
+    (stubs / "sendmail").write_text(
+        f"#!/usr/bin/env bash\nset -uo pipefail\ncat >{shlex.quote(str(captured))}\nexit 0\n"
+    )
+    (stubs / "hostname").write_text("#!/usr/bin/env bash\necho reminder.host.test\n")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+
+    result = subprocess.run(
+        [str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=_base_env(stubs, {"SURE_REMINDER_FROM": 'Ops <"ops<team>"@example.com>'}),
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    mailed = captured.read_text()
+    assert '<"ops<team>"@example.com>' in mailed
     assert "Ops <" not in mailed
 
 

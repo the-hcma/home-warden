@@ -80,13 +80,12 @@ def is_bare_from_address(value: str) -> bool:
     ``parseaddr`` may rewrite a quoted pair, and it also drops unquoted whitespace,
     so ``alerts@example.com garbage`` would otherwise be saved and later sent as
     ``alerts@example.comgarbage``. A bare mailbox must match the parser output, or
-    differ from it only by quoted-pair unescaping. Angle-addr forms such as
-    ``<alerts@example.com>`` parse with an empty display name and are rejected here.
+    differ from it only by quoted-pair unescaping. Angle brackets inside a quoted
+    local part stay part of the mailbox. Angle-addr forms such as
+    ``<alerts@example.com>`` do not match the parser output and are rejected here.
     """
     trimmed = value.strip()
     if trimmed == "" or has_line_break(trimmed):
-        return False
-    if "<" in trimmed or ">" in trimmed:
         return False
     if _has_unquoted_whitespace(trimmed):
         return False

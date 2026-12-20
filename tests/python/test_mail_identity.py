@@ -59,6 +59,7 @@ def test_is_bare_from_address_accepts_a_quoted_pair_and_rejects_display_names() 
     assert is_bare_from_address('"a\\ b"@example.com') is True
     assert is_bare_from_address("alerts@example.com") is True
     assert is_bare_from_address('"ops team"@example.com') is True
+    assert is_bare_from_address('"ops<team>"@example.com') is True
     assert is_bare_from_address("Ops <alerts@example.com>") is False
     assert is_bare_from_address("<alerts@example.com>") is False
     assert is_bare_from_address("Home Warden") is False

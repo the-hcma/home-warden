@@ -428,3 +428,14 @@ def test_a_quoted_local_part_survives_from_extraction(tmp_path: Path) -> None:
     assert run.mail is not None
     assert '<"ops team"@example.com>' in run.mail
     assert "Ops <" not in run.mail
+
+
+def test_a_quoted_local_part_with_angle_brackets_survives_from_extraction(tmp_path: Path) -> None:
+    run = _run(
+        tmp_path,
+        ["35", "35", "35"],
+        {"HEALTHCHECK_EMAIL_FROM": 'Ops <"ops<team>"@example.com>'},
+    )
+    assert run.mail is not None
+    assert '<"ops<team>"@example.com>' in run.mail
+    assert "Ops <" not in run.mail
