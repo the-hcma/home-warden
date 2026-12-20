@@ -17,6 +17,8 @@ import ssl
 from dataclasses import dataclass
 from email.message import EmailMessage
 
+from app.mail_identity import bare_from_address, format_from_header, resolve_from_display_name
+
 _SMTP_TIMEOUT_SECONDS = 10.0
 
 
@@ -85,9 +87,13 @@ def build_message(
     subject: str,
     body: str,
     to_address: str,
+    from_display_name: str = "",
 ) -> EmailMessage:
     message = EmailMessage()
-    message["From"] = from_address
+    message["From"] = format_from_header(
+        display_name=resolve_from_display_name(from_display_name),
+        from_address=from_address,
+    )
     message["To"] = to_address
     message["Subject"] = subject
     message.set_content(body)
@@ -112,7 +118,7 @@ def send_email(params: SmtpConnectionParams, message: EmailMessage) -> SmtpDeliv
             smtp.starttls()
             smtp.ehlo()
         _maybe_login(smtp, params)
-        refused = smtp.send_message(message)
+        refused = smtp.send_message(message, from_addr=bare_from_address(params.from_address))
         if refused:
             raise smtplib.SMTPRecipientsRefused(refused)
         smtp_code = smtp.smtp_data_code

@@ -52,6 +52,16 @@ def test_save_and_load_round_trips(tmp_path: Path) -> None:
     assert load_smtp_config(path) == saved
 
 
+def test_save_and_load_round_trips_the_display_name(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    saved = save_smtp_config(_update(from_display_name="House Warden"), path)
+    assert saved.from_display_name == "House Warden"
+    loaded = load_smtp_config(path)
+    assert loaded is not None
+    assert loaded.from_display_name == "House Warden"
+    assert loaded.from_address == "alerts@example.com"
+
+
 def test_save_smtp_config_is_chmod_600(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     save_smtp_config(_update(), path)
@@ -71,6 +81,16 @@ def test_save_smtp_config_preserves_other_top_level_keys(tmp_path: Path) -> None
     # module's own reader (not home_warden_config's) could silently
     # corrupt the fqdn value another loader depends on.
     assert load_config(path) == HomeWardenConfig(fqdn="warden.example.com")
+
+
+def test_save_smtp_config_none_display_name_keeps_the_stored_name(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    save_smtp_config(_update(from_display_name="House Warden"), path)
+
+    resaved = save_smtp_config(_update(from_display_name=None, from_address="other@example.com"), path)
+
+    assert resaved.from_display_name == "House Warden"
+    assert resaved.from_address == "other@example.com"
 
 
 def test_save_smtp_config_none_password_keeps_existing_for_the_same_relay(tmp_path: Path) -> None:

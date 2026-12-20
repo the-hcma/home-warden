@@ -333,6 +333,21 @@ class Check(GateCase):
         self.assertEqual(self.mail_count(), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
 
+    def test_a_queued_non_string_body_is_dropped_and_later_mail_still_sends(self):
+        import json
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "pending-mail"), "w") as handle:
+            handle.write(json.dumps({"subject": "damaged", "body": None}) + "\n")
+            handle.write(json.dumps({"subject": "queued", "body": "retry me"}) + "\n")
+        code, out = self.gate(HOME_WARDENETTE_GIT_DIR=os.path.join(self.tmp, "nope.git"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HOME_WARDENETTE_GIT_FAILED", out)
+        self.assertEqual(self.mail_count(), 1)
+        with open(self.mails) as handle:
+            self.assertIn("retry me", handle.read())
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pending-mail")))
+
     def test_mail_flush_stops_when_the_budget_is_exhausted(self) -> None:
         # #328 finding 2: a long queue must not hold the lock for minutes; leftover mails stay for the next run.
         # Drive the clock in-process: no sleep stubs (those race CI load and orphan pipe holders on timeout).
@@ -3288,7 +3303,11 @@ class Apply(GateCase):
             raw = handle.read().split("\n----\n")[0]
         message = email.message_from_string(raw)
         self.assertEqual(message.get_content_type(), "multipart/alternative")
+        self.assertIn("Home Warden (", message["From"])
+        self.assertIn("<home-warden@", message["From"])
         parts = {part.get_content_type(): payload_text(part) for part in parts_of(message)}
+        self.assertIn("Sent by: Home Warden on ", parts["text/plain"])
+        self.assertIn("home-wardenette (", parts["text/plain"])
         self.assertIn("+ok <2> & more", parts["text/plain"])
         self.assertNotIn("index ", parts["text/plain"])
         self.assertIn("### dhcp/dhcpd.conf", parts["text/plain"])
@@ -3297,6 +3316,7 @@ class Apply(GateCase):
         self.assertNotIn("<2>", page)
         self.assertIn("background:#e6ffec", page)  # an added line
         self.assertIn("background:#ffebe9", page)  # a removed line
+        self.assertIn('background:#ffffff;color:#1f2328">Sent by: Home Warden on ', page)
 
     def test_a_removed_line_that_starts_with_two_dashes_is_kept_in_the_diff(self):
         self.change({"dhcp/dhcpd.conf": "ok 1\n-- two dashes\n"})

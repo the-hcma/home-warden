@@ -103,12 +103,15 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable
+from email.headerregistry import Address
+from email.utils import parseaddr
 from typing import IO, Any
 
 # flock(LOCK_NB) reports these when another holder has the lock. Anything else (ENOLCK, …) is a real failure.
@@ -795,6 +798,26 @@ def live_dns(cfg):
     return (2 if status == 1 else status), out
 
 
+def _format_from_header(display_name: str, from_address: str) -> str:
+    """Return a From header with a display name. Stdlib only, matching app.mail_identity."""
+    _parsed_name, parsed_address = parseaddr(from_address.strip())
+    address = parsed_address.strip()
+    if address == "" or "@" not in address:
+        raise ValueError("Expected a bare from address")
+    formatted = str(Address(display_name=display_name, addr_spec="noreply@example.com"))
+    suffix = "<noreply@example.com>"
+    if not formatted.endswith(suffix):
+        raise ValueError("Expected a formatted from display name")
+    return "%s<%s>" % (formatted[: -len(suffix)], address)
+
+
+def _short_hostname() -> str:
+    short_host = socket.gethostname().strip().split(".", 1)[0]
+    if short_host == "":
+        return "localhost"
+    return short_host
+
+
 def send_mail(
     cfg: dict[str, Any],
     subject: str,
@@ -805,7 +828,18 @@ def send_mail(
     """Hand one mail to sendmail. With `rich` (an HTML body) the mail is multipart/alternative, the plain text first.
     `timeout` is the per-message sendmail wait. On expiry the whole process group is ended (same as pull git), so a forked
     helper that keeps a pipe open cannot outlive the send; flush_mail reserves `_MAIL_SEND_CLEANUP_SEC` for that kill."""
+    if not isinstance(body, str):
+        raise TypeError("Expected a string body, got %s" % type(body).__name__)
+    host = _short_hostname()
+    footer = "Sent by: Home Warden on %s · home-wardenette (%s)" % (host, subject)
+    stripped = body.rstrip("\n")
+    if not stripped.endswith(footer):
+        body = footer if stripped == "" else stripped + "\n\n" + footer
+    if rich and footer not in rich:
+        rich = rich + '<p style="background:#ffffff;color:#1f2328">%s</p>' % html.escape(footer)
     msg = email.message.EmailMessage()
+    mailbox_host = socket.gethostname().strip() or "localhost"
+    msg["From"] = _format_from_header("Home Warden (%s)" % host, "home-warden@%s" % mailbox_host)
     msg["To"], msg["Subject"] = cfg["mail_to"], subject
     if rich:
         # Bytes with an explicit charset and quoted-printable: a str would be normalised (a lone \r in a changed line would become a newline).

@@ -3,7 +3,7 @@
 #
 # Env (override via ~/.config/home-warden-healthcheck.env):
 #   HEALTHCHECK_EMAIL_TO     required for mail (no default — set locally)
-#   HEALTHCHECK_EMAIL_FROM   default: home-warden@$(hostname -f)
+#   HEALTHCHECK_EMAIL_FROM   default: home-warden@$(hostname -f); the From header adds the display name Home Warden (<host>)
 #   HEALTHCHECK_HOST         default: app.example.com (SNI / Host for local probe)
 #   HEALTHCHECK_URL_PATH     default: /
 #   HEALTHCHECK_TIMEOUT_SEC  default: 5 (whole HTTPS probe)
@@ -108,10 +108,62 @@ if ! hw_host_guard_enforce "healthcheck"; then
   exit 0
 fi
 
+bare_mailbox_from() {
+  local -r value="$1"
+  local char
+  local close_at=-1
+  local escaped=0
+  local i
+  local in_quotes=0
+  local open_at=-1
+  local -r length="${#value}"
+
+  for ((i = 0; i < length; i++)); do
+    char="${value:i:1}"
+    if ((escaped)); then
+      escaped=0
+      continue
+    fi
+    if ((in_quotes)) && [[ "${char}" == "\\" ]]; then
+      escaped=1
+      continue
+    fi
+    if [[ "${char}" == '"' ]]; then
+      if ((in_quotes)); then
+        in_quotes=0
+      else
+        in_quotes=1
+      fi
+      continue
+    fi
+    if ((!in_quotes)) && [[ "${char}" == "<" ]]; then
+      open_at="${i}"
+      close_at=-1
+    elif ((!in_quotes)) && [[ "${char}" == ">" ]] && ((open_at >= 0)); then
+      close_at="${i}"
+    fi
+  done
+
+  if ((open_at >= 0 && close_at > open_at)); then
+    printf '%s' "${value:open_at + 1:close_at - open_at - 1}"
+  else
+    printf '%s' "${value}"
+  fi
+}
+
 if [[ -z "${email_from}" ]]; then
   host_f="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo localhost)"
   email_from="home-warden@${host_f}"
 fi
+# A display-name From still yields the bare mailbox for the envelope and the header.
+# Only an unquoted angle pair is the wrapper, so a quoted local part may contain < or >.
+email_from="$(bare_mailbox_from "${email_from}")"
+readonly email_from
+mail_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
+mail_host="${mail_host%%.*}"
+readonly mail_host
+from_header="\"Home Warden (${mail_host})\" <${email_from}>"
+readonly from_header
 
 if [[ ! "${resend_sec}" =~ ^[0-9]+$ ]]; then
   resend_sec=1800
@@ -397,16 +449,39 @@ write_state() {
   mv -f "${tmp}" "${state_file}"
 }
 
+send_mail_with_display_name() {
+  local -r subject="${1}"
+  local -r body="${2}"
+  local mail_help
+  mail_help="$(mail --help 2>&1 || true)"
+  if [[ "${mail_help}" == *"--append"* || "${mail_help}" == *"--return-address"* ]]; then
+    # mailutils: -r is the envelope return address; -a appends the From header.
+    printf '%s\n' "${body}" \
+      | mail -s "${subject}" -r "${email_from}" -a "From: ${from_header}" "${email_to}"
+    return
+  fi
+  # bsd-mailx: -r sets the message From and a stripped envelope. -a would add a second From.
+  printf '%s\n' "${body}" \
+    | mail -s "${subject}" -r "${from_header}" "${email_to}"
+}
+
 send_mail() {
   local subject=$1
   local body=$2
+  local trigger="alert"
+  if [[ "${subject}" == *" RECOVERED" ]]; then
+    trigger="RECOVERED"
+  elif [[ "${subject}" == *" UNHEALTHY" ]]; then
+    trigger="UNHEALTHY"
+  fi
+  body="${body}"$'\n'"Sent by: Home Warden on ${mail_host} · healthcheck (${trigger})"
   if [[ -z "${email_to}" ]]; then
     log_out "WARN: HEALTHCHECK_EMAIL_TO unset — skip mail: ${subject}"
     return 0
   fi
   if command -v sendmail >/dev/null 2>&1; then
     if sendmail -t <<EOF
-From: ${email_from}
+From: ${from_header}
 To: ${email_to}
 Subject: ${subject}
 Content-Type: text/plain; charset=UTF-8
@@ -419,7 +494,12 @@ EOF
     return 1
   fi
   if command -v mail >/dev/null 2>&1; then
-    if printf '%s\n' "${body}" | mail -s "${subject}" -r "${email_from}" "${email_to}"; then
+    if send_mail_with_display_name "${subject}" "${body}"; then
+      return 0
+    fi
+    # Keep the older bare send when the display-name invocation is rejected.
+    if printf '%s\n' "${body}" \
+      | mail -s "${subject}" -r "${email_from}" "${email_to}"; then
       return 0
     fi
     return 1

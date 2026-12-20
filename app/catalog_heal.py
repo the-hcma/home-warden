@@ -61,6 +61,7 @@ from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
 from app.catalog_register import ensure_cert
 from app.catalog_runtime import runtime_restart_refusal, start_down_units
 from app.dynamic_dns import DynamicDnsStorageError, refused_owned_name
+from app.mail_identity import short_hostname, with_provenance
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 
@@ -489,6 +490,7 @@ def _maybe_alert(
             body=f"action={result.action}\n{result.detail}",
             smtp_config=smtp_config,
             alert_to=alert_to,
+            trigger="needs attention",
         )
         entry["last_alert_epoch"] = now
     elif was_bad:
@@ -497,6 +499,7 @@ def _maybe_alert(
             body=result.detail,
             smtp_config=smtp_config,
             alert_to=alert_to,
+            trigger="recovered",
         )
 
 
@@ -522,10 +525,11 @@ def _prefer_coverage_entry(current: dict, incoming: dict) -> dict:
     return current
 
 
-def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None) -> None:
+def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None, trigger: str) -> None:
     # Never raise out of alerting -- a broken relay must not turn a
     # detected/healed drift into an unhandled traceback that skips the
     # rest of this run's reporting.
+    body = with_provenance(body, host=short_hostname(), subsystem="catalog-heal", trigger=trigger)
     if not alert_to:
         print(f"catalog-heal: ALERT (no CATALOG_HEAL_ALERT_TO configured): {subject}\n{body}", file=sys.stderr)
         return
@@ -541,8 +545,14 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
         port=smtp_config.port,
         username=smtp_config.username,
     )
-    message = build_message(from_address=params.from_address, subject=subject, body=body, to_address=alert_to)
     try:
+        message = build_message(
+            from_address=params.from_address,
+            from_display_name=smtp_config.from_display_name,
+            subject=subject,
+            body=body,
+            to_address=alert_to,
+        )
         send_email(params, message)
     except Exception as e:
         friendly = smtp_friendly_error(e, host=params.host)
@@ -589,6 +599,7 @@ def _send_coverage_alerts(
             body="\n".join(lines),
             smtp_config=smtp_config,
             alert_to=alert_to,
+            trigger="needs attention",
         )
         for result in failing:
             state[_coverage_alert_key(result.service)]["last_alert_epoch"] = now
@@ -599,6 +610,7 @@ def _send_coverage_alerts(
             body="\n".join(lines),
             smtp_config=smtp_config,
             alert_to=alert_to,
+            trigger="recovered",
         )
 
 

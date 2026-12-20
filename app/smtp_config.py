@@ -48,6 +48,7 @@ class SmtpConfigStorageError(RuntimeError):
 @dataclass(frozen=True)
 class SmtpConfig:
     from_address: str = ""
+    from_display_name: str = ""
     host: str = ""
     mail_domain: str = ""
     password: str = ""
@@ -64,6 +65,9 @@ class SmtpConfigUpdate:
     credential. It keeps it only for the relay it was saved for: if host,
     port or username differ from the stored ones when the write happens, the
     password is cleared, never carried over to another relay.
+    `from_display_name=None` means "keep the currently stored display name",
+    decided inside the locked write so an omitted field cannot restore a name
+    that changed after an earlier read.
     """
 
     from_address: str
@@ -72,6 +76,7 @@ class SmtpConfigUpdate:
     password: str | None
     port: int
     username: str
+    from_display_name: str | None = ""
 
 
 def delete_smtp_config(path: Path | None = None) -> None:
@@ -106,12 +111,12 @@ def save_smtp_config(update: SmtpConfigUpdate, path: Path | None = None) -> Smtp
     saved: list[SmtpConfig] = []
 
     def upsert(data: dict[str, object]) -> bool:
+        current = _smtp_config_from(data)
         password = update.password
         if password is None:
             # "Keep the stored password" -- but only for the relay it was saved for. This is decided here, against the
             # table as it is at this attempt, not from an earlier read: if the file changed under the save (an edit
             # that pointed it at another relay), the new relay's password must not be carried over to this one.
-            current = _smtp_config_from(data)
             same_relay = (
                 current is not None
                 and current.host.strip() == update.host.strip()
@@ -119,8 +124,12 @@ def save_smtp_config(update: SmtpConfigUpdate, path: Path | None = None) -> Smtp
                 and current.username.strip() == update.username.strip()
             )
             password = current.password if current is not None and same_relay else ""
+        display_name = update.from_display_name
+        if display_name is None:
+            display_name = current.from_display_name if current is not None else ""
         config = SmtpConfig(
             from_address=update.from_address.strip(),
+            from_display_name=display_name.strip(),
             host=update.host.strip(),
             mail_domain=update.mail_domain.strip(),
             password=password,
@@ -129,6 +138,7 @@ def save_smtp_config(update: SmtpConfigUpdate, path: Path | None = None) -> Smtp
         )
         data[SMTP_TABLE] = {
             "from_address": config.from_address,
+            "from_display_name": config.from_display_name,
             "host": config.host,
             "mail_domain": config.mail_domain,
             "password": config.password,
@@ -285,6 +295,7 @@ def _smtp_config_from(data: dict[str, object]) -> SmtpConfig | None:
         return None
     return SmtpConfig(
         from_address=_str(table, "from_address"),
+        from_display_name=_str(table, "from_display_name"),
         host=_str(table, "host"),
         mail_domain=_str(table, "mail_domain"),
         password=_str(table, "password"),

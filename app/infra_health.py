@@ -29,6 +29,7 @@ from app.infra_remote import probe_remote
 from app.infra_rpz_freshness import probe_rpz_feeds
 from app.infra_rpz_provision import probe_rpz_provision
 from app.infra_wardenette import held_key_prefixes, probe_wardenette
+from app.mail_identity import short_hostname, with_provenance
 from app.smtp_config import SmtpConfig, smtp_send_ready
 from app.smtp_service import SmtpConnectionParams, build_message, send_email, smtp_friendly_error
 from app.timefmt import format_timestamp
@@ -225,7 +226,7 @@ def _alert_on_changes(
                 deferred += len(batch)
                 continue
             subject, body = _compose_batch(kind, batch, stamp)
-            if not _send_alert(subject=subject, body=body, smtp_config=smtp_config, alert_to=alert_to):
+            if not _send_alert(subject=subject, body=body, smtp_config=smtp_config, alert_to=alert_to, trigger=kind):
                 continue
             for notice in batch:
                 notice.apply()
@@ -304,10 +305,11 @@ def _save_state(path: Path, state: dict) -> None:
     tmp.replace(path)
 
 
-def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None) -> bool:
+def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, alert_to: str | None, trigger: str) -> bool:
     """True when the mail was sent, or when nothing is configured to send it with (it is then only logged, so the
     notice is not repeated on every run); False when sending failed. Never raises: a broken relay must not hide the
     rest of this run's report."""
+    body = with_provenance(body, host=short_hostname(), subsystem="infrastructure", trigger=trigger)
     if not alert_to:
         print(f"infra-health-check: ALERT (no INFRA_HEALTH_ALERT_TO configured): {subject}\n{body}", file=sys.stderr)
         return True
@@ -322,8 +324,14 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
         port=smtp_config.port,
         username=smtp_config.username,
     )
-    message = build_message(from_address=params.from_address, subject=subject, body=body, to_address=alert_to)
     try:
+        message = build_message(
+            from_address=params.from_address,
+            from_display_name=smtp_config.from_display_name,
+            subject=subject,
+            body=body,
+            to_address=alert_to,
+        )
         send_email(params, message)
     except Exception as exc:
         print(

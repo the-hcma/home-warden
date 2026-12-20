@@ -412,12 +412,17 @@ def test_the_mail_is_multipart_with_plain_text_first_and_a_coloured_diff(tmp_pat
     assert send(mail, "root", command) is True
     message = email.message_from_bytes(out.read_bytes(), policy=email.policy.default)
     assert message["To"] == "root" and message["Subject"] == mail.subject
+    assert "Home Warden (" in str(message["From"])
+    assert "<home-warden@" in str(message["From"])
     assert message.get_content_type() == "multipart/alternative"
     assert [part.get_content_type() for part in message.iter_parts()] == ["text/plain", "text/html"]
     plain, rich = message.get_body(("plain",)), message.get_body(("html",))
     assert plain is not None and rich is not None
     text, page = plain.get_content(), rich.get_content()
     assert "Host: host1" in text and "Pull request: #88 https://x/pull/88" in text and "+192.0.2.2" in text
+    assert "Sent by: Home Warden on " in text and "declared DNS (change)" in text
+    assert "declared DNS (change)" in page
+    assert 'background:#ffffff;color:#1f2328">Sent by: Home Warden on ' in page
     assert "background:#e6ffec;color:#116329" in page and "background:#ffebe9;color:#82071e" in page
     assert "background:#fff8c5;color:#1f2328" in page and "&lt;boom&gt; &amp; more" in page
     assert '<a href="https://x/pull/88"' not in text and '<a href="https://x/pull/88">#88</a>' in page

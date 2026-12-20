@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from email.utils import parseaddr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -133,14 +134,14 @@ def test_state_file_is_private(tmp_path: Path) -> None:
 def test_without_a_recipient_the_alert_goes_to_stderr(tmp_path: Path, capsys) -> None:
     from app.infra_health import _send_alert
 
-    _send_alert(subject="s", body="b", smtp_config=None, alert_to=None)
+    _send_alert(subject="s", body="b", smtp_config=None, alert_to=None, trigger="failing")
     assert "no INFRA_HEALTH_ALERT_TO" in capsys.readouterr().err
 
 
 def test_without_smtp_the_alert_goes_to_stderr(capsys) -> None:
     from app.infra_health import _send_alert
 
-    _send_alert(subject="s", body="b", smtp_config=None, alert_to="ops@example.test")
+    _send_alert(subject="s", body="b", smtp_config=None, alert_to="ops@example.test", trigger="failing")
     assert "SMTP not configured" in capsys.readouterr().err
 
 
@@ -159,7 +160,26 @@ def test_a_failing_send_never_raises(capsys) -> None:
         patch("app.infra_health.smtp_send_ready", return_value=True),
         patch("app.infra_health.send_email", side_effect=OSError("down")),
     ):
-        _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test")
+        _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test", trigger="failing")
+    assert "ALERT SEND FAILED" in capsys.readouterr().err
+
+
+def test_a_from_address_without_a_mailbox_never_raises(capsys) -> None:
+    from app.infra_health import _send_alert
+
+    config = SmtpConfig(
+        from_address="warden",
+        host="smtp.example.test",
+        mail_domain="example.test",
+        password="x",
+        port=587,
+        username="u",
+    )
+    with patch("app.infra_health.smtp_send_ready", return_value=True):
+        assert (
+            _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test", trigger="failing")
+            is False
+        )
     assert "ALERT SEND FAILED" in capsys.readouterr().err
 
 
@@ -210,8 +230,8 @@ def test_a_resolved_catalog_problem_whose_mail_failed_is_kept_for_another_try(tm
 def test_send_alert_reports_whether_it_went_out(capsys) -> None:
     from app.infra_health import _send_alert
 
-    assert _send_alert(subject="s", body="b", smtp_config=None, alert_to=None) is True
-    assert _send_alert(subject="s", body="b", smtp_config=None, alert_to="ops@example.test") is True
+    assert _send_alert(subject="s", body="b", smtp_config=None, alert_to=None, trigger="failing") is True
+    assert _send_alert(subject="s", body="b", smtp_config=None, alert_to="ops@example.test", trigger="failing") is True
     config = SmtpConfig(
         from_address="hw@example.test",
         host="smtp.example.test",
@@ -224,12 +244,24 @@ def test_send_alert_reports_whether_it_went_out(capsys) -> None:
         patch("app.infra_health.smtp_send_ready", return_value=True),
         patch("app.infra_health.send_email", side_effect=OSError("down")),
     ):
-        assert _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test") is False
+        assert (
+            _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test", trigger="failing")
+            is False
+        )
     with (
         patch("app.infra_health.smtp_send_ready", return_value=True),
-        patch("app.infra_health.send_email"),
+        patch("app.infra_health.send_email") as send_mock,
     ):
-        assert _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test") is True
+        assert (
+            _send_alert(subject="s", body="b", smtp_config=config, alert_to="ops@example.test", trigger="recovered")
+            is True
+        )
+    sent = send_mock.call_args.args[1]
+    display_name, envelope = parseaddr(str(sent["From"]))
+    assert display_name.startswith("Home Warden (")
+    assert envelope == "hw@example.test"
+    assert "Sent by: Home Warden on " in sent.get_content()
+    assert "infrastructure (recovered)" in sent.get_content()
     capsys.readouterr()
 
 

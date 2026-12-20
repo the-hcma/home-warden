@@ -19,6 +19,15 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.mail_identity import (
+    default_from_display_name,
+    default_sendmail_from_address,
+    format_from_header,
+    provenance_footer,
+    short_hostname,
+    with_provenance,
+)
+
 
 @dataclass
 class ChangeMail:
@@ -218,7 +227,15 @@ def render(mail: ChangeMail) -> tuple[str, str]:
 def send(mail: ChangeMail, to: str, mail_cmd: str) -> bool:
     """Hand the mail to sendmail: multipart/alternative, the plain text first. False when sendmail fails or hangs."""
     plain, rich = render(mail)
+    host = short_hostname()
+    plain = with_provenance(plain, host=host, subsystem="declared DNS", trigger="change")
+    footer = provenance_footer(host=host, subsystem="declared DNS", trigger="change")
+    rich = _render_html(mail, footer=footer)
     message = email.message.EmailMessage()
+    message["From"] = format_from_header(
+        display_name=default_from_display_name(hostname=host),
+        from_address=default_sendmail_from_address(),
+    )
     message["To"], message["Subject"] = to, mail.subject
     # Bytes with an explicit charset and quoted-printable: a str would be normalised (a lone \r would become a newline).
     message.set_content(
@@ -246,7 +263,7 @@ def _clip(diff: str) -> str:
     return shown + f"\n... {len(diff.split(chr(10))) - len(shown.split(chr(10)))} more line(s): see the snapshot"
 
 
-def _render_html(mail: ChangeMail) -> str:
+def _render_html(mail: ChangeMail, *, footer: str = "") -> str:
     def esc(text: str) -> str:
         return html.escape(text, quote=True)
 
@@ -269,5 +286,11 @@ def _render_html(mail: ChangeMail) -> str:
         'background:#ffffff;padding:8px"><table style="border-collapse:collapse">%s</table>%s'
         '<p style="margin:14px 0 4px;font-weight:bold">Change</p>'
         '<div style="font-family:SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;border:1px solid #d0d7de;'
-        'background:#ffffff">%s</div></div>' % (rows, notes, "".join(shown))
+        'background:#ffffff">%s</div>%s</div>'
+        % (
+            rows,
+            notes,
+            "".join(shown),
+            "" if footer == "" else '<p style="margin:14px 0 0;background:#ffffff;color:#1f2328">%s</p>' % esc(footer),
+        )
     )

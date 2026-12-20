@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from email.utils import parseaddr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.app import create_app
+from app.mail_identity import default_from_display_name
 from app.smtp_config import SmtpConfig, SmtpConfigUpdate, load_smtp_config, save_smtp_config
 from app.smtp_service import SmtpDeliveryResult
 
@@ -114,6 +116,210 @@ def test_put_smtp_settings_saves_and_omits_password(tmp_path: Path) -> None:
     body = response.json()
     assert body["password_configured"] is True
     assert "password" not in body
+
+
+def test_put_smtp_settings_accepts_a_quoted_bare_mailbox(tmp_path: Path) -> None:
+    client = make_client()
+    quoted = '"a\\ b"@example.com'
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        response = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": quoted,
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert response.status_code == 200
+    assert response.json()["from_address"] == quoted
+
+
+def test_put_smtp_settings_accepts_a_quoted_mailbox_with_angle_brackets(tmp_path: Path) -> None:
+    client = make_client()
+    quoted = '"ops<team>"@example.com'
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        response = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": quoted,
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert response.status_code == 200
+    assert response.json()["from_address"] == quoted
+
+
+def test_put_smtp_settings_rejects_a_from_address_with_trailing_text(tmp_path: Path) -> None:
+    client = make_client()
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        response = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "alerts@example.com garbage",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Expected a bare from address"
+    assert "alerts@example.com" not in response.text
+    assert "garbage" not in response.text
+
+
+def test_put_smtp_settings_rejects_an_angle_addr_from_address(tmp_path: Path) -> None:
+    client = make_client()
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        response = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "<alerts@example.com>",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Expected a bare from address"
+    assert "alerts@example.com" not in response.text
+
+
+def test_put_smtp_settings_keeps_a_saved_display_name_when_the_field_is_omitted(tmp_path: Path) -> None:
+    client = make_client()
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        saved = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "alerts@example.com",
+                "from_display_name": "House Warden",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+        assert saved.status_code == 200
+        omitted = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "alerts@example.com",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": None,
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+        reset = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "alerts@example.com",
+                "from_display_name": "",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": None,
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert omitted.status_code == 200
+    assert omitted.json()["from_display_name"] == "House Warden"
+    assert reset.status_code == 200
+    assert reset.json()["from_display_name"] == ""
+
+
+def test_put_smtp_settings_rejects_a_display_name_from_address(tmp_path: Path) -> None:
+    client = make_client()
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        response = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "Ops <alerts@example.com>",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Expected a bare from address"
+    assert "Ops" not in response.text
+    assert "alerts@example.com" not in response.text
+
+
+def test_put_smtp_settings_rejects_a_from_address_without_a_mailbox(tmp_path: Path) -> None:
+    client = make_client()
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        response = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "Home Warden",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Expected a bare from address"
+    assert "Home Warden" not in response.text
+
+
+def test_put_smtp_settings_rejects_a_display_name_with_a_line_break(tmp_path: Path) -> None:
+    client = make_client()
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+    ):
+        response = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "alerts@example.com",
+                "from_display_name": "House\x0bWarden",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Expected from display name without line breaks"
 
 
 def test_put_smtp_settings_rejects_empty_host(tmp_path: Path) -> None:
@@ -315,6 +521,88 @@ def test_post_smtp_test_email_success(tmp_path: Path) -> None:
     assert body["ok"] is True
     assert "ops@example.com" in body["message"]
     send_mock.assert_called_once()
+    sent = send_mock.call_args.args[1]
+    display_name, envelope = parseaddr(str(sent["From"]))
+    assert display_name == default_from_display_name()
+    assert envelope == "alerts@example.com"
+    assert "Sent by: Home Warden on " in sent.get_content()
+    assert "Settings → Mail (test email)" in sent.get_content()
+
+
+def test_post_smtp_test_email_keeps_the_saved_display_name_when_the_field_is_omitted(tmp_path: Path) -> None:
+    client = make_client()
+    fake_result = SmtpDeliveryResult(
+        host="smtp.example.com", port=587, recipients=("ops@example.com",), smtp_code=250, smtp_response="OK"
+    )
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+        patch("app.api.smtp_routes.send_email", return_value=fake_result) as send_mock,
+    ):
+        saved = client.put(
+            "/settings/smtp",
+            json={
+                "from_address": "alerts@example.com",
+                "from_display_name": "House Warden",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+            },
+        )
+        assert saved.status_code == 200
+        response = client.post(
+            "/settings/smtp/test",
+            json={
+                "from_address": "alerts@example.com",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": None,
+                "port": 587,
+                "username": "alerts",
+                "to_address": "ops@example.com",
+            },
+        )
+    assert response.status_code == 200
+    send_mock.assert_called_once()
+    sent = send_mock.call_args.args[1]
+    display_name, envelope = parseaddr(str(sent["From"]))
+    assert display_name == "House Warden"
+    assert envelope == "alerts@example.com"
+
+
+def test_post_smtp_test_email_uses_the_saved_display_name(tmp_path: Path) -> None:
+    client = make_client()
+    fake_result = SmtpDeliveryResult(
+        host="smtp.example.com", port=587, recipients=("ops@example.com",), smtp_code=250, smtp_response="OK"
+    )
+    with (
+        patch("app.api.smtp_routes.enforce_host_guard", return_value=True),
+        patch("app.smtp_config.config_path", return_value=tmp_path / "config.toml"),
+        patch("app.api.smtp_routes.send_email", return_value=fake_result) as send_mock,
+    ):
+        response = client.post(
+            "/settings/smtp/test",
+            json={
+                "from_address": "alerts@example.com",
+                "from_display_name": "House Warden",
+                "host": "smtp.example.com",
+                "mail_domain": "example.com",
+                "password": "s3cret",
+                "port": 587,
+                "username": "alerts",
+                "to_address": "ops@example.com",
+            },
+        )
+    assert response.status_code == 200
+    send_mock.assert_called_once()
+    sent = send_mock.call_args.args[1]
+    display_name, envelope = parseaddr(str(sent["From"]))
+    assert display_name == "House Warden"
+    assert envelope == "alerts@example.com"
+    params = send_mock.call_args.args[0]
+    assert params.from_address == "alerts@example.com"
 
 
 def test_post_smtp_test_email_translates_failure(tmp_path: Path) -> None:
@@ -477,6 +765,7 @@ def test_smtp_config_round_trips_through_route(tmp_path: Path) -> None:
             "/settings/smtp",
             json={
                 "from_address": "alerts@example.com",
+                "from_display_name": "House Warden",
                 "host": "smtp.example.com",
                 "mail_domain": "example.com",
                 "password": "s3cret",
@@ -488,6 +777,8 @@ def test_smtp_config_round_trips_through_route(tmp_path: Path) -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["host"] == "smtp.example.com"
+    assert body["from_display_name"] == "House Warden"
+    assert body["from_address"] == "alerts@example.com"
     assert body["password_configured"] is True
 
 

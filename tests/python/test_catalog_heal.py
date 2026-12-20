@@ -12,12 +12,13 @@ import os
 import subprocess
 import threading
 import time
+from email.utils import parseaddr
 from pathlib import Path
 from unittest.mock import patch
 
 from app.catalog_checks import CheckResult, SyncResult
 from app.catalog_coverage import CONFIG_COVERAGE_SERVICE
-from app.catalog_heal import HealStepResult, _heal_dns, _load_state, _save_state, heal_catalog
+from app.catalog_heal import HealStepResult, _heal_dns, _load_state, _save_state, _send_alert, heal_catalog
 from app.catalog_register import RegisterStepResult
 from app.dynamic_dns import DynamicDnsStorageError
 from app.smtp_config import SmtpConfig
@@ -205,9 +206,15 @@ def test_coverage_failures_in_one_run_share_one_notice(tmp_path: Path) -> None:
     with patch("app.catalog_heal.send_email") as mock_send:
         results = _heal(missing, apply_cert=True, apply_dns=False, state_path=state_path, smtp_config=SMTP_READY)
     mock_send.assert_called_once()
-    body = mock_send.call_args.args[1].get_content()
+    sent = mock_send.call_args.args[1]
+    body = sent.get_content()
+    display_name, envelope = parseaddr(str(sent["From"]))
+    assert display_name.startswith("Home Warden (")
+    assert envelope == "warden@example.com"
     assert "a.example.com" in body
     assert "b.example.com" in body
+    assert "Sent by: Home Warden on " in body
+    assert "catalog-heal (needs attention)" in body
     assert [result.service for result in results] == ["a.example.com", "b.example.com"]
     state = _load_state(state_path)
     assert state["a.example.com:coverage:alert"]["last_status"] == "bad"
@@ -1479,6 +1486,18 @@ def test_alert_send_exception_does_not_propagate(tmp_path: Path, capsys) -> None
             smtp_config=SMTP_READY,
         )
     assert results == [HealStepResult("svc", "local_dns", "alert-only", "no local record")]
+    assert "ALERT SEND FAILED" in capsys.readouterr().err
+
+
+def test_alert_with_a_from_address_that_has_no_mailbox_does_not_raise(capsys) -> None:
+    config = SmtpConfig(from_address="warden", host="smtp.example.com", mail_domain="example.com", port=587)
+    _send_alert(
+        subject="s",
+        body="b",
+        smtp_config=config,
+        alert_to="ops@example.com",
+        trigger="needs attention",
+    )
     assert "ALERT SEND FAILED" in capsys.readouterr().err
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import email.message
+import email.policy
 import json
 import subprocess
 import urllib.error
@@ -14,6 +15,7 @@ import pytest
 from app.rpz_ads_fetch import (
     FetchConfig,
     _reject_incomplete_body,
+    _send_mail,
     build_arg_parser,
     config_from_env,
     run_fetch,
@@ -199,6 +201,25 @@ def test_run_fetch_keeps_the_last_good_file_on_a_bad_download(tmp_path: Path) ->
     assert not result.ok and result.code == "VALIDATE_FAILED"
     assert config.path.read_bytes() == GOOD_ZONE
     assert len(mails) == 1
+
+
+def test_outage_mail_uses_the_display_name_from_and_a_provenance_line(tmp_path: Path) -> None:
+    captured = tmp_path / "mail.eml"
+    stub = tmp_path / "sendmail"
+    stub.write_text(
+        f"#!/usr/bin/env python3\nimport sys\nopen({str(captured)!r}, 'wb').write(sys.stdin.buffer.read())\n"
+    )
+    stub.chmod(0o755)
+    config = replace(_config(tmp_path), mail_cmd=(str(stub),))
+    assert _send_mail(config, "home-warden: ads RPZ fetch failing", "TIMEOUT: slow\n") is True
+    message = email.message_from_bytes(captured.read_bytes(), policy=email.policy.default)
+    assert "Home Warden (" in str(message["From"])
+    assert "<home-warden@" in str(message["From"])
+    assert message["To"] == "root@example.test"
+    text = message.get_content()
+    assert "TIMEOUT: slow" in text
+    assert "Sent by: Home Warden on " in text
+    assert "RPZ fetch (outage)" in text
 
 
 def test_run_fetch_mails_once_per_outage(tmp_path: Path) -> None:

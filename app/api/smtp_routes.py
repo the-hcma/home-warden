@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from app.catalog_health_settings import enforce_host_guard
 from app.home_warden_config import load_config
+from app.mail_identity import has_line_break, is_bare_from_address, short_hostname, with_provenance
 from app.smtp_config import (
     SmtpConfig,
     SmtpConfigStorageError,
@@ -27,6 +28,9 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 
 class SmtpConfigIn(BaseModel):
     from_address: str
+    # None means the client omitted the field. An older Settings page can save
+    # without clearing a display name that was stored after that page loaded.
+    from_display_name: str | None = None
     host: str
     mail_domain: str
     password: str | None = None
@@ -36,6 +40,7 @@ class SmtpConfigIn(BaseModel):
 
 class SmtpConfigOut(BaseModel):
     from_address: str
+    from_display_name: str
     host: str
     mail_domain: str
     password_configured: bool
@@ -134,6 +139,7 @@ def put_smtp_settings(body: SmtpConfigIn) -> SmtpConfigOut:
         saved = save_smtp_config(
             SmtpConfigUpdate(
                 from_address=body.from_address,
+                from_display_name=body.from_display_name,
                 host=body.host,
                 mail_domain=body.mail_domain,
                 password=password,
@@ -164,13 +170,19 @@ def post_smtp_test_email(body: SmtpTestEmailIn) -> SmtpTestEmailOut:
         port=body.port,
         username=body.username.strip(),
     )
-    message = build_message(
-        from_address=params.from_address,
-        subject="home-warden SMTP test",
-        body=f"This is a test email from home-warden ({params.mail_domain}). SMTP settings are working.",
-        to_address=body.to_address.strip(),
-    )
     try:
+        message = build_message(
+            from_address=params.from_address,
+            from_display_name=_resolved_display_name(body),
+            subject="home-warden SMTP test",
+            body=with_provenance(
+                f"This is a test email from home-warden ({params.mail_domain}). SMTP settings are working.",
+                host=short_hostname(),
+                subsystem="Settings → Mail",
+                trigger="test email",
+            ),
+            to_address=body.to_address.strip(),
+        )
         send_email(params, message)
     except Exception as exc:
         return SmtpTestEmailOut(ok=False, message=smtp_friendly_error(exc, host=params.host))
@@ -233,9 +245,20 @@ def _resolve_test_password(body: SmtpTestEmailIn) -> str:
     return existing.password
 
 
+def _resolved_display_name(body: SmtpConfigIn) -> str:
+    """Return the submitted display name, or the stored one when the field was omitted."""
+    if body.from_display_name is not None:
+        return body.from_display_name
+    existing = load_smtp_config()
+    if existing is None:
+        return ""
+    return existing.from_display_name
+
+
 def _to_schema(config: SmtpConfig) -> SmtpConfigOut:
     return SmtpConfigOut(
         from_address=config.from_address,
+        from_display_name=config.from_display_name,
         host=config.host,
         mail_domain=config.mail_domain,
         password_configured=bool(config.password.strip()),
@@ -253,6 +276,13 @@ def _validate_smtp_body(body: SmtpConfigIn) -> None:
     if body.from_address.strip() == "":
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Expected from address, got empty value"
+        )
+    if not is_bare_from_address(body.from_address):
+        raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Expected a bare from address")
+    if body.from_display_name is not None and has_line_break(body.from_display_name):
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail="Expected from display name without line breaks",
         )
     if not 1 <= body.port <= 65535:
         raise HTTPException(
