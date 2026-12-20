@@ -31,6 +31,42 @@ hw_deploy_account_ok() {
   [[ "${name}" =~ ^[a-z_][a-z0-9_-]*$ ]]
 }
 
+# hw_deploy_cert_tree_ok <certs-dir> — 0 when the directory itself is not a
+# symlink and every symlink under it resolves to a path inside the same tree.
+# Certbot's live/<name>/fullchain.pem is a symlink into archive/; a dangling
+# link or a link that leaves the tree is refused. A missing directory is ok.
+hw_deploy_cert_tree_ok() {
+  local -r root="${1:-}"
+  local link=""
+  local resolved=""
+  local root_real=""
+
+  hw_deploy_path_symlink_free "${root}" || return 1
+  [[ -d "${root}" ]] || return 0
+  root_real="$(realpath -- "${root}")" || return 1
+  while IFS= read -r -d '' link; do
+    resolved="$(realpath --canonicalize-existing -- "${link}")" || return 1
+    [[ "${resolved}" == "${root_real}"/* ]] || return 1
+  done < <(find -P "${root}" -type l -print0)
+}
+
+# hw_deploy_copy_regular <src> <dest> — copy a regular file without following a
+# symlink. cp -P copies a replacement symlink as a symlink; the copy is then
+# refused unless it is a regular file, so a swap after the check cannot make
+# the caller read the link target.
+hw_deploy_copy_regular() {
+  local -r src="${1:-}"
+  local -r dest="${2:-}"
+
+  [[ -n "${src}" && -n "${dest}" ]] || return 1
+  [[ ! -L "${src}" && -f "${src}" ]] || return 1
+  cp -P -- "${src}" "${dest}" || return 1
+  if [[ -L "${dest}" || ! -f "${dest}" ]]; then
+    rm -f -- "${dest}"
+    return 1
+  fi
+}
+
 # Destinations the apply helper may write or remove. Unit basenames must also
 # match home-warden-*. Drop-ins and the logrotate file are exact paths.
 hw_deploy_dest_allowed() {

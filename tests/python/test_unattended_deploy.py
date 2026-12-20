@@ -79,6 +79,8 @@ def test_setup_service_fails_fast_without_the_sudoers_rule() -> None:
     assert "require_marker_value scratch_dir" in text
     assert "require_marker_value conf_dir" in text
     assert "require_marker_value client_pki_key_secret" in text
+    assert "/nonexistent" in text
+    assert "nologin" in text
     assert "printf 'remove\\t-\\t%s\\t-\\n'" in text
     # A normal deploy must not fall back to an interactive sudo prompt.
     main = text[text.index("main() {") :]
@@ -138,6 +140,42 @@ def test_absolute_paths_reject_dot_segments_and_symlinks(tmp_path: Path) -> None
     assert bash(f'hw_deploy_tree_symlink_free "{real}"').returncode != 0
 
 
+def test_cert_tree_allows_certbot_live_links_and_refuses_an_escape(tmp_path: Path) -> None:
+    base = Path(os.path.realpath(tmp_path))
+    certs = base / "certs"
+    archive = certs / "archive" / "example"
+    live = certs / "live" / "example"
+    archive.mkdir(parents=True)
+    live.mkdir(parents=True)
+    target = archive / "fullchain1.pem"
+    target.write_text("cert\n")
+    (live / "fullchain.pem").symlink_to(Path("../../archive/example/fullchain1.pem"))
+    assert bash(f'hw_deploy_cert_tree_ok "{certs}"').returncode == 0
+    outside = base / "outside.pem"
+    outside.write_text("secret\n")
+    (live / "escape.pem").symlink_to(outside)
+    assert bash(f'hw_deploy_cert_tree_ok "{certs}"').returncode != 0
+    (live / "escape.pem").unlink()
+    (live / "dangling.pem").symlink_to(archive / "missing.pem")
+    assert bash(f'hw_deploy_cert_tree_ok "{certs}"').returncode != 0
+
+
+def test_copy_regular_refuses_a_symlink_and_does_not_copy_its_target(tmp_path: Path) -> None:
+    base = Path(os.path.realpath(tmp_path))
+    target = base / "secret"
+    target.write_text("keep\n")
+    link = base / "staged"
+    link.symlink_to(target)
+    copied = base / "copied"
+    result = bash(f'hw_deploy_copy_regular "{link}" "{copied}"')
+    assert result.returncode != 0
+    assert not copied.exists()
+    regular = base / "unit"
+    regular.write_text("User=example-operator\n")
+    assert bash(f'hw_deploy_copy_regular "{regular}" "{copied}"').returncode == 0
+    assert copied.read_text() == "User=example-operator\n"
+
+
 def test_nginx_pid_repair_refuses_a_symlink_pid_file(tmp_path: Path) -> None:
     scratch = tmp_path / "scratch"
     logs = scratch / "logs"
@@ -165,7 +203,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     command_lines = [
         line.strip() for line in rendered.splitlines() if line.strip() and not line.strip().startswith("#")
     ]
-    assert command_lines == [f"example-operator ALL=(root) NOPASSWD: {DEPLOY_HELPER}"]
+    assert command_lines == [f'example-operator ALL=(root) NOPASSWD: {DEPLOY_HELPER} ""']
     helper = HELPER_SOURCE.read_text()
     assert "if [[ $# -ne 0 ]]; then" in helper
     assert "@@STAGE_PATH_FILE@@" in helper
@@ -175,8 +213,14 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "load_plan" in helper
     assert "plan owner is not the account whose home was installed" in helper
     assert "refusing symlink or unsafe" in helper
-    assert "hw_deploy_tree_symlink_free" in helper
+    assert "hw_deploy_cert_tree_ok" in helper
+    assert "hw_deploy_copy_regular" in helper
+    assert "umask 022" in helper
+    assert "require_staged_identity" in helper
+    assert "is not a locked system account" in helper
     setup = SETUP_SERVICE.read_text()
+    assert "is not a locked system account" in setup
+    assert setup.index("run_on_deploy || on_deploy_rc=$?") < setup.index("validate_nginx_config\n")
     assert 'realpath --canonicalize-missing "${scratch_dir}"' in setup
     assert 'realpath --canonicalize-missing "${conf_dir}"' in setup
     assert 'realpath --canonicalize-missing "${resolved}"' in setup

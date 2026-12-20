@@ -734,11 +734,18 @@ require_unattended_deploy() {
 }
 
 require_service_account() {
+  local -a fields=()
+  local passwd_entry
+
   if [[ "${service_user}" == "${owner}" ]]; then
     return 0
   fi
-  if ! getent passwd "${service_user}" >/dev/null || ! getent group "${service_group}" >/dev/null; then
+  if ! passwd_entry="$(getent passwd "${service_user}")" || ! getent group "${service_group}" >/dev/null; then
     fail_missing_unattended_deploy "service account ${service_user}:${service_group} is not installed"
+  fi
+  IFS=: read -r -a fields <<<"${passwd_entry}"
+  if [[ "${fields[5]:-}" != "/nonexistent" || "${fields[6]:-}" != */nologin ]]; then
+    fail_missing_unattended_deploy "${service_user} is not a locked system account (home=${fields[5]:-?}, shell=${fields[6]:-?})"
   fi
   if [[ " $(id -nG "${owner}" 2>/dev/null) " != *" ${service_group} "* ]]; then
     fail_missing_unattended_deploy "${owner} is not in group ${service_group}"
@@ -1918,6 +1925,12 @@ main() {
   fi
   prepare_scratch
   init_deploy_stage
+  # Validate after on-deploy so the dump used to render sockets, watches, and
+  # sandbox paths is the same config the apply helper validates.
+  # `|| rc=$?`, not set +e / set -e: a set -e inside the callee would re-arm
+  # errexit and turn its "no change" return 1 into a silent exit here.
+  local on_deploy_rc=0
+  run_on_deploy || on_deploy_rc=$?
   validate_nginx_config
   if ((client_pki_crl_enabled)) && client_pki_key_is_encrypted && ! client_pki_key_secret_exists; then
     echo "WARNING: the client CA key is encrypted but ${client_pki_key_secret} is missing or unreadable (is its directory traversable?) —" \
@@ -1932,10 +1945,6 @@ main() {
     echo "Extra read-only paths exposed to the nginx sandbox: ${nginx_extra_read_paths}"
   fi
 
-  # `|| rc=$?`, not set +e / set -e: a set -e inside the callee would re-arm
-  # errexit and turn its "no change" return 1 into a silent exit here.
-  local on_deploy_rc=0
-  run_on_deploy || on_deploy_rc=$?
   if ((on_deploy_rc == 0)); then
     on_deploy_changed=1
   fi

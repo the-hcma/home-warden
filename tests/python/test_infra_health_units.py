@@ -14,6 +14,7 @@ REPO = Path(__file__).resolve().parents[2]
 SERVICE = (REPO / "etc" / "systemd" / "home-warden-infra-health.service").read_text()
 TIMER = (REPO / "etc" / "systemd" / "home-warden-infra-health.timer").read_text()
 SETUP = (REPO / "scripts" / "setup-service").read_text()
+HELPER = (REPO / "scripts" / "setup-service-apply").read_text()
 
 
 def _placeholders(text: str) -> set[str]:
@@ -53,7 +54,7 @@ def test_the_timer_starts_the_service_and_is_installed_by_the_timers_target() ->
 def test_setup_service_installs_the_units_only_when_home_has_zones_or_dhcp() -> None:
     assert re.search(r'resolve_home_repo_dir\(\) \{\n  if \[\[ -f "\$\{home_repo_dir\}/dns/zones.yml" \|\|', SETUP)
     assert "infra_health_enabled=1" in SETUP
-    assert "systemctl enable --now home-warden-infra-health.timer" in SETUP
+    assert "systemctl enable --now home-warden-infra-health.timer" in HELPER
     for name in ("service", "timer"):
         assert f'expand_unit "${{unit_template_dir}}/home-warden-infra-health.{name}"' in SETUP
 

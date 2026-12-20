@@ -234,12 +234,13 @@ def test_a_rebuilt_bundle_is_a_change_even_at_an_unchanged_commit(
 
 
 def test_a_unit_that_is_disabled_but_still_running_is_stopped_when_the_web_ui_is_turned_off() -> None:
-    text = SETUP.read_text()
+    helper = (SETUP.parent / "setup-service-apply").read_text()
     pattern = (
         r"elif systemctl is-enabled --quiet home-warden\.service 2>/dev/null \|\|\n"
         r"\s+systemctl is-active --quiet home-warden\.service 2>/dev/null"
     )
-    assert re.search(pattern, text)
+    assert re.search(pattern, helper)
+    assert "systemctl disable --now home-warden.service" in helper
 
 
 def test_every_path_valued_environment_assignment_in_the_unit_is_quoted() -> None:
@@ -311,10 +312,14 @@ def test_setup_service_installs_and_starts_the_unit_only_when_the_web_ui_is_enab
     text = SETUP.read_text()
     assert "web_ui_enabled=0" in text
     assert re.search(r"if \(\(web_ui_enabled\)\); then\n\s+expand_unit .*home-warden\.service", text)
-    enable = r"if \(\(web_ui_enabled\)\); then\n\s+# .*\n\s+run sudo systemctl enable home-warden\.service"
-    assert re.search(enable, text)
-    assert "run sudo systemctl restart home-warden.service" in text
-    assert "run sudo systemctl disable --now home-warden.service" in text
+    helper = (SETUP.parent / "setup-service-apply").read_text()
+    enable = (
+        r"if flag web_ui_enabled; then\n"
+        r"\s+systemctl enable home-warden\.service\n"
+        r"\s+systemctl restart home-warden\.service"
+    )
+    assert re.search(enable, helper)
+    assert "systemctl disable --now home-warden.service" in helper
 
 
 def test_setup_service_reads_no_fqdn_from_a_missing_file(tmp_path: Path) -> None:

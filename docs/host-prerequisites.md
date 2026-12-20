@@ -34,7 +34,7 @@ Subsequent runs on the same host need no flag and no password, once `--install-s
 ./scripts/setup-service
 ```
 
-Upgrading the privileged helper, its libraries, or the sudoers rule is the same interactive step: re-run `./scripts/setup-service --install-sudoers`. An unattended deploy does not rewrite those root-owned files. Changing `SCRATCH_DIR`, `CONF_DIR`, or `CLIENT_PKI_KEY_SECRET_FILE` also needs that step again, because the helper trusts only the paths recorded in the root-owned deploy marker. Those paths are stored canonical, and the helper refuses a `.` or `..` segment and refuses a symlink on the scratch directory, the conf directory, the nginx config, the stage, or a certificate directory it would otherwise chown.
+Upgrading the privileged helper, its libraries, or the sudoers rule is the same interactive step: re-run `./scripts/setup-service --install-sudoers`. An unattended deploy does not rewrite those root-owned files. Changing `SCRATCH_DIR`, `CONF_DIR`, or `CLIENT_PKI_KEY_SECRET_FILE` also needs that step again, because the helper trusts only the paths recorded in the root-owned deploy marker. Those paths are stored canonical, and the helper refuses a `.` or `..` segment and refuses a symlink on the scratch directory, the conf directory, the nginx config, or the stage. A certificate symlink is allowed only when it resolves inside the certificate directory, which is how certbot's `live/` names point at `archive/`.
 
 ## Designated host
 

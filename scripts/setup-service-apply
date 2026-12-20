@@ -8,6 +8,9 @@
 # only allowlisted destinations.
 
 set -euo pipefail
+# sudo can keep the caller's restrictive mask. Stage results must stay readable
+# by the unprivileged setup-service that reads them back.
+umask 022
 
 readonly owner_home="@@OWNER_HOME@@"
 readonly host_guard_lib="@@HOST_GUARD_LIB@@"
@@ -114,9 +117,208 @@ require_stage_regular "${stage_dir}/phase"
 require_stage_regular "${stage_dir}/plan"
 require_stage_regular "${stage_dir}/install.list"
 
-phase="$(hw_first_line "${stage_dir}/phase")"
+# snapshot_stage — copy the operator-writable stage into a root-owned directory
+# before any privileged read. Later swaps of the original stage cannot change
+# what this run installs.
+snapshot_stage() {
+  local entry=""
+  local name=""
+
+  snapshot_dir="$(mktemp -d)"
+  chmod 700 "${snapshot_dir}"
+  mkdir -m 700 "${snapshot_dir}/files"
+  for name in phase plan install.list; do
+    if ! hw_deploy_copy_regular "${stage_dir}/${name}" "${snapshot_dir}/${name}"; then
+      echo "setup-service-apply: could not snapshot stage ${name}" >&2
+      exit 2
+    fi
+  done
+  for entry in "${stage_dir}/files/"*; do
+    [[ -e "${entry}" || -L "${entry}" ]] || continue
+    name="${entry##*/}"
+    if ! hw_deploy_stage_name_ok "${name}" || ! hw_deploy_copy_regular "${entry}" "${snapshot_dir}/files/${name}"; then
+      echo "setup-service-apply: could not snapshot staged file ${name}" >&2
+      exit 2
+    fi
+  done
+}
+
+cleanup_snapshot() {
+  if [[ -n "${snapshot_dir}" && -d "${snapshot_dir}" && ! -L "${snapshot_dir}" ]]; then
+    rm -rf -- "${snapshot_dir}"
+  fi
+}
+
+require_locked_service_account() {
+  local -a fields=()
+  local passwd_entry=""
+
+  if [[ "${plan_service_user}" == "${plan_owner}" ]]; then
+    return 0
+  fi
+  if ! passwd_entry="$(getent passwd "${plan_service_user}")"; then
+    echo "setup-service-apply: service account ${plan_service_user} is not installed" >&2
+    exit 2
+  fi
+  IFS=: read -r -a fields <<<"${passwd_entry}"
+  if [[ "${fields[5]:-}" != "/nonexistent" || "${fields[6]:-}" != */nologin ]]; then
+    echo "setup-service-apply: ${plan_service_user} is not a locked system account" >&2
+    exit 2
+  fi
+}
+
+# staged_directive <file> <key> — last assignment of key, ignoring comments.
+staged_directive() {
+  local -r file="$1"
+  local -r key="$2"
+  local line=""
+  local value=""
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    if [[ "${line}" == *\\ ]]; then
+      echo "setup-service-apply: refusing continued unit line in ${file}" >&2
+      return 1
+    fi
+    if [[ "${line}" == "${key}="* ]]; then
+      value="${line#"${key}="}"
+    fi
+  done <"${file}"
+  printf '%s\n' "${value}"
+}
+
+refuse_unit_privilege_escape() {
+  local -r file="$1"
+  local -r dest="$2"
+  local command=""
+  local key=""
+  local line=""
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    key="${line%%=*}"
+    case "${key}" in
+      ExecStart | ExecStartPre | ExecStartPost | ExecReload | ExecStop | ExecStopPost | ExecCondition)
+        command="${line#*=}"
+        command="${command#"${command%%[![:space:]]*}"}"
+        # systemd's + prefix runs the command as root even when User= is set.
+        # Leading - and @ do not remove that prefix. The certbot reload hook is
+        # the one allowed privileged command.
+        while [[ "${command}" == -* || "${command}" == @* ]]; do
+          command="${command:1}"
+        done
+        if [[ "${command}" == +* || "${command}" == !* ]]; then
+          if [[ "${dest}" == "/etc/systemd/system/home-warden-certbot.service" &&
+            "${key}" == "ExecStartPost" &&
+            "${command}" == "+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service" ]]; then
+            continue
+          fi
+          echo "setup-service-apply: refusing privileged ${key} in ${dest}" >&2
+          exit 2
+        fi
+        ;;
+    esac
+  done <"${file}"
+}
+
+require_staged_identity() {
+  local -r dest="$1"
+  local -r src="$2"
+  local exec_start=""
+  local group=""
+  local user=""
+  local expected_nginx=""
+
+  case "${dest}" in
+    /etc/logrotate.d/home-warden)
+      if grep --extended-regexp --quiet \
+        '^[[:space:]]*(prerotate|postrotate|firstaction|lastaction|endscript)\b' "${src}"; then
+        echo "setup-service-apply: refusing logrotate script hook" >&2
+        exit 2
+      fi
+      if ! grep --extended-regexp --quiet \
+        "^[[:space:]]*su[[:space:]]+${plan_owner}[[:space:]]+${plan_owner}[[:space:]]*$" "${src}"; then
+        echo "setup-service-apply: logrotate file must rotate as ${plan_owner}" >&2
+        exit 2
+      fi
+      return 0
+      ;;
+    *.conf)
+      if grep --extended-regexp --quiet \
+        '^[[:space:]]*(User|Group|ExecStart|ExecStartPre|ExecStartPost|ExecReload)=' "${src}"; then
+        echo "setup-service-apply: refusing identity override in drop-in ${dest}" >&2
+        exit 2
+      fi
+      return 0
+      ;;
+  esac
+
+  if ! user="$(staged_directive "${src}" User)" ||
+    ! group="$(staged_directive "${src}" Group)" ||
+    ! exec_start="$(staged_directive "${src}" ExecStart)"; then
+    exit 2
+  fi
+  if [[ "${user}" == "root" || "${group}" == "root" ]]; then
+    echo "setup-service-apply: refusing root identity in ${dest}" >&2
+    exit 2
+  fi
+
+  case "${dest}" in
+    /etc/systemd/system/home-warden-nginx.service)
+      expected_nginx="/usr/sbin/nginx -p ${plan_scratch_dir}/ -c ${plan_home_nginx_conf} -g 'daemon off;'"
+      if [[ "${user}" != "${plan_service_user}" || "${group}" != "${plan_service_group}" ||
+        "${exec_start}" != "${expected_nginx}" ]]; then
+        echo "setup-service-apply: nginx unit identity does not match the deploy plan" >&2
+        exit 2
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      ;;
+    /etc/systemd/system/home-warden-reload.service)
+      if [[ -n "${user}" || -n "${group}" || "${exec_start}" != /*/scripts/nginx-test-and-reload ]]; then
+        echo "setup-service-apply: reload unit must stay a root oneshot for nginx-test-and-reload" >&2
+        exit 2
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      ;;
+    /etc/systemd/system/home-warden-pdns-reload.service)
+      if [[ -n "${user}" || -n "${group}" || "${exec_start}" != /*/scripts/pdns-test-and-reload ]]; then
+        echo "setup-service-apply: pdns reload unit must stay a root oneshot for pdns-test-and-reload" >&2
+        exit 2
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      ;;
+    *.service)
+      if [[ "${user}" != "${plan_owner}" ]]; then
+        echo "setup-service-apply: ${dest} must run as ${plan_owner}" >&2
+        exit 2
+      fi
+      if [[ -n "${group}" && "${group}" != "${plan_owner}" ]]; then
+        echo "setup-service-apply: ${dest} group must be ${plan_owner}" >&2
+        exit 2
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      ;;
+    *.socket | *.timer | *.path)
+      if [[ -n "${user}" || -n "${group}" || -n "${exec_start}" ]]; then
+        echo "setup-service-apply: refusing service identity on ${dest}" >&2
+        exit 2
+      fi
+      ;;
+    *)
+      echo "setup-service-apply: refusing unrecognized staged destination ${dest}" >&2
+      exit 2
+      ;;
+  esac
+}
+
+snapshot_dir=""
+trap cleanup_snapshot EXIT
+snapshot_stage
+phase="$(hw_first_line "${snapshot_dir}/phase")"
 readonly phase
-plan="${stage_dir}/plan"
+plan="${snapshot_dir}/plan"
 readonly plan
 
 plan_value() {
@@ -159,6 +361,7 @@ load_plan() {
     echo "setup-service-apply: plan owner does not match the sudo caller" >&2
     exit 2
   fi
+  require_locked_service_account
   if ! hw_deploy_abs_path_ok "${plan_scratch_dir}" || ! hw_deploy_abs_path_ok "${plan_conf_dir}" ||
     ! hw_deploy_abs_path_ok "${plan_home_nginx_conf}"; then
     echo "setup-service-apply: plan path is unsafe" >&2
@@ -217,11 +420,7 @@ validate_nginx() {
     exit 1
   fi
   hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}"
-  if [[ -L "${stage_dir}/nginx.dump" ]]; then
-    echo "setup-service-apply: refusing symlink nginx dump" >&2
-    exit 2
-  fi
-  printf '%s\n' "${dump}" >"${stage_dir}/nginx.dump"
+  write_stage_result "${stage_dir}/nginx.dump" "${dump}"$'\n'
   write_client_pki_secret_presence
   echo "setup-service-apply: nginx -t OK"
 }
@@ -238,15 +437,30 @@ write_client_pki_secret_presence() {
     exit 2
   fi
   require_symlink_free "${secret}" "client CA secret"
-  if [[ -L "${stage_dir}/client-pki-key-secret-present" ]]; then
-    echo "setup-service-apply: refusing symlink client CA presence file" >&2
+  if [[ -f "${secret}" && ! -L "${secret}" ]]; then
+    write_stage_result "${stage_dir}/client-pki-key-secret-present" $'1\n'
+  else
+    write_stage_result "${stage_dir}/client-pki-key-secret-present" $'0\n'
+  fi
+}
+
+# write_stage_result <dest> <content> — write through a root-owned temp and
+# rename over the destination. mv replaces a symlink instead of following it,
+# and mode 644 keeps the unprivileged reader able to open the result.
+write_stage_result() {
+  local -r dest="$1"
+  local -r content="$2"
+  local tmp
+
+  tmp="$(mktemp "${snapshot_dir}/result.XXXXXX")"
+  printf '%s' "${content}" >"${tmp}"
+  chmod 644 "${tmp}"
+  mv -f -- "${tmp}" "${dest}"
+  if [[ -L "${dest}" || ! -f "${dest}" ]]; then
+    echo "setup-service-apply: stage result is not a regular file: ${dest}" >&2
     exit 2
   fi
-  if [[ -f "${secret}" && ! -L "${secret}" ]]; then
-    printf '1\n' >"${stage_dir}/client-pki-key-secret-present"
-  else
-    printf '0\n' >"${stage_dir}/client-pki-key-secret-present"
-  fi
+  chmod 644 "${dest}"
 }
 
 write_preview_conf_path() {
@@ -266,7 +480,7 @@ install_staged_files() {
   local parsed=""
   local src=""
   local tmp=""
-  local -r list="${stage_dir}/install.list"
+  local -r list="${snapshot_dir}/install.list"
 
   while IFS= read -r line || [[ -n "${line}" ]]; do
     [[ -n "${line}" ]] || continue
@@ -284,13 +498,14 @@ install_staged_files() {
         rm -f "${dest}"
         ;;
       install)
-        src="${stage_dir}/files/${name}"
+        src="${snapshot_dir}/files/${name}"
         if [[ ! -f "${src}" || -L "${src}" ]]; then
           echo "setup-service-apply: staged file missing: ${src}" >&2
           exit 2
         fi
+        require_staged_identity "${dest}" "${src}"
         tmp="$(mktemp)"
-        cp "${src}" "${tmp}"
+        cp -- "${src}" "${tmp}"
         install -d -o root -g root -m 755 "$(dirname "${dest}")"
         install -o root -g root -m 644 "${tmp}" "${dest}"
         rm -f "${tmp}"
@@ -312,8 +527,8 @@ grant_service_access() {
   if [[ "${plan_service_user}" == "${plan_owner}" ]]; then
     return 0
   fi
-  if ! hw_deploy_tree_symlink_free "${plan_conf_dir}/certs"; then
-    echo "setup-service-apply: refusing symlink under the certificate directory" >&2
+  if ! hw_deploy_cert_tree_ok "${plan_conf_dir}/certs"; then
+    echo "setup-service-apply: refusing certificate symlink that leaves the certificate directory" >&2
     exit 2
   fi
   for path in "${plan_conf_dir}/certs/archive" "${plan_conf_dir}/certs/live"; do
@@ -337,7 +552,7 @@ grant_service_access() {
   fi
   if ((${#cert_paths[@]})); then
     chgrp -R --no-dereference "${plan_service_group}" "${cert_paths[@]}"
-    chmod -R g+rX,o-rwx "${cert_paths[@]}"
+    chmod -R --no-dereference g+rX,o-rwx "${cert_paths[@]}"
   fi
   for path in logs client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
     if [[ -L "${plan_scratch_dir}/${path}" ]]; then
