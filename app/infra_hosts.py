@@ -18,12 +18,13 @@ a host is adding a directory.
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
 - `vpn-networks-agree`: every client network an OpenVPN server hands out (`server`, `server-bridge` and `server-ipv6`)
-  is covered by every nginx `allow` list that ends in `deny`, by `mynetworks` of each Postfix relay whose host has a
-  `hosts/<host>/` directory, and by the recursor's `allow_from`. Each IPv4 VPN network is also a DHCP classless static
-  route (option 121) in every subnet, via a `fixed-address` of the host named by `server-at-<host>/`. A subnet inherits
-  that option from its `shared-network`, or from the global declaration, when it does not set one. A commented nginx
-  line is not an allow. A relative nginx `include` is resolved from `nginx/conf` and read in the block that includes
-  it; an include outside the checkout is left alone.
+  is permitted by every nginx access list that contains a `deny`, by `mynetworks` of each Postfix relay whose host has
+  a `hosts/<host>/` directory, and by the recursor's `allow_from`. nginx rules are read in order, so a `deny all` before
+  an `allow` does not count that allow. Each IPv4 VPN network is also a DHCP classless static route (option 121) in
+  every subnet, via a `fixed-address` of the host named by `server-at-<host>/`. A subnet inherits that option from its
+  `shared-network`, or from the global declaration, when it does not set one, wherever that declaration sits. A
+  commented nginx line is not an allow. A relative nginx `include` is resolved from `nginx/conf` and read in the block
+  that includes it; an include outside the checkout is left alone.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
@@ -313,27 +314,33 @@ def _dhcp_vpn_scopes(
     """
     global_routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None = None
     global_seen = False
-    scopes: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None, bool]] = []
+    pending: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None, int | None]] = []
     addresses: dict[str, set[str]] = {}
     stack: list[str] = []
-    shared: list[tuple[list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None, bool]] = []
+    shared_frames: list[tuple[list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None, bool]] = []
+    shared_depth: list[int] = []
     host_name = ""
     subnet_name = ""
     subnet_routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None = None
     subnet_seen = False
+    subnet_shared: int | None = None
     saw_subnet = False
     for statement, terminator in _dhcp_statements(text):
         words = statement.split()
+        if words[:1] == ["include"]:
+            return [], {}, "dhcp/dhcpd.conf has an include statement, so the VPN routes are not all known"
         if terminator == "{":
             kind = words[0] if words else ""
             stack.append(kind)
             if kind == "shared-network":
-                shared.append((None, False))
+                shared_frames.append((None, False))
+                shared_depth.append(len(shared_frames) - 1)
             elif kind == "subnet" and len(words) >= 4 and words[2] == "netmask":
                 saw_subnet = True
                 subnet_name = f"{words[1]} netmask {words[3]}"
                 subnet_routes = None
                 subnet_seen = False
+                subnet_shared = shared_depth[-1] if shared_depth else None
             elif kind == "host" and len(words) >= 2:
                 host_name = words[1]
                 addresses.setdefault(host_name, set())
@@ -341,16 +348,10 @@ def _dhcp_vpn_scopes(
         if terminator == "}":
             kind = stack.pop() if stack else ""
             if kind == "subnet":
-                if subnet_seen:
-                    routes, seen = subnet_routes, True
-                elif shared and shared[-1][1]:
-                    routes, seen = shared[-1]
-                else:
-                    routes, seen = global_routes, global_seen
-                scopes.append((subnet_name, routes, seen))
+                pending.append((subnet_name, subnet_routes if subnet_seen else None, subnet_shared))
                 subnet_name = ""
-            elif kind == "shared-network" and shared:
-                shared.pop()
+            elif kind == "shared-network" and shared_depth:
+                shared_depth.pop()
             elif kind == "host":
                 host_name = ""
             continue
@@ -361,8 +362,8 @@ def _dhcp_vpn_scopes(
             if stack and stack[-1] == "subnet":
                 subnet_routes = parsed
                 subnet_seen = True
-            elif stack and stack[-1] == "shared-network" and shared:
-                shared[-1] = (parsed, True)
+            elif stack and stack[-1] == "shared-network" and shared_depth:
+                shared_frames[shared_depth[-1]] = (parsed, True)
             elif not stack:
                 global_routes = parsed
                 global_seen = True
@@ -373,10 +374,22 @@ def _dhcp_vpn_scopes(
             try:
                 addresses[host_name].add(str(ipaddress.IPv4Address(words[1])))
             except ValueError:
-                return [], {}, f"dhcp/dhcpd.conf host {host_name} has a fixed-address that is not an IPv4 address"
+                continue
+    if stack:
+        return [], {}, "dhcp/dhcpd.conf has unbalanced braces, so the VPN routes are not checked"
+    scopes: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None]] = []
     if not saw_subnet:
-        scopes.append(("dhcp/dhcpd.conf", global_routes, global_seen))
-    return [(name, routes if seen else None) for name, routes, seen in scopes], addresses, None
+        scopes.append(("dhcp/dhcpd.conf", global_routes if global_seen else None))
+    for name, own, shared_index in pending:
+        if own is not None:
+            scopes.append((name, own))
+        elif shared_index is not None and shared_frames[shared_index][1]:
+            scopes.append((name, shared_frames[shared_index][0]))
+        elif global_seen:
+            scopes.append((name, global_routes))
+        else:
+            scopes.append((name, None))
+    return scopes, addresses, None
 
 
 def _exists(path: Path) -> bool:
@@ -394,12 +407,15 @@ def _exists(path: Path) -> bool:
 
 def _nginx_deny_lists(
     home_dir: Path,
-) -> tuple[list[tuple[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]]], list[str]]:
-    """Every nginx access list that ends in a deny, as (where, allowed networks).
-    Problems name a file that cannot be read."""
+) -> tuple[
+    list[tuple[str, list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]]]],
+    list[str],
+]:
+    """Every nginx block that contains a deny, as (where, rules in order).
+    A rule is `allow` or `deny`, and its network is None for `all`. Problems name a file that cannot be read."""
     root = home_dir / "nginx" / "conf" / "nginx.conf"
     prefix = root.parent
-    lists: list[tuple[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]]] = []
+    lists: list[tuple[str, list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]]]] = []
     problems: list[str] = []
 
     def walk(path: Path, blocks: list[dict[str, object]], active: set[Path]) -> None:
@@ -413,46 +429,65 @@ def _nginx_deny_lists(
             problems.append(f"{_relative(path, home_dir)} cannot be read")
             active.remove(resolved)
             return
+        pending = ""
+        start = 0
         for number, raw in enumerate(text.splitlines(), 1):
             line = _without_nginx_comment(raw).strip()
-            if not line:
+            if not line and not pending:
                 continue
-            if line.startswith("include ") and line.endswith(";"):
-                included = line[len("include ") : -1].strip().strip("\"'")
+            if not pending:
+                start = number
+            pending = f"{pending} {line}".strip()
+            if not pending.endswith((";", "{", "}")):
+                continue
+            statement, pending = pending, ""
+            if statement.startswith("include ") and statement.endswith(";"):
+                included = statement[len("include ") : -1].strip().strip("\"'")
                 _nginx_include(home_dir, prefix, path, included, blocks, active, walk, problems)
-            if line.endswith("{"):
-                blocks.append({"allow": [], "deny": False, "line": 0})
-            elif line == "}":
-                block = blocks.pop() if blocks else {"allow": [], "deny": False, "line": 0}
-                allowed = block["allow"]
-                if block["deny"] and isinstance(allowed, list):
-                    where = f"{_relative(path, home_dir)} line {block['line'] or number}"
-                    networks = [
-                        item for item in allowed if isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network))
-                    ]
-                    lists.append((where, networks))
-            elif line.startswith("allow ") and line.endswith(";"):
-                token = line[len("allow ") : -1].strip()
-                try:
-                    network = ipaddress.ip_network(token, strict=False)
-                except ValueError:
-                    problems.append(f"{_relative(path, home_dir)} line {number}: allow {token} is not an address")
+            if statement.endswith("{"):
+                blocks.append({"rules": [], "deny": False, "line": 0})
+            elif statement == "}":
+                if not blocks:
+                    problems.append(
+                        f"{_relative(path, home_dir)} line {start}: extra '}}', so its allow lists are not checked"
+                    )
+                    active.remove(resolved)
+                    return
+                block = blocks.pop()
+                rules = block["rules"]
+                if block["deny"] and isinstance(rules, list):
+                    where = f"{_relative(path, home_dir)} line {block['line'] or start}"
+                    lists.append((where, list(rules)))
+            elif statement.startswith(("allow ", "deny ")) and statement.endswith(";"):
+                if not blocks:
+                    problems.append(f"{_relative(path, home_dir)} line {start}: access rule outside a block")
                     continue
-                allowed = blocks[-1]["allow"]
-                if isinstance(allowed, list):
-                    allowed.append(network)
+                action = "allow" if statement.startswith("allow ") else "deny"
+                token = statement[len(action) + 1 : -1].strip()
+                network: ipaddress.IPv4Network | ipaddress.IPv6Network | None
+                if token == "all":
+                    network = None
+                else:
+                    try:
+                        network = ipaddress.ip_network(token, strict=False)
+                    except ValueError:
+                        problems.append(f"{_relative(path, home_dir)} line {start}: {action} {token} is not an address")
+                        continue
+                rules = blocks[-1]["rules"]
+                if isinstance(rules, list):
+                    rules.append((action, network))
+                if action == "deny":
+                    blocks[-1]["deny"] = True
                 if not blocks[-1]["line"]:
-                    blocks[-1]["line"] = number
-            elif line.startswith("deny ") and line.endswith(";"):
-                blocks[-1]["deny"] = True
-                if not blocks[-1]["line"]:
-                    blocks[-1]["line"] = number
+                    blocks[-1]["line"] = start
+        if pending:
+            problems.append(f"{_relative(path, home_dir)} line {start}: directive is not finished")
         active.remove(resolved)
 
     if not _exists(root):
         problems.append("nginx/conf/nginx.conf does not exist")
         return [], problems
-    blocks: list[dict[str, object]] = [{"allow": [], "deny": False, "line": 0}]
+    blocks: list[dict[str, object]] = [{"rules": [], "deny": False, "line": 0}]
     walk(root, blocks, set())
     if len(blocks) != 1:
         problems.append("nginx/conf/nginx.conf has unbalanced braces, so its allow lists are not checked")
@@ -496,6 +531,42 @@ def _nginx_include(
         return
     if inside:
         walk(target, blocks, active)
+
+
+def _nginx_permits(
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+    rules: list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]],
+) -> bool:
+    """Whether nginx's first matching access rule allows every address of `network`.
+    An address no rule matches is allowed. A deny that covers only part of the network rejects it."""
+    pending: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [network]
+    for action, spec in rules:
+        if not pending:
+            return True
+        if spec is None:
+            return action == "allow"
+        kept: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for part in pending:
+            if part.version != spec.version or not part.overlaps(spec):
+                kept.append(part)
+                continue
+            if action == "deny":
+                return False
+            if isinstance(part, ipaddress.IPv4Network) and isinstance(spec, ipaddress.IPv4Network):
+                if part.subnet_of(spec):
+                    continue
+                if spec.subnet_of(part):
+                    kept.extend(part.address_exclude(spec))
+                    continue
+            elif isinstance(part, ipaddress.IPv6Network) and isinstance(spec, ipaddress.IPv6Network):
+                if part.subnet_of(spec):
+                    continue
+                if spec.subnet_of(part):
+                    kept.extend(part.address_exclude(spec))
+                    continue
+            kept.append(part)
+        pending = kept
+    return True
 
 
 def _read(path: Path) -> str | None:
@@ -808,8 +879,8 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
             problems.append(route_problem)
     for path, network in servers:
         name = _relative(path, home_dir)
-        for where, allows in nginx_lists:
-            if not _covered(network, allows):
+        for where, rules in nginx_lists:
+            if not _nginx_permits(network, rules):
                 problems.append(f"{where}: the allow list does not cover VPN network {network} from {name}")
         for host, networks in relay_networks.items():
             if isinstance(network, ipaddress.IPv6Network) and not relay_ipv6.get(host):
@@ -832,13 +903,17 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
             if routes is None:
                 problems.append(f"dhcp/dhcpd.conf {scope} hands out no classless route for VPN network {network}")
                 continue
-            covering = [gateway for route, gateway in routes if route.prefixlen > 0 and network.subnet_of(route)]
+            overlapping = [
+                (route, gateway) for route, gateway in routes if route.prefixlen > 0 and route.overlaps(network)
+            ]
+            covering = [gateway for route, gateway in overlapping if network.subnet_of(route)]
+            wrong = sorted({str(gateway) for _, gateway in overlapping if str(gateway) not in gateways})
             if not covering:
                 problems.append(f"dhcp/dhcpd.conf {scope} has no classless route for VPN network {network}")
-            elif not any(str(gateway) in gateways for gateway in covering):
-                shown = ", ".join(sorted({str(gateway) for gateway in covering}))
+            elif wrong:
                 problems.append(
-                    f"dhcp/dhcpd.conf {scope} routes VPN network {network} via {shown}, not a fixed-address of {host}"
+                    f"dhcp/dhcpd.conf {scope} routes VPN network {network} via {', '.join(wrong)}, "
+                    f"not a fixed-address of {host}"
                 )
     if problems:
         return AgreementResult(CHECK_VPN_NETWORKS, "; ".join(dict.fromkeys(problems)), "fail")

@@ -2,7 +2,7 @@
 
 home-warden holds code. What it serves and checks lives in a separate repository that you own: the *configuration repository*. Keep it **private**: it describes your network (names, addresses, who may relay mail) and must never be copied into this repository, its issues or its pull requests. The rule is `.agents/rules/no-private-infra.md`.
 
-This page suggests a layout, using documentation names only. Three locations are settings (`HOME_NGINX_CONF`, `PDNS_ZONES_YAML` and `HOME_REPO_DIR`, below). `infra-agreement-check` takes the checkout as an argument and always reads the files at the paths shown below it, including `dns/zones.yml` (it does not follow `PDNS_ZONES_YAML`), so follow the layout if you want its checks. It covers `dns/zones.yml`, `dns/recursor.yml`, `dhcp/dhcpd.conf`, `dhcp/dhcpd6.conf`, `postfix/<host>/etc/postfix/main.cf`, `hosts/<host>/chrony/*.conf`, `hosts/<host>/network/*.y*ml` and `openvpn-clients-servers/<site>/*.conf`. It does not read `nginx/conf/nginx.conf`, so a passing check says nothing about nginx.
+This page suggests a layout, using documentation names only. Three locations are settings (`HOME_NGINX_CONF`, `PDNS_ZONES_YAML` and `HOME_REPO_DIR`, below). `infra-agreement-check` takes the checkout as an argument and always reads the files at the paths shown below it, including `dns/zones.yml` (it does not follow `PDNS_ZONES_YAML`), so follow the layout if you want its checks. It covers `dns/zones.yml`, `dns/recursor.yml`, `dhcp/dhcpd.conf`, `dhcp/dhcpd6.conf`, `nginx/conf/nginx.conf`, `postfix/<host>/etc/postfix/main.cf`, `hosts/<host>/chrony/*.conf`, `hosts/<host>/network/*.y*ml` and `openvpn-clients-servers/*/*.conf`. The DHCP route check takes the VPN host from a directory named `server-at-<host>/`.
 
 ## Suggested repository
 
@@ -18,7 +18,7 @@ home-config/
   postfix/<host>/etc/postfix/  one Postfix configuration per relay host
   hosts/<host>/chrony/         the chrony configuration of each NTP server
   hosts/<host>/network/        static network settings, for example a netplan file with the search list
-  openvpn-clients-servers/<site>/*.conf   OpenVPN server and client configurations, one directory per site (no private keys)
+  openvpn-clients-servers/*/*.conf   OpenVPN server and client configurations; a server directory is `server-at-<host>/` (no private keys)
 ```
 
 `<host>` is the short name of the machine. A host that has a directory under `hosts/` is a host the checks compare; a directory under `postfix/` for a host with no `hosts/` entry is treated as retired and left alone.
@@ -29,7 +29,7 @@ Private keys, tokens, passwords, API credentials and certificates' key files are
 
 ## Check that it agrees with itself
 
-`infra-agreement-check` reads a checkout of the configuration repository and checks that its DNS, DHCP, chrony, Postfix, OpenVPN and search-list files agree with each other, without naming any host:
+`infra-agreement-check` reads a checkout of the configuration repository and checks that its DNS, DHCP, nginx, chrony, Postfix, OpenVPN and search-list files agree with each other, without naming any host:
 
 ```bash
 # from a checkout of home-warden
