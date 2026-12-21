@@ -17,6 +17,13 @@ a host is adding a directory.
   IPv6 network, when DHCP declares none).
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
+- `vpn-networks-agree`: every client network an OpenVPN server hands out (`server`, `server-bridge` and `server-ipv6`)
+  is covered by every nginx `allow` list that ends in `deny`, by `mynetworks` of each Postfix relay whose host has a
+  `hosts/<host>/` directory, and by the recursor's `allow_from`. Each IPv4 VPN network is also a DHCP classless static
+  route (option 121) in every subnet, via a `fixed-address` of the host named by `server-at-<host>/`. A subnet inherits
+  that option from its `shared-network`, or from the global declaration, when it does not set one. A commented nginx
+  line is not an allow. A relative nginx `include` is resolved from `nginx/conf` and read in the block that includes
+  it; an include outside the checkout is left alone.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
@@ -29,6 +36,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
@@ -41,6 +49,7 @@ CHECK_CHRONY = "chrony-serves-the-house-lan-only"
 CHECK_RELAYS = "relays-agree"
 CHECK_SEARCH = "search-domains-match-dhcp"
 CHECK_VPN = "vpn-pushes-dhcp-settings"
+CHECK_VPN_NETWORKS = "vpn-networks-agree"
 
 # Time sources (`server`, `pool`, `peer`, `refclock`, `sourcedir`), serving an unsynchronised clock (`local`, `orphan`),
 # and directives that pull in files this check does not read (`include`, `confdir`, `sourcedir`).
@@ -76,6 +85,7 @@ def check_hosts(home_dir: Path) -> list[AgreementResult]:
         _chrony_serves_the_lan(home_dir, dhcp4, dhcp6, dhcp6_problem),
         _relays_agree(home_dir, _lan_networks(dhcp4, dhcp6), dhcp6_problem),
         _vpn_pushes_dhcp(home_dir, view),
+        _vpn_networks_agree(home_dir),
         _search_domains_match(home_dir, view),
     ]
 
@@ -288,6 +298,87 @@ def _dhcp6_problem(dhcp6: str | None, exists: bool) -> str | None:
     return None
 
 
+def _dhcp_vpn_scopes(
+    text: str,
+) -> tuple[
+    list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None]],
+    dict[str, set[str]],
+    str | None,
+]:
+    """Classless routes in effect for each DHCP client scope, and each host block's fixed addresses.
+
+    A scope is a `subnet` block, or the file itself when it has none. A subnet with no option of its own inherits the
+    `shared-network` option, and otherwise the global option. None for a scope means that scope hands out no classless
+    routes. The string is a parse problem.
+    """
+    global_routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None = None
+    global_seen = False
+    scopes: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None, bool]] = []
+    addresses: dict[str, set[str]] = {}
+    stack: list[str] = []
+    shared: list[tuple[list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None, bool]] = []
+    host_name = ""
+    subnet_name = ""
+    subnet_routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None = None
+    subnet_seen = False
+    saw_subnet = False
+    for statement, terminator in _dhcp_statements(text):
+        words = statement.split()
+        if terminator == "{":
+            kind = words[0] if words else ""
+            stack.append(kind)
+            if kind == "shared-network":
+                shared.append((None, False))
+            elif kind == "subnet" and len(words) >= 4 and words[2] == "netmask":
+                saw_subnet = True
+                subnet_name = f"{words[1]} netmask {words[3]}"
+                subnet_routes = None
+                subnet_seen = False
+            elif kind == "host" and len(words) >= 2:
+                host_name = words[1]
+                addresses.setdefault(host_name, set())
+            continue
+        if terminator == "}":
+            kind = stack.pop() if stack else ""
+            if kind == "subnet":
+                if subnet_seen:
+                    routes, seen = subnet_routes, True
+                elif shared and shared[-1][1]:
+                    routes, seen = shared[-1]
+                else:
+                    routes, seen = global_routes, global_seen
+                scopes.append((subnet_name, routes, seen))
+                subnet_name = ""
+            elif kind == "shared-network" and shared:
+                shared.pop()
+            elif kind == "host":
+                host_name = ""
+            continue
+        if words[:2] == ["option", "rfc3442-classless-static-routes"] and "=" not in statement:
+            parsed = _classless_routes(statement.split(None, 2)[2] if len(words) > 2 else "")
+            if parsed is None:
+                return [], {}, "dhcp/dhcpd.conf has a classless static route list that is not RFC 3442"
+            if stack and stack[-1] == "subnet":
+                subnet_routes = parsed
+                subnet_seen = True
+            elif stack and stack[-1] == "shared-network" and shared:
+                shared[-1] = (parsed, True)
+            elif not stack:
+                global_routes = parsed
+                global_seen = True
+            else:
+                where = stack[-1] if stack else "the file"
+                return [], {}, f"dhcp/dhcpd.conf sets classless static routes in a {where} block, which is not modelled"
+        if host_name and words[:1] == ["fixed-address"] and len(words) >= 2:
+            try:
+                addresses[host_name].add(str(ipaddress.IPv4Address(words[1])))
+            except ValueError:
+                return [], {}, f"dhcp/dhcpd.conf host {host_name} has a fixed-address that is not an IPv4 address"
+    if not saw_subnet:
+        scopes.append(("dhcp/dhcpd.conf", global_routes, global_seen))
+    return [(name, routes if seen else None) for name, routes, seen in scopes], addresses, None
+
+
 def _exists(path: Path) -> bool:
     """Whether `path` exists. A path that cannot be examined (a permission error on a parent) counts as existing, so
     it is reported as unreadable and not as absent. `Path.exists()` is not used: from Python 3.14 it answers False for
@@ -301,11 +392,133 @@ def _exists(path: Path) -> bool:
     return True
 
 
+def _nginx_deny_lists(
+    home_dir: Path,
+) -> tuple[list[tuple[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]]], list[str]]:
+    """Every nginx access list that ends in a deny, as (where, allowed networks).
+    Problems name a file that cannot be read."""
+    root = home_dir / "nginx" / "conf" / "nginx.conf"
+    prefix = root.parent
+    lists: list[tuple[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]]] = []
+    problems: list[str] = []
+
+    def walk(path: Path, blocks: list[dict[str, object]], active: set[Path]) -> None:
+        resolved = path.resolve()
+        if resolved in active:
+            problems.append(f"{_relative(path, home_dir)} is included in a cycle, so its allow lists are not checked")
+            return
+        active.add(resolved)
+        text = _read(path)
+        if text is None:
+            problems.append(f"{_relative(path, home_dir)} cannot be read")
+            active.remove(resolved)
+            return
+        for number, raw in enumerate(text.splitlines(), 1):
+            line = _without_nginx_comment(raw).strip()
+            if not line:
+                continue
+            if line.startswith("include ") and line.endswith(";"):
+                included = line[len("include ") : -1].strip().strip("\"'")
+                _nginx_include(home_dir, prefix, path, included, blocks, active, walk, problems)
+            if line.endswith("{"):
+                blocks.append({"allow": [], "deny": False, "line": 0})
+            elif line == "}":
+                block = blocks.pop() if blocks else {"allow": [], "deny": False, "line": 0}
+                allowed = block["allow"]
+                if block["deny"] and isinstance(allowed, list):
+                    where = f"{_relative(path, home_dir)} line {block['line'] or number}"
+                    networks = [
+                        item for item in allowed if isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network))
+                    ]
+                    lists.append((where, networks))
+            elif line.startswith("allow ") and line.endswith(";"):
+                token = line[len("allow ") : -1].strip()
+                try:
+                    network = ipaddress.ip_network(token, strict=False)
+                except ValueError:
+                    problems.append(f"{_relative(path, home_dir)} line {number}: allow {token} is not an address")
+                    continue
+                allowed = blocks[-1]["allow"]
+                if isinstance(allowed, list):
+                    allowed.append(network)
+                if not blocks[-1]["line"]:
+                    blocks[-1]["line"] = number
+            elif line.startswith("deny ") and line.endswith(";"):
+                blocks[-1]["deny"] = True
+                if not blocks[-1]["line"]:
+                    blocks[-1]["line"] = number
+        active.remove(resolved)
+
+    if not _exists(root):
+        problems.append("nginx/conf/nginx.conf does not exist")
+        return [], problems
+    blocks: list[dict[str, object]] = [{"allow": [], "deny": False, "line": 0}]
+    walk(root, blocks, set())
+    if len(blocks) != 1:
+        problems.append("nginx/conf/nginx.conf has unbalanced braces, so its allow lists are not checked")
+    return lists, problems
+
+
+def _nginx_include(
+    home_dir: Path,
+    prefix: Path,
+    current: Path,
+    included: str,
+    blocks: list[dict[str, object]],
+    active: set[Path],
+    walk: Callable[[Path, list[dict[str, object]], set[Path]], None],
+    problems: list[str],
+) -> None:
+    """Read an include that stays inside the checkout, in the block that included it.
+    A relative include is resolved from the main config directory. An absolute include outside the checkout is a
+    distro file and is left alone."""
+    if any(char in included for char in "*?["):
+        parent = Path(included).parent
+        base = parent if parent.is_absolute() else prefix / parent
+        try:
+            inside = base.resolve().is_relative_to(home_dir.resolve())
+        except OSError:
+            inside = False
+        if not inside:
+            return
+        matches = sorted(base.glob(Path(included).name))
+        if not matches and not base.is_dir():
+            problems.append(f"{_relative(current, home_dir)} includes {included}, whose directory cannot be listed")
+            return
+        for match in matches:
+            walk(match, blocks, active)
+        return
+    target = Path(included) if Path(included).is_absolute() else prefix / included
+    try:
+        inside = target.resolve().is_relative_to(home_dir.resolve())
+    except OSError:
+        problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be resolved")
+        return
+    if inside:
+        walk(target, blocks, active)
+
+
 def _read(path: Path) -> str | None:
     try:
         return path.read_text()
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _networks_in(value: str | None) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """The networks in a Postfix `mynetworks` value.
+    An entry that is not a network is left out; `relays-agree` reports it."""
+    found: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    if value is None:
+        return found
+    for item in re.split(r"[,\s]+", value.strip()):
+        if not item:
+            continue
+        try:
+            found.append(ipaddress.ip_network(item.strip("[]").replace("]/", "/"), strict=False))
+        except ValueError:
+            continue
+    return found
 
 
 def _relative(path: Path, home_dir: Path) -> str:
@@ -492,6 +705,32 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
     return AgreementResult(CHECK_VPN, f"{len(servers)} VPN server(s) push DHCP's resolvers and search list", "ok")
 
 
+def _classless_routes(value: str) -> list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None:
+    """RFC 3442 routes in an option-121 value, or None when the list is not a complete set of routes."""
+    parts = [part.strip() for part in value.split(",")]
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    numbers = [int(part) for part in parts]
+    if any(number > 255 for number in numbers):
+        return None
+    routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] = []
+    index = 0
+    while index < len(numbers):
+        width = numbers[index]
+        index += 1
+        if width > 32:
+            return None
+        count = (width + 7) // 8
+        if index + count + 4 > len(numbers):
+            return None
+        octets = numbers[index : index + count] + [0] * (4 - count)
+        index += count
+        gateway = ipaddress.IPv4Address(bytes(numbers[index : index + 4]))
+        index += 4
+        routes.append((ipaddress.IPv4Network((bytes(octets), width), strict=False), gateway))
+    return routes
+
+
 def _covered(
     network: ipaddress.IPv4Network | ipaddress.IPv6Network, allowed: list[ipaddress.IPv4Network | ipaddress.IPv6Network]
 ) -> bool:
@@ -521,3 +760,138 @@ def _recursor_allow_from(path: Path) -> list[ipaddress.IPv4Network | ipaddress.I
         except ValueError:
             return None  # a negated or malformed entry: do not guess
     return networks or None
+
+
+def _vpn_host(path: Path) -> str | None:
+    """The host named by `openvpn-clients-servers/server-at-<host>/`, or None when the directory does not say."""
+    parent = path.parent.name
+    if parent.startswith("server-at-") and parent != "server-at-":
+        return parent.removeprefix("server-at-")
+    return None
+
+
+def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
+    servers, problems = _vpn_server_networks(home_dir)
+    if not servers and not problems:
+        return AgreementResult(CHECK_VPN_NETWORKS, "no OpenVPN server configuration exists", "skip")
+    if not servers:
+        return AgreementResult(CHECK_VPN_NETWORKS, "; ".join(problems), "fail")
+    nginx_lists, nginx_problems = _nginx_deny_lists(home_dir)
+    problems.extend(nginx_problems)
+    relays = sorted(
+        path.parent.parent.parent.name
+        for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
+        if (home_dir / "hosts" / path.parent.parent.parent.name).is_dir()
+    )
+    if not relays:
+        problems.append("no host under hosts/ has a postfix/<host>/etc/postfix/main.cf")
+    relay_networks: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
+    relay_ipv6: dict[str, bool] = {}
+    for host in relays:
+        settings = _main_cf_settings(home_dir / "postfix" / host / "etc" / "postfix" / "main.cf")
+        if settings is None:
+            problems.append(f"postfix/{host}/etc/postfix/main.cf cannot be read")
+            continue
+        relay_networks[host] = _networks_in(_resolved(settings.get("mynetworks"), settings))
+        relay_ipv6[host] = _may_use_ipv6(settings)
+    allowed = _recursor_allow_from(home_dir / "dns" / "recursor.yml")
+    if allowed is None:
+        problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
+    dhcp = _read(home_dir / "dhcp" / "dhcpd.conf")
+    scopes: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None]] = []
+    addresses: dict[str, set[str]] = {}
+    if dhcp is None:
+        problems.append("dhcp/dhcpd.conf cannot be read, so the VPN routes cannot be checked")
+    else:
+        scopes, addresses, route_problem = _dhcp_vpn_scopes(dhcp)
+        if route_problem:
+            problems.append(route_problem)
+    for path, network in servers:
+        name = _relative(path, home_dir)
+        for where, allows in nginx_lists:
+            if not _covered(network, allows):
+                problems.append(f"{where}: the allow list does not cover VPN network {network} from {name}")
+        for host, networks in relay_networks.items():
+            if isinstance(network, ipaddress.IPv6Network) and not relay_ipv6.get(host):
+                continue
+            if not _covered(network, networks):
+                problems.append(f"postfix/{host}/etc/postfix/main.cf: mynetworks does not cover VPN network {network}")
+        if allowed is not None and not _covered(network, allowed):
+            problems.append(f"dns/recursor.yml: allow_from does not cover VPN network {network} from {name}")
+        if not isinstance(network, ipaddress.IPv4Network) or dhcp is None or not scopes:
+            continue
+        host = _vpn_host(path)
+        gateways = _vpn_gateways(host, addresses) if host else set()
+        if host is None:
+            problems.append(f"{name} is not under server-at-<host>/, so its DHCP route gateway cannot be checked")
+            continue
+        if not gateways:
+            problems.append(f"dhcp/dhcpd.conf has no fixed-address for {host}, the host that serves {network}")
+            continue
+        for scope, routes in scopes:
+            if routes is None:
+                problems.append(f"dhcp/dhcpd.conf {scope} hands out no classless route for VPN network {network}")
+                continue
+            covering = [gateway for route, gateway in routes if route.prefixlen > 0 and network.subnet_of(route)]
+            if not covering:
+                problems.append(f"dhcp/dhcpd.conf {scope} has no classless route for VPN network {network}")
+            elif not any(str(gateway) in gateways for gateway in covering):
+                shown = ", ".join(sorted({str(gateway) for gateway in covering}))
+                problems.append(
+                    f"dhcp/dhcpd.conf {scope} routes VPN network {network} via {shown}, not a fixed-address of {host}"
+                )
+    if problems:
+        return AgreementResult(CHECK_VPN_NETWORKS, "; ".join(dict.fromkeys(problems)), "fail")
+    nets = ", ".join(sorted({str(network) for _, network in servers}))
+    return AgreementResult(CHECK_VPN_NETWORKS, f"VPN networks {nets} are allowed and routed", "ok")
+
+
+def _vpn_gateways(host: str, addresses: dict[str, set[str]]) -> set[str]:
+    """Fixed addresses of DHCP host blocks named for `host`, including `host-0` and the other interfaces."""
+    found: set[str] = set()
+    for name, values in addresses.items():
+        if name == host or name.startswith(f"{host}-"):
+            found.update(values)
+    return found
+
+
+def _vpn_server_networks(
+    home_dir: Path,
+) -> tuple[list[tuple[Path, ipaddress.IPv4Network | ipaddress.IPv6Network]], list[str]]:
+    """Each OpenVPN server network, and a problem for a server file or directive that cannot be read as one."""
+    found: list[tuple[Path, ipaddress.IPv4Network | ipaddress.IPv6Network]] = []
+    problems: list[str] = []
+    for path in sorted((home_dir / "openvpn-clients-servers").glob("*/*.conf")):
+        text = _read(path)
+        if text is not None:
+            text = re.sub(r"(?m)^([ \t]*)--", r"\1", text)
+        if text is None:
+            problems.append(f"{_relative(path, home_dir)} cannot be read")
+            continue
+        if not re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text):
+            continue
+        specs = [
+            f"{match.group(1)}/{match.group(2)}"
+            for match in re.finditer(r"(?m)^[ \t]*server(?:-bridge)?[ \t]+(\S+)[ \t]+(\S+)", text)
+        ]
+        specs += re.findall(r"(?m)^[ \t]*server-ipv6[ \t]+(\S+)", text)
+        if not specs:
+            problems.append(f"{_relative(path, home_dir)} has a server directive with no network")
+            continue
+        for spec in specs:
+            try:
+                found.append((path, ipaddress.ip_network(spec, strict=False)))
+            except ValueError:
+                problems.append(f"{_relative(path, home_dir)} has a server directive ({spec}) that is not a network")
+    return found, problems
+
+
+def _without_nginx_comment(line: str) -> str:
+    """`line` up to an unquoted `#`. nginx treats that as the start of a comment."""
+    quoted = False
+    for index, char in enumerate(line):
+        if char == '"':
+            quoted = not quoted
+        elif char == "#" and not quoted:
+            return line[:index]
+    return line

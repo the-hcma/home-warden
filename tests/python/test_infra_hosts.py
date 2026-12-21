@@ -1,16 +1,29 @@
-"""The per-host agreement checks (#276, phase 2): chrony, Postfix relays, VPN pushes and static search lists."""
+"""The per-host agreement checks (#276, phase 2): chrony, Postfix relays, VPN networks and static search lists."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from app.infra_hosts import CHECK_CHRONY, CHECK_RELAYS, CHECK_SEARCH, CHECK_VPN, check_hosts
+from app.infra_hosts import CHECK_CHRONY, CHECK_RELAYS, CHECK_SEARCH, CHECK_VPN, CHECK_VPN_NETWORKS, check_hosts
 from tests.python.infra_fixtures import make_home
 
 DHCP4 = """\
 option domain-name-servers 192.0.2.10, 192.0.2.20;
 option domain-search "lan.example.test", "example.test";
-subnet 192.0.2.0 netmask 255.255.255.0 { }
+subnet 192.0.2.0 netmask 255.255.255.0 {
+option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;
+}
+host site-0 {
+fixed-address 192.0.2.32;
+}
+"""
+NGINX = """\
+server {
+    allow 192.0.2.0/24;
+    allow 198.51.100.0/24;
+    deny all;
+}
+# allow 203.0.113.0/24;
 """
 DHCP6 = "subnet6 2001:db8:1::/64 { }\n"
 CHRONY = "# serve the LAN\nallow 192.0.2.0/24\nallow 2001:db8:1::/64\n"
@@ -41,6 +54,7 @@ def _home(tmp_path: Path, *, hosts: tuple[str, ...] = ("alpha", "beta")) -> Path
     make_home(tmp_path, dhcp4=DHCP4)
     (tmp_path / "dhcp" / "dhcpd6.conf").write_text(DHCP6)
     _write(tmp_path, "dns/recursor.yml", RECURSOR)
+    _write(tmp_path, "nginx/conf/nginx.conf", NGINX)
     _write(tmp_path, "openvpn-clients-servers/server-at-site/a-server.conf", VPN)
     for host in hosts:
         _write(tmp_path, f"hosts/{host}/chrony/home.conf", CHRONY)
@@ -60,6 +74,7 @@ def test_every_per_host_check_agrees_when_the_files_agree(tmp_path: Path) -> Non
         CHECK_RELAYS: "ok",
         CHECK_SEARCH: "ok",
         CHECK_VPN: "ok",
+        CHECK_VPN_NETWORKS: "ok",
     }
 
 
@@ -667,6 +682,110 @@ def test_chrony_with_no_subnet_anywhere_mentions_an_unreadable_dhcpd6_conf(tmp_p
     (home / "dhcp" / "dhcpd6.conf").write_bytes(b"\xff\xfe\x00 not utf-8")
     status, detail = _results(home)[CHECK_CHRONY]
     assert status == "fail" and "no subnet" in detail and "cannot be read" in detail
+
+
+def test_a_vpn_network_missing_from_one_nginx_allow_list_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        NGINX + "server {\n    allow 192.0.2.0/24;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail and "nginx/conf/nginx.conf" in detail
+
+
+def test_a_vpn_network_missing_from_postfix_or_the_recursor_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "postfix/alpha/etc/postfix/main.cf", MAIN_CF.replace("HOST", "alpha").replace(", 198.51.100.0/24", ""))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "postfix/alpha" in detail and "198.51.100.0/24" in detail
+    home = _home(tmp_path / "recursor")
+    _write(home, "dns/recursor.yml", "incoming:\n  allow_from:\n    - 192.0.2.0/24\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "allow_from" in detail and "198.51.100.0/24" in detail
+
+
+def test_a_vpn_network_with_no_dhcp_route_or_the_wrong_gateway_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    text = DHCP4.replace("option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n", "")
+    (home / "dhcp" / "dhcpd.conf").write_text(text)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "no classless route" in detail and "198.51.100.0/24" in detail
+    home = _home(tmp_path / "gateway")
+    (home / "dhcp" / "dhcpd.conf").write_text(DHCP4.replace("192, 0, 2, 32", "192, 0, 2, 1"))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "not a fixed-address of site" in detail
+
+
+def test_a_commented_nginx_allow_does_not_cover_a_vpn_network(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    # allow 198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_an_nginx_include_inside_a_server_block_supplies_the_allow_list(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    include snippets/vpn-allow.conf;\n    deny all;\n}\n",
+    )
+    _write(
+        home,
+        "nginx/conf/snippets/vpn-allow.conf",
+        "allow 192.0.2.0/24;\nallow 198.51.100.0/24;\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_subnet_inherits_a_global_or_shared_network_vpn_route(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    route = "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        route + "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\nhost site-0 {\nfixed-address 192.0.2.32;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    home = _home(tmp_path / "shared")
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "shared-network lan {\n"
+        + route
+        + "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\n}\nhost site-0 {\nfixed-address 192.0.2.32;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_vpn_route_in_a_host_block_is_not_guessed(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace(
+            "host site-0 {\nfixed-address 192.0.2.32;\n}\n",
+            "host site-0 {\nfixed-address 192.0.2.32;\n"
+            "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n}\n",
+        )
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "host block" in detail
+
+
+def test_adding_a_vpn_network_without_the_other_files_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/b-server.conf",
+        VPN.replace("198.51.100.0", "203.0.113.0"),
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "203.0.113.0/24" in detail
+    assert "nginx/conf/nginx.conf" in detail and "mynetworks" in detail and "allow_from" in detail
 
 
 def test_a_path_under_an_unsearchable_directory_exists_as_far_as_the_check_is_concerned(tmp_path: Path) -> None:
