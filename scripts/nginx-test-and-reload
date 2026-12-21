@@ -11,9 +11,12 @@
 #                     existing owner
 #   SERVICE_GROUP    nginx unit's Group=, given group write on that pid
 #                     file; default: the installed unit's Group=, else OWNER
+#   HOME_WARDEN_NGINX_VALIDATE_ONLY
+#                     set to 1 by the preview helper: stop after nginx -t
 #
 # Exit:
-#   0 — test OK and reload/restart succeeded (or service inactive: skip reload)
+#   0 — test OK and reload/restart succeeded (or service inactive: skip reload),
+#       or validate-only finished without a reload
 #   1 — nginx -t failed, or reload+restart both failed
 #   2 — usage / missing conf
 #
@@ -724,7 +727,7 @@ def quote_path(path):
 
 def snapshot_include(token):
     if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
-        return None
+        raise SystemExit("nginx-test-and-reload: refusing nginx include without a snapshot copy")
     resolved = token if token.startswith("/") else os.path.join(main_dir, token)
     relative = not token.startswith("/")
     if any(char in resolved for char in "*?["):
@@ -747,7 +750,9 @@ def snapshot_include(token):
             raise SystemExit("nginx-test-and-reload: snapshot alias is missing")
     if source in copied:
         return snapshot_path(source)
-    return None
+    # An include added after the path scan is absent from copied. Leaving the
+    # live path would let nginx open a file the snapshot never captured.
+    raise SystemExit("nginx-test-and-reload: refusing nginx include without a snapshot copy")
 
 
 def snapshot_module(token):
@@ -1058,6 +1063,16 @@ fi
 log "nginx -t OK"
 if [[ -n "${owner}" ]]; then
   hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}" "${pid_file}"
+fi
+if [[ "${HOME_WARDEN_NGINX_VALIDATE_ONLY:-}" == "1" ]]; then
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if ! reload_snapshot_matches_live; then
+      log "ERROR: nginx config changed during validation — refusing reload"
+      exit 1
+    fi
+  fi
+  cleanup_reload_snapshot
+  exit 0
 fi
 
 listen_state="${scratch_dir}/nginx-listens.sha256"

@@ -321,7 +321,7 @@ path_is_immutable() {
   local -r path="$1"
 
   [[ -e "${path}" || -L "${path}" ]] || return 1
-  flags="$(lsattr -d -- "${path}" 2>/dev/null | awk '{ print $1 }')"
+  flags="$(lsattr -d -- "${path}" 2>/dev/null | awk 'NR == 1 { print $1; exit }')"
   [[ "${flags}" == *i* ]]
 }
 

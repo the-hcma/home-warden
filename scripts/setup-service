@@ -1424,6 +1424,7 @@ install_preview_helper() {
       -e "s|@@OWNER_HOME@@|${owner_home}|g" \
       -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
       -e "s|@@PREVIEW_CONF_PATH_FILE@@|${preview_conf_path_dest}|g" \
+      -e "s|@@RELOAD_SCRIPT@@|${installed_host_guard_dir}/nginx-test-and-reload|g" \
       "${preview_helper_source}"
   )"
 

@@ -163,6 +163,36 @@ def test_the_first_run_only_records_the_listens_and_reloads(tmp_path) -> None:
     assert saved == listens(CONF)
 
 
+def test_validate_only_nginx_check_does_not_reload_or_record_listens(tmp_path) -> None:
+    bin_dir = tmp_path / "bin"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    conf_path = tmp_path / "nginx.conf"
+    conf_path.write_text(CONF)
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    stub(bin_dir, "nginx", "exit 0\n")
+    stub(bin_dir, "ps", "exit 0\n")
+    stub(bin_dir, "systemctl", f'echo "$*" >> "{calls}"\nexit 0\n')
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME_WARDEN_SKIP_HOST_GUARD": "1",
+        "HOME_WARDEN_NGINX_VALIDATE_ONLY": "1",
+        "SCRATCH_DIR": str(scratch),
+        "HOME_NGINX_CONF": str(conf_path),
+        "OWNER": "",
+    }
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "nginx-test-and-reload")], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    recorded = calls.read_text()
+    assert "reload home-warden-nginx.service" not in recorded
+    assert "restart home-warden-nginx.service" not in recorded
+    assert not (scratch / "nginx-listens.sha256").exists()
+
+
 def test_nginx_reload_refuses_a_lua_directive_before_nginx_runs(tmp_path) -> None:
     bin_dir = tmp_path / "bin"
     scratch = tmp_path / "scratch"

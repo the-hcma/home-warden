@@ -416,7 +416,7 @@ def test_run_nginx_test_reports_missing_sudo_provisioning(monkeypatch: pytest.Mo
 
 def test_run_nginx_test_reports_timeout_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_run(command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(command[0], 15)
+        raise subprocess.TimeoutExpired(command[0], 30)
 
     monkeypatch.setattr("app.catalog_crud.subprocess.run", fake_run)
 

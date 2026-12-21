@@ -1713,6 +1713,14 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "system.posix_acl_access" in nginx_reload
     assert "os.chown(path, owner_uid, -1)" not in nginx_reload
     assert "snapshot alias is missing" in nginx_reload
+    assert "refusing nginx include without a snapshot copy" in nginx_reload
+    assert "HOME_WARDEN_NGINX_VALIDATE_ONLY:-" in nginx_reload
+    preview_helper = (ROOT / "scripts" / "nginx-test-candidate").read_text()
+    assert "HOME_WARDEN_NGINX_VALIDATE_ONLY=1" in preview_helper
+    assert 'exec "${reload_script}"' in preview_helper
+    assert "nginx -t -c" not in preview_helper
+    assert "@@RELOAD_SCRIPT@@" in preview_helper
+    assert "awk 'NR == 1 { print $1; exit }'" in helper
     assert 'snap_link="${reload_snapshot}${path}"' in nginx_reload
     assert nginx_reload.index("snapshot_reload_config") < nginx_reload.index(
         'if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then'
@@ -1985,6 +1993,13 @@ def test_snapshot_include_rewrites_a_live_alias_to_the_snapshot(tmp_path: Path) 
     rewrite = cast(Callable[[str], str | None], namespace["snapshot_include"])
     assert rewrite(str(live)) == str(snapshot)
     assert rewrite("alias.conf") == str(snapshot)
+    namespace["match_left_live"] = lambda _path: False
+    try:
+        rewrite(str(tmp_path / "added-after-scan.conf"))
+    except SystemExit as exc:
+        assert "refusing nginx include without a snapshot copy" in str(exc)
+    else:
+        raise AssertionError("expected an include with no snapshot copy to be refused")
 
 
 def test_snapshot_acl_grants_only_the_named_operator(tmp_path: Path) -> None:
@@ -2028,6 +2043,80 @@ def test_nginx_write_file_refuses_a_symlinked_parent(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert not (real_parent / "created").exists()
     assert not (outside / "created").exists()
+
+
+def test_immutable_check_reads_only_the_first_lsattr_record(tmp_path: Path) -> None:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("path_is_immutable() {")
+    end = helper.index("\nstage_is_immutable() {")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    target = tmp_path / "site.conf"
+    target.write_text("ok\n")
+    lsattr = bin_dir / "lsattr"
+    script = f"""
+set -euo pipefail
+PATH="{bin_dir}:$PATH"
+{helper[start:end]}
+path_is_immutable "{target}"
+"""
+    # A newline in the recorded name makes lsattr print the rest of the name on
+    # the next line. That remainder must not be read as the attribute field.
+    lsattr.write_text(
+        "#!/usr/bin/env bash\nprintf '%s\\n' '--------------e------- /recorded/site'\nprintf '%s\\n' 'withi.conf'\n"
+    )
+    lsattr.chmod(0o755)
+    mutable = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert mutable.returncode != 0, mutable.stdout + mutable.stderr
+    lsattr.write_text(
+        "#!/usr/bin/env bash\nprintf '%s\\n' '----i---------e------- /recorded/site'\nprintf '%s\\n' 'with.conf'\n"
+    )
+    frozen = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert frozen.returncode == 0, frozen.stdout + frozen.stderr
+
+
+def test_preview_helper_hands_the_marker_conf_to_the_reload_validator(tmp_path: Path) -> None:
+    source = (ROOT / "scripts" / "nginx-test-candidate").read_text()
+    assert "if ((EUID != 0)); then" in source
+    scratch = tmp_path / "scratch"
+    preview_dir = scratch / "web-ui-preview"
+    preview_dir.mkdir(parents=True)
+    preview_conf = preview_dir / "nginx.conf"
+    preview_conf.write_text("events {}\n")
+    marker = tmp_path / "preview-conf-path"
+    marker.write_text(f"{preview_conf}\n")
+    host_guard = tmp_path / "host-guard"
+    host_guard.write_text(
+        "hw_host_guard_enforce() { return 0; }\n"
+        'hw_first_line() { IFS= read -r line <"$1" || true; printf \'%s\\n\' "${line}"; }\n'
+    )
+    record = tmp_path / "reload-env"
+    reload_script = tmp_path / "nginx-test-and-reload"
+    reload_script.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'printf \'%s\\n\' "${HOME_NGINX_CONF}" "${SCRATCH_DIR}" '
+        f'"${{HOME_WARDEN_NGINX_VALIDATE_ONLY}}" >"{record}"\n'
+    )
+    reload_script.chmod(0o755)
+    helper = tmp_path / "nginx-test-candidate"
+    rendered = (
+        source.replace("@@OWNER_HOME@@", str(tmp_path))
+        .replace("@@HOST_GUARD_LIB@@", str(host_guard))
+        .replace("@@PREVIEW_CONF_PATH_FILE@@", str(marker))
+        .replace("@@RELOAD_SCRIPT@@", str(reload_script))
+        .replace("if ((EUID != 0)); then", "if false; then")
+    )
+    helper.write_text(rendered)
+    helper.chmod(0o755)
+    result = subprocess.run(["bash", str(helper)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert record.read_text().splitlines() == [str(preview_conf), str(scratch), "1"]
+    preview_conf.unlink()
+    preview_conf.symlink_to(preview_dir / "other.conf")
+    refused = subprocess.run(["bash", str(helper)], capture_output=True, text=True)
+    assert refused.returncode == 2
+    assert "conf not found" in refused.stderr
 
 
 def test_thaw_fails_when_immutable_flags_cannot_be_read(tmp_path: Path) -> None:
