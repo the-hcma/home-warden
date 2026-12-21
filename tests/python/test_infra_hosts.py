@@ -1424,3 +1424,99 @@ def test_a_vpn_gateway_outside_the_client_subnet_fails(tmp_path: Path) -> None:
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "203.0.113.0" in detail and "on that subnet" in detail
+
+
+def test_a_hash_inside_an_nginx_token_does_not_hide_a_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    set $note foo#bar;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    set $note foo#bar; deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    set $note foo#bar; allow 198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_unsearchable_nginx_wildcard_directory_fails_the_vpn_check(tmp_path: Path) -> None:
+    import os
+
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/vhosts/one/access.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    locked = home / "nginx" / "conf" / "vhosts" / "two"
+    locked.mkdir()
+    (locked / "access.conf").write_text("server {\n    deny all;\n}\n")
+    _write(home, "nginx/conf/nginx.conf", "include vhosts/*/access.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK) and os.access(locked, os.X_OK):
+            pytest.skip("this account can search a mode 000 directory (running as root?)")
+        status, detail = _results(home)[CHECK_VPN_NETWORKS]
+        assert status == "fail" and ("cannot be listed" in detail or "cannot be examined" in detail)
+    finally:
+        locked.chmod(0o700)
+
+
+def test_an_unsearchable_openvpn_server_directory_fails_both_vpn_checks(tmp_path: Path) -> None:
+    import os
+
+    home = _home(tmp_path)
+    locked = home / "openvpn-clients-servers" / "server-at-other"
+    locked.mkdir()
+    (locked / "b-client.conf").write_text("client\nremote vpn.example.test 1194\n")
+    results = _results(home)
+    assert results[CHECK_VPN][0] == "ok", results[CHECK_VPN][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK) and os.access(locked, os.X_OK):
+            pytest.skip("this account can search a mode 000 directory (running as root?)")
+        results = _results(home)
+        assert results[CHECK_VPN][0] == "fail" and "cannot be listed" in results[CHECK_VPN][1]
+        assert results[CHECK_VPN_NETWORKS][0] == "fail" and "cannot be listed" in results[CHECK_VPN_NETWORKS][1]
+    finally:
+        locked.chmod(0o700)
+
+
+def test_an_unsearchable_postfix_directory_fails_the_vpn_network_check(tmp_path: Path) -> None:
+    import os
+
+    home = _home(tmp_path)
+    locked = home / "postfix" / "alpha"
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.X_OK):
+            pytest.skip("this account can search a mode 000 directory (running as root?)")
+        status, detail = _results(home)[CHECK_VPN_NETWORKS]
+        assert status == "fail" and "postfix/alpha" in detail and "cannot be examined" in detail
+    finally:
+        locked.chmod(0o700)
+
+
+def test_a_non_list_domains_value_does_not_abort_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dns" / "zones.yml").write_text("domains: 1\n")
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace("fixed-address 192.0.2.32;", "fixed-address site.lan.example.test;")
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "site" in detail

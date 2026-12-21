@@ -30,13 +30,16 @@ a host is adding a directory.
   that lies on that subnet. The name must already be bound, at global scope, to option code 121 as an array of
   8-bit integers; dhcpd 4.4.3 rejects the name until that definition, and a later definition replaces an earlier one.
   A subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set one,
-  wherever that declaration sits. A commented nginx line is not an allow. A backslash keeps the next character inside
-  a quoted nginx string. A relative nginx `include` is resolved from `nginx/conf` and read in the block that includes
-  it; an include outside the checkout is left alone. A wildcard include expands `*`, `?` and `[` in every path
-  component, and a component that does not start with a dot does not match a hidden name. A pattern that matches
-  nothing, including one whose directory is absent, is left alone. A wildcard include directory that cannot be listed
-  fails the check. `${...}` in a directive is text, not a configuration block. A Postfix relay is checked only for
-  the address families its `inet_protocols` enables.
+  wherever that declaration sits. A commented nginx line is not an allow. A `#` starts a comment only at a token
+  boundary, so `foo#bar` stays one token. A backslash keeps the next character inside a quoted nginx string. A
+  relative nginx `include` is resolved from `nginx/conf` and read in the block that includes it; an include outside
+  the checkout is left alone. A wildcard include expands `*`, `?` and `[` in every path component, and a component
+  that does not start with a dot does not match a hidden name. A pattern that matches nothing, including one whose
+  directory is absent, is left alone. A wildcard include directory that cannot be listed fails the check, and so
+  does an include path that cannot be examined. `${...}` in a directive is text, not a configuration block. An
+  OpenVPN server directory that cannot be listed fails both VPN checks. A Postfix directory or `main.cf` that cannot
+  be examined fails the VPN network check. A hostname `fixed-address` is resolved only when `domains` in
+  `dns/zones.yml` is a list. A Postfix relay is checked only for the address families its `inet_protocols` enables.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
@@ -52,6 +55,7 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import re
+import stat
 from collections.abc import Callable
 from pathlib import Path
 
@@ -481,6 +485,42 @@ def _exists(path: Path) -> bool:
     return True
 
 
+def _in_scope_relays(home_dir: Path) -> tuple[list[str], list[str]]:
+    """Postfix hosts that also have a `hosts/<host>/` directory, and a problem when that tree cannot be listed."""
+    root = home_dir / "postfix"
+    try:
+        entries = sorted(root.iterdir())
+    except FileNotFoundError:
+        return [], []
+    except OSError:
+        return [], ["postfix cannot be listed, so the VPN networks cannot be checked against mynetworks"]
+    hosts: list[str] = []
+    problems: list[str] = []
+    for entry in entries:
+        state = _path_state(entry)
+        if state == "unreadable":
+            problems.append(f"{_relative(entry, home_dir)} cannot be examined")
+            continue
+        if state != "dir" or entry.name.startswith("."):
+            continue
+        host_dir = _path_state(home_dir / "hosts" / entry.name)
+        if host_dir == "unreadable":
+            problems.append(f"hosts/{entry.name} cannot be examined")
+            continue
+        if host_dir != "dir":
+            continue
+        main_cf = entry / "etc" / "postfix" / "main.cf"
+        main_state = _path_state(main_cf)
+        if main_state == "missing":
+            continue
+        if main_state == "unreadable":
+            problems.append(f"postfix/{entry.name}/etc/postfix/main.cf cannot be examined")
+            continue
+        if main_state == "file":
+            hosts.append(entry.name)
+    return hosts, problems
+
+
 def _nginx_collect_lists(
     block: dict[str, object],
     inherited: list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]],
@@ -657,12 +697,20 @@ def _nginx_glob_matches(pattern: str) -> list[Path]:
     """
     if not any(char in pattern for char in "*?["):
         path = Path(pattern)
-        return [path] if path.exists() else []
+        state = _path_state(path)
+        if state == "missing":
+            return []
+        if state == "unreadable":
+            raise PermissionError(path)
+        return [path]
     directory, name = pattern.rsplit("/", 1) if "/" in pattern else ("", pattern)
     found: list[Path] = []
     if any(char in directory for char in "*?["):
         for match in _nginx_glob_matches(directory):
-            if match.is_dir():
+            state = _path_state(match)
+            if state == "unreadable":
+                raise PermissionError(match)
+            if state == "dir":
                 found.extend(_nginx_glob_matches(f"{match}/{name}"))
         return sorted(found)
     base = Path(directory) if directory else Path(".")
@@ -710,7 +758,13 @@ def _nginx_include(
             except OSError:
                 problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be resolved")
                 return
-            if inside and match.is_file():
+            if not inside:
+                continue
+            state = _path_state(match)
+            if state == "unreadable":
+                problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be examined")
+                return
+            if state == "file":
                 walk(match, blocks, active)
         return
     try:
@@ -749,11 +803,14 @@ def _nginx_pattern_inside(pattern: Path, home_dir: Path) -> bool:
     except OSError:
         return False
     while True:
-        try:
-            if current.exists():
+        state = _path_state(current)
+        if state == "unreadable":
+            return True
+        if state != "missing":
+            try:
                 return current.resolve().is_relative_to(home)
-        except OSError:
-            return False
+            except OSError:
+                return False
         if current.parent == current:
             return False
         current = current.parent
@@ -826,6 +883,25 @@ def _nginx_permits(
             kept.append(part)
         pending = kept
     return True
+
+
+def _path_state(path: Path) -> str:
+    """`file`, `dir`, `other`, `missing` or `unreadable`.
+
+    `Path.exists()`, `is_file()` and `is_dir()` are not used: from Python 3.14 each answers False for a permission
+    error, which would hide a path the check still has to read.
+    """
+    try:
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "unreadable"
+    if stat.S_ISDIR(mode):
+        return "dir"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "other"
 
 
 def _read(path: Path) -> str | None:
@@ -977,7 +1053,7 @@ def _search_lists(data: object, seen: set[int]) -> list[list[str]]:
 def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
     servers: list[tuple[Path, str]] = []
     unreadable: list[str] = []
-    for path in sorted((home_dir / "openvpn-clients-servers").glob("*/*.conf")):
+    for path in _vpn_server_files(home_dir, unreadable):
         text = _read(path)
         if text is not None:
             text = re.sub(r"(?m)^([ \t]*)--", r"\1", text)  # OpenVPN accepts a leading -- on a directive in a file
@@ -1116,11 +1192,8 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         return AgreementResult(CHECK_VPN_NETWORKS, "; ".join(problems), "fail")
     nginx_lists, nginx_problems = _nginx_deny_lists(home_dir)
     problems.extend(nginx_problems)
-    relays = sorted(
-        path.parent.parent.parent.name
-        for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
-        if (home_dir / "hosts" / path.parent.parent.parent.name).is_dir()
-    )
+    relays, relay_problems = _in_scope_relays(home_dir)
+    problems.extend(relay_problems)
     relay_ipv4: dict[str, bool] = {}
     relay_ipv6: dict[str, bool] = {}
     relay_networks: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
@@ -1257,13 +1330,51 @@ def _vpn_route_problem(
     return None
 
 
+def _vpn_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
+    """OpenVPN `*.conf` files one directory below `openvpn-clients-servers`.
+
+    A directory that cannot be listed is recorded in `problems`.
+    """
+    root = home_dir / "openvpn-clients-servers"
+    try:
+        entries = sorted(root.iterdir())
+    except FileNotFoundError:
+        return []
+    except OSError:
+        problems.append("openvpn-clients-servers cannot be listed")
+        return []
+    found: list[Path] = []
+    for directory in entries:
+        state = _path_state(directory)
+        if state == "unreadable":
+            problems.append(f"{_relative(directory, home_dir)} cannot be listed")
+            continue
+        if state != "dir" or directory.name.startswith("."):
+            continue
+        try:
+            children = sorted(directory.iterdir())
+        except OSError:
+            problems.append(f"{_relative(directory, home_dir)} cannot be listed")
+            continue
+        for child in children:
+            if child.name.startswith(".") or not child.name.endswith(".conf"):
+                continue
+            child_state = _path_state(child)
+            if child_state == "unreadable":
+                problems.append(f"{_relative(child, home_dir)} cannot be examined")
+                continue
+            if child_state == "file":
+                found.append(child)
+    return found
+
+
 def _vpn_server_networks(
     home_dir: Path,
 ) -> tuple[list[tuple[Path, ipaddress.IPv4Network | ipaddress.IPv6Network]], list[str]]:
     """Each OpenVPN server network, and a problem for a server file or directive that cannot be read as one."""
     found: list[tuple[Path, ipaddress.IPv4Network | ipaddress.IPv6Network]] = []
     problems: list[str] = []
-    for path in sorted((home_dir / "openvpn-clients-servers").glob("*/*.conf")):
+    for path in _vpn_server_files(home_dir, problems):
         text = _read(path)
         if text is not None:
             text = re.sub(r"(?m)^([ \t]*)--", r"\1", text)
@@ -1297,9 +1408,10 @@ def _vpn_server_networks(
 
 
 def _without_nginx_comment(line: str) -> str:
-    """`line` up to an unquoted `#`. nginx treats that as the start of a comment."""
+    """`line` up to a `#` that starts a comment. nginx 1.28.3 starts a comment only at a token boundary."""
     quote = ""
     index = 0
+    boundary = True
     while index < len(line):
         char = line[index]
         if quote:
@@ -1308,12 +1420,17 @@ def _without_nginx_comment(line: str) -> str:
                 continue
             if char == quote:
                 quote = ""
+            boundary = False
             index += 1
             continue
         if char in "\"'":
             quote = char
-        elif char == "#":
+            boundary = False
+            index += 1
+            continue
+        if char == "#" and boundary:
             return line[:index]
+        boundary = char.isspace() or char in ";{}"
         index += 1
     return line
 
@@ -1327,4 +1444,9 @@ def _zones_for_fixed_addresses(home_dir: Path) -> dict | None:
         data = _load_yaml(path)
     except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError, RecursionError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    domains = data.get("domains")
+    if domains is not None and not isinstance(domains, list):
+        return None
+    return data
