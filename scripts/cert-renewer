@@ -11,7 +11,7 @@
 #   CERTBOT_CONFIG_DIR     default: $CONF_DIR/certs
 #   CLOUDFLARE_CREDENTIALS default: $repo_dir/conf/cloudflare.ini
 #   CERTBOT_EMAIL          default: admin@example.com (set a real address for LE)
-#   HOME_WARDEN_RELOAD     default: 1 (set 0 when systemd ExecStartPost reloads)
+#   HOME_WARDEN_RELOAD     default: 1 (set 0 when the certbot unit starts the reload unit)
 #   CERTBOT_DOMAINS_FILE   default: $repo_dir/conf/certbot-domains
 #   CERT_RENEWER_RELINK_CONF  default: 1 (set 0 to skip scripts/link-runtime-conf in a linked worktree)
 #   DNS_CLOUDFLARE_PROPAGATION_SECONDS  default: 60 (plugin default 10 is often too short)
@@ -28,7 +28,7 @@
 # Usage:
 #   ./scripts/cert-renewer
 #   ./scripts/cert-renewer --dry-run   (changes nothing: an incomplete lineage is reported, not moved or re-issued)
-# Logs (timer): ~/scratch/home-warden/cert-renewer.log
+# Logs (timer): journalctl --unit=home-warden-certbot.service
 #
 # Refuses to run anywhere but the host pinned by
 # `scripts/setup-service --confirm-host` (see scripts/lib/host-guard).
@@ -226,7 +226,6 @@ if [[ "${certbot_email}" == "admin@example.com" && "${dry_run}" -eq 0 ]]; then
 fi
 
 mkdir -p "${certbot_config_dir}" "${scratch_dir}/logs/certbot" "${scratch_dir}/certbot-work"
-: >>"${scratch_dir}/cert-renewer.log" 2>/dev/null || true
 
 domains=()
 load_domains domains

@@ -34,5 +34,5 @@ ExecStart=@@REPO_DIR@@/scripts/healthcheck
 # RestrictAddressFamilies= force no_new_privs, which makes sendmail hang — leave
 # this unit unhardened (repository-helpers#765 / home-warden#225).
 TimeoutStartSec=2min
-StandardOutput=append:@@SCRATCH_DIR@@/healthcheck.log
-StandardError=append:@@SCRATCH_DIR@@/healthcheck.log
+StandardOutput=journal
+StandardError=journal

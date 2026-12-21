@@ -17,6 +17,7 @@ SERVICE = (REPO / "etc" / "systemd" / "home-warden-declared-dns.service").read_t
 PATH = (REPO / "etc" / "systemd" / "home-warden-declared-dns.path").read_text()
 TIMER = (REPO / "etc" / "systemd" / "home-warden-declared-dns.timer").read_text()
 SETUP = (REPO / "scripts" / "setup-service").read_text()
+HELPER = (REPO / "scripts" / "setup-service-apply").read_text()
 
 
 def _placeholders(text: str) -> set[str]:
@@ -429,10 +430,10 @@ def test_setup_service_installs_path_and_timer_when_external_yml_exists() -> Non
     assert "resolve_declared_dns_file()" in SETUP
     assert "declared_dns_enabled=1" in SETUP
     assert "DECLARED_DNS_ACTIVATE" in SETUP
-    assert "systemctl enable --now home-warden-declared-dns.path" in SETUP
-    assert "systemctl enable --now home-warden-declared-dns.timer" in SETUP
+    assert "systemctl enable --now home-warden-declared-dns.path" in HELPER
+    assert "systemctl enable --now home-warden-declared-dns.timer" in HELPER
     assert "DECLARED_DNS_ACTIVATE=0: declared-dns units installed but left inactive" in SETUP
-    assert "DECLARED_DNS_ACTIVATE=0: stopping leftover declared-dns writers" in SETUP
+    assert "DECLARED_DNS_ACTIVATE=0: leftover declared-dns writers will be stopped if they are installed" in SETUP
     assert "timeout --signal=TERM" in (REPO / "scripts" / "declared-dns-sync").read_text()
     for name in ("service", "path", "timer"):
         assert f'expand_unit "${{unit_template_dir}}/home-warden-declared-dns.{name}"' in SETUP

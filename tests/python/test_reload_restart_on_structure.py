@@ -163,6 +163,60 @@ def test_the_first_run_only_records_the_listens_and_reloads(tmp_path) -> None:
     assert saved == listens(CONF)
 
 
+def test_validate_only_nginx_check_does_not_reload_or_record_listens(tmp_path) -> None:
+    bin_dir = tmp_path / "bin"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    conf_path = tmp_path / "nginx.conf"
+    conf_path.write_text(CONF)
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    stub(bin_dir, "nginx", "exit 0\n")
+    stub(bin_dir, "ps", "exit 0\n")
+    stub(bin_dir, "systemctl", f'echo "$*" >> "{calls}"\nexit 0\n')
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME_WARDEN_SKIP_HOST_GUARD": "1",
+        "HOME_WARDEN_NGINX_VALIDATE_ONLY": "1",
+        "SCRATCH_DIR": str(scratch),
+        "HOME_NGINX_CONF": str(conf_path),
+        "OWNER": "",
+    }
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "nginx-test-and-reload")], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    recorded = calls.read_text()
+    assert "reload home-warden-nginx.service" not in recorded
+    assert "restart home-warden-nginx.service" not in recorded
+    assert not (scratch / "nginx-listens.sha256").exists()
+
+
+def test_nginx_reload_refuses_a_lua_directive_before_nginx_runs(tmp_path) -> None:
+    bin_dir = tmp_path / "bin"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    conf_path = tmp_path / "nginx.conf"
+    conf_path.write_text("server {\n    content_by_lua_block {}\n}\n")
+    stub(bin_dir, "nginx", "exit 0\n")
+    stub(bin_dir, "ps", "exit 0\n")
+    stub(bin_dir, "systemctl", "exit 0\n")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME_WARDEN_SKIP_HOST_GUARD": "1",
+        "SCRATCH_DIR": str(scratch),
+        "HOME_NGINX_CONF": str(conf_path),
+        "OWNER": "",
+    }
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "nginx-test-and-reload")], capture_output=True, text=True, env=env
+    )
+    assert result.returncode != 0
+    assert "executes operator code or loads a refused module" in result.stdout + result.stderr
+
+
 # ---- recursor config, through its function -----------------------------------------------------------------------
 
 
@@ -289,9 +343,9 @@ def test_saving_creates_a_missing_directory_and_an_unwritable_state_file_is_a_fa
 
 def test_setup_service_records_the_listens_once_the_service_runs_and_the_unit_carries_scratch_dir() -> None:
     text = (ROOT / "scripts" / "setup-service").read_text()
-    assert text.index("    confirm_running\n") < text.index("hw_nginx_record_listens")
-    assert "if ! sudo nginx -p" in text and "-T -c" in text, (
-        "needs sudo for the served config, and must not abort setup"
+    assert text.index("run_deploy_helper apply") < text.index("hw_nginx_record_listens")
+    assert 'hw_nginx_record_listens "${scratch_dir}" <"${stage_dir}/nginx.dump"' in text, (
+        "records the dump the deploy helper already validated, and must not abort setup"
     )
     unit = (ROOT / "etc" / "systemd" / "home-warden-pdns-reload.service").read_text()
     assert "Environment=SCRATCH_DIR=@@SCRATCH_DIR@@" in unit

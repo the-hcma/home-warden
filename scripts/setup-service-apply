@@ -1,0 +1,2951 @@
+#!/usr/bin/env bash
+# Privileged deploy helper for home-warden.
+#
+# Source template installed by scripts/setup-service --install-sudoers as the
+# root-owned /usr/local/libexec/home-warden/setup-service-apply helper. The
+# installed copy accepts no arguments. It reads the stage directory and the
+# operator home from root-owned marker files, re-validates nginx, and installs
+# only allowlisted destinations.
+
+set -euo pipefail
+# sudo can keep the caller's restrictive mask. Stage results must stay readable
+# by the unprivileged setup-service that reads them back.
+umask 022
+
+readonly owner_home="@@OWNER_HOME@@"
+readonly host_guard_lib="@@HOST_GUARD_LIB@@"
+readonly deploy_stage_lib="@@DEPLOY_STAGE_LIB@@"
+readonly nginx_pid_lib="@@NGINX_PID_LIB@@"
+readonly stage_path_file="@@STAGE_PATH_FILE@@"
+readonly pending_activation_file="/usr/local/etc/home-warden-deploy-pending"
+readonly frozen_ledger_file="/usr/local/etc/home-warden-deploy-frozen"
+readonly deploy_lock_file="/usr/local/etc/home-warden-deploy.lock"
+readonly nginx_activation_file="/usr/local/etc/home-warden-nginx-activation"
+readonly protected_environment_dir="/usr/local/etc/home-warden/environment"
+
+usage() {
+  echo "Usage: setup-service-apply" >&2
+}
+
+if [[ $# -ne 0 ]]; then
+  usage
+  exit 2
+fi
+
+if ((EUID != 0)); then
+  echo "setup-service-apply: run via sudo/root" >&2
+  exit 2
+fi
+
+export HOME="${owner_home}"
+
+if [[ ! -r "${host_guard_lib}" || ! -r "${deploy_stage_lib}" || ! -r "${nginx_pid_lib}" ]]; then
+  echo "setup-service-apply: installed library missing" >&2
+  exit 2
+fi
+
+# shellcheck disable=SC1090 # setup-service installs these absolute root-owned paths.
+source "${host_guard_lib}"
+# shellcheck disable=SC1090
+source "${deploy_stage_lib}"
+# shellcheck disable=SC1090
+source "${nginx_pid_lib}"
+
+if ! hw_host_guard_enforce "setup-service-apply"; then
+  exit 1
+fi
+
+if [[ -L "${deploy_lock_file}" || ! -f "${deploy_lock_file}" ]]; then
+  echo "setup-service-apply: deploy lock is missing; re-run --install-sudoers" >&2
+  exit 2
+fi
+deploy_lock_fd=""
+exec {deploy_lock_fd}<>"${deploy_lock_file}"
+if ! flock --exclusive --timeout 60 "${deploy_lock_fd}"; then
+  echo "setup-service-apply: could not lock the deploy" >&2
+  exit 2
+fi
+
+marker_value() {
+  local -r key="$1"
+  local value
+  if ! value="$(hw_deploy_plan_get "${stage_path_file}" "${key}")"; then
+    echo "setup-service-apply: deploy marker is missing ${key}" >&2
+    exit 2
+  fi
+  if [[ -z "${value}" ]] || ! hw_deploy_abs_path_ok "${value}"; then
+    echo "setup-service-apply: deploy marker ${key} is empty or unsafe" >&2
+    exit 2
+  fi
+  printf '%s\n' "${value}"
+}
+
+marker_account() {
+  local -r key="$1"
+  local value
+  if ! value="$(hw_deploy_plan_get "${stage_path_file}" "${key}")"; then
+    echo "setup-service-apply: deploy marker is missing ${key}" >&2
+    exit 2
+  fi
+  if ! hw_deploy_account_ok "${value}"; then
+    echo "setup-service-apply: deploy marker ${key} is empty or unsafe" >&2
+    exit 2
+  fi
+  printf '%s\n' "${value}"
+}
+
+record_frozen_path() {
+  local -r path="$1"
+
+  install -d -o root -g root -m 755 "$(dirname "${frozen_ledger_file}")"
+  # Record the inode opened without following a replaced parent. Recovery
+  # refuses to clear a different inode that later occupies the same pathname.
+  # The ledger record contains NUL bytes, so Python appends it directly.
+  if ! python3 -I - "${path}" "${frozen_ledger_file}" <<'PY'
+import os
+import sys
+
+path, ledger = sys.argv[1:]
+parts = [part for part in path.split("/") if part]
+if not parts:
+    raise SystemExit(1)
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for part in parts[:-1]:
+        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = next_fd
+    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+try:
+    info = os.fstat(fd)
+finally:
+    os.close(fd)
+record = b"\x01" + str(info.st_dev).encode() + b"\0" + str(info.st_ino).encode() + b"\0"
+record += path.encode() + b"\0"
+with open(ledger, "ab") as out:
+    out.write(record)
+PY
+  then
+    echo "setup-service-apply: could not record frozen path ${path}" >&2
+    exit 2
+  fi
+  chown root:root "${frozen_ledger_file}"
+  chmod 644 "${frozen_ledger_file}"
+}
+
+# thaw_immutable_path <path> [dev] [ino] — clear the immutable flag on the inode
+# reached without following a symlink. A recorded device and inode must match.
+thaw_immutable_path() {
+  local -r path="$1"
+  local -r expect_dev="${2:-}"
+  local -r expect_ino="${3:-}"
+
+  python3 -I - "${path}" "${expect_dev}" "${expect_ino}" <<'PY'
+import array
+import fcntl
+import os
+import sys
+
+path, expect_dev, expect_ino = sys.argv[1:]
+parts = [part for part in path.split("/") if part]
+if not parts:
+    raise SystemExit(0)
+try:
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError:
+    raise SystemExit(2)
+try:
+    info = os.fstat(fd)
+    if expect_dev and expect_ino and (str(info.st_dev) != expect_dev or str(info.st_ino) != expect_ino):
+        raise SystemExit(2)
+    immutable_flag = 0x10
+
+    def ioctl_flags(number):
+        for size in (8, 4):
+            direction = 2 if number == 1 else 1
+            request = (direction << 30) | (size << 16) | (ord("f") << 8) | number
+            buf = array.array("B", b"\0" * size)
+            try:
+                fcntl.ioctl(fd, request, buf, True)
+            except OSError:
+                continue
+            return int.from_bytes(buf.tobytes(), "little"), size
+        return None, 0
+
+    flags, size = ioctl_flags(1)
+    if flags is None:
+        raise SystemExit(2)
+    if flags & immutable_flag:
+        flags &= ~immutable_flag
+        request = (1 << 30) | (size << 16) | (ord("f") << 8) | 2
+        buf = array.array("B", flags.to_bytes(size, "little"))
+        fcntl.ioctl(fd, request, buf, True)
+finally:
+    os.close(fd)
+PY
+}
+
+thaw_frozen_ledger() {
+  local decoded=""
+  local expect_dev=""
+  local expect_ino=""
+  local path=""
+  local thaw_failed=0
+  local thawed=0
+
+  if [[ -L "${frozen_ledger_file}" ]]; then
+    echo "setup-service-apply: frozen-path ledger is a symlink" >&2
+    exit 2
+  fi
+  [[ -f "${frozen_ledger_file}" ]] || return 0
+  decoded="$(mktemp /tmp/home-warden-frozen.XXXXXX)"
+  # A pathname may contain a newline. Current records are device, inode, and
+  # path. A ledger left by the previous helper is path-only and still read.
+  if ! python3 -I - "${frozen_ledger_file}" >"${decoded}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\0") if b"\0" in data else data.split(b"\n")
+index = 0
+while index < len(parts):
+    part = parts[index]
+    index += 1
+    if not part:
+        continue
+    if part.startswith(b"\x01") and index + 1 < len(parts):
+        sys.stdout.buffer.write(part[1:] + b"\0" + parts[index] + b"\0" + parts[index + 1] + b"\0")
+        index += 2
+        continue
+    sys.stdout.buffer.write(b"\0\0" + part + b"\0")
+PY
+  then
+    rm -f -- "${decoded}"
+    echo "setup-service-apply: could not read the frozen-path ledger" >&2
+    exit 2
+  fi
+  while IFS= read -r -d '' expect_dev || [[ -n "${expect_dev}" ]]; do
+    IFS= read -r -d '' expect_ino || true
+    IFS= read -r -d '' path || true
+    [[ -n "${path}" ]] || continue
+    if ! thaw_immutable_path "${path}" "${expect_dev}" "${expect_ino}"; then
+      thaw_failed=1
+      break
+    fi
+    thawed=1
+  done <"${decoded}"
+  rm -f -- "${decoded}"
+  if ((thaw_failed)); then
+    echo "setup-service-apply: refusing to thaw a replaced frozen path ${path}" >&2
+    exit 2
+  fi
+  if ((thawed)) || [[ -f "${frozen_ledger_file}" ]]; then
+    rm -f -- "${frozen_ledger_file}"
+  fi
+}
+
+# drop_frozen_ledger_paths <path...> — remove successfully thawed paths so a
+# later cleanup cannot chattr a pathname the operator has since replaced.
+drop_frozen_ledger_paths() {
+  local decoded=""
+  local expect_dev=""
+  local expect_ino=""
+  local path=""
+  local drop=""
+  local keep=1
+  local ledger_tmp=""
+
+  [[ -f "${frozen_ledger_file}" && ! -L "${frozen_ledger_file}" ]] || return 0
+  decoded="$(mktemp /tmp/home-warden-frozen.XXXXXX)"
+  if ! python3 -I - "${frozen_ledger_file}" >"${decoded}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\0") if b"\0" in data else data.split(b"\n")
+index = 0
+while index < len(parts):
+    part = parts[index]
+    index += 1
+    if not part:
+        continue
+    if part.startswith(b"\x01") and index + 1 < len(parts):
+        sys.stdout.buffer.write(part[1:] + b"\0" + parts[index] + b"\0" + parts[index + 1] + b"\0")
+        index += 2
+        continue
+    sys.stdout.buffer.write(b"\0\0" + part + b"\0")
+PY
+  then
+    rm -f -- "${decoded}"
+    echo "setup-service-apply: could not read the frozen-path ledger" >&2
+    exit 2
+  fi
+  ledger_tmp="$(mktemp "${frozen_ledger_file}.XXXXXX")"
+  while IFS= read -r -d '' expect_dev || [[ -n "${expect_dev}" ]]; do
+    IFS= read -r -d '' expect_ino || true
+    IFS= read -r -d '' path || true
+    [[ -n "${path}" ]] || continue
+    keep=1
+    for drop in "$@"; do
+      if [[ "${drop}" == "${path}" ]]; then
+        keep=0
+        break
+      fi
+    done
+    if ((keep)); then
+      if [[ -n "${expect_dev}" && -n "${expect_ino}" ]]; then
+        printf '\x01%s\0%s\0%s\0' "${expect_dev}" "${expect_ino}" "${path}" >>"${ledger_tmp}"
+      else
+        printf '%s\0' "${path}" >>"${ledger_tmp}"
+      fi
+    fi
+  done <"${decoded}"
+  rm -f -- "${decoded}"
+  chown root:root "${ledger_tmp}"
+  chmod 644 "${ledger_tmp}"
+  mv -f -- "${ledger_tmp}" "${frozen_ledger_file}"
+}
+
+path_is_immutable() {
+  local flags=""
+  local -r path="$1"
+
+  [[ -e "${path}" || -L "${path}" ]] || return 1
+  flags="$(lsattr -d -- "${path}" 2>/dev/null | awk 'NR == 1 { print $1; exit }')"
+  [[ "${flags}" == *i* ]]
+}
+
+stage_is_immutable() {
+  path_is_immutable "${stage_dir}"
+}
+
+require_symlink_free() {
+  local -r path="$1"
+  local -r label="$2"
+  if ! hw_deploy_path_symlink_free "${path}"; then
+    echo "setup-service-apply: refusing symlink or unsafe ${label}" >&2
+    exit 2
+  fi
+}
+
+require_stage_regular() {
+  local -r path="$1"
+  if [[ -L "${path}" || ! -f "${path}" ]]; then
+    echo "setup-service-apply: stage file missing or a symlink: ${path}" >&2
+    exit 2
+  fi
+}
+
+stage_dir="$(marker_value stage_dir)"
+readonly stage_dir
+marker_scratch_dir="$(marker_value scratch_dir)"
+readonly marker_scratch_dir
+marker_conf_dir="$(marker_value conf_dir)"
+readonly marker_conf_dir
+marker_client_pki_key_secret="$(marker_value client_pki_key_secret)"
+readonly marker_client_pki_key_secret
+marker_repo_dir="$(marker_value repo_dir)"
+readonly marker_repo_dir
+marker_client_pki_store="$(marker_value client_pki_store)"
+readonly marker_client_pki_store
+marker_service_user="$(marker_account service_user)"
+readonly marker_service_user
+marker_service_group="$(marker_account service_group)"
+readonly marker_service_group
+if [[ "${stage_dir}" != "${marker_scratch_dir}/deploy-stage" ]]; then
+  echo "setup-service-apply: stage directory is not the recorded scratch deploy-stage" >&2
+  exit 2
+fi
+case "${stage_dir}" in
+  "${owner_home}"/* | "${marker_scratch_dir}"/*) ;;
+  *)
+    echo "setup-service-apply: stage directory is outside the recorded scratch directory" >&2
+    exit 2
+    ;;
+esac
+require_symlink_free "${owner_home}" "operator home"
+require_symlink_free "${stage_dir}" "stage directory"
+require_symlink_free "${marker_scratch_dir}" "scratch directory"
+require_symlink_free "${marker_conf_dir}" "conf directory"
+require_symlink_free "${marker_client_pki_key_secret}" "client CA secret"
+if [[ -e "${marker_client_pki_key_secret}" || -L "${marker_client_pki_key_secret}" ]]; then
+  if ! hw_deploy_root_ancestry_ok "${marker_client_pki_key_secret}"; then
+    echo "setup-service-apply: client CA secret ancestry is not root-controlled" >&2
+    exit 2
+  fi
+fi
+require_symlink_free "${marker_repo_dir}" "checkout"
+require_symlink_free "${marker_client_pki_store}" "client CA store"
+# A leftover ledger means the previous helper was killed after it froze paths.
+# Thaw first, then stop: the immutable check below would otherwise miss a stage
+# whose flags the ledger thaw already cleared, and apply the leftover stage.
+ledger_present=0
+if [[ -f "${frozen_ledger_file}" && ! -L "${frozen_ledger_file}" ]]; then
+  ledger_present=1
+fi
+thaw_frozen_ledger
+if ((ledger_present)) || stage_is_immutable; then
+  # Only root can set the immutable flag. Clear any flag the ledger missed
+  # and stop: setup-service rewrites the stage.
+  thaw_immutable_path "${stage_dir}" || true
+  thaw_immutable_path "${stage_dir}/files" || true
+  thaw_immutable_path "${stage_dir}/phase" || true
+  thaw_immutable_path "${stage_dir}/plan" || true
+  thaw_immutable_path "${stage_dir}/install.list" || true
+  thaw_immutable_path "${stage_dir}/nginx.dump" || true
+  if [[ -d "${stage_dir}/files" && ! -L "${stage_dir}/files" ]]; then
+    for entry in "${stage_dir}/files/"*; do
+      [[ -e "${entry}" || -L "${entry}" ]] || continue
+      thaw_immutable_path "${entry}" || true
+    done
+  fi
+  echo "setup-service-apply: cleared a leftover immutable deploy stage"
+  exit 0
+fi
+if [[ ! -d "${stage_dir}" ]]; then
+  echo "setup-service-apply: stage directory missing: ${stage_dir}" >&2
+  exit 2
+fi
+if [[ -L "${stage_dir}/files" || ! -d "${stage_dir}/files" ]]; then
+  echo "setup-service-apply: stage files directory missing or a symlink" >&2
+  exit 2
+fi
+require_stage_regular "${stage_dir}/phase"
+require_stage_regular "${stage_dir}/plan"
+require_stage_regular "${stage_dir}/install.list"
+
+# freeze_stage — immutable flags stop the operator replacing a staged entry
+# between the symlink check and the root copy. The owner cannot clear the flag.
+freeze_stage() {
+  local entry=""
+
+  if ! command -v chattr >/dev/null; then
+    echo "setup-service-apply: chattr is required to freeze the deploy stage" >&2
+    exit 2
+  fi
+  record_frozen_path "${stage_dir}"
+  record_frozen_path "${stage_dir}/files"
+  record_frozen_path "${stage_dir}/phase"
+  record_frozen_path "${stage_dir}/plan"
+  record_frozen_path "${stage_dir}/install.list"
+  if [[ -e "${stage_dir}/nginx.dump" || -L "${stage_dir}/nginx.dump" ]]; then
+    if [[ -L "${stage_dir}/nginx.dump" || ! -f "${stage_dir}/nginx.dump" ]]; then
+      echo "setup-service-apply: stage nginx dump is not a regular file" >&2
+      exit 2
+    fi
+    record_frozen_path "${stage_dir}/nginx.dump"
+  fi
+  # Mark the stage frozen before chattr so a failed freeze still thaws on exit.
+  stage_frozen=1
+  if ! chattr +i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
+    "${stage_dir}/plan" "${stage_dir}/install.list"; then
+    echo "setup-service-apply: could not freeze the deploy stage" >&2
+    exit 2
+  fi
+  if [[ -e "${stage_dir}/nginx.dump" || -L "${stage_dir}/nginx.dump" ]]; then
+    if ! chattr +i "${stage_dir}/nginx.dump"; then
+      echo "setup-service-apply: could not freeze the stage nginx dump" >&2
+      exit 2
+    fi
+  fi
+  for entry in "${stage_dir}/files/"*; do
+    [[ -e "${entry}" || -L "${entry}" ]] || continue
+    if [[ -L "${entry}" || ! -f "${entry}" ]]; then
+      echo "setup-service-apply: staged file missing or a symlink: ${entry}" >&2
+      exit 2
+    fi
+    record_frozen_path "${entry}"
+    if ! chattr +i "${entry}"; then
+      echo "setup-service-apply: could not freeze staged file ${entry}" >&2
+      exit 2
+    fi
+  done
+}
+
+thaw_stage() {
+  local entry=""
+
+  if ((stage_frozen == 0)); then
+    return 0
+  fi
+  thaw_immutable_path "${stage_dir}" || true
+  thaw_immutable_path "${stage_dir}/files" || true
+  thaw_immutable_path "${stage_dir}/phase" || true
+  thaw_immutable_path "${stage_dir}/plan" || true
+  thaw_immutable_path "${stage_dir}/install.list" || true
+  thaw_immutable_path "${stage_dir}/nginx.dump" || true
+  for entry in "${stage_dir}/files/"*; do
+    [[ -e "${entry}" || -L "${entry}" ]] || continue
+    thaw_immutable_path "${entry}" || true
+  done
+  stage_frozen=0
+}
+
+# snapshot_stage — copy the operator-writable stage into a root-owned directory
+# before any privileged read. Later swaps of the original stage cannot change
+# what this run installs.
+snapshot_stage() {
+  local entry=""
+  local name=""
+
+  freeze_stage
+  snapshot_dir="$(mktemp -d)"
+  chmod 700 "${snapshot_dir}"
+  mkdir -m 700 "${snapshot_dir}/files"
+  for name in phase plan install.list; do
+    if ! hw_deploy_copy_regular "${stage_dir}/${name}" "${snapshot_dir}/${name}"; then
+      echo "setup-service-apply: could not snapshot stage ${name}" >&2
+      exit 2
+    fi
+  done
+  for entry in "${stage_dir}/files/"*; do
+    [[ -e "${entry}" || -L "${entry}" ]] || continue
+    name="${entry##*/}"
+    if ! hw_deploy_stage_name_ok "${name}" || ! hw_deploy_copy_regular "${entry}" "${snapshot_dir}/files/${name}"; then
+      echo "setup-service-apply: could not snapshot staged file ${name}" >&2
+      exit 2
+    fi
+  done
+  if [[ -f "${stage_dir}/nginx.dump" && ! -L "${stage_dir}/nginx.dump" ]]; then
+    if ! hw_deploy_copy_regular "${stage_dir}/nginx.dump" "${snapshot_dir}/nginx.dump"; then
+      echo "setup-service-apply: could not snapshot the stage nginx dump" >&2
+      exit 2
+    fi
+  fi
+}
+
+# frozen_ledger_identity <path> — print the recorded device and inode for a
+# path, or nothing when the ledger has no matching v2 record.
+frozen_ledger_identity() {
+  local -r want="$1"
+  local decoded=""
+  local expect_dev=""
+  local expect_ino=""
+  local found=""
+  local path=""
+
+  [[ -f "${frozen_ledger_file}" && ! -L "${frozen_ledger_file}" ]] || return 0
+  decoded="$(mktemp /tmp/home-warden-frozen.XXXXXX)"
+  if ! python3 -I - "${frozen_ledger_file}" >"${decoded}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\0") if b"\0" in data else data.split(b"\n")
+index = 0
+while index < len(parts):
+    part = parts[index]
+    index += 1
+    if not part:
+        continue
+    if part.startswith(b"\x01") and index + 1 < len(parts):
+        sys.stdout.buffer.write(part[1:] + b"\0" + parts[index] + b"\0" + parts[index + 1] + b"\0")
+        index += 2
+        continue
+    sys.stdout.buffer.write(b"\0\0" + part + b"\0")
+PY
+  then
+    rm -f -- "${decoded}"
+    echo "setup-service-apply: could not read the frozen-path ledger" >&2
+    exit 2
+  fi
+  while IFS= read -r -d '' expect_dev || [[ -n "${expect_dev}" ]]; do
+    IFS= read -r -d '' expect_ino || true
+    IFS= read -r -d '' path || true
+    if [[ "${path}" == "${want}" && -n "${expect_dev}" && -n "${expect_ino}" ]]; then
+      found="${expect_dev} ${expect_ino}"
+      break
+    fi
+  done <"${decoded}"
+  rm -f -- "${decoded}"
+  if [[ -n "${found}" ]]; then
+    printf '%s\n' "${found}"
+  fi
+}
+
+thaw_nginx_scan() {
+  local expect_dev=""
+  local expect_ino=""
+  local identity=""
+  local path=""
+  local -a thawed=()
+
+  for path in "${nginx_scan_frozen[@]}"; do
+    [[ -n "${path}" ]] || continue
+    identity="$(frozen_ledger_identity "${path}")"
+    expect_dev="${identity%% *}"
+    expect_ino="${identity#* }"
+    if [[ -n "${identity}" ]]; then
+      if ! thaw_immutable_path "${path}" "${expect_dev}" "${expect_ino}"; then
+        if ((${#thawed[@]})); then
+          drop_frozen_ledger_paths "${thawed[@]}"
+        fi
+        echo "setup-service-apply: could not thaw frozen nginx path ${path}" >&2
+        exit 2
+      fi
+    elif ! thaw_immutable_path "${path}"; then
+      if ((${#thawed[@]})); then
+        drop_frozen_ledger_paths "${thawed[@]}"
+      fi
+      echo "setup-service-apply: could not thaw frozen nginx path ${path}" >&2
+      exit 2
+    fi
+    thawed+=("${path}")
+  done
+  if ((${#thawed[@]})); then
+    drop_frozen_ledger_paths "${thawed[@]}"
+  fi
+  nginx_scan_frozen=()
+}
+
+cleanup_snapshot() {
+  # Thaw nginx paths before the stage so the recovery ledger stays until both
+  # sets of flags this run added have been cleared.
+  thaw_nginx_scan
+  thaw_stage
+  thaw_frozen_ledger
+  if [[ -n "${snapshot_dir}" && -d "${snapshot_dir}" && ! -L "${snapshot_dir}" ]]; then
+    rm -rf -- "${snapshot_dir}"
+  fi
+}
+
+require_locked_service_account() {
+  local -a fields=()
+  local passwd_entry=""
+
+  if [[ "${plan_service_user}" != "${marker_service_user}" ||
+    "${plan_service_group}" != "${marker_service_group}" ]]; then
+    echo "setup-service-apply: plan service account does not match the install marker" >&2
+    exit 2
+  fi
+  if [[ "${plan_service_user}" == "${plan_owner}" ]]; then
+    return 0
+  fi
+  if ! passwd_entry="$(getent passwd "${plan_service_user}")"; then
+    echo "setup-service-apply: service account ${plan_service_user} is not installed" >&2
+    exit 2
+  fi
+  if ! getent group "${plan_service_group}" >/dev/null; then
+    echo "setup-service-apply: service group ${plan_service_group} is not installed" >&2
+    exit 2
+  fi
+  IFS=: read -r -a fields <<<"${passwd_entry}"
+  if [[ "${fields[5]:-}" != "/nonexistent" || "${fields[6]:-}" != */nologin ]]; then
+    echo "setup-service-apply: ${plan_service_user} is not a locked system account" >&2
+    exit 2
+  fi
+}
+
+# staged_directive <file> <key> <section> — last assignment of key in section.
+staged_directive() {
+  local -r file="$1"
+  local -r key="$2"
+  local -r section="$3"
+  local value=""
+
+  if ! value="$(hw_deploy_unit_assignment "${file}" "${key}" "${section}")"; then
+    echo "setup-service-apply: refusing continued unit line in ${file}" >&2
+    return 1
+  fi
+  printf '%s\n' "${value}"
+}
+
+refuse_unit_privilege_escape() {
+  local -r file="$1"
+  local -r dest="$2"
+
+  if ! hw_deploy_unit_deps_ok "${file}" "${dest}"; then
+    echo "setup-service-apply: refusing a dependency in ${dest}" >&2
+    exit 2
+  fi
+  if ! hw_deploy_unit_keys_ok "${file}" "${dest}"; then
+    echo "setup-service-apply: refusing an unlisted directive in ${dest}" >&2
+    exit 2
+  fi
+  if ! hw_deploy_unit_sandbox_ok "${file}" "${dest}" "${plan_scratch_dir}" "${plan_conf_dir}" \
+    "${plan_repo_dir}" "${owner_home}" "${marker_client_pki_store}"; then
+    echo "setup-service-apply: refusing a sandbox path in ${dest}" >&2
+    exit 2
+  fi
+  # systemd's + prefix runs the command as root even when User= is set.
+  # No generated unit may carry a privileged Exec command.
+  if ! hw_deploy_unit_privilege_ok "${file}" "${dest}" "${marker_client_pki_key_secret}" \
+    "${plan_scratch_dir}" "${owner_home}"; then
+    echo "setup-service-apply: refusing a privileged directive in ${dest}" >&2
+    exit 2
+  fi
+}
+
+# require_only_exec_start <file> <dest> — a root oneshot may name only ExecStart.
+require_only_exec_start() {
+  local -r file="$1"
+  local -r dest="$2"
+
+  if ! hw_deploy_only_exec_start "${file}"; then
+    echo "setup-service-apply: refusing an Exec directive other than ExecStart in root unit ${dest}" >&2
+    exit 2
+  fi
+}
+
+# require_dropin_format <dest> <file> — each generated drop-in has one shape.
+# A drop-in that adds an Exec hook would run as root when the helper restarts
+# pdns or nginx.
+require_dropin_format() {
+  local -r dest="$1"
+  local -r file="$2"
+
+  if ! hw_deploy_dropin_ok "${dest}" "${file}" "${owner_home}"; then
+    echo "setup-service-apply: refusing drop-in that is not the generated format: ${dest}" >&2
+    exit 2
+  fi
+}
+
+# staged_exec_path <value> — the executable a unit line names, without quotes.
+staged_exec_path() {
+  hw_deploy_exec_path "${1:-}"
+}
+
+# require_logrotate_file <file> — only the directives the template emits.
+# A later su or a compresscmd would run as root when logrotate rotates.
+require_logrotate_file() {
+  local -r file="$1"
+
+  if ! hw_deploy_logrotate_file_ok "${file}" "${plan_scratch_dir}" "${plan_owner}"; then
+    echo "setup-service-apply: logrotate file must be one scratch stanza that rotates as ${plan_owner}" >&2
+    exit 2
+  fi
+}
+
+require_staged_identity() {
+  local -r dest="$1"
+  local -r src="$2"
+  local exec_start=""
+  local group=""
+  local unit_name=""
+  local user=""
+  local expected_nginx=""
+
+  case "${dest}" in
+    /etc/logrotate.d/home-warden)
+      require_logrotate_file "${src}"
+      return 0
+      ;;
+    *.conf)
+      require_dropin_format "${dest}" "${src}"
+      return 0
+      ;;
+  esac
+
+  if ! user="$(staged_directive "${src}" User Service)" ||
+    ! group="$(staged_directive "${src}" Group Service)" ||
+    ! exec_start="$(staged_directive "${src}" ExecStart Service)"; then
+    exit 2
+  fi
+  if [[ "${user}" == "root" || "${group}" == "root" ]]; then
+    echo "setup-service-apply: refusing root identity in ${dest}" >&2
+    exit 2
+  fi
+
+  case "${dest}" in
+    /etc/systemd/system/home-warden-nginx.service)
+      expected_nginx="/usr/sbin/nginx -p ${plan_scratch_dir}/ -c ${plan_home_nginx_conf} -g 'daemon off;'"
+      if [[ "${user}" != "${plan_service_user}" || "${group}" != "${plan_service_group}" ||
+        "${exec_start}" != "${expected_nginx}" ]]; then
+        echo "setup-service-apply: nginx unit identity does not match the deploy plan" >&2
+        exit 2
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      ;;
+    /etc/systemd/system/home-warden-reload.service)
+      if [[ -n "${user}" || -n "${group}" ||
+        "${exec_start}" != "/usr/local/libexec/home-warden/nginx-test-and-reload" ]]; then
+        echo "setup-service-apply: reload unit must stay a root oneshot for nginx-test-and-reload" >&2
+        exit 2
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      require_only_exec_start "${src}" "${dest}"
+      if ! hw_deploy_root_unit_env_ok "${src}" "${dest}" "${owner_home}" "${plan_scratch_dir}" \
+        "${plan_home_nginx_conf}" "${plan_owner}" "${plan_service_group}" "${plan_pdns_zones_yaml}" \
+        "${plan_repo_dir}"; then
+        echo "setup-service-apply: reload unit environment does not match the deploy plan" >&2
+        exit 2
+      fi
+      ;;
+    /etc/systemd/system/home-warden-pdns-reload.service)
+      if [[ -n "${user}" || -n "${group}" ||
+        "${exec_start}" != "/usr/local/libexec/home-warden/pdns-test-and-reload" ]]; then
+        echo "setup-service-apply: pdns reload unit must stay a root oneshot for pdns-test-and-reload" >&2
+        exit 2
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      require_only_exec_start "${src}" "${dest}"
+      if ! hw_deploy_root_unit_env_ok "${src}" "${dest}" "${owner_home}" "${plan_scratch_dir}" \
+        "${plan_home_nginx_conf}" "${plan_owner}" "${plan_service_group}" "${plan_pdns_zones_yaml}" \
+        "${plan_repo_dir}"; then
+        echo "setup-service-apply: pdns reload unit environment does not match the deploy plan" >&2
+        exit 2
+      fi
+      ;;
+    *.service)
+      if [[ "${user}" != "${plan_owner}" ]]; then
+        echo "setup-service-apply: ${dest} must run as ${plan_owner}" >&2
+        exit 2
+      fi
+      if [[ -n "${group}" && "${group}" != "${plan_owner}" ]]; then
+        echo "setup-service-apply: ${dest} group must be ${plan_owner}" >&2
+        exit 2
+      fi
+      if [[ "$(staged_exec_path "${exec_start}")" != "${plan_repo_dir}/scripts/"* ]]; then
+        echo "setup-service-apply: ${dest} must start a script in the recorded checkout" >&2
+        exit 2
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      ;;
+    *.socket | *.timer | *.path)
+      if ! user="$(hw_deploy_unit_assignment "${src}" User)" ||
+        ! group="$(hw_deploy_unit_assignment "${src}" Group)" ||
+        ! exec_start="$(hw_deploy_unit_assignment "${src}" ExecStart)"; then
+        echo "setup-service-apply: refusing continued unit line in ${src}" >&2
+        exit 2
+      fi
+      if [[ -n "${user}" || -n "${group}" || -n "${exec_start}" ]]; then
+        echo "setup-service-apply: refusing service identity on ${dest}" >&2
+        exit 2
+      fi
+      # Socket, timer, and path units run as root. Any Exec* line is a root command.
+      if grep --extended-regexp --quiet '^[[:space:]]*Exec[A-Za-z]*[[:space:]]*=' "${src}"; then
+        echo "setup-service-apply: refusing a command in ${dest}" >&2
+        exit 2
+      fi
+      if [[ "${dest}" == *.timer || "${dest}" == *.path ]]; then
+        if [[ "${dest}" == *.timer ]]; then
+          unit_name="$(staged_directive "${src}" Unit Timer)" || exit 2
+        else
+          unit_name="$(staged_directive "${src}" Unit Path)" || exit 2
+        fi
+        if ! hw_deploy_timer_path_unit_ok "${dest}" "${unit_name}"; then
+          echo "setup-service-apply: ${dest} must start its matching home-warden service" >&2
+          exit 2
+        fi
+      fi
+      if [[ "${dest}" == *.socket ]]; then
+        if ! unit_name="$(staged_directive "${src}" Service Socket)"; then
+          exit 2
+        fi
+        if ! hw_deploy_socket_service_ok "${dest}" "${unit_name}"; then
+          echo "setup-service-apply: ${dest} must activate its matching home-warden service" >&2
+          exit 2
+        fi
+      fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
+      ;;
+    *)
+      echo "setup-service-apply: refusing unrecognized staged destination ${dest}" >&2
+      exit 2
+      ;;
+  esac
+}
+
+snapshot_dir=""
+stage_frozen=0
+nginx_scan_frozen=()
+nginx_keep_paths=()
+nginx_write_directives=()
+nginx_write_paths=()
+trap cleanup_snapshot EXIT
+snapshot_stage
+phase="$(hw_first_line "${snapshot_dir}/phase")"
+readonly phase
+plan="${snapshot_dir}/plan"
+readonly plan
+
+plan_value() {
+  local -r key="$1"
+  local value
+  if ! value="$(hw_deploy_plan_get "${plan}" "${key}")"; then
+    echo "setup-service-apply: plan is missing ${key}" >&2
+    exit 2
+  fi
+  printf '%s\n' "${value}"
+}
+
+plan_owner=""
+plan_service_user=""
+plan_service_group=""
+plan_scratch_dir=""
+plan_conf_dir=""
+plan_home_nginx_conf=""
+plan_repo_dir=""
+plan_pdns_zones_yaml=""
+
+load_plan() {
+  local owner_home_of_plan=""
+
+  plan_owner="$(plan_value owner)"
+  plan_service_user="$(plan_value service_user)"
+  plan_service_group="$(plan_value service_group)"
+  plan_scratch_dir="$(plan_value scratch_dir)"
+  plan_conf_dir="$(plan_value conf_dir)"
+  plan_home_nginx_conf="$(plan_value home_nginx_conf)"
+  plan_repo_dir="$(plan_value repo_dir)"
+  plan_pdns_zones_yaml="$(hw_deploy_plan_get "${plan}" pdns_zones_yaml || true)"
+  if [[ "${plan_repo_dir}" != "${marker_repo_dir}" ]]; then
+    echo "setup-service-apply: plan checkout does not match the install marker" >&2
+    exit 2
+  fi
+  if ! hw_deploy_account_ok "${plan_owner}" || ! hw_deploy_account_ok "${plan_service_user}" ||
+    ! hw_deploy_account_ok "${plan_service_group}"; then
+    echo "setup-service-apply: plan account name is unsafe" >&2
+    exit 2
+  fi
+  owner_home_of_plan="$(getent passwd "${plan_owner}" | cut -d: -f6 || true)"
+  if [[ "${owner_home_of_plan}" != "${owner_home}" ]]; then
+    echo "setup-service-apply: plan owner is not the account whose home was installed" >&2
+    exit 2
+  fi
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "${plan_owner}" ]]; then
+    echo "setup-service-apply: plan owner does not match the sudo caller" >&2
+    exit 2
+  fi
+  require_locked_service_account
+  if ! hw_deploy_abs_path_ok "${plan_scratch_dir}" || ! hw_deploy_abs_path_ok "${plan_conf_dir}" ||
+    ! hw_deploy_abs_path_ok "${plan_home_nginx_conf}"; then
+    echo "setup-service-apply: plan path is unsafe" >&2
+    exit 2
+  fi
+  if [[ "${plan_scratch_dir}" != "${marker_scratch_dir}" ]]; then
+    echo "setup-service-apply: plan scratch dir does not match the install marker" >&2
+    exit 2
+  fi
+  if [[ "${plan_conf_dir}" != "${marker_conf_dir}" ]]; then
+    echo "setup-service-apply: plan conf dir does not match the install marker" >&2
+    exit 2
+  fi
+  case "${plan_scratch_dir}" in
+    "${owner_home}"/* | "${marker_scratch_dir}") ;;
+    *)
+      echo "setup-service-apply: scratch dir is outside the recorded scratch directory" >&2
+      exit 2
+      ;;
+  esac
+  case "${plan_conf_dir}" in
+    "${owner_home}"/* | "${marker_conf_dir}") ;;
+    *)
+      echo "setup-service-apply: conf dir is outside the recorded conf directory" >&2
+      exit 2
+      ;;
+  esac
+  case "${plan_home_nginx_conf}" in
+    "${owner_home}"/* | "${plan_conf_dir}"/* | "${plan_scratch_dir}"/*) ;;
+    *)
+      echo "setup-service-apply: nginx conf is outside the recorded conf and scratch directories" >&2
+      exit 2
+      ;;
+  esac
+  case "${plan_repo_dir}" in
+    "${owner_home}"/*) ;;
+    *)
+      echo "setup-service-apply: checkout is outside the operator home" >&2
+      exit 2
+      ;;
+  esac
+  if [[ -n "${plan_pdns_zones_yaml}" ]] && ! hw_deploy_abs_path_ok "${plan_pdns_zones_yaml}"; then
+    echo "setup-service-apply: plan pdns zones path is unsafe" >&2
+    exit 2
+  fi
+  require_symlink_free "${plan_repo_dir}" "plan checkout"
+  require_symlink_free "${plan_scratch_dir}" "plan scratch directory"
+  require_symlink_free "${plan_conf_dir}" "plan conf directory"
+  require_symlink_free "${plan_home_nginx_conf}" "nginx conf"
+  if [[ -L "${plan_home_nginx_conf}" || ! -f "${plan_home_nginx_conf}" ]]; then
+    echo "setup-service-apply: nginx conf missing or a symlink" >&2
+    exit 2
+  fi
+}
+
+nginx_bin="/usr/sbin/nginx"
+if [[ ! -x "${nginx_bin}" ]]; then
+  echo "setup-service-apply: nginx binary not found: ${nginx_bin}" >&2
+  exit 2
+fi
+readonly nginx_bin
+
+# path_in_recorded_tree <path> — 0 when the path is the operator home or one of
+# the recorded conf and scratch trees. /etc itself is never one of those trees.
+path_in_recorded_tree() {
+  local -r path="$1"
+
+  case "${path}" in
+    "${owner_home}" | "${owner_home}/"*) return 0 ;;
+    "${plan_conf_dir}" | "${plan_conf_dir}/"*) return 0 ;;
+    "${plan_scratch_dir}" | "${plan_scratch_dir}/"*) return 0 ;;
+  esac
+  return 1
+}
+
+# ensure_nginx_scratch_directory <path> — create each missing directory from the
+# scratch directory down to path. Each component is opened without following a
+# symlink, so a parent replaced after the name check cannot redirect the mkdir.
+ensure_nginx_scratch_directory() {
+  local -r path="$1"
+
+  case "${path}" in
+    "${plan_scratch_dir}" | "${plan_scratch_dir}/"*) ;;
+    *)
+      echo "setup-service-apply: nginx write directory must stay under ${plan_scratch_dir}" >&2
+      exit 2
+      ;;
+  esac
+  python3 -I - "${plan_scratch_dir}" "${path}" <<'PY'
+import os
+import stat
+import sys
+
+scratch, path = sys.argv[1:]
+if path != scratch and not path.startswith(scratch.rstrip("/") + "/"):
+    raise SystemExit("setup-service-apply: nginx write directory must stay under scratch")
+parts = [part for part in path.split("/") if part]
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    walked = ""
+    for part in parts:
+        walked = f"{walked}/{part}"
+        try:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if walked == scratch or not walked.startswith(scratch.rstrip("/") + "/"):
+                raise SystemExit(f"setup-service-apply: refusing symlink or missing scratch directory {scratch}")
+            os.mkdir(part, 0o755, dir_fd=dir_fd)
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError as exc:
+            raise SystemExit(f"setup-service-apply: refusing nginx write directory {walked}: {exc}") from exc
+        info = os.fstat(next_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            os.close(next_fd)
+            raise SystemExit(f"setup-service-apply: refusing nginx write directory {walked}")
+        os.close(dir_fd)
+        dir_fd = next_fd
+finally:
+    os.close(dir_fd)
+PY
+}
+
+# freeze_nginx_default_write_paths — create missing scratch write destinations,
+# then freeze the directories that hold them. The scratch directory itself stays
+# mutable so health jobs can still create and rename state files there. nginx -T
+# writes through a private mount overlay, so a replaced scratch entry cannot
+# redirect that root write.
+freeze_nginx_default_write_paths() {
+  local index=0
+  local name=""
+  local path=""
+
+  for name in client_body_temp fastcgi_temp logs proxy_temp scgi_temp uwsgi_temp; do
+    path="${plan_scratch_dir}/${name}"
+    if [[ -L "${path}" ]]; then
+      echo "setup-service-apply: refusing symlink nginx write directory ${path}" >&2
+      exit 2
+    fi
+    ensure_nginx_scratch_directory "${path}"
+  done
+  for ((index = 0; index < ${#nginx_write_paths[@]}; index++)); do
+    freeze_nginx_write_destination "${nginx_write_directives[index]}" "${nginx_write_paths[index]}"
+  done
+  freeze_nginx_ancestors "${plan_scratch_dir}"
+  path="${plan_scratch_dir}/logs"
+  freeze_nginx_path "${path}"
+  for path in "${nginx_write_paths[@]}"; do
+    # Freeze the parent, not the destination. A temp or cache directory must
+    # stay mutable so nginx can create files inside it, and a pid or log file
+    # must stay writable.
+    freeze_nginx_path "$(dirname -- "${path}")"
+  done
+}
+
+# freeze_nginx_path <path> — freeze a recorded conf, scratch, or operator-home
+# path this run can replace. Distro files and /etc itself stay untouched, and a
+# flag that was already set is left alone.
+freeze_nginx_path() {
+  local -r path="$1"
+  local frozen=""
+  local resolved=""
+
+  path_in_recorded_tree "${path}" || return 0
+  case "${path}" in
+    / | /etc | /usr | /var | /home) return 0 ;;
+  esac
+  # Scratch stays mutable so health jobs can create and rename state files.
+  # nginx -T covers that directory with a private mount instead of freezing it.
+  if [[ "${path}" == "${plan_scratch_dir}" ]]; then
+    return 0
+  fi
+  for frozen in "${nginx_scan_frozen[@]}"; do
+    if [[ "${frozen}" == "${path}" ]]; then
+      return 0
+    fi
+  done
+  if path_is_immutable "${path}"; then
+    return 0
+  fi
+  # A symlink entry is protected by freezing its parent directory. chattr on
+  # the link itself is not reliable, so the parent freeze is the guard.
+  if [[ -L "${path}" ]]; then
+    return 0
+  fi
+  # A path that walks through the scratch modules alias resolves to the distro
+  # module tree. Freezing that inode would pin a file this deploy does not own.
+  if resolved="$(realpath --canonicalize-existing -- "${path}")"; then
+    path_in_recorded_tree "${resolved}" || return 0
+  fi
+  record_frozen_path "${path}"
+  if ! chattr +i "${path}"; then
+    echo "setup-service-apply: could not freeze nginx config ${path}" >&2
+    exit 2
+  fi
+  nginx_scan_frozen+=("${path}")
+}
+
+# freeze_nginx_write_destination <directive> <path> — make sure the accepted
+# write path exists as the kind nginx will open, without following a symlink.
+# Missing parents are created before the scratch directory is frozen.
+freeze_nginx_write_destination() {
+  local -r directive="$1"
+  local -r path="$2"
+  local parent=""
+
+  if ! hw_deploy_path_symlink_free "${path}"; then
+    echo "setup-service-apply: refusing symlink nginx write path ${path}" >&2
+    exit 2
+  fi
+  case "${directive}" in
+    client_body_temp_path | fastcgi_cache_path | fastcgi_temp_path | proxy_cache_path | \
+      proxy_temp_path | scgi_cache_path | scgi_temp_path | uwsgi_cache_path | uwsgi_temp_path)
+      ensure_nginx_scratch_directory "${path}"
+      ;;
+    *)
+      parent="$(dirname -- "${path}")"
+      ensure_nginx_scratch_directory "${parent}"
+      python3 -I - "${parent}" "${path}" <<'PY'
+import os
+import stat
+import sys
+
+parent, path = sys.argv[1:]
+name = os.path.basename(path)
+parts = [part for part in parent.split("/") if part]
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for part in parts:
+        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = next_fd
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+    except FileExistsError:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"setup-service-apply: refusing nginx write path {path}")
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PY
+      ;;
+  esac
+}
+
+# freeze_nginx_written_path <path> — freeze the include or module path as
+# written, then the resolved file when that file is also under the operator home.
+freeze_nginx_written_path() {
+  local -r path="$1"
+  local resolved=""
+
+  freeze_nginx_ancestors "${path}"
+  freeze_nginx_path "${path}"
+  if [[ -L "${path}" ]]; then
+    resolved="$(realpath --canonicalize-existing -- "${path}")" || return 0
+    freeze_nginx_ancestors "${resolved}"
+    freeze_nginx_path "${resolved}"
+  fi
+}
+
+# freeze_nginx_ancestors <path> — freeze each operator-home directory above an
+# include so a parent rename cannot swap the file the scan already accepted.
+freeze_nginx_ancestors() {
+  local parent=""
+  local resolved=""
+  local -r path="$1"
+
+  parent="$(dirname -- "${path}")"
+  while path_in_recorded_tree "${parent}"; do
+    case "${parent}" in
+      / | /etc | /usr | /var | /home) break ;;
+    esac
+    if [[ -L "${parent}" ]]; then
+      # setup-service creates this alias so a relative load_module can name a
+      # distro module. Freeze the scratch directory that holds the alias, and
+      # refuse any other symlink ancestor.
+      if [[ "${parent}" != "${plan_scratch_dir}/modules" ]]; then
+        echo "setup-service-apply: nginx include ancestor missing or a symlink: ${parent}" >&2
+        exit 2
+      fi
+      if ! resolved="$(realpath --canonicalize-existing -- "${parent}")" ||
+        [[ "${resolved}" != "/usr/lib/nginx/modules" ]]; then
+        echo "setup-service-apply: refusing nginx modules alias ${parent}" >&2
+        exit 2
+      fi
+    elif [[ ! -d "${parent}" ]]; then
+      echo "setup-service-apply: nginx include ancestor missing or a symlink: ${parent}" >&2
+      exit 2
+    else
+      freeze_nginx_path "${parent}"
+    fi
+    if [[ "${parent}" == "${owner_home}" ]]; then
+      break
+    fi
+    if [[ ( "${parent}" == "${plan_conf_dir}" || "${parent}" == "${plan_scratch_dir}" ) &&
+      "${parent}" != "${owner_home}/"* ]]; then
+      break
+    fi
+    parent="$(dirname -- "${parent}")"
+  done
+}
+
+# nginx_live_path_ok <path> — 0 when freeze or the scratch overlay pins the
+# path, or root controls the path and its ancestry. A path outside those trees
+# can be replaced after the scan, even when it currently names a distro file.
+nginx_live_path_ok() {
+  local -r path="$1"
+
+  if path_in_recorded_tree "${path}"; then
+    return 0
+  fi
+  hw_deploy_root_controlled_alias_ok "${path}"
+}
+
+# resolve_nginx_include <path> — print the regular file to scan. A symlink is
+# accepted only when it resolves to a root-owned file under a distro nginx tree.
+resolve_nginx_include() {
+  local -r path="$1"
+  local resolved=""
+
+  if [[ -L "${path}" ]]; then
+    if ! hw_deploy_protected_file_ok "${path}" /etc/nginx /usr/share/nginx; then
+      echo "setup-service-apply: refusing nginx include symlink ${path}" >&2
+      exit 2
+    fi
+    if ! nginx_live_path_ok "${path}"; then
+      echo "setup-service-apply: refusing nginx include that can change after the scan: ${path}" >&2
+      exit 2
+    fi
+    resolved="$(realpath --canonicalize-existing -- "${path}")" || exit 2
+    printf '%s\n' "${resolved}"
+    return 0
+  fi
+  if [[ ! -f "${path}" ]]; then
+    echo "setup-service-apply: nginx include missing: ${path}" >&2
+    exit 2
+  fi
+  if ! path_in_recorded_tree "${path}"; then
+    if ! hw_deploy_protected_file_ok "${path}" /etc/nginx /usr/share/nginx; then
+      echo "setup-service-apply: refusing nginx include outside the recorded trees: ${path}" >&2
+      exit 2
+    fi
+  fi
+  if ! nginx_live_path_ok "${path}"; then
+    echo "setup-service-apply: refusing nginx include that can change after the scan: ${path}" >&2
+    exit 2
+  fi
+  printf '%s\n' "${path}"
+}
+
+# freeze_nginx_glob <pattern> — freeze only the directories an include glob
+# lists or enters. /home/example/*.conf lists that directory and does not
+# enter its subdirectories, so a concurrent job can still write there.
+freeze_nginx_glob() {
+  local -r pattern="${1:-}"
+
+  [[ "${pattern}" == /* ]] || return 0
+  freeze_nginx_glob_at "/" "${pattern#/}"
+}
+
+# freeze_nginx_glob_at <directory> <remaining-pattern>
+freeze_nginx_glob_at() {
+  local -r directory="$1"
+  local -r rest="$2"
+  local child=""
+  local component=""
+  local match=""
+  local nullglob_was_set=0
+  local remainder=""
+  local -a matches=()
+  # Empty IFS keeps a space inside one glob component. The expansion is
+  # intentionally unquoted so bash performs pathname expansion only.
+  local IFS=
+
+  [[ -n "${rest}" ]] || return 0
+  [[ -d "${directory}" && ! -L "${directory}" ]] || return 0
+  component="${rest%%/*}"
+  if [[ "${rest}" == */* ]]; then
+    remainder="${rest#*/}"
+  fi
+  if [[ "${component}" != *[\*\?\[]* ]]; then
+    if [[ "${directory}" == "/" ]]; then
+      child="/${component}"
+    else
+      child="${directory}/${component}"
+    fi
+    if [[ -n "${remainder}" ]]; then
+      # A missing literal directory can appear after the scan. Freeze the
+      # nearest existing parent so that later match cannot be added unseen.
+      if [[ -L "${child}" && -d "${child}" ]]; then
+        freeze_nginx_glob_symlink "${child}" "${remainder}"
+        return 0
+      fi
+      if [[ ! -d "${child}" || -L "${child}" ]]; then
+        freeze_nginx_ancestors "${directory}"
+        freeze_nginx_path "${directory}"
+        return 0
+      fi
+      freeze_nginx_glob_at "${child}" "${remainder}"
+      return 0
+    fi
+    # A literal leaf such as sites/*/site.conf can be absent while its parent
+    # directory already exists. Freeze that directory so the file cannot appear
+    # after the scan.
+    freeze_nginx_ancestors "${directory}"
+    freeze_nginx_path "${directory}"
+    return 0
+  fi
+  freeze_nginx_ancestors "${directory}"
+  freeze_nginx_path "${directory}"
+  [[ -n "${remainder}" ]] || return 0
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+  # The directory stays quoted. The component is the glob nginx expands, and
+  # it cannot contain a slash, so the expansion stays inside this directory.
+  # shellcheck disable=SC2206
+  matches=("${directory%/}"/${component})
+  if ((nullglob_was_set == 0)); then
+    shopt -u nullglob
+  fi
+  for match in "${matches[@]}"; do
+    if [[ -L "${match}" && -d "${match}" ]]; then
+      # nginx follows a symlink directory. Freeze the target, including an
+      # empty one, so a file cannot appear there after the scan.
+      freeze_nginx_glob_symlink "${match}" "${remainder}"
+      continue
+    fi
+    [[ -d "${match}" && ! -L "${match}" ]] || continue
+    freeze_nginx_glob_at "${match}" "${remainder}"
+  done
+}
+
+# freeze_nginx_glob_symlink <link> <remaining-pattern> — freeze the directory a
+# glob symlink enters. A target the operator can still change is refused when
+# it is outside the recorded trees and is not root-controlled.
+freeze_nginx_glob_symlink() {
+  local -r link="$1"
+  local -r remainder="$2"
+  local target=""
+
+  if ! target="$(realpath --canonicalize-existing -- "${link}")"; then
+    echo "setup-service-apply: refusing nginx include symlink directory ${link}" >&2
+    exit 2
+  fi
+  if [[ ! -d "${target}" || -L "${target}" ]]; then
+    echo "setup-service-apply: refusing nginx include symlink directory ${link}" >&2
+    exit 2
+  fi
+  if path_in_recorded_tree "${target}" || hw_deploy_root_controlled_ok "${target}"; then
+    if [[ -n "${remainder}" ]]; then
+      freeze_nginx_glob_at "${target}" "${remainder}"
+      return 0
+    fi
+    freeze_nginx_ancestors "${target}"
+    freeze_nginx_path "${target}"
+    return 0
+  fi
+  echo "setup-service-apply: refusing nginx include symlink directory ${link}" >&2
+  exit 2
+}
+
+# refuse_nginx_module_load — nginx loads load_module while parsing, including
+# during nginx -T. Freeze each file and glob directory before reading it so a
+# later edit cannot add a module the scan already passed.
+refuse_nginx_module_load() {
+  local -a pending=("${plan_home_nginx_conf}")
+  local -a seen=()
+  local already_seen=0
+  local directive=""
+  local file=""
+  local include=""
+  local line=""
+  local match=""
+  local module_path=""
+  local resolved=""
+  local scan_copy=""
+  local seen_file=""
+  local statements=""
+  local written=""
+
+  while ((${#pending[@]})); do
+    written="${pending[0]}"
+    pending=("${pending[@]:1}")
+    freeze_nginx_written_path "${written}"
+    # Keep the written scratch alias even when its target was already scanned.
+    # The overlay copies only scratch-prefixed paths, and nginx opens the alias.
+    case "${written}" in
+      "${plan_scratch_dir}"/*)
+        if [[ -L "${written}" ]]; then
+          nginx_keep_paths+=("${written}")
+        fi
+        ;;
+    esac
+    file="$(resolve_nginx_include "${written}")"
+    already_seen=0
+    for seen_file in "${seen[@]}"; do
+      if [[ "${seen_file}" == "${file}" ]]; then
+        already_seen=1
+        break
+      fi
+    done
+    if ((already_seen)); then
+      continue
+    fi
+    seen+=("${file}")
+    nginx_keep_paths+=("${file}")
+    if ((${#seen[@]} > 64)); then
+      echo "setup-service-apply: nginx include tree is too large to scan" >&2
+      exit 2
+    fi
+    if ! hw_deploy_nginx_include_readable "${file}" "${plan_owner}"; then
+      echo "setup-service-apply: refusing nginx include the operator cannot read: ${file}" >&2
+      exit 2
+    fi
+    freeze_nginx_ancestors "${file}"
+    freeze_nginx_path "${file}"
+    scan_copy="${snapshot_dir}/nginx-scan-${#seen[@]}"
+    if ! hw_deploy_copy_regular "${file}" "${scan_copy}"; then
+      echo "setup-service-apply: could not snapshot nginx config ${file}" >&2
+      exit 2
+    fi
+    if ! statements="$(hw_deploy_nginx_each_statement "${scan_copy}")"; then
+      echo "setup-service-apply: could not parse nginx config ${file}" >&2
+      exit 2
+    fi
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      [[ -z "${line}" ]] && continue
+      if ! directive="$(hw_deploy_nginx_arg "${line}")"; then
+        echo "setup-service-apply: could not parse nginx config ${file}" >&2
+        exit 2
+      fi
+      if ! hw_deploy_nginx_execution_ok "${line}"; then
+        echo "setup-service-apply: refusing nginx directive that executes operator code in ${file}" >&2
+        exit 2
+      fi
+      if [[ "${directive}" == "load_module" ]]; then
+        if ! module_path="$(hw_deploy_nginx_rest "${line}")" ||
+          ! module_path="$(hw_deploy_nginx_arg "${module_path}")" ||
+          ! hw_deploy_nginx_module_ok "${module_path}" "${plan_scratch_dir}"; then
+          echo "setup-service-apply: refusing nginx load_module in ${file}" >&2
+          exit 2
+        fi
+        if [[ "${module_path}" != /* ]]; then
+          module_path="${plan_scratch_dir}/${module_path}"
+        fi
+        freeze_nginx_written_path "${module_path}"
+        if ! nginx_live_path_ok "${module_path}"; then
+          echo "setup-service-apply: refusing nginx load_module that can change after the scan: ${module_path}" >&2
+          exit 2
+        fi
+      fi
+      require_nginx_write_path "${line}" "${file}"
+      record_nginx_keep_path "${line}"
+      if [[ "${directive}" == "include" ]]; then
+        if ! include="$(hw_deploy_nginx_rest "${line}")" ||
+          ! include="$(hw_deploy_nginx_arg "${include}")" ||
+          ! resolved="$(hw_deploy_nginx_include_path "${include}" "${plan_home_nginx_conf}")"; then
+          echo "setup-service-apply: refusing nginx include ${include}" >&2
+          exit 2
+        fi
+        if [[ "${resolved}" == *[\*\?\[]* ]]; then
+          # Expand first, then validate and freeze each concrete path. An empty
+          # match still freezes every directory the glob can enter, so a new
+          # file cannot appear between this expansion and nginx -T.
+          freeze_nginx_glob "${resolved}"
+          while IFS= read -r -d '' match; do
+            [[ -n "${match}" ]] || continue
+            [[ -e "${match}" || -L "${match}" ]] || continue
+            pending+=("${match}")
+          done < <(hw_deploy_nginx_glob_matches "${resolved}")
+        else
+          pending+=("${resolved}")
+        fi
+      fi
+    done <<<"${statements}"
+  done
+}
+
+require_apply_dump_matches_plan() {
+  local actual=""
+  local expected=""
+
+  expected="$(plan_value nginx_dump_sha256)"
+  if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "setup-service-apply: plan nginx dump hash is missing or unsafe" >&2
+    exit 2
+  fi
+  if [[ ! -f "${snapshot_dir}/nginx.dump" || -L "${snapshot_dir}/nginx.dump" ]]; then
+    echo "setup-service-apply: validated nginx dump is missing from the snapshot" >&2
+    exit 2
+  fi
+  actual="$(sha256sum "${snapshot_dir}/nginx.dump" | awk '{ print $1 }')"
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "setup-service-apply: nginx config changed after the staged drop-ins were rendered" >&2
+    exit 2
+  fi
+}
+
+# record_nginx_keep_path <statement> — remember a read-only file nginx -T opens
+# under the scratch directory, including a certificate named by the config.
+record_nginx_keep_path() {
+  local -r statement="$1"
+  local directive=""
+  local path=""
+  local rest=""
+
+  directive="$(hw_deploy_nginx_arg "${statement}")" || return 0
+  case "${directive}" in
+    auth_basic_user_file | ssl_certificate | ssl_certificate_key | ssl_client_certificate | ssl_crl | \
+      ssl_dhparam | ssl_password_file | ssl_session_ticket_key | ssl_stapling_file | \
+      ssl_trusted_certificate | *_ssl_certificate | *_ssl_certificate_key | *_ssl_crl | \
+      *_ssl_password_file | *_ssl_trusted_certificate) ;;
+    *) return 0 ;;
+  esac
+  rest="$(hw_deploy_nginx_rest "${statement}")" || return 0
+  path="$(hw_deploy_nginx_arg "${rest}")" || return 0
+  # A runtime value is not a pathname yet. nginx expands it during the dump.
+  [[ "${path}" != *'$'* && "${path}" != data:* && "${path}" != engine:* ]] || return 0
+  if [[ "${path}" != /* ]]; then
+    # Relative certificate and input paths resolve from the main config directory.
+    path="$(dirname -- "${plan_home_nginx_conf}")/${path}"
+  fi
+  case "${path}" in
+    "${plan_scratch_dir}"/*) nginx_keep_paths+=("${path}") ;;
+  esac
+}
+
+# record_nginx_write_path <statement> — remember a concrete pid, log, lock, temp,
+# or cache path the scan accepted. Off, stderr, memory, and syslog destinations
+# are not files under the scratch directory.
+record_nginx_write_path() {
+  local -r statement="$1"
+  local directive=""
+  local existing=""
+  local index=0
+  local path=""
+  local rest=""
+
+  directive="$(hw_deploy_nginx_arg "${statement}")" || return 0
+  case "${directive}" in
+    pid | error_log | access_log | lock_file | client_body_temp_path | proxy_temp_path | \
+      fastcgi_temp_path | scgi_temp_path | uwsgi_temp_path | proxy_cache_path | \
+      fastcgi_cache_path | scgi_cache_path | uwsgi_cache_path) ;;
+    *) return 0 ;;
+  esac
+  rest="$(hw_deploy_nginx_rest "${statement}")" || return 0
+  path="$(hw_deploy_nginx_arg "${rest}")" || return 0
+  if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then
+    return 0
+  fi
+  if [[ "${directive}" == "error_log" ]]; then
+    case "${path}" in
+      stderr | memory:* | syslog:*) return 0 ;;
+    esac
+  fi
+  if [[ "${directive}" == "access_log" && "${path}" == syslog:* ]]; then
+    return 0
+  fi
+  if [[ "${path}" != /* ]]; then
+    path="${plan_scratch_dir}/${path}"
+  fi
+  for ((index = 0; index < ${#nginx_write_paths[@]}; index++)); do
+    existing="${nginx_write_paths[index]}"
+    if [[ "${existing}" == "${path}" && "${nginx_write_directives[index]}" == "${directive}" ]]; then
+      return 0
+    fi
+  done
+  nginx_write_directives+=("${directive}")
+  nginx_write_paths+=("${path}")
+}
+
+# require_nginx_write_path <statement> <file> — pid, log, temp, and cache paths
+# that nginx -T opens as root must stay under the scratch directory, and an
+# existing path must not be a symlink. A user directive must name the planned
+# service user.
+require_nginx_write_path() {
+  local -r statement="$1"
+  local -r file="$2"
+
+  if ! hw_deploy_nginx_write_path_ok "${statement}" "${plan_scratch_dir}"; then
+    echo "setup-service-apply: nginx write path in ${file} must stay under ${plan_scratch_dir}" >&2
+    exit 2
+  fi
+  if ! hw_deploy_nginx_user_ok "${statement}" "${plan_service_user}"; then
+    echo "setup-service-apply: nginx user in ${file} must be ${plan_service_user}" >&2
+    exit 2
+  fi
+  record_nginx_write_path "${statement}"
+}
+
+refuse_nginx_default_temp_symlink() {
+  local name=""
+  local path=""
+
+  for name in client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
+    path="${plan_scratch_dir}/${name}"
+    if [[ -L "${path}" ]]; then
+      echo "setup-service-apply: refusing symlink nginx temp directory ${path}" >&2
+      exit 2
+    fi
+  done
+}
+
+# run_nginx_dump — run nginx -T in a private mount namespace. The scratch
+# directory is replaced for that process only by a root-owned tree: write paths
+# are empty, and config files under scratch are copied from the frozen inode.
+# Health jobs keep writing the live scratch directory.
+run_nginx_dump() {
+  local name=""
+  local path=""
+  local validate_root="${snapshot_dir}/nginx-validate"
+  local -a specs=()
+
+  if ! mkdir -m 700 "${validate_root}"; then
+    echo "setup-service-apply: could not create the nginx validation overlay" >&2
+    return 2
+  fi
+  for name in client_body_temp fastcgi_temp logs proxy_temp scgi_temp uwsgi_temp; do
+    specs+=("dir" "${plan_scratch_dir}/${name}")
+  done
+  if ((${#nginx_write_paths[@]})); then
+    for path in "${nginx_write_paths[@]}"; do
+      case "${path}" in
+        "${plan_scratch_dir}"/*) ;;
+        *)
+          echo "setup-service-apply: nginx write path is outside the scratch directory" >&2
+          return 2
+          ;;
+      esac
+      if [[ -d "${path}" && ! -L "${path}" ]]; then
+        specs+=("dir" "${path}")
+      else
+        specs+=("file" "${path}")
+      fi
+    done
+  fi
+  if ((${#nginx_keep_paths[@]})); then
+    for path in "${nginx_keep_paths[@]}"; do
+      case "${path}" in
+        "${plan_scratch_dir}"/*) specs+=("keep" "${path}") ;;
+      esac
+    done
+  fi
+  case "${plan_home_nginx_conf}" in
+    "${plan_scratch_dir}"/*) specs+=("keep" "${plan_home_nginx_conf}") ;;
+  esac
+  python3 -I - "${nginx_bin}" "${plan_scratch_dir}" "${plan_home_nginx_conf}" \
+    "${validate_root}" "${plan_owner}" "${plan_conf_dir}" "${specs[@]}" <<'PY'
+import os
+import pwd
+import stat
+import subprocess
+import sys
+
+nginx_bin, scratch_dir, conf, overlay_root, owner, conf_dir, *specs = sys.argv[1:]
+if len(specs) % 2 != 0:
+    raise SystemExit("setup-service-apply: nginx overlay spec is invalid")
+write_dirs = set()
+write_files = set()
+keep_files = set()
+index = 0
+while index < len(specs):
+    kind = specs[index]
+    path = specs[index + 1]
+    if kind == "dir":
+        write_dirs.add(path)
+    elif kind == "file":
+        write_files.add(path)
+    elif kind == "keep":
+        keep_files.add(path)
+    else:
+        raise SystemExit("setup-service-apply: nginx overlay spec is invalid")
+    index += 2
+scratch_overlay = os.path.join(overlay_root, "scratch")
+os.makedirs(scratch_overlay, mode=0o755)
+owner_gid = pwd.getpwnam(owner).pw_gid
+
+
+def read_as_operator(path):
+    # Open the source as the operator. A separate readability check can pass
+    # and then root can copy a replacement the operator could not read.
+    reader = (
+        "import os, stat, sys\n"
+        "path = sys.argv[1]\n"
+        "parts = [part for part in path.split('/') if part]\n"
+        "dir_fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)\n"
+        "try:\n"
+        "    for part in parts[:-1]:\n"
+        "        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+        "        os.close(dir_fd)\n"
+        "        dir_fd = next_fd\n"
+        "    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+        "finally:\n"
+        "    os.close(dir_fd)\n"
+        "try:\n"
+        "    info = os.fstat(fd)\n"
+        "    if not stat.S_ISREG(info.st_mode):\n"
+        "        raise SystemExit(1)\n"
+        "    while True:\n"
+        "        chunk = os.read(fd, 1048576)\n"
+        "        if not chunk:\n"
+        "            break\n"
+        "        os.write(1, chunk)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+    )
+    try:
+        completed = subprocess.run(
+            [
+                "setpriv",
+                "--reuid",
+                owner,
+                "--regid",
+                str(owner_gid),
+                "--init-groups",
+                "--",
+                "python3",
+                "-I",
+                "-c",
+                reader,
+                path,
+            ],
+            check=False,
+            timeout=30,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
+    if completed.returncode != 0:
+        raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
+    return completed.stdout
+
+
+def rel(path):
+    prefix = scratch_dir.rstrip("/") + "/"
+    if not path.startswith(prefix):
+        raise SystemExit("setup-service-apply: nginx overlay path is outside scratch")
+    relative = path[len(prefix) :]
+    if not relative or relative.startswith("/") or ".." in relative.split("/"):
+        raise SystemExit("setup-service-apply: nginx overlay path is unsafe")
+    return relative
+
+
+def ensure_parent(relative):
+    parent = os.path.dirname(relative)
+    if parent:
+        os.makedirs(os.path.join(scratch_overlay, parent), mode=0o755, exist_ok=True)
+
+
+def covered_by_write_dir(path):
+    for directory in write_dirs:
+        if path == directory or path.startswith(directory.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def open_nofollow(path, directory):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        if directory:
+            flags |= os.O_DIRECTORY
+        return os.open(parts[-1], flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def write_all(fd, payload):
+    view = memoryview(payload)
+    while view:
+        wrote = os.write(fd, view)
+        view = view[wrote:]
+
+
+def copy_keep(path):
+    relative = rel(path)
+    ensure_parent(relative)
+    dest = os.path.join(scratch_overlay, relative)
+    if os.path.lexists(dest):
+        return
+    source = path
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise SystemExit("setup-service-apply: nginx config path changed") from exc
+    if stat.S_ISLNK(info.st_mode):
+        target = os.readlink(path)
+        source = os.path.realpath(path)
+        protected = False
+        for tree in ("/etc/nginx", "/usr/share/nginx"):
+            if source == tree or source.startswith(tree.rstrip("/") + "/"):
+                protected = True
+                break
+        cert_root = os.path.join(conf_dir, "certs")
+        in_certs = source == cert_root or source.startswith(cert_root.rstrip("/") + "/")
+        if in_certs and os.path.isfile(source) and not os.path.islink(source):
+            source_info = os.stat(source)
+            if source_info.st_mode & 0o022:
+                raise SystemExit("setup-service-apply: nginx config path changed")
+            payload = read_as_operator(source)
+            out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            try:
+                write_all(out, payload)
+            finally:
+                os.close(out)
+            return
+        if not protected or not os.path.isfile(source) or os.path.islink(source):
+            raise SystemExit("setup-service-apply: nginx config path changed")
+        source_info = os.stat(source)
+        if source_info.st_uid != 0 or (source_info.st_mode & 0o022):
+            raise SystemExit("setup-service-apply: nginx config path changed")
+        os.symlink(target, dest)
+        return
+    payload = read_as_operator(source)
+    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        write_all(out, payload)
+    finally:
+        os.close(out)
+
+
+modules = os.path.join(scratch_dir, "modules")
+try:
+    modules_info = os.lstat(modules)
+except FileNotFoundError:
+    modules_info = None
+if modules_info is not None:
+    if not stat.S_ISLNK(modules_info.st_mode):
+        raise SystemExit("setup-service-apply: refusing nginx modules path")
+    target = os.readlink(modules)
+    if target != "/usr/lib/nginx/modules":
+        raise SystemExit("setup-service-apply: refusing nginx modules alias")
+    os.symlink(target, os.path.join(scratch_overlay, "modules"))
+
+for path in sorted(write_dirs):
+    relative = rel(path)
+    ensure_parent(relative)
+    os.makedirs(os.path.join(scratch_overlay, relative), mode=0o755, exist_ok=True)
+
+for path in sorted(write_files):
+    if covered_by_write_dir(path):
+        continue
+    relative = rel(path)
+    ensure_parent(relative)
+    dest = os.path.join(scratch_overlay, relative)
+    created = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.close(created)
+
+for path in sorted(keep_files):
+    copy_keep(path)
+
+# nginx -T runs as the operator. Write paths in the overlay must be writable
+# by that account; config copies stay root-owned and world-readable.
+owner_pw = pwd.getpwnam(owner)
+for dirpath, dirnames, filenames in os.walk(scratch_overlay):
+    os.chown(dirpath, owner_pw.pw_uid, owner_pw.pw_gid)
+    os.chmod(dirpath, 0o755)
+    for filename in filenames:
+        full = os.path.join(dirpath, filename)
+        if os.path.islink(full):
+            continue
+        relative = os.path.relpath(full, scratch_overlay)
+        live = os.path.join(scratch_dir, relative)
+        if live in keep_files:
+            continue
+        os.chown(full, owner_pw.pw_uid, owner_pw.pw_gid)
+
+scratch_fd = open_nofollow(scratch_dir, True)
+try:
+    clone_newns = getattr(os, "CLONE_NEWNS", 0x00020000)
+    try:
+        os.unshare(clone_newns)
+    except OSError as exc:
+        message = f"setup-service-apply: could not isolate nginx validation: {exc}"
+        raise SystemExit(message) from exc
+    mounted = subprocess.run(["mount", "--make-rprivate", "/"], check=False)
+    if mounted.returncode != 0:
+        raise SystemExit("setup-service-apply: could not isolate nginx validation")
+    bound = None
+    old_cwd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fchdir(scratch_fd)
+        bound = subprocess.run(["mount", "--bind", scratch_overlay, "."], check=False)
+    finally:
+        os.fchdir(old_cwd)
+        os.close(old_cwd)
+    if bound is None or bound.returncode != 0:
+        raise SystemExit("setup-service-apply: could not mount the nginx validation overlay")
+finally:
+    os.close(scratch_fd)
+
+completed = subprocess.run(
+    [
+        "setpriv",
+        "--reuid",
+        owner,
+        "--regid",
+        str(owner_gid),
+        "--init-groups",
+        "--inh-caps",
+        "+net_bind_service",
+        "--ambient-caps",
+        "+net_bind_service",
+        "--",
+        nginx_bin,
+        "-p",
+        f"{scratch_dir}/",
+        "-T",
+        "-c",
+        conf,
+    ],
+    check=False,
+)
+raise SystemExit(completed.returncode)
+PY
+}
+
+validate_nginx() {
+  local dump=""
+  local pid_file=""
+
+  refuse_nginx_module_load
+  refuse_nginx_default_temp_symlink
+  freeze_nginx_default_write_paths
+  # nginx -T opens the pid path for writing. After a restart that file belongs
+  # to the service account, so repair it before the operator runs the dump.
+  if ! pid_file="$(hw_deploy_nginx_pid_path "${plan_home_nginx_conf}" "${plan_scratch_dir}")"; then
+    echo "setup-service-apply: nginx pid path is missing or outside scratch" >&2
+    exit 2
+  fi
+  hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}" "${pid_file}"
+  if ! dump="$(run_nginx_dump)"; then
+    echo "setup-service-apply: nginx -t failed — refusing to install" >&2
+    exit 1
+  fi
+  # nginx -T has finished reading the frozen tree. Thaw before publishing
+  # results or changing permissions so a later grant cannot race a still-frozen
+  # operator path, and so a failed publish does not leave the scan frozen.
+  thaw_nginx_scan
+  hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}" "${pid_file}"
+  printf '%s\n' "${dump}" >"${snapshot_dir}/nginx.dump"
+  chmod 600 "${snapshot_dir}/nginx.dump"
+  write_stage_result "${stage_dir}/nginx.dump" "${dump}"$'\n'
+  write_client_pki_secret_presence
+  echo "setup-service-apply: nginx -t OK"
+}
+
+write_client_pki_secret_presence() {
+  local secret
+  secret="$(hw_deploy_plan_get "${plan}" client_pki_key_secret || true)"
+  if [[ "${secret}" != "${marker_client_pki_key_secret}" ]]; then
+    echo "setup-service-apply: plan client CA secret path does not match the install marker" >&2
+    exit 2
+  fi
+  if ! hw_deploy_abs_path_ok "${secret}"; then
+    echo "setup-service-apply: client CA secret path is unsafe" >&2
+    exit 2
+  fi
+  require_symlink_free "${secret}" "client CA secret"
+  if [[ -f "${secret}" && ! -L "${secret}" ]]; then
+    if ! hw_deploy_root_ancestry_ok "${secret}"; then
+      echo "setup-service-apply: client CA secret ancestry is not root-controlled" >&2
+      exit 2
+    fi
+    write_stage_result "${stage_dir}/client-pki-key-secret-present" $'1\n'
+  else
+    write_stage_result "${stage_dir}/client-pki-key-secret-present" $'0\n'
+  fi
+}
+
+# write_stage_result <dest> <content> — publish into the stage directory through
+# a descriptor opened without following a symlink. Clearing the immutable flag
+# by path and then renaming would let the operator replace deploy-stage first.
+write_stage_result() {
+  local -r dest="$1"
+  local -r content="$2"
+  local body=""
+  local name=""
+
+  name="${dest##*/}"
+  if [[ "${dest}" != "${stage_dir}/${name}" || -z "${name}" || "${name}" == */* ]]; then
+    echo "setup-service-apply: stage result is outside the stage directory" >&2
+    exit 2
+  fi
+  # The heredoc is python's program, so the body cannot also arrive on stdin.
+  body="${snapshot_dir}/publish-body"
+  printf '%s' "${content}" >"${body}"
+  python3 -I - "${stage_dir}" "${name}" "${plan_owner}" "${body}" <<'PY'
+import array
+import fcntl
+import os
+import pwd
+import stat
+import sys
+
+stage_dir, name, owner, body = sys.argv[1:]
+with open(body, "rb") as body_file:
+    content = body_file.read()
+immutable_flag = 0x10
+
+
+def ioctl_flags(fd, number):
+    for size in (8, 4):
+        direction = 2 if number == 1 else 1
+        request = (direction << 30) | (size << 16) | (ord("f") << 8) | number
+        buf = array.array("B", b"\0" * size)
+        try:
+            fcntl.ioctl(fd, request, buf, True)
+        except OSError:
+            continue
+        return int.from_bytes(buf.tobytes(), "little"), size
+    return None, 0
+
+
+def set_immutable(fd, enabled):
+    flags, size = ioctl_flags(fd, 1)
+    if flags is None:
+        raise SystemExit("setup-service-apply: could not read the immutable flag")
+    if enabled:
+        flags |= immutable_flag
+    else:
+        flags &= ~immutable_flag
+    request = (1 << 30) | (size << 16) | (ord("f") << 8) | 2
+    buf = array.array("B", flags.to_bytes(size, "little"))
+    fcntl.ioctl(fd, request, buf, True)
+
+
+def open_dir(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return dir_fd
+    except Exception:
+        os.close(dir_fd)
+        raise
+
+
+def write_all(fd, payload):
+    view = memoryview(payload)
+    while view:
+        wrote = os.write(fd, view)
+        view = view[wrote:]
+
+
+def same_inode(left, right):
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+dir_fd = open_dir(stage_dir)
+created = False
+try:
+    dir_info = os.fstat(dir_fd)
+    try:
+        probe = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        set_immutable(dir_fd, False)
+        created = True
+        file_fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    else:
+        try:
+            info = os.fstat(probe)
+            if not stat.S_ISREG(info.st_mode):
+                raise SystemExit("setup-service-apply: stage result is not a regular file")
+            set_immutable(probe, False)
+        finally:
+            os.close(probe)
+        file_fd = os.open(name, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("setup-service-apply: stage result is not a regular file")
+        write_all(file_fd, content)
+        os.fchown(file_fd, pwd.getpwnam(owner).pw_uid, -1)
+        os.fchmod(file_fd, 0o600)
+    finally:
+        os.close(file_fd)
+    if created:
+        set_immutable(dir_fd, True)
+        created = False
+    again = open_dir(stage_dir)
+    try:
+        if not same_inode(dir_info, os.fstat(again)):
+            raise SystemExit("setup-service-apply: stage directory changed while publishing")
+        check = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=again)
+        try:
+            if not stat.S_ISREG(os.fstat(check).st_mode):
+                raise SystemExit("setup-service-apply: stage result is not a regular file")
+        finally:
+            os.close(check)
+    finally:
+        os.close(again)
+finally:
+    if created:
+        try:
+            set_immutable(dir_fd, True)
+        except OSError:
+            pass
+    os.close(dir_fd)
+PY
+}
+
+write_preview_conf_path() {
+  local preview_path_file="/usr/local/etc/home-warden-preview-conf-path"
+
+  install -d -o root -g root -m 755 "$(dirname "${preview_path_file}")"
+  printf '%s\n' "${plan_scratch_dir}/web-ui-preview/nginx.conf" >"${preview_path_file}"
+  chown root:root "${preview_path_file}"
+  chmod 644 "${preview_path_file}"
+}
+
+# check_staged_list_line <line> — refuse a list record before any /etc write.
+check_staged_list_line() {
+  local -r line="$1"
+  local action=""
+  local dest=""
+  local name=""
+  local parsed=""
+  local src=""
+
+  if ! parsed="$(hw_deploy_parse_list_line "${line}")"; then
+    echo "setup-service-apply: refusing stage list line" >&2
+    exit 2
+  fi
+  IFS=$'\t' read -r action _ dest name <<<"${parsed}"
+  if [[ -L "${dest}" ]]; then
+    echo "setup-service-apply: refusing symlink destination ${dest}" >&2
+    exit 2
+  fi
+  case "${action}" in
+    remove) ;;
+    install)
+      src="${snapshot_dir}/files/${name}"
+      if [[ ! -f "${src}" || -L "${src}" ]]; then
+        echo "setup-service-apply: staged file missing: ${src}" >&2
+        exit 2
+      fi
+      require_staged_identity "${dest}" "${src}"
+      ;;
+    *)
+      echo "setup-service-apply: unknown stage action ${action}" >&2
+      exit 2
+      ;;
+  esac
+}
+
+install_staged_files() {
+  local action=""
+  local dest=""
+  local line=""
+  local name=""
+  local parsed=""
+  local src=""
+  local tmp=""
+  local -r list="${snapshot_dir}/install.list"
+
+  # Validate the whole snapshot before the first install or removal.
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ -n "${line}" ]] || continue
+    check_staged_list_line "${line}"
+  done <"${list}"
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ -n "${line}" ]] || continue
+    if ! parsed="$(hw_deploy_parse_list_line "${line}")"; then
+      echo "setup-service-apply: refusing stage list line" >&2
+      exit 2
+    fi
+    IFS=$'\t' read -r action _ dest name <<<"${parsed}"
+    if [[ -L "${dest}" ]]; then
+      echo "setup-service-apply: refusing symlink destination ${dest}" >&2
+      exit 2
+    fi
+    case "${action}" in
+      remove)
+        rm -f "${dest}"
+        ;;
+      install)
+        src="${snapshot_dir}/files/${name}"
+        if [[ ! -f "${src}" || -L "${src}" ]]; then
+          echo "setup-service-apply: staged file missing: ${src}" >&2
+          exit 2
+        fi
+        require_staged_identity "${dest}" "${src}"
+        tmp="$(mktemp)"
+        cp -- "${src}" "${tmp}"
+        if [[ "${dest}" == /etc/systemd/system/home-warden*.service ]]; then
+          # Rewrite before install. A failed EnvironmentFile copy must not
+          # leave the operator path in the unit systemd will start.
+          rewritten="$(mktemp)"
+          protect_unit_environment_files "${tmp}" "${rewritten}"
+          rm -f "${tmp}"
+          tmp="${rewritten}"
+        fi
+        install -d -o root -g root -m 755 "$(dirname "${dest}")"
+        install -o root -g root -m 644 "${tmp}" "${dest}"
+        rm -f "${tmp}"
+        ;;
+      *)
+        echo "setup-service-apply: unknown stage action ${action}" >&2
+        exit 2
+        ;;
+    esac
+  done <"${list}"
+}
+
+# protect_unit_environment_files <unit> <rewritten> — copy each operator
+# EnvironmentFile into a root-owned directory and write the unit with those
+# copies to <rewritten>. systemd would otherwise reopen the operator path.
+protect_unit_environment_files() {
+  local -r unit="$1"
+  local -r rewritten_unit="$2"
+  local copy_tmp=""
+  local dest=""
+  local env_path=""
+  local key_part=""
+  local line=""
+  local optional=""
+  local rewritten=""
+  local tmp=""
+  local trimmed=""
+
+  install -d -o root -g root -m 755 "${protected_environment_dir}"
+  tmp="$(mktemp)"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    rewritten="${line}"
+    trimmed="$(hw_deploy_trim "${line}")"
+    if [[ "${trimmed}" == *=* ]]; then
+      key_part="$(hw_deploy_trim "${trimmed%%=*}")"
+    else
+      key_part=""
+    fi
+    if [[ "${key_part}" == "EnvironmentFile" ]]; then
+      env_path="$(hw_deploy_trim "${trimmed#*=}")"
+      optional=""
+      if [[ "${env_path}" == -* ]]; then
+        optional="-"
+        env_path="${env_path#-}"
+      fi
+      if [[ "${env_path}" == "${owner_home}/"* ]]; then
+        dest="${protected_environment_dir}/$(basename -- "${env_path}")"
+        if [[ -L "${env_path}" ]]; then
+          echo "setup-service-apply: refusing symlink EnvironmentFile ${env_path}" >&2
+          rm -f "${tmp}"
+          exit 2
+        fi
+        if [[ -f "${env_path}" ]]; then
+          copy_tmp="$(mktemp)"
+          if ! runuser --user "${plan_owner}" -- cat -- "${env_path}" >"${copy_tmp}"; then
+            echo "setup-service-apply: could not read EnvironmentFile ${env_path} as ${plan_owner}" >&2
+            rm -f "${tmp}" "${copy_tmp}"
+            exit 2
+          fi
+          install -o root -g root -m 600 "${copy_tmp}" "${dest}"
+          rm -f "${copy_tmp}"
+        elif [[ -z "${optional}" ]]; then
+          echo "setup-service-apply: required EnvironmentFile is missing: ${env_path}" >&2
+          rm -f "${tmp}"
+          exit 2
+        else
+          # Drop a leftover copy so systemd skips the missing optional file
+          # instead of loading the previous snapshot.
+          rm -f -- "${dest}"
+        fi
+        rewritten="EnvironmentFile=${optional}${dest}"
+      fi
+    fi
+    printf '%s\n' "${rewritten}" >>"${tmp}"
+  done <"${unit}"
+  cat -- "${tmp}" >"${rewritten_unit}"
+  rm -f "${tmp}"
+}
+
+freeze_grant_paths() {
+  # Freeze the parents first. The conf and scratch directories themselves stay
+  # mutable until their group and mode are set: chattr +i makes chmod and chgrp
+  # fail with EPERM, including for root.
+  freeze_nginx_ancestors "${plan_conf_dir}"
+  freeze_nginx_ancestors "${plan_scratch_dir}"
+  # Scratch nested under conf makes that ancestor walk freeze conf itself.
+  # The group grant then cannot chmod an immutable directory.
+  thaw_grant_conf
+}
+
+# thaw_grant_conf — unfreeze conf when this grant froze it as a scratch ancestor.
+thaw_grant_conf() {
+  local expect_dev=""
+  local expect_ino=""
+  local frozen=""
+  local identity=""
+  local -a kept=()
+
+  for frozen in "${nginx_scan_frozen[@]}"; do
+    if [[ "${frozen}" == "${plan_conf_dir}" ]]; then
+      identity="$(frozen_ledger_identity "${plan_conf_dir}")"
+      expect_dev="${identity%% *}"
+      expect_ino="${identity#* }"
+      if [[ -n "${identity}" ]]; then
+        if ! thaw_immutable_path "${plan_conf_dir}" "${expect_dev}" "${expect_ino}"; then
+          echo "setup-service-apply: could not thaw the conf directory before the group grant" >&2
+          exit 2
+        fi
+      elif ! thaw_immutable_path "${plan_conf_dir}"; then
+        echo "setup-service-apply: could not thaw the conf directory before the group grant" >&2
+        exit 2
+      fi
+      drop_frozen_ledger_paths "${plan_conf_dir}"
+    else
+      kept+=("${frozen}")
+    fi
+  done
+  if ((${#kept[@]})); then
+    nginx_scan_frozen=("${kept[@]}")
+  else
+    nginx_scan_frozen=()
+  fi
+}
+
+# apply_grant_metadata <mode> <path>... — change group and mode on the inode
+# reached by an O_NOFOLLOW walk. A path replaced after the symlink check cannot
+# redirect the change onto another file.
+apply_grant_metadata() {
+  local -r mode_spec="$1"
+  shift
+  python3 -I - "${plan_service_group}" "${mode_spec}" "$@" <<'PY'
+import grp
+import os
+import stat
+import sys
+
+group, mode_spec, *paths = sys.argv[1:]
+gid = grp.getgrnam(group).gr_gid
+
+
+def apply_mode(mode, spec):
+    if spec == "g=x":
+        # GNU chmod g=x clears group read and write. On a directory it keeps
+        # the setgid bit unless that bit is named in the mode.
+        updated = (mode & ~0o070) | 0o010
+        if stat.S_ISDIR(mode):
+            return updated
+        return updated & ~0o2000
+    if spec == "g+rx":
+        return mode | 0o050
+    if spec == "g+rwxs":
+        return mode | 0o2070
+    if spec == "g+rw":
+        return mode | 0o060
+    raise SystemExit(f"setup-service-apply: unknown grant mode {spec}")
+
+
+def open_nofollow(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        return os.open(parts[-1], flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+for path in paths:
+    fd = open_nofollow(path)
+    try:
+        info = os.fstat(fd)
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise SystemExit(f"setup-service-apply: grant path is not a file or directory: {path}")
+        os.fchown(fd, -1, gid)
+        os.fchmod(fd, apply_mode(info.st_mode, mode_spec))
+    finally:
+        os.close(fd)
+PY
+}
+
+# apply_grant_tree <mode> <path>... — same inode change, walking a certificate
+# tree without following symlinks. Certbot live names stay links into archive.
+apply_grant_tree() {
+  local -r mode_spec="$1"
+  shift
+  python3 -I - "${plan_service_group}" "${mode_spec}" "$@" <<'PY'
+import errno
+import grp
+import os
+import stat
+import sys
+
+group, mode_spec, *roots = sys.argv[1:]
+gid = grp.getgrnam(group).gr_gid
+
+
+def apply_mode(mode, spec):
+    if spec != "g+rX,o-rwx":
+        raise SystemExit(f"setup-service-apply: unknown grant mode {spec}")
+    updated = (mode | 0o040) & ~0o007
+    if stat.S_ISDIR(mode) or mode & 0o111:
+        updated |= 0o010
+    return updated
+
+
+def names_of(dir_fd):
+    old = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fchdir(dir_fd)
+        return os.listdir(".")
+    finally:
+        os.fchdir(old)
+        os.close(old)
+
+
+def walk_fd(fd):
+    info = os.fstat(fd)
+    if stat.S_ISLNK(info.st_mode):
+        return
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise SystemExit("setup-service-apply: grant path is not a file or directory")
+    os.fchown(fd, -1, gid)
+    os.fchmod(fd, apply_mode(info.st_mode, mode_spec))
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    for name in names_of(fd):
+        try:
+            child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                continue
+            raise
+        try:
+            walk_fd(child)
+        finally:
+            os.close(child)
+
+
+def open_nofollow(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+for root in roots:
+    root_fd = open_nofollow(root)
+    try:
+        walk_fd(root_fd)
+    finally:
+        os.close(root_fd)
+PY
+}
+
+# grant_owner_write_paths — hand root-created scratch write paths to the operator.
+# Validation can create a custom log or cache path as root. When nginx runs as
+# the operator, that account must own the new path or the live service cannot
+# open it.
+grant_owner_write_paths() {
+  local path=""
+  local -a paths=()
+
+  for path in logs client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
+    paths+=("${plan_scratch_dir}/${path}")
+  done
+  for path in "${nginx_write_paths[@]}"; do
+    paths+=("${path}")
+  done
+  python3 -I - "${plan_owner}" "${plan_scratch_dir}" "${paths[@]}" <<'PY'
+import os
+import pwd
+import stat
+import sys
+
+owner, scratch, *paths = sys.argv[1:]
+uid = pwd.getpwnam(owner).pw_uid
+
+
+def under_scratch(path):
+    return path == scratch or path.startswith(scratch.rstrip("/") + "/")
+
+
+def open_nofollow(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def grant(path):
+    if not under_scratch(path):
+        return
+    try:
+        fd = open_nofollow(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise SystemExit(f"setup-service-apply: refusing symlink scratch path {path}") from exc
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISLNK(info.st_mode):
+            raise SystemExit(f"setup-service-apply: refusing symlink scratch path {path}")
+        if info.st_uid == 0:
+            os.fchown(fd, uid, -1)
+            if stat.S_ISDIR(info.st_mode):
+                os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o700)
+            elif stat.S_ISREG(info.st_mode):
+                os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o600)
+    finally:
+        os.close(fd)
+
+
+for path in paths:
+    parent = path
+    while under_scratch(parent) and parent != scratch:
+        grant(parent)
+        parent = os.path.dirname(parent)
+PY
+}
+
+grant_service_access() {
+  local index=0
+  local parent=""
+  local path
+  local -a cert_paths=()
+  local -a writable_dirs=()
+  local -a writable_files=()
+
+  if [[ "${plan_service_user}" == "${plan_owner}" ]]; then
+    grant_owner_write_paths
+    return 0
+  fi
+  # Freeze the parents so a rename cannot swap a directory between the
+  # symlink check and the ownership change. The directories themselves stay
+  # mutable.
+  freeze_grant_paths
+  if ! hw_deploy_cert_tree_ok "${plan_conf_dir}/certs"; then
+    echo "setup-service-apply: refusing certificate symlink that leaves the certificate directory" >&2
+    exit 2
+  fi
+  for path in "${plan_conf_dir}/certs/archive" "${plan_conf_dir}/certs/live"; do
+    if [[ -L "${path}" ]]; then
+      echo "setup-service-apply: refusing symlink certificate directory" >&2
+      exit 2
+    fi
+    if [[ -d "${path}" ]]; then
+      cert_paths+=("${path}")
+    fi
+  done
+  require_symlink_free "${plan_conf_dir}" "conf directory"
+  require_symlink_free "${plan_scratch_dir}" "scratch directory"
+  # Change the verified inodes. The directories stay mutable so a health job
+  # can still create a state file in scratch while this grant runs.
+  apply_grant_metadata "g=x" "${plan_conf_dir}" "${plan_scratch_dir}"
+  # Conf can be frozen after its own metadata is set. Scratch stays mutable:
+  # health jobs create and rename state files there during the grant.
+  freeze_nginx_path "${plan_conf_dir}"
+  if [[ -L "${plan_conf_dir}/certs" ]]; then
+    echo "setup-service-apply: refusing symlink certificate directory" >&2
+    exit 2
+  fi
+  if [[ -d "${plan_conf_dir}/certs" ]]; then
+    require_symlink_free "${plan_conf_dir}/certs" "certificate directory"
+    apply_grant_metadata "g+rx" "${plan_conf_dir}/certs"
+  fi
+  if ((${#cert_paths[@]})); then
+    for path in "${cert_paths[@]}"; do
+      require_symlink_free "${path}" "certificate directory"
+    done
+    apply_grant_tree "g+rX,o-rwx" "${cert_paths[@]}"
+  fi
+  for path in logs client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
+    if [[ -L "${plan_scratch_dir}/${path}" ]]; then
+      echo "setup-service-apply: refusing symlink scratch directory" >&2
+      exit 2
+    fi
+    if [[ -d "${plan_scratch_dir}/${path}" ]]; then
+      writable_dirs+=("${plan_scratch_dir}/${path}")
+    fi
+  done
+  for path in logs/access.log logs/error.log logs/nginx.pid; do
+    if [[ -L "${plan_scratch_dir}/${path}" ]]; then
+      echo "setup-service-apply: refusing symlink scratch file" >&2
+      exit 2
+    fi
+    if [[ -e "${plan_scratch_dir}/${path}" ]]; then
+      writable_files+=("${plan_scratch_dir}/${path}")
+    fi
+  done
+  if ((${#writable_dirs[@]})); then
+    for path in "${writable_dirs[@]}"; do
+      require_symlink_free "${path}" "scratch directory"
+    done
+    apply_grant_metadata "g+rwxs" "${writable_dirs[@]}"
+  fi
+  if ((${#writable_files[@]})); then
+    for path in "${writable_files[@]}"; do
+      require_symlink_free "${path}" "scratch file"
+    done
+    apply_grant_metadata "g+rw" "${writable_files[@]}"
+  fi
+  writable_dirs=()
+  writable_files=()
+  for ((index = 0; index < ${#nginx_write_paths[@]}; index++)); do
+    path="${nginx_write_paths[index]}"
+    case "${path}" in
+      "${plan_scratch_dir}"/*) ;;
+      *) continue ;;
+    esac
+    parent="$(dirname -- "${path}")"
+    while [[ "${parent}" == "${plan_scratch_dir}/"* ]]; do
+      case "${parent}" in
+        "${plan_scratch_dir}/logs" | "${plan_scratch_dir}/client_body_temp" | \
+          "${plan_scratch_dir}/fastcgi_temp" | "${plan_scratch_dir}/proxy_temp" | \
+          "${plan_scratch_dir}/scgi_temp" | "${plan_scratch_dir}/uwsgi_temp")
+          ;;
+        *)
+          require_symlink_free "${parent}" "scratch directory"
+          apply_grant_metadata "g=x" "${parent}"
+          ;;
+      esac
+      parent="$(dirname -- "${parent}")"
+    done
+    if [[ -L "${path}" ]]; then
+      echo "setup-service-apply: refusing symlink scratch path" >&2
+      exit 2
+    fi
+    if [[ -d "${path}" ]]; then
+      writable_dirs+=("${path}")
+    elif [[ -e "${path}" ]]; then
+      writable_files+=("${path}")
+    fi
+  done
+  if ((${#writable_dirs[@]})); then
+    apply_grant_metadata "g+rwxs" "${writable_dirs[@]}"
+  fi
+  if ((${#writable_files[@]})); then
+    apply_grant_metadata "g+rw" "${writable_files[@]}"
+  fi
+  thaw_nginx_scan
+}
+
+resume_pending_activation=0
+pending_legacy=0
+
+pending_flag() {
+  local -r key="$1"
+  local value=""
+
+  if ((pending_legacy)); then
+    return 1
+  fi
+  value="$(hw_deploy_plan_get "${pending_activation_file}" "${key}" || true)"
+  [[ "${value}" == "1" ]]
+}
+
+flag() {
+  local -r key="$1"
+  local value
+  value="$(plan_value "${key}")"
+  if ! hw_deploy_flag_ok "${value}"; then
+    echo "setup-service-apply: plan flag ${key} is not 0 or 1" >&2
+    exit 2
+  fi
+  if ((resume_pending_activation)) && pending_flag "${key}"; then
+    return 0
+  fi
+  [[ "${value}" == "1" ]]
+}
+
+mark_pending_activation() {
+  local key=""
+  local tmp=""
+  local value=""
+
+  install -d -o root -g root -m 755 "$(dirname "${pending_activation_file}")"
+  # Read the recovered flags before replacing the marker. Truncating it first
+  # would make flag see an empty file and drop the interrupted apply's flags.
+  tmp="$(mktemp "$(dirname "${pending_activation_file}")/.home-warden-deploy-pending.XXXXXX")"
+  printf 'pending=1\n' >"${tmp}"
+  for key in ipv6_socket_dropins_changed nginx_account_changed nginx_conf_changed \
+    on_deploy_changed pdns_dropin_changed reload_watch_dropin_changed \
+    resolved_dropin_changed; do
+    value="$(plan_value "${key}")"
+    if ! hw_deploy_flag_ok "${value}"; then
+      echo "setup-service-apply: plan flag ${key} is not 0 or 1" >&2
+      rm -f -- "${tmp}"
+      exit 2
+    fi
+    if flag "${key}"; then
+      printf '%s=1\n' "${key}" >>"${tmp}"
+    else
+      printf '%s=0\n' "${key}" >>"${tmp}"
+    fi
+  done
+  chown root:root "${tmp}"
+  chmod 644 "${tmp}"
+  mv -f -- "${tmp}" "${pending_activation_file}"
+}
+
+clear_pending_activation() {
+  rm -f -- "${pending_activation_file}"
+}
+
+apply_units() {
+  local account_changed=0
+  local conf_changed=0
+  local installed_commit=""
+  local invocation_id=""
+  local on_deploy_changed=0
+  local running_commit=""
+
+  if systemctl list-unit-files nginx.service >/dev/null 2>&1; then
+    systemctl disable --now nginx.service 2>/dev/null || true
+    systemctl mask nginx.service 2>/dev/null || true
+  fi
+
+  systemctl daemon-reload
+  systemctl reset-failed home-warden-nginx.service home-warden-nginx.socket 2>/dev/null || true
+  if flag ipv6_socket_dropins_changed; then
+    systemctl stop home-warden-nginx.service home-warden-nginx.socket
+  fi
+  systemctl enable --now home-warden-nginx.socket
+  systemctl enable home-warden-nginx.service
+  systemctl enable --now home-warden-certbot.timer
+  systemctl enable --now home-warden-reload.path
+  if flag reload_watch_dropin_changed; then
+    systemctl restart home-warden-reload.path
+  fi
+  if flag pdns_enabled; then
+    systemctl enable --now home-warden-pdns-reload.path
+    if flag pdns_dropin_changed; then
+      systemctl try-restart pdns.service
+    fi
+  fi
+  if flag resolved_dropin_changed; then
+    systemctl restart systemd-resolved.service
+  fi
+  systemctl enable --now home-warden-healthcheck.timer
+  systemctl enable --now home-warden-dynamic-dns.timer
+  if flag catalog_heal_enabled; then
+    systemctl enable --now home-warden-catalog-heal.timer
+  fi
+  if flag infra_health_enabled; then
+    systemctl enable --now home-warden-infra-health.timer
+  fi
+  if flag declared_dns_enabled; then
+    if flag declared_dns_activate; then
+      systemctl enable --now home-warden-declared-dns.path
+      systemctl enable --now home-warden-declared-dns.timer
+    else
+      systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+      systemctl stop home-warden-declared-dns.service
+    fi
+  elif ! flag declared_dns_activate; then
+    if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 ||
+      systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then
+      systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+      systemctl stop home-warden-declared-dns.service
+    fi
+  fi
+  if flag client_pki_crl_enabled; then
+    systemctl enable --now home-warden-client-pki-crl.timer
+  fi
+  if flag web_ui_enabled; then
+    systemctl enable home-warden.service
+    systemctl restart home-warden.service
+  elif systemctl is-enabled --quiet home-warden.service 2>/dev/null ||
+    systemctl is-active --quiet home-warden.service 2>/dev/null; then
+    systemctl disable --now home-warden.service 2>/dev/null || true
+  fi
+
+  if flag on_deploy_changed; then
+    on_deploy_changed=1
+  fi
+  if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
+    # on-deploy records the commit before nginx validation. A retry at that
+    # commit reports no change, so a missing or stale activation stamp still
+    # restarts nginx. The stamp names the InvocationID this helper confirmed.
+    installed_commit="$(
+      hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true
+    )"
+    invocation_id="$(systemctl show --property=InvocationID --value home-warden-nginx.service 2>/dev/null || true)"
+    if hw_deploy_nginx_activation_matches "${nginx_activation_file}" "${installed_commit}" "${invocation_id}"; then
+      running_commit="${installed_commit}"
+    fi
+    conf_changed=0
+    account_changed=0
+    if flag nginx_conf_changed; then
+      conf_changed=1
+    fi
+    if flag nginx_account_changed; then
+      account_changed=1
+    fi
+    if hw_deploy_nginx_restart_needed "${on_deploy_changed}" "${conf_changed}" "${account_changed}" \
+      "${installed_commit}" "${running_commit}"; then
+      systemctl restart home-warden-nginx.service
+    fi
+  else
+    systemctl start home-warden-nginx.service
+  fi
+}
+
+confirm_running() {
+  local expected_ids running_ids
+  local i state restarts initial_restarts
+  local main_pid
+  local -r settle_seconds=10
+
+  initial_restarts="$(systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0)"
+  for ((i = 0; i < settle_seconds; i++)); do
+    sleep 1
+    state="$(systemctl is-active home-warden-nginx.service 2>/dev/null || true)"
+    restarts="$(systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0)"
+    if [[ "${state}" != "active" || "${restarts}" != "${initial_restarts}" ]]; then
+      systemctl --no-pager --full status home-warden-nginx.socket home-warden-nginx.service || true
+      echo "setup-service-apply: home-warden-nginx.service is not staying up" \
+        "(state=${state}, restarts ${initial_restarts}->${restarts})" >&2
+      journalctl --unit=home-warden-nginx.service --lines 20 --no-pager >&2 || true
+      exit 1
+    fi
+  done
+  expected_ids="$(id -u "${plan_service_user}"):$(getent group "${plan_service_group}" | cut -d: -f3)"
+  running_ids=""
+  main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
+  if [[ -n "${main_pid}" && "${main_pid}" != 0 ]]; then
+    running_ids="$(ps -o uid=,gid= -p "${main_pid}" 2>/dev/null | awk '{ print $1 ":" $2 }' || true)"
+  fi
+  if [[ "${running_ids}" != "${expected_ids}" ]]; then
+    echo "setup-service-apply: nginx master runs as ${running_ids:-?}, expected ${expected_ids}" >&2
+    exit 1
+  fi
+  write_nginx_activation_stamp
+  echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
+}
+
+# write_nginx_activation_stamp — record the commit and InvocationID of the
+# nginx process this apply just confirmed. The next unchanged deploy skips the
+# restart only when that stamp still matches the running invocation.
+write_nginx_activation_stamp() {
+  local commit=""
+  local invocation=""
+  local tmp=""
+
+  commit="$(hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true)"
+  invocation="$(systemctl show --property=InvocationID --value home-warden-nginx.service 2>/dev/null || true)"
+  if [[ -z "${commit}" || -z "${invocation}" || "${invocation}" == "0" ]]; then
+    echo "setup-service-apply: could not record the nginx activation stamp" >&2
+    exit 1
+  fi
+  install -d -o root -g root -m 755 "$(dirname "${nginx_activation_file}")"
+  tmp="$(mktemp)"
+  printf 'commit=%s\ninvocation=%s\n' "${commit}" "${invocation}" >"${tmp}"
+  install -o root -g root -m 644 "${tmp}" "${nginx_activation_file}"
+  rm -f -- "${tmp}"
+}
+
+load_plan
+
+if [[ -e "${pending_activation_file}" || -L "${pending_activation_file}" ]]; then
+  if [[ -L "${pending_activation_file}" || ! -f "${pending_activation_file}" ]]; then
+    echo "setup-service-apply: pending activation marker is not a regular file" >&2
+    exit 2
+  fi
+  resume_pending_activation=1
+  if ! grep -q '=' "${pending_activation_file}"; then
+    # A leftover marker from an earlier helper recorded only "pending". Resume
+    # with this plan's flags instead of forcing every activation, including a
+    # systemd-resolved restart this host never opted in to.
+    pending_legacy=1
+  fi
+fi
+
+case "${phase}" in
+  validate)
+    validate_nginx
+    ;;
+  apply)
+    validate_nginx
+    require_apply_dump_matches_plan
+    mark_pending_activation
+    install_staged_files
+    grant_service_access
+    write_preview_conf_path
+    apply_units
+    confirm_running
+    clear_pending_activation
+    ;;
+  *)
+    echo "setup-service-apply: stage phase must be validate or apply" >&2
+    exit 2
+    ;;
+esac

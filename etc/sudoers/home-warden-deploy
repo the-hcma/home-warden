@@ -1,0 +1,3 @@
+# Allow the operator to run the fixed deploy helper as root without a password.
+# The helper takes no arguments. Installed by scripts/setup-service --install-sudoers.
+@@OWNER@@ ALL=(root) NOPASSWD: @@DEPLOY_HELPER@@ ""

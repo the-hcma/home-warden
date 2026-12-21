@@ -11,14 +11,17 @@
 #                     existing owner
 #   SERVICE_GROUP    nginx unit's Group=, given group write on that pid
 #                     file; default: the installed unit's Group=, else OWNER
+#   HOME_WARDEN_NGINX_VALIDATE_ONLY
+#                     set to 1 by the preview helper: stop after nginx -t
 #
 # Exit:
-#   0 — test OK and reload/restart succeeded (or service inactive: skip reload)
+#   0 — test OK and reload/restart succeeded (or service inactive: skip reload),
+#       or validate-only finished without a reload
 #   1 — nginx -t failed, or reload+restart both failed
 #   2 — usage / missing conf
 #
 # Logging: write to stdout/stderr only. When run from home-warden-reload.service,
-# systemd appends those streams to ~/scratch/home-warden/nginx-test-and-reload.log.
+# systemd sends those streams to the journal.
 #
 # Refuses to run anywhere but the host pinned by
 # `scripts/setup-service --confirm-host` (see scripts/lib/host-guard).
@@ -41,6 +44,17 @@ source "${script_dir}/lib/service-group"
 source "${script_dir}/lib/config-fingerprint"
 # shellcheck source=scripts/lib/timestamp
 source "${script_dir}/lib/timestamp"
+if [[ -r "${script_dir}/lib/deploy-stage" ]]; then
+  # shellcheck source=scripts/lib/deploy-stage
+  source "${script_dir}/lib/deploy-stage"
+elif [[ -r "${script_dir}/deploy-stage" ]]; then
+  # Installed reload copies live beside the root-owned deploy-stage library.
+  # shellcheck disable=SC1091
+  source "${script_dir}/deploy-stage"
+else
+  echo "ERROR: deploy-stage library is missing" >&2
+  exit 2
+fi
 
 scratch_dir="${SCRATCH_DIR:-${HOME}/scratch/home-warden}"
 home_nginx_conf="${HOME_NGINX_CONF:-}"
@@ -54,6 +68,1004 @@ log() {
   mkdir -p "${scratch_dir}"
   printf '%s %s\n' "${ts}" "${msg}"
 }
+
+reload_snapshot=""
+reload_lock_fd=""
+validate_conf=""
+
+release_reload_lock() {
+  if [[ -n "${reload_lock_fd}" ]]; then
+    flock --unlock "${reload_lock_fd}" || true
+    reload_lock_fd=""
+  fi
+}
+
+cleanup_reload_snapshot() {
+  if [[ -n "${reload_snapshot}" && -d "${reload_snapshot}" && ! -L "${reload_snapshot}" ]]; then
+    rm -rf -- "${reload_snapshot}"
+  fi
+  reload_snapshot=""
+  release_reload_lock
+}
+
+# acquire_reload_lock — wait for an in-flight deploy when the transaction lock
+# exists. A host that has not installed the lock yet still reloads. Preview
+# validation fails immediately when the lock is held, because its caller times
+# out after 30 seconds.
+acquire_reload_lock() {
+  local -r lock_file="/usr/local/etc/home-warden-deploy-transaction.lock"
+  local timeout=600
+
+  [[ -f "${lock_file}" && ! -L "${lock_file}" ]] || return 0
+  if [[ "${HOME_WARDEN_NGINX_VALIDATE_ONLY:-}" == "1" ]]; then
+    timeout=0
+  fi
+  # ProtectSystem=full leaves /usr read-only, so open the lock without write.
+  # Linux flock still takes an exclusive lock on that descriptor.
+  if ! exec {reload_lock_fd}<"${lock_file}"; then
+    log "ERROR: could not open the deploy transaction lock"
+    return 1
+  fi
+  if ! flock --exclusive --timeout "${timeout}" "${reload_lock_fd}"; then
+    if [[ "${timeout}" == "0" ]]; then
+      log "ERROR: nginx preview cannot run while a deploy is in progress"
+    else
+      log "ERROR: could not lock nginx reload against deploy"
+    fi
+    return 1
+  fi
+}
+
+# snapshot_reload_config — copy scanned operator config into a private tree
+# and rewrite includes so validation reads only those copies. A distro file
+# stays live only when it and its ancestry are root-controlled and every
+# load_module already names the resolved module. The snapshot stays
+# root-owned; the operator can read it. The snapshot directory stays in
+# reload_snapshot.
+snapshot_reload_config() {
+  local paths_file=""
+
+  if [[ -z "${owner}" || "${owner}" == "root" ]]; then
+    log "ERROR: nginx snapshot must be readable by the operator, not root"
+    return 1
+  fi
+  reload_snapshot="$(mktemp -d /tmp/home-warden-reload.XXXXXX)"
+  chmod 700 "${reload_snapshot}"
+  paths_file="$(mktemp)"
+  if ! hw_deploy_nginx_reload_paths "${home_nginx_conf}" "${scratch_dir}" >"${paths_file}"; then
+    rm -f -- "${paths_file}"
+    return 1
+  fi
+  if ! python3 -I - "${home_nginx_conf}" "${reload_snapshot}" "${paths_file}" "${owner}" "${scratch_dir}" <<'PY'
+import fnmatch
+import glob
+import os
+import pwd
+import stat
+import struct
+import subprocess
+import sys
+
+live_conf, snapshot_root, paths_file, owner, scratch_dir = sys.argv[1:]
+distro = ("/etc/nginx", "/usr/share/nginx")
+module_root = "/usr/lib/nginx/modules"
+orig_root = os.path.join(snapshot_root, "orig")
+
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def distro_path(path):
+    return any(under(path, root) for root in distro)
+
+
+def root_controlled(path):
+    if not path.startswith("/"):
+        return False
+    current = ""
+    try:
+        info = os.lstat("/")
+    except OSError:
+        return False
+    if info.st_uid != 0 or (info.st_mode & 0o022):
+        return False
+    parts = [part for part in path.split("/") if part]
+    for index, part in enumerate(parts):
+        current += "/" + part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or (info.st_mode & 0o022):
+            return False
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            return False
+        if index == len(parts) - 1 and not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            return False
+    return True
+
+
+def module_name_ok(base):
+    lowered = base.lower()
+    return not any(token in lowered for token in ("lua", "njs", "perl")) and not lowered.endswith("_js_module.so")
+
+
+def pinned_module(token):
+    if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
+        return None
+    written = token if token.startswith("/") else os.path.join(scratch_dir, token)
+    try:
+        resolved = os.path.realpath(written)
+        info = os.lstat(resolved)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or not root_controlled(resolved):
+        return None
+    if not under(resolved, os.path.realpath(module_root)):
+        return None
+    if not module_name_ok(os.path.basename(written)) or not module_name_ok(os.path.basename(resolved)):
+        return None
+    return resolved
+
+
+def grant_operator_snapshot_access(path, owner_uid, directory):
+    # Root keeps ownership. Only the operator receives read, and search on a
+    # directory. The primary group is not granted access.
+    owner_perm = 0o7 if directory else 0o6
+    operator_perm = 0o5 if directory else 0o4
+    undefined = 0xFFFFFFFF
+    entries = (
+        (0x01, owner_perm, undefined),
+        (0x02, operator_perm, owner_uid),
+        (0x04, 0, undefined),
+        (0x10, operator_perm, undefined),
+        (0x20, 0, undefined),
+    )
+    blob = struct.pack("<I", 2)
+    for tag, perm, ident in entries:
+        blob += struct.pack("<HHI", tag, perm, ident)
+    try:
+        os.setxattr(path, "system.posix_acl_access", blob)
+    except OSError as exc:
+        raise SystemExit(f"nginx-test-and-reload: could not grant snapshot access: {exc}") from exc
+
+
+def snapshot_path(path):
+    return snapshot_root + path
+
+
+def orig_path(path):
+    return orig_root + path
+
+
+def ensure_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def copy_bytes(src_fd, dest):
+    ensure_dir(os.path.dirname(dest))
+    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        while True:
+            chunk = os.read(src_fd, 1048576)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                wrote = os.write(out, view)
+                view = view[wrote:]
+    finally:
+        os.close(out)
+
+
+def copy_regular_as_operator(src, dest):
+    # Open the source as the operator. A separate readability check can pass
+    # and then root can copy a replacement the operator could not read.
+    reader = (
+        "import os, stat, sys\n"
+        "path = sys.argv[1]\n"
+        "parts = [part for part in path.split('/') if part]\n"
+        "dir_fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)\n"
+        "try:\n"
+        "    for part in parts[:-1]:\n"
+        "        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+        "        os.close(dir_fd)\n"
+        "        dir_fd = next_fd\n"
+        "    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+        "finally:\n"
+        "    os.close(dir_fd)\n"
+        "try:\n"
+        "    info = os.fstat(fd)\n"
+        "    if not stat.S_ISREG(info.st_mode):\n"
+        "        raise SystemExit(1)\n"
+        "    while True:\n"
+        "        chunk = os.read(fd, 1048576)\n"
+        "        if not chunk:\n"
+        "            break\n"
+        "        os.write(1, chunk)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+    )
+    try:
+        completed = subprocess.run(
+            ["runuser", "--user", owner, "--", "python3", "-I", "-c", reader, src],
+            check=False,
+            timeout=30,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
+    if completed.returncode != 0:
+        raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
+    ensure_dir(os.path.dirname(dest))
+    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(completed.stdout)
+        while view:
+            wrote = os.write(out, view)
+            view = view[wrote:]
+    finally:
+        os.close(out)
+
+
+def copy_snapshot_bytes(src, dest):
+    src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(src_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        copy_bytes(src_fd, dest)
+    finally:
+        os.close(src_fd)
+
+
+def next_nginx_token(text, index):
+    # A quote or # starts a quoted token or a comment only at a token boundary.
+    # ${ keeps the brace inside the token, matching nginx 1.28.
+    # } ends a statement only at the start of a token, so /srv/a}b stays one path.
+    length = len(text)
+    while True:
+        while index < length and text[index].isspace():
+            index += 1
+        if index >= length:
+            return None, index, index
+        if text[index] != "#":
+            break
+        end = text.find("\n", index)
+        if end < 0:
+            return None, length, length
+        index = end + 1
+    start = index
+    if text[index] in ";{}":
+        return text[index], start, index + 1
+    if text[index] in "\"'":
+        quote = text[index]
+        index += 1
+        token = []
+        while index < length:
+            if text[index] == "\\" and index + 1 < length:
+                token.append(text[index + 1])
+                index += 2
+                continue
+            if text[index] == quote:
+                return "".join(token), start, index + 1
+            token.append(text[index])
+            index += 1
+        return None, start, length
+    token = []
+    variable = False
+    while index < length:
+        char = text[index]
+        if char == "\\" and index + 1 < length:
+            token.append(text[index + 1])
+            index += 2
+            variable = False
+            continue
+        if char == "$":
+            token.append(char)
+            index += 1
+            variable = True
+            continue
+        if char == "{" and variable:
+            token.append(char)
+            index += 1
+            variable = False
+            continue
+        if char.isspace() or char in ";{":
+            break
+        token.append(char)
+        index += 1
+        variable = False
+    if index == start:
+        return None, start, index
+    return "".join(token), start, index
+
+
+def decode_arg(text):
+    token, _start, end = next_nginx_token(text, 0)
+    if token is None:
+        return None, text
+    return token, text[end:]
+
+
+def load_modules_pinned(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    index = 0
+    length = len(text)
+    at_start = True
+    while index < length:
+        word, _start, end = next_nginx_token(text, index)
+        if word is None:
+            break
+        index = end
+        if word in ";{}":
+            at_start = True
+            continue
+        if at_start and word == "load_module":
+            arg, _tail = decode_arg(text[index:])
+            pinned = pinned_module(arg) if arg else None
+            if pinned is None or arg != pinned:
+                return False
+        at_start = False
+    return True
+
+
+def keep_path_directive(word):
+    if word in (
+        "auth_basic_user_file",
+        "ssl_certificate",
+        "ssl_certificate_key",
+        "ssl_client_certificate",
+        "ssl_crl",
+        "ssl_dhparam",
+        "ssl_password_file",
+        "ssl_session_ticket_key",
+        "ssl_stapling_file",
+        "ssl_trusted_certificate",
+    ):
+        return True
+    return word.endswith(
+        (
+            "_ssl_certificate",
+            "_ssl_certificate_key",
+            "_ssl_crl",
+            "_ssl_password_file",
+            "_ssl_trusted_certificate",
+        )
+    )
+
+
+def relative_config_token(token):
+    return bool(token) and not token.startswith("/") and "$" not in token and not token.startswith(
+        ("data:", "engine:")
+    )
+
+
+def distro_file_paths_absolute(path):
+    # Changing -c to the snapshot also changes nginx's configuration prefix, so a
+    # live distro file cannot keep a relative include or a relative read path.
+    try:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    index = 0
+    length = len(text)
+    at_start = True
+    while index < length:
+        word, _start, end = next_nginx_token(text, index)
+        if word is None:
+            break
+        index = end
+        if word in ";{}":
+            at_start = True
+            continue
+        if at_start and (word == "include" or keep_path_directive(word)):
+            while True:
+                arg, _arg_start, arg_end = next_nginx_token(text, index)
+                if arg is None or arg in ";{}":
+                    break
+                index = arg_end
+                if relative_config_token(arg):
+                    return False
+                if word == "include":
+                    break
+        at_start = False
+    return True
+
+
+def leave_distro_live(path):
+    if not distro_path(path) or not root_controlled(path):
+        return False
+    if os.path.isfile(path) and not os.path.islink(path):
+        return load_modules_pinned(path) and distro_file_paths_absolute(path)
+    return True
+
+
+def match_left_live(path):
+    if leave_distro_live(path):
+        return True
+    if not os.path.islink(path):
+        return False
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False
+    return leave_distro_live(resolved)
+
+
+def include_tokens(text):
+    tokens = []
+    index = 0
+    length = len(text)
+    at_start = True
+    while index < length:
+        word, _start, end = next_nginx_token(text, index)
+        if word is None:
+            break
+        index = end
+        if word in ";{}":
+            at_start = True
+            continue
+        if at_start and word == "include":
+            arg, _tail = decode_arg(text[index:])
+            if arg and arg not in ";{}":
+                tokens.append(arg)
+        at_start = False
+    return tokens
+
+
+def resolve_include(token, main_dir):
+    if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
+        return None
+    return token if token.startswith("/") else os.path.join(main_dir, token)
+
+
+def read_config(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+            return handle.read()
+    except OSError:
+        raise SystemExit("nginx-test-and-reload: config path changed")
+
+
+def glob_prefix(pattern):
+    kept = []
+    for part in pattern.split("/"):
+        if any(char in part for char in "*?["):
+            break
+        kept.append(part)
+    prefix = "/".join(kept)
+    return prefix if prefix.startswith("/") else "/" + prefix
+
+
+def glob_name_matches(name, pattern):
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def glob_walk_live(directory, rest):
+    if not root_controlled(directory) or os.path.islink(directory):
+        return False
+    if not rest:
+        return True
+    component, separator, remainder = rest.partition("/")
+    if not any(char in component for char in "*?["):
+        child = os.path.join(directory, component)
+        if not separator:
+            if os.path.lexists(child) and not match_left_live(child):
+                return False
+            resolved = os.path.realpath(child) if os.path.islink(child) else child
+            return child not in must_snapshot and resolved not in must_snapshot
+        if not os.path.lexists(child):
+            return True
+        if os.path.islink(child) or not os.path.isdir(child):
+            return False
+        return glob_walk_live(child, remainder)
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return False
+    for name in names:
+        if not glob_name_matches(name, component):
+            continue
+        child = os.path.join(directory, name)
+        if separator:
+            if os.path.islink(child):
+                return False
+            if not os.path.isdir(child):
+                continue
+            if not glob_walk_live(child, remainder):
+                return False
+            continue
+        if not match_left_live(child):
+            return False
+        resolved = os.path.realpath(child) if os.path.islink(child) else child
+        if child in must_snapshot or resolved in must_snapshot:
+            return False
+    return True
+
+
+def glob_stays_live(pattern):
+    prefix = glob_prefix(pattern)
+    if not leave_distro_live(prefix):
+        return False
+    rest = pattern[len(prefix) :].lstrip("/")
+    if rest and not glob_walk_live(prefix, rest):
+        return False
+    for match in glob.glob(pattern):
+        if not match_left_live(match):
+            return False
+        resolved = os.path.realpath(match) if os.path.islink(match) else match
+        if match in must_snapshot or resolved in must_snapshot:
+            return False
+    return True
+
+
+scanned = []
+with open(paths_file, "rb") as handle:
+    raw = handle.read().split(b"\0")
+for item in raw:
+    if not item:
+        continue
+    scanned.append(item.decode())
+
+main_dir = os.path.dirname(live_conf)
+must_snapshot = set()
+# The caller validates the snapshot path of the main config, so that file is
+# always copied even when it and its includes could stay live.
+must_snapshot.add(live_conf)
+if os.path.islink(live_conf):
+    must_snapshot.add(os.path.realpath(live_conf))
+for path in scanned:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        continue
+    if not match_left_live(path):
+        must_snapshot.add(path)
+        if stat.S_ISLNK(info.st_mode):
+            must_snapshot.add(os.path.realpath(path))
+
+
+changed = True
+while changed:
+    changed = False
+    for path in scanned:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            continue
+        source = os.path.realpath(path) if stat.S_ISLNK(info.st_mode) else path
+        if path in must_snapshot and source in must_snapshot:
+            continue
+        if not os.path.isfile(source) or os.path.islink(source):
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        for token in include_tokens(read_config(source)):
+            resolved = resolve_include(token, main_dir)
+            if resolved is None:
+                must_snapshot.add(path)
+                must_snapshot.add(source)
+                changed = True
+                break
+            if any(char in resolved for char in "*?["):
+                forces = not glob_stays_live(resolved)
+            else:
+                target = os.path.realpath(resolved) if os.path.islink(resolved) else resolved
+                forces = (
+                    resolved in must_snapshot
+                    or target in must_snapshot
+                    or not match_left_live(resolved)
+                )
+            if forces:
+                must_snapshot.add(path)
+                must_snapshot.add(source)
+                changed = True
+                break
+    if changed:
+        continue
+    for path in scanned:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            continue
+        source = os.path.realpath(path) if stat.S_ISLNK(info.st_mode) else path
+        if path not in must_snapshot and source not in must_snapshot:
+            continue
+        if not os.path.isfile(source) or os.path.islink(source):
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        for token in include_tokens(read_config(source)):
+            resolved = resolve_include(token, main_dir)
+            if resolved is None or not any(char in resolved for char in "*?["):
+                continue
+            if glob_stays_live(resolved):
+                continue
+            for match in glob.glob(resolved):
+                if match not in must_snapshot:
+                    must_snapshot.add(match)
+                    changed = True
+                if os.path.islink(match):
+                    target = os.path.realpath(match)
+                    if target not in must_snapshot:
+                        must_snapshot.add(target)
+                        changed = True
+
+copy_paths = list(scanned)
+for path in sorted(must_snapshot):
+    if path not in copy_paths:
+        copy_paths.append(path)
+
+copied = set()
+for path in copy_paths:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        if path in must_snapshot or not leave_distro_live(path):
+            ensure_dir(snapshot_path(path))
+        continue
+    source = path
+    if stat.S_ISLNK(info.st_mode):
+        source = os.path.realpath(path)
+        if source not in must_snapshot and leave_distro_live(source):
+            # Keep the verified alias even when the protected target stays live.
+            # The later live comparison requires that snapshot symlink.
+            if not os.path.isfile(source) or os.path.islink(source):
+                raise SystemExit("nginx-test-and-reload: config path changed")
+            dest = snapshot_path(path)
+            ensure_dir(os.path.dirname(dest))
+            if os.path.lexists(dest):
+                if not os.path.islink(dest) or os.path.realpath(dest) != source:
+                    raise SystemExit("nginx-test-and-reload: config path changed")
+                continue
+            os.symlink(source, dest)
+            continue
+    if source not in must_snapshot and leave_distro_live(source) and path not in must_snapshot:
+        continue
+    if source in copied:
+        continue
+    if not os.path.isfile(source) or os.path.islink(source):
+        raise SystemExit("nginx-test-and-reload: config path changed")
+    copy_regular_as_operator(source, snapshot_path(source))
+    copy_snapshot_bytes(snapshot_path(source), orig_path(source))
+    copied.add(source)
+
+manifest = os.path.join(snapshot_root, "manifest")
+with open(manifest, "wb") as handle:
+    for source in sorted(copied):
+        handle.write(source.encode() + b"\0")
+
+aliases = os.path.join(snapshot_root, "aliases")
+with open(aliases, "wb") as handle:
+    for path in scanned:
+        try:
+            linked = os.path.islink(path)
+        except OSError:
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        if not linked:
+            continue
+        try:
+            target = os.path.realpath(path)
+        except OSError:
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        handle.write(path.encode() + b"\0" + target.encode() + b"\0")
+
+# Rewrite include, load_module, and relative read paths so nginx -t, whose
+# -c now names the snapshot, opens the snapshot copies, the verified module
+# files, and the original certificate paths. Relative includes and relative
+# reads resolve from the main configuration directory.
+
+
+def quote_path(path):
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def snapshot_include(token):
+    if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
+        raise SystemExit("nginx-test-and-reload: refusing nginx include without a snapshot copy")
+    resolved = token if token.startswith("/") else os.path.join(main_dir, token)
+    relative = not token.startswith("/")
+    if any(char in resolved for char in "*?["):
+        if glob_stays_live(resolved):
+            return resolved if relative else None
+        return snapshot_path(resolved)
+    if os.path.islink(resolved) and os.path.lexists(snapshot_path(resolved)):
+        # Validation opens the root-owned snapshot alias. The live include
+        # symlink can be replaced after the scan.
+        return snapshot_path(resolved)
+    if resolved not in must_snapshot and match_left_live(resolved):
+        # Changing -c moves relative includes under the snapshot directory.
+        return resolved if relative else None
+    if os.path.lexists(snapshot_path(resolved)):
+        return snapshot_path(resolved)
+    source = resolved
+    if os.path.islink(resolved):
+        source = os.path.realpath(resolved)
+        if source not in must_snapshot and leave_distro_live(source):
+            raise SystemExit("nginx-test-and-reload: snapshot alias is missing")
+    if source in copied:
+        return snapshot_path(source)
+    # An include added after the path scan is absent from copied. Leaving the
+    # live path would let nginx open a file the snapshot never captured.
+    raise SystemExit("nginx-test-and-reload: refusing nginx include without a snapshot copy")
+
+
+def snapshot_module(token):
+    pinned = pinned_module(token)
+    if pinned is None:
+        raise SystemExit("nginx-test-and-reload: refusing nginx load_module")
+    return pinned
+
+
+def snapshot_read_path(token):
+    if (
+        not token
+        or token.startswith("/")
+        or "$" in token
+        or token.startswith("data:")
+        or token.startswith("engine:")
+        or "\\" in token
+        or token in (".", "..")
+        or token.startswith("../")
+        or "/../" in token
+    ):
+        return None
+    return os.path.join(main_dir, token)
+
+
+def rewrite_includes(text):
+    out = []
+    index = 0
+    length = len(text)
+    at_start = True
+    while index < length:
+        word, start, end = next_nginx_token(text, index)
+        if word is None:
+            out.append(text[index:])
+            break
+        out.append(text[index:start])
+        out.append(text[start:end])
+        index = end
+        if word in ";{}":
+            at_start = True
+            continue
+        if not at_start:
+            continue
+        at_start = False
+        if word in ("include", "load_module"):
+            arg, arg_start, arg_end = next_nginx_token(text, index)
+            if arg is None or arg in ";{}":
+                continue
+            replacement = snapshot_include(arg) if word == "include" else snapshot_module(arg)
+            if replacement is not None:
+                out.append(text[index:arg_start])
+                out.append(quote_path(replacement))
+                index = arg_end
+            continue
+        if not keep_path_directive(word):
+            continue
+        while True:
+            cursor = index
+            while cursor < length and text[cursor].isspace():
+                cursor += 1
+            if cursor >= length or text[cursor] in ";{}":
+                break
+            arg, arg_start, arg_end = next_nginx_token(text, index)
+            if arg is None or arg in ";{}":
+                break
+            replacement = snapshot_read_path(arg)
+            out.append(text[index:arg_start])
+            if replacement is None:
+                out.append(text[arg_start:arg_end])
+            else:
+                out.append(quote_path(replacement))
+            index = arg_end
+    return "".join(out)
+
+
+for source in sorted(copied):
+    dest = snapshot_path(source)
+    with open(dest, "r", encoding="utf-8", errors="surrogateescape") as handle:
+        original = handle.read()
+    rewritten = rewrite_includes(original)
+    if rewritten != original:
+        with open(dest, "w", encoding="utf-8", errors="surrogateescape") as handle:
+            handle.write(rewritten)
+        os.chmod(dest, 0o600)
+
+# A copied distro alias becomes the rewritten target bytes. A symlink into
+# the snapshot would fail the scan, and the live comparison no longer
+# requires that alias to resolve to the live target.
+for path in copy_paths:
+    if path not in must_snapshot or not os.path.islink(path):
+        continue
+    source = os.path.realpath(path)
+    if source not in copied:
+        continue
+    dest = snapshot_path(path)
+    rewritten = snapshot_path(source)
+    if os.path.lexists(dest):
+        if os.path.islink(dest):
+            os.unlink(dest)
+        elif os.path.isfile(dest) and not os.path.islink(dest):
+            continue
+        else:
+            raise SystemExit("nginx-test-and-reload: config path changed")
+    copy_snapshot_bytes(rewritten, dest)
+
+owner_uid = pwd.getpwnam(owner).pw_uid
+for root, dirs, files in os.walk(snapshot_root):
+    os.chown(root, 0, 0)
+    os.chmod(root, 0o700)
+    if root != orig_root and not root.startswith(orig_root + os.sep):
+        grant_operator_snapshot_access(root, owner_uid, True)
+    for name in dirs:
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            continue
+        os.chown(path, 0, 0)
+        os.chmod(path, 0o700)
+        if path == orig_root or path.startswith(orig_root + os.sep):
+            continue
+        grant_operator_snapshot_access(path, owner_uid, True)
+    for name in files:
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            os.lchown(path, 0, 0)
+            continue
+        os.chown(path, 0, 0)
+        os.chmod(path, 0o600)
+        if path == manifest or path == aliases or path.startswith(orig_root + os.sep):
+            continue
+        grant_operator_snapshot_access(path, owner_uid, False)
+PY
+  then
+    rm -f -- "${paths_file}"
+    return 1
+  fi
+  rm -f -- "${paths_file}"
+}
+
+# snapshot_alias_target <path> — print the symlink target recorded when the
+# snapshot was taken. A missing record means the live symlink was not scanned.
+snapshot_alias_target() {
+  local -r want="$1"
+  local alias_path=""
+  local alias_target=""
+  local aliases=""
+
+  aliases="${reload_snapshot}/aliases"
+  [[ -f "${aliases}" && ! -L "${aliases}" ]] || return 1
+  while IFS= read -r -d '' alias_path; do
+    IFS= read -r -d '' alias_target || return 1
+    if [[ "${alias_path}" == "${want}" ]]; then
+      printf '%s\n' "${alias_target}"
+      return 0
+    fi
+  done <"${aliases}"
+  return 1
+}
+
+# reload_snapshot_matches_live — 0 when every copied operator file still matches
+# the live tree. A distro file is skipped only while it stays root-controlled.
+# A checkout that changed during validation is refused so the path unit can retry.
+reload_snapshot_matches_live() {
+  local entry=""
+  local match_failed=0
+  local path=""
+  local manifest=""
+  local paths_file=""
+  local recorded_target=""
+  local snap_link=""
+  local snap_target=""
+  local source=""
+  local found=0
+
+  manifest="${reload_snapshot}/manifest"
+  [[ -f "${manifest}" && ! -L "${manifest}" ]] || return 1
+  while IFS= read -r -d '' path || [[ -n "${path}" ]]; do
+    [[ -n "${path}" ]] || continue
+    [[ -f "${path}" && ! -L "${path}" ]] || return 1
+    if ! cmp -s -- "${path}" "${reload_snapshot}/orig${path}"; then
+      return 1
+    fi
+  done <"${manifest}"
+  paths_file="$(mktemp)"
+  if ! hw_deploy_nginx_reload_paths "${home_nginx_conf}" "${scratch_dir}" >"${paths_file}"; then
+    rm -f -- "${paths_file}"
+    return 1
+  fi
+  while IFS= read -r -d '' path; do
+    [[ -n "${path}" ]] || continue
+    if [[ -d "${path}" && ! -L "${path}" ]]; then
+      continue
+    fi
+    source="${path}"
+    if [[ -L "${path}" ]]; then
+      if ! source="$(realpath --canonicalize-existing -- "${path}")"; then
+        match_failed=1
+        break
+      fi
+      # A regular snapshot alias only proves the old target was copied. The
+      # live symlink must still name that same target.
+      if ! recorded_target="$(snapshot_alias_target "${path}")" || [[ "${source}" != "${recorded_target}" ]]; then
+        match_failed=1
+        break
+      fi
+    fi
+    case "${source}" in
+      /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*)
+        # Leave a distro file live only while it and its ancestry stay
+        # root-controlled. An operator-writable distro include must still
+        # match the snapshot taken before validation.
+        if hw_deploy_root_controlled_ok "${source}"; then
+          if [[ -L "${path}" ]]; then
+            snap_link="${reload_snapshot}${path}"
+            found=0
+            while IFS= read -r -d '' entry || [[ -n "${entry}" ]]; do
+              if [[ "${entry}" == "${source}" ]]; then
+                found=1
+                break
+              fi
+            done <"${manifest}"
+            if ((found)); then
+              # The copied target was rewritten into a regular snapshot file.
+              if [[ -L "${snap_link}" || ! -f "${snap_link}" ]]; then
+                match_failed=1
+                break
+              fi
+              continue
+            fi
+            if [[ ! -L "${snap_link}" ]]; then
+              match_failed=1
+              break
+            fi
+            if ! snap_target="$(realpath --canonicalize-existing -- "${snap_link}")"; then
+              match_failed=1
+              break
+            fi
+            if [[ "${snap_target}" != "${source}" ]]; then
+              match_failed=1
+              break
+            fi
+          fi
+          continue
+        fi
+        ;;
+    esac
+    [[ -f "${source}" && ! -L "${source}" ]] || continue
+    found=0
+    while IFS= read -r -d '' entry || [[ -n "${entry}" ]]; do
+      if [[ "${entry}" == "${source}" ]]; then
+        found=1
+        break
+      fi
+    done <"${manifest}"
+    if ((found == 0)); then
+      match_failed=1
+      break
+    fi
+  done <"${paths_file}"
+  rm -f -- "${paths_file}"
+  if ((match_failed)); then
+    return 1
+  fi
+}
+
+trap cleanup_reload_snapshot EXIT
 
 if [[ -z "${home_nginx_conf}" ]]; then
   if [[ -f "${HOME}/home/nginx/conf/nginx.conf" ]]; then
@@ -72,14 +1084,75 @@ if [[ ! -f "${home_nginx_conf}" ]]; then
   exit 2
 fi
 
-log "nginx -t -c ${home_nginx_conf} -p ${scratch_dir}/"
-if ! nginx -p "${scratch_dir}/" -t -c "${home_nginx_conf}"; then
+validate_conf="${home_nginx_conf}"
+if [[ "$(id -u)" -eq 0 ]]; then
+  if ! acquire_reload_lock; then
+    exit 1
+  fi
+  if ! snapshot_reload_config; then
+    log "ERROR: could not snapshot the nginx config for validation"
+    exit 1
+  fi
+  validate_conf="${reload_snapshot}${home_nginx_conf}"
+fi
+# Scan the snapshot when root so nginx -t reads the same files the scan accepted.
+if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then
+  log "ERROR: nginx config executes operator code or loads a refused module"
+  exit 1
+fi
+
+# run_nginx <args> — config-watch validation must not parse operator config as
+# root. When this process is root, nginx runs as OWNER. nginx -t still binds
+# the configured listeners, so that process keeps only CAP_NET_BIND_SERVICE.
+# The scan refuses a module or directive that would execute operator code
+# before that capability is granted.
+run_nginx() {
+  local owner_gid=""
+
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if [[ -z "${owner}" || "${owner}" == "root" ]]; then
+      log "ERROR: nginx validation must run as the operator, not root"
+      return 1
+    fi
+    if ! owner_gid="$(id -g "${owner}")"; then
+      log "ERROR: cannot resolve the operator group for nginx validation"
+      return 1
+    fi
+    setpriv --reuid "${owner}" --regid "${owner_gid}" --init-groups \
+      --inh-caps +net_bind_service --ambient-caps +net_bind_service -- nginx "$@"
+    return
+  fi
+  nginx "$@"
+}
+
+# The live service recreates the pid file as its own account, mode 0644.
+# Operator-run nginx -t opens that path for writing, so repair it first.
+pid_file=""
+if ! pid_file="$(hw_deploy_nginx_pid_path "${validate_conf}" "${scratch_dir}")"; then
+  log "ERROR: nginx pid path is missing or outside scratch"
+  exit 1
+fi
+if [[ "$(id -u)" -eq 0 && -n "${owner}" ]]; then
+  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}" "${pid_file}"
+fi
+log "nginx -t -c ${validate_conf} -p ${scratch_dir}/"
+if ! run_nginx -p "${scratch_dir}/" -t -c "${validate_conf}"; then
   log "FAIL: nginx -t failed — refusing reload"
   exit 1
 fi
 log "nginx -t OK"
 if [[ -n "${owner}" ]]; then
-  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}"
+  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}" "${pid_file}"
+fi
+if [[ "${HOME_WARDEN_NGINX_VALIDATE_ONLY:-}" == "1" ]]; then
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if ! reload_snapshot_matches_live; then
+      log "ERROR: nginx config changed during validation — refusing reload"
+      exit 1
+    fi
+  fi
+  cleanup_reload_snapshot
+  exit 0
 fi
 
 listen_state="${scratch_dir}/nginx-listens.sha256"
@@ -89,7 +1162,7 @@ listen_state="${scratch_dir}/nginx-listens.sha256"
 listens_known=0
 listens_changed=0
 listen_now=""
-nginx_dump="$(nginx -p "${scratch_dir}/" -T -c "${home_nginx_conf}" 2>/dev/null || true)"
+nginx_dump="$(run_nginx -p "${scratch_dir}/" -T -c "${validate_conf}" 2>/dev/null || true)"
 if [[ "${nginx_dump}" == *"# configuration file "* ]]; then
   listens_known=1
   listen_now="$(hw_fingerprint_listens <<<"${nginx_dump}")"
@@ -98,6 +1171,12 @@ if [[ "${nginx_dump}" == *"# configuration file "* ]]; then
   fi
 else
   log "WARN: nginx -T printed no configuration; the listen fingerprint is neither compared nor recorded this run"
+fi
+if [[ "$(id -u)" -eq 0 ]]; then
+  if ! reload_snapshot_matches_live; then
+    log "ERROR: nginx config changed during validation — refusing reload"
+    exit 1
+  fi
 fi
 # this script runs as root: keep the state file (and a scratch directory it creates) the operator's
 HW_STATE_OWNER="${owner}"
@@ -151,8 +1230,9 @@ if [[ -n "${nginx_unit}" ]]; then
       exit 1
     fi
   fi
-else
-  log "home-warden-nginx.service not active — skip reload"
-fi
+  else
+    log "home-warden-nginx.service not active — skip reload"
+  fi
 
+cleanup_reload_snapshot
 exit 0

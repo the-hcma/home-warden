@@ -110,9 +110,13 @@ def test_the_same_or_an_unknown_running_conf_path_does_not() -> None:
 
 
 def test_the_conf_path_check_runs_before_the_account_check_in_the_restart_block() -> None:
-    text = (ROOT / "scripts/setup-service").read_text()
-    block = text[text.index("if systemctl is-active --quiet home-warden-nginx.service") :]
-    assert block.index("elif nginx_conf_changed; then") < block.index('elif [[ "$(nginx_master_ids)"')
+    setup = (ROOT / "scripts/setup-service").read_text()
+    helper = (ROOT / "scripts/setup-service-apply").read_text()
+    assert setup.index("if nginx_conf_changed; then") < setup.index('if [[ "$(nginx_master_ids)"')
+    block = helper[helper.index("if systemctl is-active --quiet home-warden-nginx.service") :]
+    assert block.index("if flag nginx_conf_changed; then") < block.index("if flag nginx_account_changed; then")
+    assert 'hw_deploy_nginx_restart_needed "${on_deploy_changed}" "${conf_changed}" "${account_changed}"' in block
+    assert "systemctl restart home-warden-nginx.service" in block
 
 
 def test_the_running_command_line_is_read_without_truncation() -> None:

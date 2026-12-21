@@ -10,16 +10,18 @@
 #
 # Flow (non-dry-run):
 #   1. Confirm / verify the designated host (see scripts/lib/host-guard)
-#   2. Prompt for sudo (credential cache)
-#   3. Verify packages / home nginx.conf / unit templates
-#   4. Prepare scratch runtime (logs, modules symlink)
-#   5. Validate nginx config (sudo nginx -t) — abort if invalid
-#   6. Run on-deploy (when present), install units, mask distro nginx, start service
+#   2. One-time --install-sudoers (interactive sudo): service account, root-owned
+#      helper, and the sudoers rule that grants exactly that helper
+#   3. Later deploys: fail fast if the helper or rule is missing; never prompt
+#   4. Verify packages / home nginx.conf / unit templates
+#   5. Prepare scratch runtime and stage rendered units under the scratch dir
+#   6. sudo -n the installed helper: validate nginx, then apply the stage
 #
 # Usage:
 #   ./scripts/setup-service [--status] [--dry-run]
 #   ./scripts/setup-service --confirm-host   # first-time pin, non-interactive
 #   ./scripts/setup-service --repin-host     # move the pin to this host
+#   ./scripts/setup-service --install-sudoers  # one-time interactive privileged install
 #   HOME_NGINX_CONF=/path/to/home/nginx/conf/nginx.conf ./scripts/setup-service
 #   PDNS_ZONES_YAML=/path/to/home/dns/zones.yml ./scripts/setup-service
 #   SERVICES_JSON_PATH=/path/to/services.json ./scripts/setup-service
@@ -72,7 +74,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
-repo_dir="$(cd "${script_dir}/.." && pwd)"
+repo_dir="$(cd "${script_dir}/.." && pwd -P)"
 readonly repo_dir
 readonly unit_template_dir="${repo_dir}/etc/systemd"
 readonly system_unit_dir="/etc/systemd/system"
@@ -88,12 +90,26 @@ readonly ipv6_service_dropin_dest="/etc/systemd/system/home-warden-nginx.service
 readonly ipv6_socket_dropin_dest="/etc/systemd/system/home-warden-nginx.socket.d/home-warden-ipv6.conf"
 readonly installed_host_guard_dir="/usr/local/libexec/home-warden"
 readonly installed_host_guard="${installed_host_guard_dir}/host-guard"
+readonly installed_deploy_stage_lib="${installed_host_guard_dir}/deploy-stage"
+readonly installed_nginx_pid_lib="${installed_host_guard_dir}/nginx-pid"
+readonly deploy_frozen_ledger_file="/usr/local/etc/home-warden-deploy-frozen"
+readonly deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"
+readonly deploy_helper_source="${repo_dir}/scripts/setup-service-apply"
+readonly deploy_lock_file="/usr/local/etc/home-warden-deploy.lock"
+readonly deploy_transaction_lock_file="/usr/local/etc/home-warden-deploy-transaction.lock"
+readonly deploy_stage_path_dest="/usr/local/etc/home-warden-deploy-stage"
+readonly deploy_sudoers_template="${repo_dir}/etc/sudoers/home-warden-deploy"
+readonly deploy_sudoers_dest="/etc/sudoers.d/home-warden-deploy"
 readonly resolved_dropin_dest="/etc/systemd/resolved.conf.d/home-warden-local-zones.conf"
 readonly preview_conf_path_dir="/usr/local/etc"
 readonly preview_conf_path_dest="${preview_conf_path_dir}/home-warden-preview-conf-path"
 readonly home_warden_config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/home-warden"
 readonly home_warden_config_path="${home_warden_config_dir}/config.toml"
 readonly legacy_service_account="home-warden"
+deploy_lock_fd=""
+deploy_lock_held=0
+deploy_transaction_lock_fd=""
+deploy_transaction_lock_held=0
 
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/host-guard
@@ -113,12 +129,19 @@ source "${script_dir}/lib/web-ui-config"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/nginx-socket-listens
 source "${script_dir}/lib/nginx-socket-listens"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/deploy-stage
+source "${script_dir}/lib/deploy-stage"
 
 owner="${OWNER:-$(id -un)}"
 service_user="${SERVICE_USER:-home-warden-nginx}"
 service_group="${SERVICE_GROUP:-${service_user}}"
 scratch_dir="${SCRATCH_DIR:-${HOME}/scratch/home-warden}"
 conf_dir="${CONF_DIR:-${HOME}/conf/home-warden}"
+# Canonical before any unit or marker records the path, so a relative or
+# symlink SCRATCH_DIR / CONF_DIR cannot name a different directory later.
+scratch_dir="$(realpath --canonicalize-missing "${scratch_dir}")"
+conf_dir="$(realpath --canonicalize-missing "${conf_dir}")"
 home_nginx_conf="${HOME_NGINX_CONF:-}"
 pdns_zones_yaml="${PDNS_ZONES_YAML:-}"
 pdns_enabled=0
@@ -156,13 +179,23 @@ client_pki_store="$(realpath --canonicalize-missing "${HOME_WARDEN_PKI_STORE:-${
 readonly client_pki_store
 client_pki_crl_enabled=0
 client_pki_key_secret="${CLIENT_PKI_KEY_SECRET_FILE:-/etc/home-warden/client-pki-key-secret}"
+client_pki_key_secret="$(realpath --canonicalize-missing "${client_pki_key_secret}")"
 readonly client_pki_key_secret
 # The path is substituted into the CRL unit with sed (s|...|...|), so keep it plain.
 if [[ "${client_pki_key_secret}" != /* || "${client_pki_key_secret}" =~ [\|\&\\[:space:]] ]]; then
   echo "ERROR: CLIENT_PKI_KEY_SECRET_FILE must be an absolute path without spaces, pipes, ampersands or backslashes" >&2
   exit 1
 fi
-deployed_commit="${DEPLOYED_COMMIT:-}"
+if ! hw_deploy_abs_path_ok "${scratch_dir}" || ! hw_deploy_abs_path_ok "${conf_dir}" ||
+  ! hw_deploy_abs_path_ok "${client_pki_key_secret}"; then
+  echo "ERROR: SCRATCH_DIR, CONF_DIR, and CLIENT_PKI_KEY_SECRET_FILE must be canonical absolute paths" >&2
+  exit 1
+fi
+deployed_commit="$(hw_deploy_resolve_commit "${DEPLOYED_COMMIT:-}" "${repo_dir}")" || {
+  echo "ERROR: DEPLOYED_COMMIT must be a git object name, or the checkout HEAD must be readable" >&2
+  exit 1
+}
+readonly deployed_commit
 nginx_dump=""
 nginx_extra_read_paths=""
 owner_home="$(getent passwd "${owner}" | cut -d: -f6 || true)"
@@ -182,12 +215,16 @@ readonly default_services_json="${HOME}/.config/home-warden/services.json"
 
 confirm_host=0
 dry_run=0
+install_sudoers=0
 repin_host=0
 status_only=0
+stage_dir=""
+on_deploy_changed=0
+nginx_account_changed=0
 
 usage() {
   cat <<'EOF'
-Usage: setup-service [--status] [--dry-run] [--confirm-host] [--repin-host] [-h|--help]
+Usage: setup-service [--status] [--dry-run] [--confirm-host] [--repin-host] [--install-sudoers] [-h|--help]
 
 Install/enable home-warden-nginx.socket + home-warden-nginx.service into /etc/systemd/system,
 plus certbot timer, conf-watch path unit, healthcheck timer, and dynamic-DNS timer
@@ -205,12 +242,17 @@ refresh timer once HOME_WARDEN_PKI_STORE (default conf/pki) has a CA; see
 #160. With pdns wiring on, PDNS_HOST_RESOLVER=1
 routes every zones.yml zone to the local recursor via a systemd-resolved
 drop-in, PDNS_HOST_RESOLVER=0 removes it, and unset leaves it as is; see #139.
-Prompts for sudo, validates nginx -t, then starts the service when validation passes.
+After the one-time --install-sudoers step, a normal run needs no password: it stages the
+deploy and runs the installed helper with sudo -n. A missing helper or sudoers rule fails
+fast and names --install-sudoers. Validates nginx -t, then starts the service when
+validation passes.
 
-  --status        Show resolved paths and unit state; do not install
-  --dry-run       Print actions without writing units or calling systemctl
-  --confirm-host  Pin home-warden to this host non-interactively on first run
-  --repin-host    Move an existing pin to this host (e.g. hardware replacement)
+  --status           Show resolved paths and unit state; do not install
+  --dry-run          Print actions without writing units or calling systemctl
+  --confirm-host     Pin home-warden to this host non-interactively on first run
+  --repin-host       Move an existing pin to this host (e.g. hardware replacement)
+  --install-sudoers  One-time interactive install of the service account, the root-owned
+                     deploy helper, and the sudoers rule that grants exactly that helper
 
 home-warden only ever acts on its one designated host (scripts/lib/host-guard).
 On first run (interactive), you will be asked to confirm this host by name.
@@ -222,6 +264,7 @@ while [[ $# -gt 0 ]]; do
     --status) status_only=1 ;;
     --dry-run) dry_run=1 ;;
     --confirm-host) confirm_host=1 ;;
+    --install-sudoers) install_sudoers=1 ;;
     --repin-host) repin_host=1 ;;
     -h | --help)
       usage
@@ -246,7 +289,7 @@ if [[ "${declared_dns_activate}" != "0" && "${declared_dns_activate}" != "1" ]];
 fi
 # Written verbatim into host-wide DNS= for PDNS_HOST_RESOLVER=1; same rule as
 # scripts/pdns-test-and-reload, which probes the recursor there.
-if ! python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "${recursor_address}" 2>/dev/null; then
+if ! python3 -I -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "${recursor_address}" 2>/dev/null; then
   echo "ERROR: PDNS_RECURSOR_ADDRESS must be a bare IP address, without a port (got '${recursor_address}')" >&2
   exit 2
 fi
@@ -505,7 +548,20 @@ client_pki_store_has_ca() {
 # The secret file is root-only, and its directory may be too, so an operator-side
 # `-f` can say "missing" for a file that exists; ask root when that happens.
 client_pki_key_secret_exists() {
-  [[ -f "${client_pki_key_secret}" ]] || sudo --non-interactive test -f "${client_pki_key_secret}" 2>/dev/null
+  local present=""
+  if [[ -f "${client_pki_key_secret}" ]]; then
+    return 0
+  fi
+  if [[ -n "${stage_dir}" && -f "${stage_dir}/client-pki-key-secret-present" ]]; then
+    present="$(hw_first_line "${stage_dir}/client-pki-key-secret-present")"
+    [[ "${present}" == "1" ]]
+    return
+  fi
+  if ((install_sudoers)); then
+    sudo --non-interactive test -f "${client_pki_key_secret}" 2>/dev/null
+    return
+  fi
+  return 1
 }
 
 # tiny-pki marks an encrypted CA key with this first line (tiny-pki >= 1.0).
@@ -518,6 +574,15 @@ client_pki_key_is_encrypted() {
 # tiny-pki looks for itself. Empty when no secret file is provisioned.
 client_pki_key_credential_line() {
   if client_pki_key_secret_exists; then
+    # A visible secret must sit under a root-controlled ancestry. A root-only
+    # directory can hide the file from this operator process; the helper then
+    # repeats the ancestry check as root before it records the secret.
+    if [[ -e "${client_pki_key_secret}" || -L "${client_pki_key_secret}" ]]; then
+      if ! hw_deploy_root_ancestry_ok "${client_pki_key_secret}"; then
+        echo "ERROR: client CA secret ancestry is not root-controlled: ${client_pki_key_secret}" >&2
+        exit 1
+      fi
+    fi
     printf 'LoadCredential=tiny-pki-key:%s\n' "${client_pki_key_secret}"
   fi
 }
@@ -627,7 +692,12 @@ run() {
 }
 
 remove_generated_dropin() {
-  run sudo rm -f "$1" >&2
+  local -r dest="$1"
+  if ((dry_run)); then
+    echo "DRY-RUN: would remove ${dest}" >&2
+    return 0
+  fi
+  stage_remove "${dest}"
 }
 
 require_sudo() {
@@ -635,11 +705,284 @@ require_sudo() {
     echo "DRY-RUN: would prompt for sudo credentials"
     return 0
   fi
-  echo "Requesting sudo credentials (needed for units, nginx -t, and masking distro nginx)..."
+  echo "Requesting sudo credentials (needed for the one-time --install-sudoers step)..."
   if ! sudo -v; then
     echo "ERROR: sudo authentication failed" >&2
     exit 1
   fi
+}
+
+fail_missing_unattended_deploy() {
+  local -r reason="$1"
+  echo "ERROR: ${reason}" >&2
+  echo "  Run this once on the designated host, then later deploys need no password:" >&2
+  echo "  ./scripts/setup-service --install-sudoers" >&2
+  exit 1
+}
+
+# deploy_helper_nopasswd — 0 when sudo -l lists the exact no-argument helper
+# with NOPASSWD. sudo -n -l <command> can succeed from a password-required
+# grant when credentials are cached, so the listing itself is the check.
+deploy_helper_nopasswd() {
+  local listing=""
+
+  listing="$(sudo -n -l 2>/dev/null || true)"
+  hw_deploy_sudoers_nopasswd_ok "${listing}" "${deploy_helper_dest}"
+}
+
+require_marker_value() {
+  local -r key="$1"
+  local -r expected="$2"
+  local actual=""
+
+  if ! actual="$(hw_deploy_plan_get "${deploy_stage_path_dest}" "${key}")"; then
+    fail_missing_unattended_deploy "deploy marker ${deploy_stage_path_dest} is missing ${key}"
+  fi
+  if [[ "${actual}" != "${expected}" ]]; then
+    fail_missing_unattended_deploy "deploy marker ${key} does not match this run; re-run --install-sudoers"
+  fi
+}
+
+require_unattended_deploy() {
+  if ((dry_run)); then
+    echo "DRY-RUN: would run ${deploy_helper_dest} with sudo -n"
+    return 0
+  fi
+  if [[ ! -x "${deploy_helper_dest}" ]]; then
+    fail_missing_unattended_deploy "deploy helper is not installed: ${deploy_helper_dest}"
+  fi
+  require_installed_reload_scripts
+  # /etc/sudoers.d may be mode 0750, so the operator cannot test the fragment
+  # with -f. The sudo -l listing must show the exact NOPASSWD no-argument grant.
+  if ! deploy_helper_nopasswd; then
+    fail_missing_unattended_deploy "sudoers does not allow ${deploy_helper_dest} without a password"
+  fi
+  require_marker_value stage_dir "${stage_dir}"
+  require_marker_value scratch_dir "${scratch_dir}"
+  require_marker_value conf_dir "${conf_dir}"
+  require_marker_value client_pki_key_secret "${client_pki_key_secret}"
+  require_marker_value repo_dir "${repo_dir}"
+  require_marker_value client_pki_store "${client_pki_store}"
+  require_marker_value service_user "${service_user}"
+  require_marker_value service_group "${service_group}"
+  require_deploy_lock_file
+}
+
+# require_deploy_lock_file — unattended deploys need the root-owned lock that
+# --install-sudoers creates. A missing lock fails before the stage is touched.
+require_deploy_lock_file() {
+  if ((dry_run)); then
+    return 0
+  fi
+  if ! command -v flock >/dev/null; then
+    echo "ERROR: flock is required to serialize deploys" >&2
+    exit 1
+  fi
+  if [[ -L "${deploy_lock_file}" || ! -f "${deploy_lock_file}" ]]; then
+    fail_missing_unattended_deploy "deploy lock is missing: ${deploy_lock_file}"
+  fi
+  if [[ -L "${deploy_transaction_lock_file}" || ! -f "${deploy_transaction_lock_file}" ]]; then
+    fail_missing_unattended_deploy "deploy transaction lock is missing: ${deploy_transaction_lock_file}"
+  fi
+}
+
+# acquire_deploy_lock — exclusive lock held while this process writes the stage.
+# The helper takes the same lock, so this process releases it around every
+# helper call and takes it again when the helper returns.
+acquire_deploy_lock() {
+  if ((dry_run)) || ((deploy_lock_held)); then
+    return 0
+  fi
+  if [[ -z "${deploy_lock_fd}" ]]; then
+    exec {deploy_lock_fd}<>"${deploy_lock_file}"
+  fi
+  if ! flock --exclusive --timeout 60 "${deploy_lock_fd}"; then
+    echo "ERROR: could not lock the deploy" >&2
+    exit 1
+  fi
+  deploy_lock_held=1
+}
+
+# recover_leftover_frozen_deploy — a killed helper can leave operator paths
+# immutable. The installed helper thaws that ledger and exits without applying.
+# Do this before prepare_scratch, which would otherwise fail to create a
+# directory whose parent is still frozen.
+recover_leftover_frozen_deploy() {
+  if ((dry_run)); then
+    return 0
+  fi
+  if [[ -L "${deploy_frozen_ledger_file}" ]]; then
+    echo "ERROR: frozen-path ledger is a symlink: ${deploy_frozen_ledger_file}" >&2
+    exit 1
+  fi
+  [[ -f "${deploy_frozen_ledger_file}" ]] || return 0
+  release_deploy_lock
+  if [[ ! -x "${deploy_helper_dest}" ]] || ! sudo -n "${deploy_helper_dest}"; then
+    echo "ERROR: could not clear a leftover frozen deploy" >&2
+    exit 1
+  fi
+  acquire_deploy_lock
+}
+
+release_deploy_lock() {
+  if ((dry_run)) || ((!deploy_lock_held)); then
+    return 0
+  fi
+  flock --unlock "${deploy_lock_fd}"
+  deploy_lock_held=0
+}
+
+# acquire_deploy_transaction_lock — held from before prepare through the last
+# helper call. The helper does not take this lock. The stage lock is still
+# released around sudo, because sudo does not inherit the locked descriptor.
+acquire_deploy_transaction_lock() {
+  if ((dry_run)) || ((deploy_transaction_lock_held)); then
+    return 0
+  fi
+  if [[ -z "${deploy_transaction_lock_fd}" ]]; then
+    exec {deploy_transaction_lock_fd}<>"${deploy_transaction_lock_file}"
+  fi
+  if ! flock --exclusive --timeout 600 "${deploy_transaction_lock_fd}"; then
+    echo "ERROR: could not lock the deploy transaction" >&2
+    exit 1
+  fi
+  deploy_transaction_lock_held=1
+}
+
+release_deploy_transaction_lock() {
+  if ((dry_run)) || ((!deploy_transaction_lock_held)); then
+    return 0
+  fi
+  flock --unlock "${deploy_transaction_lock_fd}"
+  deploy_transaction_lock_held=0
+}
+
+require_service_account() {
+  local -a fields=()
+  local passwd_entry
+
+  if ((dry_run)) || [[ "${service_user}" == "${owner}" ]]; then
+    return 0
+  fi
+  if ! passwd_entry="$(getent passwd "${service_user}")" || ! getent group "${service_group}" >/dev/null; then
+    fail_missing_unattended_deploy "service account ${service_user}:${service_group} is not installed"
+  fi
+  IFS=: read -r -a fields <<<"${passwd_entry}"
+  if [[ "${fields[5]:-}" != "/nonexistent" || "${fields[6]:-}" != */nologin ]]; then
+    fail_missing_unattended_deploy "${service_user} is not a locked system account (home=${fields[5]:-?}, shell=${fields[6]:-?})"
+  fi
+  if [[ " $(id -nG "${owner}" 2>/dev/null) " != *" ${service_group} "* ]]; then
+    fail_missing_unattended_deploy "${owner} is not in group ${service_group}"
+  fi
+}
+
+stage_name_for_dest() {
+  local name="${1#/}"
+  name="${name//\//_}"
+  printf '%s\n' "${name}"
+}
+
+init_deploy_stage() {
+  stage_dir="${scratch_dir}/deploy-stage"
+  if ((dry_run)); then
+    echo "DRY-RUN: would stage the deploy under ${stage_dir}"
+    return 0
+  fi
+  if [[ -e "${stage_dir}" || -L "${stage_dir}" ]] && ! rm -rf "${stage_dir}"; then
+    # A killed helper can leave chattr +i on the stage. Only the helper can
+    # clear that flag. It thaws and exits without applying the leftover stage.
+    release_deploy_lock
+    if [[ ! -x "${deploy_helper_dest}" ]] || ! sudo -n "${deploy_helper_dest}"; then
+      echo "ERROR: could not clear a leftover immutable deploy stage" >&2
+      exit 1
+    fi
+    acquire_deploy_lock
+    rm -rf "${stage_dir}" || {
+      echo "ERROR: could not remove ${stage_dir}" >&2
+      exit 1
+    }
+  fi
+  mkdir -p "${stage_dir}/files"
+  : >"${stage_dir}/install.list"
+}
+
+stage_install() {
+  local -r dest="$1"
+  local -r src="$2"
+  local name
+
+  if ! hw_deploy_dest_allowed "${dest}"; then
+    echo "ERROR: refusing to stage destination ${dest}" >&2
+    exit 1
+  fi
+  name="$(stage_name_for_dest "${dest}")"
+  if ! hw_deploy_stage_name_ok "${name}"; then
+    echo "ERROR: refusing staged file name ${name}" >&2
+    exit 1
+  fi
+  install -m 644 "${src}" "${stage_dir}/files/${name}"
+  printf 'install\t644\t%s\t%s\n' "${dest}" "${name}" >>"${stage_dir}/install.list"
+}
+
+stage_remove() {
+  local -r dest="$1"
+  if ! hw_deploy_dest_allowed "${dest}"; then
+    echo "ERROR: refusing to stage removal of ${dest}" >&2
+    exit 1
+  fi
+  printf 'remove\t-\t%s\t-\n' "${dest}" >>"${stage_dir}/install.list"
+}
+
+write_deploy_plan() {
+  local -r nginx_conf_changed_flag="$1"
+  local nginx_dump_sha256=""
+
+  if [[ -f "${stage_dir}/nginx.dump" && ! -L "${stage_dir}/nginx.dump" ]]; then
+    nginx_dump_sha256="$(sha256sum "${stage_dir}/nginx.dump" | awk '{ print $1 }')"
+  fi
+  cat >"${stage_dir}/plan" <<EOF
+owner=${owner}
+service_user=${service_user}
+service_group=${service_group}
+scratch_dir=${scratch_dir}
+conf_dir=${conf_dir}
+home_nginx_conf=${home_nginx_conf}
+client_pki_key_secret=${client_pki_key_secret}
+repo_dir=${repo_dir}
+pdns_zones_yaml=${pdns_zones_yaml}
+ipv6_socket_dropins_changed=${ipv6_socket_dropins_changed}
+reload_watch_dropin_changed=${reload_watch_dropin_changed}
+pdns_enabled=${pdns_enabled}
+pdns_dropin_changed=${pdns_dropin_changed}
+resolved_dropin_changed=${resolved_dropin_changed}
+catalog_heal_enabled=${catalog_heal_enabled}
+infra_health_enabled=${infra_health_enabled}
+declared_dns_enabled=${declared_dns_enabled}
+declared_dns_activate=${declared_dns_activate}
+client_pki_crl_enabled=${client_pki_crl_enabled}
+web_ui_enabled=${web_ui_enabled}
+on_deploy_changed=${on_deploy_changed}
+nginx_conf_changed=${nginx_conf_changed_flag}
+nginx_account_changed=${nginx_account_changed}
+nginx_dump_sha256=${nginx_dump_sha256}
+EOF
+}
+
+run_deploy_helper() {
+  local -r phase="$1"
+  if ((dry_run)); then
+    echo "DRY-RUN: would set stage phase ${phase} and run sudo -n ${deploy_helper_dest}"
+    return 0
+  fi
+  printf '%s\n' "${phase}" >"${stage_dir}/phase"
+  # The helper locks the same file. Holding this lock across sudo would
+  # deadlock, because sudo does not inherit the locked descriptor.
+  release_deploy_lock
+  if ! sudo -n "${deploy_helper_dest}"; then
+    echo "ERROR: ${deploy_helper_dest} failed during ${phase}" >&2
+    exit 1
+  fi
+  acquire_deploy_lock
 }
 
 package_installed() {
@@ -897,6 +1240,18 @@ check_prerequisites() {
     echo "ERROR: missing sudoers template ${sudoers_template}" >&2
     missing=1
   fi
+  if [[ ! -f "${deploy_sudoers_template}" ]]; then
+    echo "ERROR: missing sudoers template ${deploy_sudoers_template}" >&2
+    missing=1
+  fi
+  if [[ ! -x "${deploy_helper_source}" ]]; then
+    echo "ERROR: ${deploy_helper_source} missing or not executable" >&2
+    missing=1
+  fi
+  if [[ ! -f "${script_dir}/lib/deploy-stage" ]]; then
+    echo "ERROR: missing ${script_dir}/lib/deploy-stage" >&2
+    missing=1
+  fi
   if ! command -v visudo >/dev/null 2>&1; then
     echo "ERROR: visudo not on PATH — install sudo" >&2
     missing=1
@@ -943,20 +1298,11 @@ prepare_scratch() {
     run ln -sfn /usr/lib/nginx/modules "${scratch_dir}/modules"
   fi
   if ((dry_run)); then
-    echo "DRY-RUN: would touch ${scratch_dir}/{home-warden,cert-renewer,nginx-test-and-reload,healthcheck,catalog-heal,dynamic-dns,infra-health,declared-dns,client-pki-crl,web}.log and logs/{error,access}.log"
+    echo "DRY-RUN: would touch ${scratch_dir}/healthcheck.log and logs/{error,access}.log"
   else
     local log
     for log in \
-      "${scratch_dir}/home-warden.log" \
-      "${scratch_dir}/cert-renewer.log" \
-      "${scratch_dir}/nginx-test-and-reload.log" \
       "${scratch_dir}/healthcheck.log" \
-      "${scratch_dir}/catalog-heal.log" \
-      "${scratch_dir}/dynamic-dns.log" \
-      "${scratch_dir}/infra-health.log" \
-      "${scratch_dir}/declared-dns.log" \
-      "${scratch_dir}/client-pki-crl.log" \
-      "${scratch_dir}/web.log" \
       "${scratch_dir}/logs/error.log" \
       "${scratch_dir}/logs/access.log"; do
       if ! touch "${log}"; then
@@ -976,16 +1322,18 @@ validate_nginx_config() {
   # home-warden-nginx.service unable to write its own pid on the next start.
   # -T is -t plus a dump of the effective config (includes expanded), which
   # resolve_nginx_extra_read_paths scans for paths the sandbox must expose.
-  echo "Validating nginx config (sudo nginx -T)..."
+  echo "Validating nginx config (deploy helper nginx -T)..."
   if ((dry_run)); then
-    echo "DRY-RUN: sudo nginx -p ${scratch_dir}/ -T -c ${home_nginx_conf}"
+    echo "DRY-RUN: would validate nginx through ${deploy_helper_dest}"
     return 0
   fi
-  if ! nginx_dump="$(sudo nginx -p "${scratch_dir}/" -T -c "${home_nginx_conf}")"; then
+  write_deploy_plan 0
+  run_deploy_helper validate
+  if [[ ! -f "${stage_dir}/nginx.dump" ]]; then
     echo "ERROR: nginx -t failed — refusing to install/start home-warden" >&2
     exit 1
   fi
-  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}"
+  nginx_dump="$(cat "${stage_dir}/nginx.dump")"
   echo "nginx -t OK"
 }
 
@@ -1063,50 +1411,8 @@ expand_unit() {
 
   tmp="$(mktemp)"
   printf '%s\n' "${generated}" >"${tmp}"
-  run sudo install -o root -g root -m 644 "${tmp}" "${dest}"
+  stage_install "${dest}" "${tmp}"
   rm -f "${tmp}"
-}
-
-# Everything stays owned by OWNER; SERVICE_GROUP gets read on the cert
-# lineages (never certs/accounts/, which holds the ACME account key) and
-# write on exactly the scratch paths nginx itself writes.
-grant_service_access() {
-  local -a cert_paths=()
-  local -a writable_dirs=()
-  local -a writable_files=()
-  local path
-
-  if [[ "${service_user}" == "${owner}" ]]; then
-    return 0
-  fi
-  echo "Granting ${service_group} cert read + nginx scratch write..."
-  for path in "${conf_dir}/certs/archive" "${conf_dir}/certs/live"; do
-    if [[ -d "${path}" ]]; then
-      cert_paths+=("${path}")
-    fi
-  done
-  # The unit bind-mounts CONF_DIR/SCRATCH_DIR, exposing their own modes; a
-  # 027 umask leaves them 750 OWNER:OWNER, so grant search (not listing).
-  run sudo chgrp "${service_group}" "${conf_dir}" "${scratch_dir}"
-  run sudo chmod g=x "${conf_dir}" "${scratch_dir}"
-  run sudo chgrp "${service_group}" "${conf_dir}/certs"
-  run sudo chmod g+rx "${conf_dir}/certs"
-  if ((${#cert_paths[@]})); then
-    run sudo chgrp -R "${service_group}" "${cert_paths[@]}"
-    run sudo chmod -R g+rX,o-rwx "${cert_paths[@]}"
-  fi
-
-  for path in logs client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
-    writable_dirs+=("${scratch_dir}/${path}")
-  done
-  for path in logs/access.log logs/error.log logs/nginx.pid; do
-    if [[ -e "${scratch_dir}/${path}" ]] || ((dry_run)); then
-      writable_files+=("${scratch_dir}/${path}")
-    fi
-  done
-  run sudo chgrp "${service_group}" "${writable_dirs[@]}" "${writable_files[@]}"
-  run sudo chmod g+rwxs "${writable_dirs[@]}"
-  run sudo chmod g+rw "${writable_files[@]}"
 }
 
 install_preview_helper() {
@@ -1118,6 +1424,7 @@ install_preview_helper() {
       -e "s|@@OWNER_HOME@@|${owner_home}|g" \
       -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
       -e "s|@@PREVIEW_CONF_PATH_FILE@@|${preview_conf_path_dest}|g" \
+      -e "s|@@RELOAD_SCRIPT@@|${installed_host_guard_dir}/nginx-test-and-reload|g" \
       "${preview_helper_source}"
   )"
 
@@ -1169,7 +1476,7 @@ install_host_resolver_dropin() {
   if [[ "${host_resolver_mode}" == "0" ]]; then
     if [[ "${current}" == "# GENERATED by home-warden"* ]]; then
       resolved_dropin_changed=1
-      run sudo rm -f "${resolved_dropin_dest}"
+      remove_generated_dropin "${resolved_dropin_dest}"
     fi
     return 0
   fi
@@ -1212,8 +1519,7 @@ install_host_resolver_dropin() {
   fi
   tmp="$(mktemp)"
   printf '%s\n' "${generated}" >"${tmp}"
-  run sudo install -d -m 755 "$(dirname "${resolved_dropin_dest}")"
-  run sudo install -o root -g root -m 644 "${tmp}" "${resolved_dropin_dest}"
+  stage_install "${resolved_dropin_dest}" "${tmp}"
   rm -f "${tmp}"
 }
 
@@ -1236,7 +1542,7 @@ install_pdns_sandbox_dropin() {
   if [[ "${zones_dir}" != /home/* ]]; then
     if [[ "${current}" == "# GENERATED by home-warden"* ]]; then
       pdns_dropin_changed=1
-      run sudo rm -f "${pdns_dropin_dest}"
+      remove_generated_dropin "${pdns_dropin_dest}"
     fi
     return 0
   fi
@@ -1274,8 +1580,7 @@ install_pdns_sandbox_dropin() {
   fi
   tmp="$(mktemp)"
   printf '%s\n' "${generated}" >"${tmp}"
-  run sudo install -d -m 755 "$(dirname "${pdns_dropin_dest}")"
-  run sudo install -o root -g root -m 644 "${tmp}" "${pdns_dropin_dest}"
+  stage_install "${pdns_dropin_dest}" "${tmp}"
   rm -f "${tmp}"
 }
 
@@ -1300,7 +1605,7 @@ install_reload_watch_dropin() {
   if [[ -z "${dirs}" ]]; then
     if [[ "${current}" == "# GENERATED by home-warden"* ]]; then
       reload_watch_dropin_changed=1
-      run sudo rm -f "${reload_watch_dropin_dest}"
+      stage_remove "${reload_watch_dropin_dest}"
     fi
     return 0
   fi
@@ -1318,8 +1623,7 @@ install_reload_watch_dropin() {
   reload_watch_dropin_changed=1
   tmp="$(mktemp)"
   printf '%s\n' "${generated}" >"${tmp}"
-  run sudo install -d -m 755 "$(dirname "${reload_watch_dropin_dest}")"
-  run sudo install -o root -g root -m 644 "${tmp}" "${reload_watch_dropin_dest}"
+  stage_install "${reload_watch_dropin_dest}" "${tmp}"
   rm -f "${tmp}"
 }
 
@@ -1330,10 +1634,13 @@ install_generated_dropin() {
   local -r dest="$2"
   local tmp
 
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${dest}" >&2
+    return 0
+  fi
   tmp="$(mktemp)"
   printf '%s\n' "${content}" >"${tmp}"
-  run sudo install -d -m 755 "$(dirname "${dest}")" >&2
-  run sudo install -o root -g root -m 644 "${tmp}" "${dest}" >&2
+  stage_install "${dest}" "${tmp}"
   rm -f "${tmp}"
 }
 
@@ -1401,6 +1708,190 @@ install_sudoers() {
   rm -f "${tmp}"
 }
 
+# require_installed_reload_scripts — the reload units execute root-owned copies.
+# A missing copy fails before the stage is touched and names the one-time install.
+require_installed_reload_scripts() {
+  local name=""
+  local path=""
+
+  for name in nginx-test-and-reload pdns-test-and-reload; do
+    path="${installed_host_guard_dir}/${name}"
+    if [[ ! -x "${path}" || -L "${path}" ]]; then
+      fail_missing_unattended_deploy "reload script is not installed: ${path}"
+    fi
+  done
+  for name in config-fingerprint host-guard nginx-conf-statements nginx-pid service-group timestamp; do
+    path="${installed_host_guard_dir}/lib/${name}"
+    if [[ ! -f "${path}" || -L "${path}" ]]; then
+      fail_missing_unattended_deploy "reload library is not installed: ${path}"
+    fi
+  done
+  path="${installed_deploy_stage_lib}"
+  if [[ ! -f "${path}" || -L "${path}" ]]; then
+    fail_missing_unattended_deploy "reload library is not installed: ${path}"
+  fi
+  # The helper sources these root-owned copies, which are separate from the
+  # reload libraries installed under lib/.
+  for path in "${installed_host_guard}" "${installed_nginx_pid_lib}"; do
+    if [[ ! -f "${path}" || -L "${path}" ]]; then
+      fail_missing_unattended_deploy "reload library is not installed: ${path}"
+    fi
+  done
+}
+
+install_deploy_libraries() {
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${installed_deploy_stage_lib} and ${installed_nginx_pid_lib}"
+    return 0
+  fi
+  run sudo install -d -o root -g root -m 755 "${installed_host_guard_dir}"
+  run sudo install -o root -g root -m 644 "${script_dir}/lib/deploy-stage" "${installed_deploy_stage_lib}"
+  run sudo install -o root -g root -m 644 "${script_dir}/lib/nginx-pid" "${installed_nginx_pid_lib}"
+}
+
+install_deploy_lock() {
+  local owner_gid=""
+
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${deploy_lock_file} and ${deploy_transaction_lock_file}"
+    return 0
+  fi
+  # The login name is not always a group name. Use the operator's primary group.
+  if ! owner_gid="$(id -g "${owner}")"; then
+    echo "ERROR: cannot resolve the operator group for the deploy locks" >&2
+    exit 1
+  fi
+  run sudo install -d -o root -g root -m 755 "$(dirname "${deploy_lock_file}")"
+  if [[ -L "${deploy_lock_file}" || ( -e "${deploy_lock_file}" && ! -f "${deploy_lock_file}" ) ]]; then
+    echo "ERROR: deploy lock is not a regular file: ${deploy_lock_file}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${deploy_lock_file}" ]]; then
+    run sudo install -o root -g "${owner_gid}" -m 660 /dev/null "${deploy_lock_file}"
+  else
+    run sudo chown "root:${owner_gid}" "${deploy_lock_file}"
+    run sudo chmod 660 "${deploy_lock_file}"
+  fi
+  if [[ -L "${deploy_transaction_lock_file}" ||
+    ( -e "${deploy_transaction_lock_file}" && ! -f "${deploy_transaction_lock_file}" ) ]]; then
+    echo "ERROR: deploy transaction lock is not a regular file: ${deploy_transaction_lock_file}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${deploy_transaction_lock_file}" ]]; then
+    run sudo install -o root -g "${owner_gid}" -m 660 /dev/null "${deploy_transaction_lock_file}"
+  else
+    run sudo chown "root:${owner_gid}" "${deploy_transaction_lock_file}"
+    run sudo chmod 660 "${deploy_transaction_lock_file}"
+  fi
+}
+
+install_deploy_helper() {
+  local rendered
+  local tmp
+
+  rendered="$(
+    sed \
+      -e "s|@@OWNER_HOME@@|${owner_home}|g" \
+      -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
+      -e "s|@@DEPLOY_STAGE_LIB@@|${installed_deploy_stage_lib}|g" \
+      -e "s|@@NGINX_PID_LIB@@|${installed_nginx_pid_lib}|g" \
+      -e "s|@@STAGE_PATH_FILE@@|${deploy_stage_path_dest}|g" \
+      "${deploy_helper_source}"
+  )"
+
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${deploy_helper_dest}"
+    echo "-----"
+    printf '%s\n' "${rendered}"
+    echo "-----"
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  printf '%s\n' "${rendered}" >"${tmp}"
+  run sudo install -o root -g root -m 755 "${tmp}" "${deploy_helper_dest}"
+  rm -f "${tmp}"
+}
+
+install_deploy_stage_path() {
+  local tmp
+
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${deploy_stage_path_dest} -> ${stage_dir}"
+    return 0
+  fi
+  run sudo install -d -o root -g root -m 755 "$(dirname "${deploy_stage_path_dest}")"
+  tmp="$(mktemp)"
+  cat >"${tmp}" <<EOF
+stage_dir=${stage_dir}
+scratch_dir=${scratch_dir}
+conf_dir=${conf_dir}
+client_pki_key_secret=${client_pki_key_secret}
+client_pki_store=${client_pki_store}
+repo_dir=${repo_dir}
+service_user=${service_user}
+service_group=${service_group}
+EOF
+  run sudo install -o root -g root -m 644 "${tmp}" "${deploy_stage_path_dest}"
+  rm -f "${tmp}"
+}
+
+install_deploy_sudoers() {
+  local rendered
+  local tmp
+
+  rendered="$(
+    sed \
+      -e "s|@@OWNER@@|${owner}|g" \
+      -e "s|@@DEPLOY_HELPER@@|${deploy_helper_dest}|g" \
+      "${deploy_sudoers_template}"
+  )"
+
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${deploy_sudoers_dest}"
+    echo "-----"
+    printf '%s\n' "${rendered}"
+    echo "-----"
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  printf '%s\n' "${rendered}" >"${tmp}"
+  sudo visudo -cf "${tmp}" >/dev/null
+  run sudo install -o root -g root -m 440 "${tmp}" "${deploy_sudoers_dest}"
+  rm -f "${tmp}"
+}
+
+install_reload_scripts() {
+  local name=""
+
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${installed_host_guard_dir}/nginx-test-and-reload"
+    echo "DRY-RUN: would write ${installed_host_guard_dir}/pdns-test-and-reload"
+    return 0
+  fi
+  run sudo install -d -o root -g root -m 755 "${installed_host_guard_dir}" "${installed_host_guard_dir}/lib"
+  for name in nginx-test-and-reload pdns-test-and-reload; do
+    run sudo install -o root -g root -m 755 "${script_dir}/${name}" "${installed_host_guard_dir}/${name}"
+  done
+  for name in config-fingerprint host-guard nginx-conf-statements nginx-pid service-group timestamp; do
+    run sudo install -o root -g root -m 644 "${script_dir}/lib/${name}" "${installed_host_guard_dir}/lib/${name}"
+  done
+}
+
+install_privileged_slice() {
+  install_host_guard_library
+  install_deploy_libraries
+  install_reload_scripts
+  install_preview_conf_path
+  install_preview_helper
+  install_sudoers
+  install_deploy_helper
+  install_deploy_lock
+  install_deploy_stage_path
+  install_deploy_sudoers
+}
+
 run_on_deploy() {
   local -r hook="${repo_dir}/scripts/on-deploy"
   local rc=0
@@ -1432,10 +1923,6 @@ run_on_deploy() {
   esac
 }
 
-
-service_restart_count() {
-  systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0
-}
 
 print_status() {
   local pinned_host pinned_machine_id
@@ -1477,11 +1964,16 @@ print_status() {
   else
     echo "  client CA store: ${client_pki_store} <no CA, CRL refresh timer skipped>"
   fi
-  echo "  deployed commit: ${deployed_commit:-$(git -C "${repo_dir}" rev-parse --short HEAD 2>/dev/null || echo '<unset>')}"
-  echo "  service log:     ${scratch_dir}/home-warden.log"
+  echo "  deployed commit: ${deployed_commit}"
+  echo "  service log:     journalctl --unit=home-warden-nginx.service"
   echo "  config.toml:     ${home_warden_config_path}"
   echo "  nginx error log: ${scratch_dir}/logs/error.log"
   echo "  nginx access log:${scratch_dir}/logs/access.log"
+  if [[ -x "${deploy_helper_dest}" ]] && deploy_helper_nopasswd; then
+    echo "  deploy helper:   ${deploy_helper_dest}"
+  else
+    echo "  deploy helper:   <not installed, run --install-sudoers>"
+  fi
   echo "  pinned host:     ${pinned_host:-<unset>} (${hw_pinned_host_file})"
   echo "  pinned machine-id:${pinned_machine_id:-<unset>} (${hw_pinned_machine_id_file})"
   if hw_is_pinned; then
@@ -1525,54 +2017,6 @@ print_status() {
     en="$(systemctl is-enabled nginx.service 2>/dev/null || true)"
     ac="$(systemctl is-active nginx.service 2>/dev/null || true)"
     echo "  distro nginx:   enabled=${en:-n/a} active=${ac:-n/a}"
-  fi
-}
-
-mask_distro_nginx() {
-  echo "Ensuring distro nginx.service does not own 80/443..."
-  if systemctl list-unit-files nginx.service >/dev/null 2>&1; then
-    run sudo systemctl disable --now nginx.service 2>/dev/null || true
-    run sudo systemctl mask nginx.service 2>/dev/null || true
-  fi
-}
-
-# Type=simple reports "active" the moment nginx execs, even if it exits a
-# moment later and Restart= loops it — so watch past one RestartSec and fail
-# on any restart or non-active state rather than trusting a single probe.
-confirm_running() {
-  local -r settle_seconds=10
-  local expected_ids
-  local i
-  local initial_restarts
-  local nginx_procs
-  local restarts
-  local running_ids
-  local state
-
-  echo "Confirming home-warden is up (watching ${settle_seconds}s for crash/restart)..."
-  initial_restarts="$(service_restart_count)"
-  for ((i = 0; i < settle_seconds; i++)); do
-    sleep 1
-    state="$(systemctl is-active home-warden-nginx.service 2>/dev/null || true)"
-    restarts="$(service_restart_count)"
-    if [[ "${state}" != "active" || "${restarts}" != "${initial_restarts}" ]]; then
-      systemctl --no-pager --full status home-warden-nginx.socket home-warden-nginx.service || true
-      echo "ERROR: home-warden-nginx.service is not staying up" \
-        "(state=${state}, restarts ${initial_restarts}->${restarts})" >&2
-      echo "  last lines of ${scratch_dir}/home-warden.log:" >&2
-      tail -n 5 "${scratch_dir}/home-warden.log" >&2 || true
-      exit 1
-    fi
-  done
-  systemctl --no-pager --full status home-warden-nginx.socket home-warden-nginx.service || true
-  nginx_procs="$(ps -o user,pid,cmd -C nginx 2>/dev/null || true)"
-  echo "${nginx_procs}"
-  expected_ids="$(service_account_ids)"
-  running_ids="$(nginx_master_ids)"
-  if [[ "${running_ids}" != "${expected_ids}" ]]; then
-    echo "ERROR: nginx master runs as uid:gid ${running_ids:-?}," \
-      "expected ${service_user}:${service_group} (${expected_ids})" >&2
-    exit 1
   fi
 }
 
@@ -1643,7 +2087,11 @@ main() {
     echo "ERROR: set HOME_NGINX_CONF to the configuration repository's nginx/conf/nginx.conf" >&2
     exit 1
   fi
-  home_nginx_conf="${resolved}"
+  home_nginx_conf="$(realpath --canonicalize-missing "${resolved}")"
+  if ! hw_deploy_abs_path_ok "${home_nginx_conf}"; then
+    echo "ERROR: HOME_NGINX_CONF must be a canonical absolute path" >&2
+    exit 1
+  fi
 
   if resolved="$(resolve_pdns_zones_yaml)"; then
     pdns_zones_yaml="${resolved}"
@@ -1676,11 +2124,6 @@ main() {
 
   if client_pki_store_has_ca; then
     client_pki_crl_enabled=1
-    if client_pki_key_is_encrypted && ! client_pki_key_secret_exists; then
-      echo "WARNING: the client CA key is encrypted but ${client_pki_key_secret} is missing or unreadable (is its directory traversable?) —" \
-        "the CRL refresh timer cannot sign until it exists and setup-service is rerun to add" \
-        "LoadCredential= to the unit (see docs/client-pki.md, #184)" >&2
-    fi
   else
     echo "no client CA in ${client_pki_store} — skipping the CRL refresh timer (see docs/client-pki.md, #160)"
   fi
@@ -1700,11 +2143,46 @@ main() {
     fi
   fi
 
-  require_sudo
-  check_prerequisites
-  ensure_service_account
+  stage_dir="${scratch_dir}/deploy-stage"
+  if ((install_sudoers)); then
+    require_sudo
+    check_prerequisites
+    ensure_service_account
+    # Create the locks and hold the transaction lock before rewriting the
+    # helper, its libraries, the marker, or the sudoers rule.
+    install_deploy_lock
+    acquire_deploy_transaction_lock
+    trap release_deploy_transaction_lock EXIT
+    install_privileged_slice
+  else
+    require_unattended_deploy
+    require_service_account
+    check_prerequisites
+  fi
+  require_deploy_lock_file
+  acquire_deploy_transaction_lock
+  trap release_deploy_transaction_lock EXIT
+  acquire_deploy_lock
+  recover_leftover_frozen_deploy
   prepare_scratch
+  init_deploy_stage
+  # Validate after on-deploy so the dump used to render sockets, watches, and
+  # sandbox paths is the same config the apply helper validates.
+  # `|| rc=$?`, not set +e / set -e: a set -e inside the callee would re-arm
+  # errexit and turn its "no change" return 1 into a silent exit here.
+  local on_deploy_rc=0
+  run_on_deploy || on_deploy_rc=$?
+  if ((on_deploy_rc == 0)) && ((!dry_run)); then
+    # on-deploy records the commit before nginx validation. Keep this marker
+    # until apply succeeds so a same-commit retry still restarts nginx.
+    printf 'pending\n' >"${scratch_dir}/on-deploy-activation-pending"
+  fi
   validate_nginx_config
+  if ((client_pki_crl_enabled)) && client_pki_key_is_encrypted && ! client_pki_key_secret_exists; then
+    echo "WARNING: the client CA key is encrypted but ${client_pki_key_secret} is missing or unreadable (is its directory traversable?) —" \
+      "the CRL refresh timer cannot sign until it exists and setup-service is rerun to add" \
+      "LoadCredential= to the unit (see docs/client-pki.md, #184)" >&2
+  fi
   nginx_extra_read_paths="$(
     resolve_nginx_extra_read_paths "${nginx_dump}" "$(dirname "${home_nginx_conf}")" "${conf_dir}" "${scratch_dir}" |
       paste -sd ' ' -
@@ -1713,10 +2191,9 @@ main() {
     echo "Extra read-only paths exposed to the nginx sandbox: ${nginx_extra_read_paths}"
   fi
 
-  # `|| rc=$?`, not set +e / set -e: a set -e inside the callee would re-arm
-  # errexit and turn its "no change" return 1 into a silent exit here.
-  local on_deploy_rc=0
-  run_on_deploy || on_deploy_rc=$?
+  if hw_deploy_on_deploy_activation_needed "${on_deploy_rc}" "${scratch_dir}/on-deploy-activation-pending"; then
+    on_deploy_changed=1
+  fi
   if ((web_ui_enabled)) && ((dry_run)); then
     # a dry run prints the on-deploy command without running it, so the bundle cannot have been built
     echo "DRY-RUN: would check that the web UI bundle is current after on-deploy"
@@ -1729,9 +2206,6 @@ main() {
     exit 1
   fi
 
-  grant_service_access
-
-  deployed_commit="$(git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || true)"
   expand_unit "${unit_template_dir}/home-warden-nginx.socket" "${system_unit_dir}/home-warden-nginx.socket"
   expand_unit "${unit_template_dir}/home-warden-nginx.service" "${system_unit_dir}/home-warden-nginx.service"
   install_ipv6_socket_dropins
@@ -1770,139 +2244,66 @@ main() {
       "${system_unit_dir}/home-warden-client-pki-crl.timer"
   fi
   expand_unit "${logrotate_template}" "${logrotate_dest}"
-  install_host_guard_library
-  install_preview_conf_path
-  install_preview_helper
-  install_sudoers
 
   if ((web_ui_enabled)); then
     expand_unit "${unit_template_dir}/home-warden.service" "${system_unit_dir}/home-warden.service"
   fi
 
-  mask_distro_nginx
-
-  run sudo systemctl daemon-reload
-  # Clears a StartLimitBurst= trip (or a socket failed by it) left over from
-  # a previous broken deploy, so the start below is not refused outright.
-  run sudo systemctl reset-failed home-warden-nginx.service home-warden-nginx.socket 2>/dev/null || true
-  if ((ipv6_socket_dropins_changed)); then
-    # A running socket keeps its old listeners until it restarts, and nginx
-    # only sees the new fds (and NGINX=) from a fresh start; both start again below.
-    echo "Stopping home-warden-nginx.service and home-warden-nginx.socket to apply the new sockets..."
-    run sudo systemctl stop home-warden-nginx.service home-warden-nginx.socket
+  if ((declared_dns_enabled)) && ((!declared_dns_activate)); then
+    echo "DECLARED_DNS_ACTIVATE=0: declared-dns units installed but left inactive (enable at cutover stage 5d)"
+  elif ((!declared_dns_enabled)) && [[ "${declared_dns_activate}" == "0" ]]; then
+    echo "DECLARED_DNS_ACTIVATE=0: leftover declared-dns writers will be stopped if they are installed"
   fi
-  run sudo systemctl enable --now home-warden-nginx.socket
-  # Enabled (not just started below): nginx is then up right after a boot,
-  # not only once the first connection reaches the socket.
-  run sudo systemctl enable home-warden-nginx.service
-  run sudo systemctl enable --now home-warden-certbot.timer
-  run sudo systemctl enable --now home-warden-reload.path
-  if ((reload_watch_dropin_changed)); then
-    # Re-arms the watches from the new drop-in; a path unit start never fires the service.
-    run sudo systemctl restart home-warden-reload.path
-  fi
-  if ((pdns_enabled)); then
-    run sudo systemctl enable --now home-warden-pdns-reload.path
-    if ((pdns_dropin_changed)); then
-      run sudo systemctl try-restart pdns.service
-    fi
-  fi
-  if ((resolved_dropin_changed)); then
-    run sudo systemctl restart systemd-resolved.service
-  fi
-  run sudo systemctl enable --now home-warden-healthcheck.timer
-  run sudo systemctl enable --now home-warden-dynamic-dns.timer
-  if ((catalog_heal_enabled)); then
-    run sudo systemctl enable --now home-warden-catalog-heal.timer
-  fi
-  if ((infra_health_enabled)); then
-    run sudo systemctl enable --now home-warden-infra-health.timer
-  fi
-  if ((declared_dns_enabled)); then
-    if ((declared_dns_activate)); then
-      run sudo systemctl enable --now home-warden-declared-dns.path
-      run sudo systemctl enable --now home-warden-declared-dns.timer
-    else
-      # Install-without-activation: cutover replacement until stage 5d. disable --now
-      # clears a prior enable so a re-run cannot leave a dual writer during confirm_running.
-      # Units were just expanded and daemon-reloaded above — propagate shutdown failures
-      # rather than claiming inactive while a writer is still running.
-      echo "DECLARED_DNS_ACTIVATE=0: declared-dns units installed but left inactive (enable at cutover stage 5d)"
-      run sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
-      run sudo systemctl stop home-warden-declared-dns.service
-    fi
-  elif [[ "${declared_dns_activate}" == "0" ]]; then
-    # A prior DECLARED_DNS_FILE override may have left writers enabled; stop them even when
-    # this run finds no declared file and skips unit install (skip units that are not installed).
-    if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 ||
-      systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then
-      echo "DECLARED_DNS_ACTIVATE=0: stopping leftover declared-dns writers (no declared file this run)"
-      run sudo systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
-      run sudo systemctl stop home-warden-declared-dns.service
-    fi
-  fi
-  if ((client_pki_crl_enabled)); then
-    run sudo systemctl enable --now home-warden-client-pki-crl.timer
-  fi
-  if ((web_ui_enabled)); then
-    # restart, not just enable --now: a unit already running keeps the code and environment it started with
-    run sudo systemctl enable home-warden.service
-    run sudo systemctl restart home-warden.service
-  elif systemctl is-enabled --quiet home-warden.service 2>/dev/null ||
-    systemctl is-active --quiet home-warden.service 2>/dev/null; then
-    # enabled and active are independent: a unit disabled without --now can still be running
+  if ((!web_ui_enabled)) && {
+    systemctl is-enabled --quiet home-warden.service 2>/dev/null ||
+      systemctl is-active --quiet home-warden.service 2>/dev/null
+  }; then
     echo "no web UI fqdn set in ${home_warden_config_path}: stopping home-warden.service"
-    run sudo systemctl disable --now home-warden.service 2>/dev/null || true
   fi
 
-  if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
-    if ((on_deploy_rc == 0)); then
-      # restart (not reload): unit Environment=DEPLOYED_COMMIT=… only refreshes on a new process
-      echo "Restarting home-warden-nginx.service (on-deploy changed)..."
-      run sudo systemctl restart home-warden-nginx.service
-    elif nginx_conf_changed; then
-      # a HUP reload re-reads the file nginx was started with, so a changed -c path (and the sandbox binds
-      # derived from it) only takes effect on a restart, even when the deployed commit did not change
-      echo "Restarting home-warden-nginx.service (nginx runs ${home_nginx_conf} now, was $(nginx_master_conf))..."
-      run sudo systemctl restart home-warden-nginx.service
-    elif [[ "$(nginx_master_ids)" != "$(service_account_ids)" ]]; then
-      echo "Restarting home-warden-nginx.service (nginx not yet running as ${service_user}:${service_group})..."
-      run sudo systemctl restart home-warden-nginx.service
-    fi
+  local nginx_conf_changed_flag=0
+  if nginx_conf_changed; then
+    nginx_conf_changed_flag=1
+  fi
+  if [[ "$(nginx_master_ids)" != "$(service_account_ids)" ]]; then
+    nginx_account_changed=1
+  fi
+
+  if ((dry_run)); then
+    echo "DRY-RUN: would apply the staged deploy through ${deploy_helper_dest}"
   else
-    echo "Starting home-warden-nginx.service..."
-    run sudo systemctl start home-warden-nginx.service
-  fi
-
-  if ((dry_run == 0)); then
-    confirm_running
+    write_deploy_plan "${nginx_conf_changed_flag}"
+    run_deploy_helper apply
+    rm -f -- "${scratch_dir}/on-deploy-activation-pending"
     # the sockets and the service now match this config: clear the reload script's "listen directives changed" warning
-    # sudo like validate_nginx_config: the served config reads privileged paths (certs); never abort setup over this
-    if ! sudo nginx -p "${scratch_dir}/" -T -c "${home_nginx_conf}" 2>/dev/null | hw_nginx_record_listens "${scratch_dir}"; then
+    if ! hw_nginx_record_listens "${scratch_dir}" <"${stage_dir}/nginx.dump"; then
       echo "WARN: could not record the nginx listen fingerprint; the reload script will keep warning about changed listens" >&2
     fi
   fi
-  remove_legacy_service_account
+  if ((install_sudoers)); then
+    remove_legacy_service_account
+  fi
 
   echo
+  echo "journalctl for these system units needs membership in systemd-journal, or sudo."
   echo "Follow logs:"
-  echo "  tail --follow=name --retry ${scratch_dir}/home-warden.log"
+  echo "  journalctl --unit=home-warden-nginx.service --follow"
   echo "  tail --follow=name --retry ${scratch_dir}/logs/error.log"
   echo "  tail --follow=name --retry ${scratch_dir}/logs/access.log"
-  echo "  tail --follow=name --retry ${scratch_dir}/cert-renewer.log"
-  echo "  tail --follow=name --retry ${scratch_dir}/nginx-test-and-reload.log"
-  echo "  tail --follow=name --retry ${scratch_dir}/healthcheck.log"
+  echo "  journalctl --unit=home-warden-certbot.service --follow"
+  echo "  journalctl --unit=home-warden-reload.service --follow"
+  echo "  journalctl --unit=home-warden-healthcheck.service --follow"
   if ((catalog_heal_enabled)); then
-    echo "  tail --follow=name --retry ${scratch_dir}/catalog-heal.log"
+    echo "  journalctl --unit=home-warden-catalog-heal.service --follow"
   fi
   if ((infra_health_enabled)); then
-    echo "  tail --follow=name --retry ${scratch_dir}/infra-health.log"
+    echo "  journalctl --unit=home-warden-infra-health.service --follow"
   fi
   if ((declared_dns_enabled)); then
-    echo "  tail --follow=name --retry ${scratch_dir}/declared-dns.log"
+    echo "  journalctl --unit=home-warden-declared-dns.service --follow"
   fi
   if ((client_pki_crl_enabled)); then
-    echo "  tail --follow=name --retry ${scratch_dir}/client-pki-crl.log"
+    echo "  journalctl --unit=home-warden-client-pki-crl.service --follow"
   fi
   echo "Certbot timer:     systemctl list-timers home-warden-certbot.timer"
   echo "Manual renew:      sudo systemctl start home-warden-certbot.service"

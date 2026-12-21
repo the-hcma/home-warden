@@ -4,13 +4,16 @@
 # Source template installed by scripts/setup-service as the root-owned
 # /usr/local/sbin/home-warden-nginx-test-candidate helper. The installed copy
 # reads the fixed preview config path from a root-owned marker file and accepts
-# no caller-controlled path.
+# no caller-controlled path. Validation reuses the installed reload checker so
+# nginx parses a root-owned snapshot as the operator, and this helper never
+# reloads the live service.
 
 set -euo pipefail
 
 readonly owner_home="@@OWNER_HOME@@"
 readonly host_guard_lib="@@HOST_GUARD_LIB@@"
 readonly preview_conf_path_file="@@PREVIEW_CONF_PATH_FILE@@"
+readonly reload_script="@@RELOAD_SCRIPT@@"
 
 usage() {
   echo "Usage: home-warden-nginx-test-candidate" >&2
@@ -46,19 +49,26 @@ if [[ -z "${preview_conf}" ]]; then
   exit 2
 fi
 
-if [[ ! -f "${preview_conf}" ]]; then
+if [[ ! -f "${preview_conf}" || -L "${preview_conf}" ]]; then
   echo "nginx-test-candidate: conf not found: ${preview_conf}" >&2
   exit 2
 fi
 
-nginx_bin="/usr/sbin/nginx"
-if [[ ! -x "${nginx_bin}" ]]; then
-  nginx_bin="$(command -v nginx 2>/dev/null || true)"
-fi
-if [[ -z "${nginx_bin}" ]]; then
-  echo "nginx-test-candidate: nginx binary not found" >&2
+preview_dir="$(dirname -- "${preview_conf}")"
+readonly preview_dir
+if [[ "$(basename -- "${preview_dir}")" != "web-ui-preview" ]]; then
+  echo "nginx-test-candidate: preview conf is outside web-ui-preview" >&2
   exit 2
 fi
-readonly nginx_bin
+scratch_dir="$(dirname -- "${preview_dir}")"
+readonly scratch_dir
 
-exec "${nginx_bin}" -t -c "${preview_conf}"
+if [[ ! -x "${reload_script}" || -L "${reload_script}" ]]; then
+  echo "nginx-test-candidate: reload validator is missing: ${reload_script}" >&2
+  exit 2
+fi
+
+export HOME_NGINX_CONF="${preview_conf}"
+export SCRATCH_DIR="${scratch_dir}"
+export HOME_WARDEN_NGINX_VALIDATE_ONLY=1
+exec "${reload_script}"

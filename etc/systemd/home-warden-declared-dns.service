@@ -53,5 +53,5 @@ ExecStart="@@REPO_DIR@@/scripts/declared-dns-sync" "@@DECLARED_DNS_FILE@@"
 # the timer forever.
 TimeoutStartSec=15min
 TimeoutStopSec=30s
-StandardOutput=append:@@SCRATCH_DIR@@/declared-dns.log
-StandardError=append:@@SCRATCH_DIR@@/declared-dns.log
+StandardOutput=journal
+StandardError=journal

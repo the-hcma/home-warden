@@ -31,7 +31,9 @@ NGINX_PREVIEW_CATALOG_CONF_NAME = "catalog.conf"
 NGINX_PREVIEW_CONF_NAME = "nginx.conf"
 NGINX_PREVIEW_DIR_NAME = "web-ui-preview"
 NGINX_PREVIEW_CONF_PATH_FILE = Path("/usr/local/etc/home-warden-preview-conf-path")
-NGINX_TIMEOUT_SECONDS = 15
+# Preview now snapshots the candidate and runs nginx -t as the operator.
+# Keep this under the usual 60s nginx proxy timeout, with room for Gixy after it.
+NGINX_TIMEOUT_SECONDS = 30
 NGINX_TEST_HELPER = Path("/usr/local/sbin/home-warden-nginx-test-candidate")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

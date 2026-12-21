@@ -6,9 +6,8 @@
 # only *creation* sets the owner — a later root-run `-t` just truncates an
 # existing file and keeps root ownership. Several call sites run `nginx -t` as
 # root against the same ${scratch_dir}/logs/nginx.pid the live, unprivileged
-# home-warden-nginx.service writes on every start: scripts/setup-service's
-# validate_nginx_config, scripts/on-deploy's sudo -n nginx -t, and
-# home-warden-reload.service's whole-process-as-root nginx -t (via
+# home-warden-nginx.service writes on every start: the deploy helper's
+# nginx -T, and home-warden-reload.service's whole-process-as-root nginx -t (via
 # scripts/nginx-test-and-reload). Left root-owned, the next home-warden-nginx.service
 # start hits "permission denied" on its own pid file and crash-loops
 # (Restart=on-failure). Call this right after every such nginx -t succeeds.
@@ -18,19 +17,82 @@
 # the file goes back to OWNER:<group> with group write, <group> being the
 # service's Group= (defaults to OWNER when the service still runs as OWNER).
 
-# hw_fix_nginx_pid_ownership <scratch_dir> <owner> [group]
+# hw_fix_nginx_pid_ownership <scratch_dir> <owner> [group] [pid_file]
+# Refuses a symlink scratch directory, logs directory, or pid file: chown and
+# chmod follow a symlink and would change whatever it points at. The pid file
+# defaults to logs/nginx.pid and must stay under the scratch directory.
 hw_fix_nginx_pid_ownership() {
   local -r scratch_dir="$1"
   local -r owner="$2"
   local -r group="${3:-$2}"
-  local -r pid_file="${scratch_dir}/logs/nginx.pid"
+  local -r logs_dir="${scratch_dir}/logs"
+  local pid_file="${4:-${logs_dir}/nginx.pid}"
+  local prefix=""
+  local segment=""
+  local -a repair=(python3 -I)
+  local -a segments=()
 
+  if [[ "${pid_file}" != /* ]]; then
+    pid_file="${scratch_dir}/${pid_file}"
+  fi
+  if [[ "${pid_file}" != "${scratch_dir}"/* ]]; then
+    echo "nginx-pid: refusing pid path outside scratch ${pid_file}" >&2
+    return 1
+  fi
+  if [[ -L "${scratch_dir}" || -L "${pid_file}" ]]; then
+    echo "nginx-pid: refusing symlink pid path ${pid_file}" >&2
+    return 1
+  fi
+  if [[ "${pid_file}" == "${logs_dir}/nginx.pid" && -L "${logs_dir}" ]]; then
+    echo "nginx-pid: refusing symlink pid path ${pid_file}" >&2
+    return 1
+  fi
   [[ -f "${pid_file}" ]] || return 0
-  if [[ "$(id -u)" -eq 0 ]]; then
-    chown "${owner}:${group}" "${pid_file}"
-    chmod 664 "${pid_file}"
-  else
-    sudo chown "${owner}:${group}" "${pid_file}"
-    sudo chmod 664 "${pid_file}"
+  # Recheck every parent immediately before the ownership change. A replaced
+  # parent would otherwise make chown follow a path the earlier check missed.
+  IFS=/ read -r -a segments <<<"${pid_file#/}"
+  for segment in "${segments[@]}"; do
+    prefix="${prefix}/${segment}"
+    if [[ -L "${prefix}" ]]; then
+      echo "nginx-pid: refusing symlink pid path ${pid_file}" >&2
+      return 1
+    fi
+  done
+  # Change the verified inode, not the path. A parent replaced after the
+  # symlink walk must not redirect the ownership change. When this process is
+  # not root, the same walk runs under sudo so the chown stays on that inode.
+  if [[ "$(id -u)" -ne 0 ]]; then
+    repair=(sudo python3 -I)
+  fi
+  if ! "${repair[@]}" - "${pid_file}" "${owner}" "${group}" <<'PY'
+import os
+import pwd
+import grp
+import stat
+import sys
+
+pid_file, owner, group = sys.argv[1], sys.argv[2], sys.argv[3]
+parts = [part for part in pid_file.split("/") if part]
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for part in parts[:-1]:
+        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = next_fd
+    file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("nginx-pid: pid path is not a regular file")
+        os.fchown(file_fd, pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid)
+        os.fchmod(file_fd, 0o664)
+    finally:
+        os.close(file_fd)
+finally:
+    os.close(dir_fd)
+PY
+  then
+    echo "nginx-pid: could not repair ${pid_file} on the verified inode" >&2
+    return 1
   fi
 }

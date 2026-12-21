@@ -40,5 +40,5 @@ ReadWritePaths="@@CLIENT_PKI_STORE@@" "@@SCRATCH_DIR@@"
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=10min
 TimeoutStopSec=2min
-StandardOutput=append:@@SCRATCH_DIR@@/client-pki-crl.log
-StandardError=append:@@SCRATCH_DIR@@/client-pki-crl.log
+StandardOutput=journal
+StandardError=journal

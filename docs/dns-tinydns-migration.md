@@ -117,7 +117,7 @@ Skipped (with a message, not an error) when `PDNS_ZONES_YAML` is unset and the d
 
 From then on, editing `zones.yml` triggers `scripts/pdns-test-and-reload`: an offline `dns-zones-yaml-check` gate (see that script, `app.dns_tinydns_convert.validate_zones_yaml_syntax` for the shape check, and `app.dns_zones_lint` for the record lint described under [Lint findings](#lint-findings)), then [`pdns_control reload`](https://doc.powerdns.com/authoritative/backends/geoip.html) — the documented way to make the GeoIP backend pick up a rewritten YAML file without a full restart. Note this calls `pdns_control reload` directly, **not** `systemctl reload pdns.service` — the distro-packaged unit doesn't implement systemd's reload verb at all ("Job type reload is not applicable for unit pdns.service").
 
-The reload unit runs as root (for `pdns_control`), but the syntax gate is a `uv run` in this repo, so the script drops to `OWNER` (the operator) via `runuser` for that step. `uv` is looked up in the operator's `~/.local/bin` (the astral.sh installer default) before the system `PATH`. After `pdns_control reload`, it runs `pdns_control rediscover`, then `pdns_control purge`. Reload rereads the YAML but not pdns's zone cache, the list of zones it is authoritative for, which pdns otherwise refreshes every `zone-cache-refresh-interval` seconds (default 300). Without `rediscover`, a new zone apex answers `REFUSED` and a removed one keeps answering until that refresh; both were confirmed on pdns 5.0.2 with the GeoIP backend (#145). The purge then drops the packet and negative caches, which reload also keeps, including a `REFUSED` cached before the rediscover.
+The reload unit runs as root (for `pdns_control`) with a system-only `PATH`, so an operator-writable `~/.local/bin` cannot replace `bash` or another command before the script starts. The syntax gate is a `uv run` in this repo, so the script drops to `OWNER` (the operator) via `runuser` for that step and only then adds `OWNER`'s `~/.local/bin` (the astral.sh installer default) ahead of the system `PATH`. After `pdns_control reload`, it runs `pdns_control rediscover`, then `pdns_control purge`. Reload rereads the YAML but not pdns's zone cache, the list of zones it is authoritative for, which pdns otherwise refreshes every `zone-cache-refresh-interval` seconds (default 300). Without `rediscover`, a new zone apex answers `REFUSED` and a removed one keeps answering until that refresh; both were confirmed on pdns 5.0.2 with the GeoIP backend (#145). The purge then drops the packet and negative caches, which reload also keeps, including a `REFUSED` cached before the rediscover.
 
 When `pdns-recursor.service` is installed and active, the same run then:
 
@@ -128,7 +128,7 @@ When `pdns-recursor.service` is installed and active, the same run then:
 
 So adding a new zone apex to `zones.yml` fails the reload unit until the recursor forwards it. Add the zone to the recursor's config, then touch `zones.yml` to rerun the check. `PDNS_RECURSOR_SERVICE`, `PDNS_RECURSOR_ADDRESS` and `PDNS_AUTH_FORWARDER` override the unit name, the probe address and the suggested forwarder. A host with no recursor installed skips these steps.
 
-Logs: `~/scratch/home-warden/pdns-test-and-reload.log`.
+Logs: `journalctl --unit=home-warden-pdns-reload.service` (needs membership in `systemd-journal`, or `sudo`).
 
 ## Host resolver
 
