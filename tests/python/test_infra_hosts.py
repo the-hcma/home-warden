@@ -1809,7 +1809,8 @@ def test_an_nginx_include_symlink_loop_fails_the_vpn_check(tmp_path: Path) -> No
     (conf / "loop-b.conf").symlink_to("loop-a.conf")
     _write(home, "nginx/conf/nginx.conf", "include loop-a.conf;\n" + NGINX)
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
-    assert status == "fail" and "cannot be resolved" in detail
+    # Python 3.12 raises on the loop (`cannot be resolved`); 3.13+ may not, and walk fails as `cannot be read`.
+    assert status == "fail" and ("cannot be resolved" in detail or "cannot be read" in detail)
 
 
 def test_a_trailing_nginx_backslash_keeps_the_next_line_deny(tmp_path: Path) -> None:
