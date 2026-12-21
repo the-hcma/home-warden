@@ -53,14 +53,18 @@ a host is adding a directory.
   whose directory is absent, is left alone. A wildcard include directory that cannot be listed fails the check,
   and so does an include path that cannot be examined or read, including a match that is a directory. A
   wildcard include does not list a directory that resolves outside the checkout.
-  `${...}` in a directive is text, not a
-  configuration block. An OpenVPN `#` or `;` comment starts only at the start of a token. An OpenVPN server
-  directory that cannot be listed, including a dangling directory symlink or a dangling
-  `openvpn-clients-servers` symlink, fails both VPN checks, and so does a
-  `.conf` path that is a dangling symlink or is not a file. A Postfix directory or `main.cf` that cannot be
-  examined, including a dangling symlink, or that is not a file, fails the VPN network check. A hostname
-  `fixed-address` is resolved only when `domains` in `dns/zones.yml` is a list.
-  A Postfix relay is checked only for the address families its `inet_protocols` enables.
+  `${...}` in a directive is text, not a configuration block. An OpenVPN `#` or `;` comment starts only at
+  the start of a token. A quoted OpenVPN option name or argument is the same token with the quotes removed
+  (`"server"`, `server "198.51.100.0" "255.255.255.0"`). An OpenVPN server directory that cannot be listed,
+  including a dangling directory symlink, a `server-at-<host>` path that is not a directory, or a dangling
+  `openvpn-clients-servers` symlink, fails both VPN checks, and so does a `.conf` path that is a dangling
+  symlink or is not a file. A Postfix directory, an intermediate `etc` or `etc/postfix` path, or `main.cf`
+  that cannot be examined, including a dangling symlink or a file where a directory is required, or that is
+  not a file, fails both relay checks. A DHCP `host` name may be double-quoted; the quotes are stripped
+  before matching `server-at-<host>/`. A hostname `fixed-address` is resolved only when `domains` in
+  `dns/zones.yml` is a list. A Postfix relay is checked only for the address families its `inet_protocols`
+  enables. `relays-agree` and `vpn-networks-agree` share the same in-scope Postfix host list (a hidden
+  `postfix/.…` name is skipped).
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
@@ -429,7 +433,7 @@ def _dhcp_vpn_scopes(
                 subnet_seen = False
                 subnet_shared = shared_depth[-1] if shared_depth else None
             elif kind == "host" and len(words) >= 2:
-                host_name = words[1]
+                host_name = words[1].strip("\"'")
                 addresses.setdefault(host_name, set())
             continue
         if terminator == "}":
@@ -555,7 +559,21 @@ def _in_scope_relays(home_dir: Path) -> tuple[list[str], list[str]]:
             continue
         if state != "dir":
             continue
-        main_cf = entry / "etc" / "postfix" / "main.cf"
+        chain = entry
+        chain_ok = True
+        for part in ("etc", "postfix"):
+            chain = chain / part
+            part_state = _path_state(chain)
+            if part_state == "missing" and not chain.is_symlink():
+                chain_ok = False
+                break
+            if part_state == "unreadable" or part_state == "missing" or part_state != "dir":
+                problems.append(f"{_relative(chain, home_dir)} cannot be examined")
+                chain_ok = False
+                break
+        if not chain_ok:
+            continue
+        main_cf = chain / "main.cf"
         main_state = _path_state(main_cf)
         if main_state == "missing":
             if main_cf.is_symlink():
@@ -1142,12 +1160,7 @@ def _resolved(value: str | None, settings: dict[str, str]) -> str | None:
 
 
 def _relays_agree(home_dir: Path, served: set[str], dhcp6_problem: str | None) -> AgreementResult:
-    hosts = sorted(
-        path.parent.parent.parent.name
-        for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
-        if (home_dir / "hosts" / path.parent.parent.parent.name).is_dir()
-    )
-    _scoped, relay_problems = _in_scope_relays(home_dir)
+    hosts, relay_problems = _in_scope_relays(home_dir)
     if not hosts:
         if relay_problems:
             return AgreementResult(CHECK_RELAYS, "; ".join(relay_problems), "fail")
@@ -1239,7 +1252,7 @@ def _search_lists(data: object, seen: set[int]) -> list[list[str]]:
 
 
 def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
-    servers: list[tuple[Path, str]] = []
+    servers: list[tuple[Path, str, list[list[str]]]] = []
     unreadable: list[str] = []
     for path in _vpn_server_files(home_dir, unreadable):
         text = _read(path)
@@ -1247,8 +1260,11 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
             text = re.sub(r"(?m)^([ \t]*)--", r"\1", text)  # OpenVPN accepts a leading -- on a directive in a file
         if text is None:
             unreadable.append(f"{_relative(path, home_dir)} cannot be read")
-        elif re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text):
-            servers.append((path, text))
+            continue
+        plain = _vpn_without_comments(text)
+        directives = [_vpn_tokens(line) for line in plain.splitlines() if line.strip()]
+        if any(tokens[:1] in (["server"], ["server-bridge"], ["server-ipv6"]) for tokens in directives):
+            servers.append((path, text, directives))
     if not servers and not unreadable:
         return AgreementResult(CHECK_VPN, "no OpenVPN server configuration exists", "skip")
     if view is None:
@@ -1269,20 +1285,35 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         problems.append(search_problem or "")
     if allowed is None:
         problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
-    for path, text in servers:
+    for path, text, directives in servers:
         name = _relative(path, home_dir)
         if re.search(r"""(?m)^[ \t]*push\s+["']dns\s""", text):
             problems.append(
                 f"{name} pushes a dns option, which this check does not read (and which overrides dhcp-option)"
             )
-        if re.search(r"(?m)^[ \t]*config\s", text):
+        if any(tokens[:1] == ["config"] for tokens in directives):
             problems.append(f"{name} has a config directive (an include), so its pushes are not all read")
-        plain = _vpn_without_comments(text)
-        bridge = re.search(r"(?m)^[ \t]*server-bridge(?:[ \t]+(\S+)(?:[ \t]+(\S+))?)?", plain)
-        bridges = list(
-            re.finditer(r"(?m)^[ \t]*server-bridge[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", plain)
-        )
-        if bridge and not bridges:
+        bridges: list[tuple[str, str, str, str]] = []
+        saw_bridge = False
+        saw_empty_server = False
+        specs: list[str] = []
+        for tokens in directives:
+            option = tokens[0] if tokens else ""
+            if option == "server":
+                if len(tokens) >= 3:
+                    specs.append(f"{tokens[1]}/{tokens[2]}")
+                else:
+                    saw_empty_server = True
+            elif option == "server-ipv6":
+                if len(tokens) >= 2:
+                    specs.append(tokens[1])
+                else:
+                    saw_empty_server = True
+            elif option == "server-bridge":
+                saw_bridge = True
+                if len(tokens) >= 5:
+                    bridges.append((tokens[1], tokens[2], tokens[3], tokens[4]))
+        if saw_bridge and not bridges:
             problems.append(f"{name} is a server-bridge with no client pool, so allow_from coverage is not checked")
         pushed_dns = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DNS\s+(\S+)\s*["']""", text)
         pushed_search = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)\s*["']""", text)
@@ -1293,15 +1324,13 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         if searches is not None and tuple(pushed_search) != searches:
             pushed = ", ".join(pushed_search) or "none"
             problems.append(f"{name} pushes the search list {pushed}, DHCP {', '.join(searches) or 'none'}")
-        specs = [f"{m.group(1)}/{m.group(2)}" for m in re.finditer(r"(?m)^[ \t]*server[ \t]+(\S+)[ \t]+(\S+)", plain)]
-        specs += re.findall(r"(?m)^[ \t]*server-ipv6[ \t]+(\S+)", plain)
-        for match in bridges:
-            pool = _vpn_bridge_pool(path, home_dir, match.group(1), match.group(2), match.group(3), match.group(4))
+        for bridge_net, bridge_mask, pool_start, pool_end in bridges:
+            pool = _vpn_bridge_pool(path, home_dir, bridge_net, bridge_mask, pool_start, pool_end)
             if isinstance(pool, str):
                 problems.append(pool)
                 continue
             specs.extend(str(network) for network in pool)
-        if not specs and re.search(r"(?m)^[ \t]*server(?:-ipv6)?[ \t]*$", text):
+        if not specs and saw_empty_server:
             problems.append(f"{name} has a server directive with no network, so allow_from coverage is not checked")
         if allowed is None:
             continue
@@ -1573,6 +1602,12 @@ def _vpn_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
             problems.append(f"{_relative(directory, home_dir)} cannot be listed")
             continue
         if state != "dir" or directory.name.startswith("."):
+            if (
+                state in {"file", "other"}
+                and directory.name.startswith("server-at-")
+                and directory.name != "server-at-"
+            ):
+                problems.append(f"{_relative(directory, home_dir)} cannot be listed")
             continue
         try:
             children = sorted(directory.iterdir())
@@ -1611,30 +1646,42 @@ def _vpn_server_networks(
         if text is None:
             problems.append(f"{_relative(path, home_dir)} cannot be read")
             continue
-        server_directive = re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text)
-        if re.search(r"(?m)^[ \t]*(?:client|tls-client)(?:\s|$)", text) and not server_directive:
+        directives = [_vpn_tokens(line) for line in text.splitlines() if line.strip()]
+        server_directive = any(tokens[:1] in (["server"], ["server-bridge"], ["server-ipv6"]) for tokens in directives)
+        if any(tokens[:1] in (["client"], ["tls-client"]) for tokens in directives) and not server_directive:
             continue
         server_file = _vpn_host(path) is not None or server_directive
-        if re.search(r"(?m)^[ \t]*config\s", text) and server_file:
+        if any(tokens[:1] == ["config"] for tokens in directives) and server_file:
             problems.append(
                 f"{_relative(path, home_dir)} has a config directive (an include), so its network is not read"
             )
             continue
         if not server_directive:
             continue
-        specs = [
-            f"{match.group(1)}/{match.group(2)}"
-            for match in re.finditer(r"(?m)^[ \t]*server[ \t]+(\S+)[ \t]+(\S+)", text)
-        ]
-        specs += re.findall(r"(?m)^[ \t]*server-ipv6[ \t]+(\S+)", text)
-        bridges = list(
-            re.finditer(r"(?m)^[ \t]*server-bridge[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", text)
-        )
-        bridge = re.search(r"(?m)^[ \t]*server-bridge(?:\s|$)", text)
-        if bridge and not bridges:
+        specs: list[str] = []
+        bridges: list[tuple[str, str, str, str]] = []
+        saw_bridge = False
+        saw_empty_server = False
+        for tokens in directives:
+            name = tokens[0] if tokens else ""
+            if name == "server":
+                if len(tokens) >= 3:
+                    specs.append(f"{tokens[1]}/{tokens[2]}")
+                else:
+                    saw_empty_server = True
+            elif name == "server-ipv6":
+                if len(tokens) >= 2:
+                    specs.append(tokens[1])
+                else:
+                    saw_empty_server = True
+            elif name == "server-bridge":
+                saw_bridge = True
+                if len(tokens) >= 5:
+                    bridges.append((tokens[1], tokens[2], tokens[3], tokens[4]))
+        if saw_bridge and not bridges:
             problems.append(f"{_relative(path, home_dir)} has a server-bridge with no client pool")
         if not specs and not bridges:
-            if not bridge:
+            if saw_empty_server or not saw_bridge:
                 problems.append(f"{_relative(path, home_dir)} has a server directive with no network")
             continue
         for spec in specs:
@@ -1642,13 +1689,53 @@ def _vpn_server_networks(
                 found.append((path, ipaddress.ip_network(spec, strict=False), True))
             except ValueError:
                 problems.append(f"{_relative(path, home_dir)} has a server directive ({spec}) that is not a network")
-        for match in bridges:
-            problem = _vpn_bridge_pool(path, home_dir, match.group(1), match.group(2), match.group(3), match.group(4))
+        for bridge_net, bridge_mask, pool_start, pool_end in bridges:
+            problem = _vpn_bridge_pool(path, home_dir, bridge_net, bridge_mask, pool_start, pool_end)
             if isinstance(problem, str):
                 problems.append(problem)
                 continue
             found.extend((path, network, False) for network in problem)
     return found, problems
+
+
+def _vpn_tokens(line: str) -> list[str]:
+    """OpenVPN tokens on one line, with surrounding quotes removed.
+
+    A double- or single-quoted string is one token. A backslash inside double quotes escapes the next character.
+    """
+    tokens: list[str] = []
+    current: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if quote == '"' and char == "\\" and index + 1 < len(line):
+                current.append(line[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+                index += 1
+                continue
+            current.append(char)
+            index += 1
+            continue
+        if char in " \t":
+            if current:
+                tokens.append("".join(current))
+                current = []
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    if current:
+        tokens.append("".join(current))
+    return tokens
 
 
 def _vpn_without_comments(text: str) -> str:

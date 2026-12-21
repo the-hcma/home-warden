@@ -2128,3 +2128,88 @@ def test_a_wildcard_nginx_include_does_not_list_outside_the_checkout(tmp_path: P
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "ok", detail
+
+
+def test_an_intermediate_postfix_path_that_cannot_be_examined_fails_both_relay_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    chain = home / "postfix" / "alpha" / "etc" / "postfix"
+    _remove_tree(chain)
+    chain.symlink_to("missing-dir")
+    results = _results(home)
+    for check in (CHECK_RELAYS, CHECK_VPN_NETWORKS):
+        status, detail = results[check]
+        assert status == "fail" and "postfix/alpha/etc/postfix" in detail and "cannot be examined" in detail
+
+    home = _home(tmp_path / "etc-file")
+    etc = home / "postfix" / "alpha" / "etc"
+    _remove_tree(etc)
+    etc.write_text("not a directory\n")
+    results = _results(home)
+    for check in (CHECK_RELAYS, CHECK_VPN_NETWORKS):
+        status, detail = results[check]
+        assert status == "fail" and "postfix/alpha/etc" in detail and "cannot be examined" in detail
+
+
+def test_relays_agree_skips_the_same_hidden_postfix_hosts_as_vpn_networks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/.old/chrony/home.conf", "allow 192.0.2.0/24\n")
+    _write(
+        home,
+        "postfix/.old/etc/postfix/main.cf",
+        MAIN_CF.replace("HOST", "old").replace(
+            "mynetworks = 127.0.0.0/8, 192.0.2.0/24, 198.51.100.0/24",
+            "mynetworks = 127.0.0.0/8",
+        ),
+    )
+    results = _results(home)
+    assert results[CHECK_RELAYS][0] == "ok", results[CHECK_RELAYS][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+
+
+def test_a_server_at_path_that_is_a_file_fails_both_vpn_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    site = home / "openvpn-clients-servers" / "server-at-site"
+    _remove_tree(site)
+    site.write_text("not a directory\n")
+    results = _results(home)
+    for check in (CHECK_VPN, CHECK_VPN_NETWORKS):
+        status, detail = results[check]
+        assert status == "fail" and "server-at-site" in detail and "cannot be listed" in detail
+
+
+def test_a_quoted_dhcp_host_name_matches_the_vpn_gateway(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
+        "option domain-name-servers 192.0.2.10, 192.0.2.20;\n"
+        'option domain-search "lan.example.test", "example.test";\n'
+        "subnet 192.0.2.0 netmask 255.255.255.0 {\n"
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
+        "}\n"
+        'host "site-0" {\nfixed-address 192.0.2.32;\n}\n'
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_quoted_openvpn_server_tokens_are_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    pushes = "\n".join(VPN.splitlines()[1:]) + "\n"
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        f'"server" 198.51.100.0 255.255.255.0\n{pushes}',
+    )
+    results = _results(home)
+    assert results[CHECK_VPN][0] == "ok", results[CHECK_VPN][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+
+    home = _home(tmp_path / "args")
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        f'server "198.51.100.0" "255.255.255.0"\n{pushes}',
+    )
+    results = _results(home)
+    assert results[CHECK_VPN][0] == "ok", results[CHECK_VPN][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
