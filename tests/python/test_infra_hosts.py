@@ -708,6 +708,21 @@ def test_a_vpn_network_missing_from_postfix_or_the_recursor_fails(tmp_path: Path
     assert status == "fail" and "allow_from" in detail and "198.51.100.0/24" in detail
 
 
+def test_vpn_networks_agree_when_no_in_scope_postfix_relay_exists(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        (home / "postfix" / host / "etc" / "postfix" / "main.cf").unlink()
+    results = _results(home)
+    status, detail = results[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    assert results[CHECK_RELAYS][0] == "skip"
+    _write(home, "postfix/old/etc/postfix/main.cf", "mynetworks = 127.0.0.0/8\n")
+    results = _results(home)
+    status, detail = results[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    assert results[CHECK_RELAYS][0] == "skip"
+
+
 def test_a_vpn_network_with_no_dhcp_route_or_the_wrong_gateway_fails(tmp_path: Path) -> None:
     home = _home(tmp_path)
     text = DHCP4.replace("option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n", "")

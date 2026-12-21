@@ -19,7 +19,8 @@ a host is adding a directory.
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
 - `vpn-networks-agree`: every client network an OpenVPN server hands out (`server`, `server-bridge` and `server-ipv6`)
   is permitted by every nginx access list that contains a `deny`, by `mynetworks` of each Postfix relay whose host has
-  a `hosts/<host>/` directory, and by the recursor's `allow_from`. nginx rules are read in order, so a `deny all` before
+  a `hosts/<host>/` directory (none of those relays is not a failure: `relays-agree` skips the same absence), and by the
+  recursor's `allow_from`. nginx rules are read in order, so a `deny all` before
   an `allow` does not count that allow. Each IPv4 VPN network is also a DHCP classless static route (option 121) in
   every subnet, via a `fixed-address` of the host named by `server-at-<host>/`. A subnet inherits that option from its
   `shared-network`, or from the global declaration, when it does not set one, wherever that declaration sits. A
@@ -907,8 +908,6 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
         if (home_dir / "hosts" / path.parent.parent.parent.name).is_dir()
     )
-    if not relays:
-        problems.append("no host under hosts/ has a postfix/<host>/etc/postfix/main.cf")
     relay_networks: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
     relay_ipv6: dict[str, bool] = {}
     for host in relays:
