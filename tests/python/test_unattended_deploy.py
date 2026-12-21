@@ -1354,6 +1354,16 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "protect_unit_environment_files" in helper
     assert "client_pki_store" in helper
     assert "thaw_nginx_scan\n  hw_fix_nginx_pid_ownership" in helper
+    assert "freeze_nginx_default_write_paths" in helper
+    assert "freeze_nginx_write_destination" in helper
+    assert "record_nginx_write_path" in helper
+    assert helper.index("refuse_nginx_default_temp_symlink\n  freeze_nginx_default_write_paths") < helper.index(
+        '"${nginx_bin}" -p "${plan_scratch_dir}/" -T -c "${plan_home_nginx_conf}"'
+    )
+    assert helper.index("freeze_nginx_default_write_paths\n  if ! dump=") < helper.index(
+        "thaw_nginx_scan\n  hw_fix_nginx_pid_ownership"
+    )
+    assert 'freeze_nginx_path "$(dirname -- "${path}")"' in helper
     assert "home-warden-deploy-transaction.lock" in setup
     assert "flock --exclusive --timeout 600" in setup
     assert "chmod 660" in setup

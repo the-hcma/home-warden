@@ -607,6 +607,8 @@ require_staged_identity() {
 snapshot_dir=""
 stage_frozen=0
 nginx_scan_frozen=()
+nginx_write_directives=()
+nginx_write_paths=()
 trap cleanup_snapshot EXIT
 snapshot_stage
 phase="$(hw_first_line "${snapshot_dir}/phase")"
@@ -725,6 +727,85 @@ if [[ ! -x "${nginx_bin}" ]]; then
 fi
 readonly nginx_bin
 
+# ensure_nginx_scratch_directory <path> — create each missing directory from the
+# scratch directory down to path. A symlink anywhere on that walk is refused, and
+# mkdir does not follow a final symlink.
+ensure_nginx_scratch_directory() {
+  local -r path="$1"
+  local current="${plan_scratch_dir}"
+  local rest=""
+  local segment=""
+
+  case "${path}" in
+    "${plan_scratch_dir}" | "${plan_scratch_dir}/"*) ;;
+    *)
+      echo "setup-service-apply: nginx write directory must stay under ${plan_scratch_dir}" >&2
+      exit 2
+      ;;
+  esac
+  if [[ -L "${plan_scratch_dir}" || ! -d "${plan_scratch_dir}" ]]; then
+    echo "setup-service-apply: refusing symlink or missing scratch directory ${plan_scratch_dir}" >&2
+    exit 2
+  fi
+  rest="${path#"${plan_scratch_dir}"}"
+  rest="${rest#/}"
+  while [[ -n "${rest}" ]]; do
+    segment="${rest%%/*}"
+    if [[ "${rest}" == "${segment}" ]]; then
+      rest=""
+    else
+      rest="${rest#*/}"
+    fi
+    current="${current}/${segment}"
+    if [[ -L "${current}" ]]; then
+      echo "setup-service-apply: refusing symlink nginx write directory ${current}" >&2
+      exit 2
+    fi
+    if [[ ! -e "${current}" ]]; then
+      if ! mkdir -- "${current}"; then
+        echo "setup-service-apply: could not create nginx write directory ${current}" >&2
+        exit 2
+      fi
+    fi
+    if [[ -L "${current}" || ! -d "${current}" ]]; then
+      echo "setup-service-apply: refusing nginx write directory ${current}" >&2
+      exit 2
+    fi
+  done
+}
+
+# freeze_nginx_default_write_paths — create missing scratch write destinations,
+# then freeze the directories that hold them. nginx -T must still write an
+# existing pid or log file, so those files themselves stay mutable. A frozen
+# parent cannot be replaced with a symlink before nginx opens the path.
+freeze_nginx_default_write_paths() {
+  local index=0
+  local name=""
+  local path=""
+
+  for name in client_body_temp fastcgi_temp logs proxy_temp scgi_temp uwsgi_temp; do
+    path="${plan_scratch_dir}/${name}"
+    if [[ -L "${path}" ]]; then
+      echo "setup-service-apply: refusing symlink nginx write directory ${path}" >&2
+      exit 2
+    fi
+    ensure_nginx_scratch_directory "${path}"
+  done
+  for ((index = 0; index < ${#nginx_write_paths[@]}; index++)); do
+    freeze_nginx_write_destination "${nginx_write_directives[index]}" "${nginx_write_paths[index]}"
+  done
+  freeze_nginx_ancestors "${plan_scratch_dir}"
+  freeze_nginx_path "${plan_scratch_dir}"
+  path="${plan_scratch_dir}/logs"
+  freeze_nginx_path "${path}"
+  for path in "${nginx_write_paths[@]}"; do
+    # Freeze the parent, not the destination. A temp or cache directory must
+    # stay mutable so nginx can create files inside it, and a pid or log file
+    # must stay writable.
+    freeze_nginx_path "$(dirname -- "${path}")"
+  done
+}
+
 # freeze_nginx_path <path> — freeze an operator-home path this run can replace.
 # Distro files stay untouched, and a flag that was already set is left alone.
 freeze_nginx_path() {
@@ -763,6 +844,40 @@ freeze_nginx_path() {
     exit 2
   fi
   nginx_scan_frozen+=("${path}")
+}
+
+# freeze_nginx_write_destination <directive> <path> — make sure the accepted
+# write path exists as the kind nginx will open, without following a symlink.
+# Missing parents are created before the scratch directory is frozen.
+freeze_nginx_write_destination() {
+  local -r directive="$1"
+  local -r path="$2"
+  local parent=""
+
+  if ! hw_deploy_path_symlink_free "${path}"; then
+    echo "setup-service-apply: refusing symlink nginx write path ${path}" >&2
+    exit 2
+  fi
+  case "${directive}" in
+    client_body_temp_path | fastcgi_cache_path | fastcgi_temp_path | proxy_cache_path | \
+      proxy_temp_path | scgi_cache_path | scgi_temp_path | uwsgi_cache_path | uwsgi_temp_path)
+      ensure_nginx_scratch_directory "${path}"
+      ;;
+    *)
+      parent="$(dirname -- "${path}")"
+      ensure_nginx_scratch_directory "${parent}"
+      if [[ ! -e "${path}" && ! -L "${path}" ]]; then
+        if ! (set -o noclobber && : >"${path}"); then
+          echo "setup-service-apply: could not create nginx write path ${path}" >&2
+          exit 2
+        fi
+      fi
+      if [[ -L "${path}" || ! -f "${path}" ]]; then
+        echo "setup-service-apply: refusing nginx write path ${path}" >&2
+        exit 2
+      fi
+      ;;
+  esac
 }
 
 # freeze_nginx_written_path <path> — freeze the include or module path as
@@ -961,6 +1076,51 @@ require_apply_dump_matches_plan() {
   fi
 }
 
+# record_nginx_write_path <statement> — remember a concrete pid, log, lock, temp,
+# or cache path the scan accepted. Off, stderr, memory, and syslog destinations
+# are not files under the scratch directory.
+record_nginx_write_path() {
+  local -r statement="$1"
+  local directive=""
+  local existing=""
+  local index=0
+  local path=""
+  local rest=""
+
+  directive="$(hw_deploy_nginx_unquote "${statement%%[[:space:]]*}")"
+  case "${directive}" in
+    pid | error_log | access_log | lock_file | client_body_temp_path | proxy_temp_path | \
+      fastcgi_temp_path | scgi_temp_path | uwsgi_temp_path | proxy_cache_path | \
+      fastcgi_cache_path | scgi_cache_path | uwsgi_cache_path) ;;
+    *) return 0 ;;
+  esac
+  rest="${statement#"${statement%%[[:space:]]*}"}"
+  rest="${rest#"${rest%%[![:space:]]*}"}"
+  path="$(hw_deploy_nginx_unquote "${rest%%[[:space:]]*}")"
+  if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then
+    return 0
+  fi
+  if [[ "${directive}" == "error_log" ]]; then
+    case "${path}" in
+      stderr | memory:* | syslog:*) return 0 ;;
+    esac
+  fi
+  if [[ "${directive}" == "access_log" && "${path}" == syslog:* ]]; then
+    return 0
+  fi
+  if [[ "${path}" != /* ]]; then
+    path="${plan_scratch_dir}/${path}"
+  fi
+  for ((index = 0; index < ${#nginx_write_paths[@]}; index++)); do
+    existing="${nginx_write_paths[index]}"
+    if [[ "${existing}" == "${path}" && "${nginx_write_directives[index]}" == "${directive}" ]]; then
+      return 0
+    fi
+  done
+  nginx_write_directives+=("${directive}")
+  nginx_write_paths+=("${path}")
+}
+
 # require_nginx_write_path <statement> <file> — pid, log, temp, and cache paths
 # that nginx -T opens as root must stay under the scratch directory, and an
 # existing path must not be a symlink. A user directive must name the planned
@@ -977,6 +1137,7 @@ require_nginx_write_path() {
     echo "setup-service-apply: nginx user in ${file} must be ${plan_service_user}" >&2
     exit 2
   fi
+  record_nginx_write_path "${statement}"
 }
 
 refuse_nginx_default_temp_symlink() {
@@ -997,6 +1158,7 @@ validate_nginx() {
 
   refuse_nginx_module_load
   refuse_nginx_default_temp_symlink
+  freeze_nginx_default_write_paths
   if ! dump="$("${nginx_bin}" -p "${plan_scratch_dir}/" -T -c "${plan_home_nginx_conf}")"; then
     echo "setup-service-apply: nginx -t failed — refusing to install" >&2
     exit 1
