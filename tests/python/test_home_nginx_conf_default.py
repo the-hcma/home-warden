@@ -114,7 +114,8 @@ def test_the_conf_path_check_runs_before_the_account_check_in_the_restart_block(
     helper = (ROOT / "scripts/setup-service-apply").read_text()
     assert setup.index("if nginx_conf_changed; then") < setup.index('if [[ "$(nginx_master_ids)"')
     block = helper[helper.index("if systemctl is-active --quiet home-warden-nginx.service") :]
-    assert "elif flag nginx_conf_changed || flag nginx_account_changed; then" in block
+    assert block.index("if flag nginx_conf_changed; then") < block.index("if flag nginx_account_changed; then")
+    assert 'hw_deploy_nginx_restart_needed "${on_deploy_changed}" "${conf_changed}" "${account_changed}"' in block
     assert "systemctl restart home-warden-nginx.service" in block
 
 
