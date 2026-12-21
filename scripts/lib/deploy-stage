@@ -306,6 +306,23 @@ hw_deploy_nginx_each_statement() {
   [[ -z "${trimmed}" ]] || return 1
 }
 
+# hw_deploy_nginx_restart_needed — 0 when active nginx must restart.
+# Arguments: on-deploy-changed, conf-changed, account-changed, installed commit,
+# running commit. A same-commit retry can report no on-deploy change while the
+# running process still carries the previous DEPLOYED_COMMIT.
+hw_deploy_nginx_restart_needed() {
+  local -r on_deploy_changed="${1:-}"
+  local -r conf_changed="${2:-}"
+  local -r account_changed="${3:-}"
+  local -r installed_commit="${4:-}"
+  local -r running_commit="${5:-}"
+
+  if [[ "${on_deploy_changed}" == "1" || "${conf_changed}" == "1" || "${account_changed}" == "1" ]]; then
+    return 0
+  fi
+  [[ -n "${installed_commit}" && "${running_commit}" != "${installed_commit}" ]]
+}
+
 # hw_deploy_nginx_write_path_ok <statement> <scratch-dir> — 0 when the statement
 # is not a pid or log directive, or when that path stays under the scratch
 # directory and is not a symlink. Relative paths resolve against the scratch
@@ -336,6 +353,20 @@ hw_deploy_nginx_write_path_ok() {
   hw_deploy_abs_path_ok "${path}" || return 1
   [[ "${path}" == "${scratch_dir}"/* ]] || return 1
   hw_deploy_path_symlink_free "${path}"
+}
+
+# hw_deploy_on_deploy_activation_needed <on-deploy-rc> <marker> — 0 when this
+# deploy, or an earlier deploy whose apply has not succeeded, still needs nginx
+# restarted. on-deploy records the commit before validation, so a retry at that
+# commit returns 1 while the marker remains.
+hw_deploy_on_deploy_activation_needed() {
+  local -r on_deploy_rc="${1:-}"
+  local -r marker="${2:-}"
+
+  if [[ "${on_deploy_rc}" == "0" ]]; then
+    return 0
+  fi
+  [[ -e "${marker}" || -L "${marker}" ]]
 }
 
 # hw_deploy_only_exec_start <file> — 0 when the unit names no Exec directive other than ExecStart.

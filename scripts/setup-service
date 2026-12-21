@@ -1940,6 +1940,11 @@ main() {
   # errexit and turn its "no change" return 1 into a silent exit here.
   local on_deploy_rc=0
   run_on_deploy || on_deploy_rc=$?
+  if ((on_deploy_rc == 0)) && ((!dry_run)); then
+    # on-deploy records the commit before nginx validation. Keep this marker
+    # until apply succeeds so a same-commit retry still restarts nginx.
+    printf 'pending\n' >"${scratch_dir}/on-deploy-activation-pending"
+  fi
   validate_nginx_config
   if ((client_pki_crl_enabled)) && client_pki_key_is_encrypted && ! client_pki_key_secret_exists; then
     echo "WARNING: the client CA key is encrypted but ${client_pki_key_secret} is missing or unreadable (is its directory traversable?) —" \
@@ -1954,14 +1959,7 @@ main() {
     echo "Extra read-only paths exposed to the nginx sandbox: ${nginx_extra_read_paths}"
   fi
 
-  if ((on_deploy_rc == 0)); then
-    on_deploy_changed=1
-    if ((!dry_run)); then
-      # on-deploy records the commit before nginx validation. Keep this marker
-      # until apply succeeds so a same-commit retry still restarts nginx.
-      printf 'pending\n' >"${scratch_dir}/on-deploy-activation-pending"
-    fi
-  elif [[ -e "${scratch_dir}/on-deploy-activation-pending" || -L "${scratch_dir}/on-deploy-activation-pending" ]]; then
+  if hw_deploy_on_deploy_activation_needed "${on_deploy_rc}" "${scratch_dir}/on-deploy-activation-pending"; then
     on_deploy_changed=1
   fi
   if ((web_ui_enabled)) && ((dry_run)); then

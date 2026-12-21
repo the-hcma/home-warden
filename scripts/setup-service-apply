@@ -865,6 +865,8 @@ clear_pending_activation() {
 }
 
 apply_units() {
+  local account_changed=0
+  local conf_changed=0
   local installed_commit=""
   local main_pid=""
   local on_deploy_changed=0
@@ -942,8 +944,16 @@ apply_units() {
     if [[ -n "${main_pid}" && "${main_pid}" != 0 && -r "/proc/${main_pid}/environ" ]]; then
       running_commit="$(hw_deploy_proc_environ_value "/proc/${main_pid}/environ" DEPLOYED_COMMIT || true)"
     fi
-    if ((on_deploy_changed)) || flag nginx_conf_changed || flag nginx_account_changed ||
-      [[ -n "${installed_commit}" && "${running_commit}" != "${installed_commit}" ]]; then
+    conf_changed=0
+    account_changed=0
+    if flag nginx_conf_changed; then
+      conf_changed=1
+    fi
+    if flag nginx_account_changed; then
+      account_changed=1
+    fi
+    if hw_deploy_nginx_restart_needed "${on_deploy_changed}" "${conf_changed}" "${account_changed}" \
+      "${installed_commit}" "${running_commit}"; then
       systemctl restart home-warden-nginx.service
     fi
   else

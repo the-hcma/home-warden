@@ -577,6 +577,27 @@ def test_timer_and_path_units_must_name_the_matching_service() -> None:
     assert bash(f'hw_deploy_timer_path_unit_ok "{path}" home-warden-healthcheck.service').returncode != 0
 
 
+def test_nginx_restart_follows_deploy_flags_and_the_running_commit() -> None:
+    assert bash("hw_deploy_nginx_restart_needed 0 0 0 abc123 abc123").returncode != 0
+    assert bash("hw_deploy_nginx_restart_needed 1 0 0 abc123 abc123").returncode == 0
+    assert bash("hw_deploy_nginx_restart_needed 0 1 0 abc123 abc123").returncode == 0
+    assert bash("hw_deploy_nginx_restart_needed 0 0 1 abc123 abc123").returncode == 0
+    assert bash("hw_deploy_nginx_restart_needed 0 0 0 def456 abc123").returncode == 0
+    assert bash('hw_deploy_nginx_restart_needed 0 0 0 def456 ""').returncode == 0
+    assert bash('hw_deploy_nginx_restart_needed 0 0 0 "" abc123').returncode != 0
+
+
+def test_on_deploy_activation_stays_pending_until_apply_succeeds(tmp_path: Path) -> None:
+    marker = Path(os.path.realpath(tmp_path)) / "on-deploy-activation-pending"
+    assert bash(f'hw_deploy_on_deploy_activation_needed 0 "{marker}"').returncode == 0
+    assert bash(f'hw_deploy_on_deploy_activation_needed 1 "{marker}"').returncode != 0
+    marker.write_text("pending\n")
+    assert bash(f'hw_deploy_on_deploy_activation_needed 1 "{marker}"').returncode == 0
+    marker.unlink()
+    marker.symlink_to(tmp_path / "missing-target")
+    assert bash(f'hw_deploy_on_deploy_activation_needed 1 "{marker}"').returncode == 0
+
+
 def test_deployed_commit_is_read_from_the_unit_and_the_process_environment(tmp_path: Path) -> None:
     unit = _write(
         tmp_path / "nginx.service",
@@ -603,6 +624,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "hw_deploy_logrotate_stanza_ok" in helper
     assert "hw_deploy_timer_path_unit_ok" in helper
     assert "hw_deploy_environment_value" in helper
+    assert "hw_deploy_nginx_restart_needed" in helper
     assert "chgrp --no-dereference" in helper
     assert "chmod --no-dereference" in helper
     assert "@@STAGE_PATH_FILE@@" in helper
@@ -627,7 +649,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "is not a locked system account" in helper
     setup = SETUP_SERVICE.read_text()
     assert "is not a locked system account" in setup
-    assert setup.index("run_on_deploy || on_deploy_rc=$?") < setup.index("validate_nginx_config\n")
+    assert setup.index("run_on_deploy || on_deploy_rc=$?") < setup.index(
+        '>"${scratch_dir}/on-deploy-activation-pending"'
+    )
+    assert setup.index('>"${scratch_dir}/on-deploy-activation-pending"') < setup.index("validate_nginx_config\n")
+    assert "hw_deploy_on_deploy_activation_needed" in setup
     assert 'realpath --canonicalize-missing "${scratch_dir}"' in setup
     assert 'realpath --canonicalize-missing "${conf_dir}"' in setup
     assert 'realpath --canonicalize-missing "${resolved}"' in setup
@@ -637,4 +663,4 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"' in setup
     assert "s|@@DEPLOY_HELPER@@|${deploy_helper_dest}|g" in setup
     assert "stage_dir=${stage_dir}" in setup
-    assert "on-deploy-activation-pending" in setup
+    assert 'rm -f -- "${scratch_dir}/on-deploy-activation-pending"' in setup
