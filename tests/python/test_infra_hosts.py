@@ -1646,3 +1646,80 @@ def test_a_non_list_domains_value_does_not_abort_the_vpn_check(tmp_path: Path) -
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "site" in detail
+
+
+def test_a_main_cf_that_is_not_a_file_fails_the_vpn_network_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    main_cf = home / "postfix" / "alpha" / "etc" / "postfix" / "main.cf"
+    main_cf.unlink()
+    main_cf.mkdir()
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "main.cf" in detail and "cannot be read" in detail
+
+
+def test_a_file_beside_a_wildcard_include_directory_is_skipped(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "nginx/conf/vhosts/README", "not a vhost\n")
+    _write(
+        home,
+        "nginx/conf/vhosts/a/site.conf",
+        "allow 192.0.2.0/24;\nallow 198.51.100.0/24;\ndeny all;\n",
+    )
+    _write(home, "nginx/conf/nginx.conf", "server {\n    include vhosts/*/*.conf;\n}\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_dangling_openvpn_config_symlink_fails_both_vpn_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    conf = home / "openvpn-clients-servers" / "server-at-site" / "a-server.conf"
+    conf.unlink()
+    conf.symlink_to("missing.conf")
+    results = _results(home)
+    for check in (CHECK_VPN, CHECK_VPN_NETWORKS):
+        status, detail = results[check]
+        assert status == "fail" and "a-server.conf" in detail and "cannot be read" in detail
+
+
+def test_a_server_bridge_trailing_comment_is_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    pool = "server-bridge 192.0.2.1 255.255.255.0 192.0.2.100 192.0.2.200"
+    rest = "\n".join(VPN.splitlines()[1:])
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", f"{pool} # LAN pool\n{rest}\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", f"{pool} ; LAN pool\n{rest}\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    glued = "server-bridge 192.0.2.1 255.255.255.0 192.0.2.100 192.0.2.200#LAN"
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", f"{glued}\n{rest}\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "server-bridge pool" in detail
+
+
+def test_an_nginx_entry_symlink_outside_the_checkout_fails_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path / "home")
+    outside = tmp_path / "outside.conf"
+    outside.write_text("server {\n    deny all;\n}\n")
+    entry = home / "nginx" / "conf" / "nginx.conf"
+    entry.unlink()
+    entry.symlink_to(outside)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "outside the checkout" in detail
+    entry.unlink()
+    (home / "nginx" / "conf" / "real.conf").write_text(NGINX)
+    entry.symlink_to("real.conf")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_bridge_only_vpn_does_not_require_the_classless_route_binding(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    bridge = "server-bridge 192.0.2.1 255.255.255.0 192.0.2.100 192.0.2.200\n" + "\n".join(VPN.splitlines()[1:]) + "\n"
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", bridge)
+    (home / "dhcp" / "dhcpd.conf").write_text(DHCP4.replace("code 121", "code 249"))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "option 121" in detail

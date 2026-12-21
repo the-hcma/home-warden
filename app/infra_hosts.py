@@ -28,30 +28,33 @@ a host is adding a directory.
   `deny` replaces the inherited list even when it is the only rule in the block. Each routed IPv4 VPN network is also
   a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of the host named by
   `server-at-<host>/` that lies on that subnet. A bridge client pool is on the bridged LAN, so it needs no such
-  route. The name must already be bound, at global scope, to option code 121 as an array of 8-bit integers; dhcpd
-  4.4.3 accepts that declaration with or without spaces around `=`, rejects the name until that definition, and a
-  later definition replaces an earlier one. A subnet inherits that option from its `shared-network`, or from the
-  global declaration, when it does not set one, wherever that declaration sits. A commented nginx line is not an
-  allow. A `#` or an opening quote starts only at a token boundary, so `foo#bar` and `it's` stay one token. A newline
-  starts a new token unless a quoted string is still open. Quote state continues across lines. A quoted directive or
-  block name is the same directive. A backslash keeps the next character inside a quoted nginx string. A relative
-  nginx `include` is resolved from `nginx/conf` and read in
-  the block that includes it; an include outside the checkout is left alone. A wildcard include expands `*`, `?` and
-  `[` only in the include pattern, and a component that does not start with a dot does not match a hidden name. A
-  pattern that matches nothing, including one whose directory is absent, is left alone. A wildcard include directory
-  that cannot be listed fails the check, and so does an include
-  path that cannot be examined or read. `${...}` in a directive is text, not a configuration block. An OpenVPN
-  server directory that cannot be listed fails both VPN checks. A Postfix directory or `main.cf` that cannot be
-  examined fails the VPN network check. A hostname `fixed-address` is resolved only when `domains` in
-  `dns/zones.yml` is a list. A Postfix relay is checked only for the address families its `inet_protocols` enables.
+  route, and the classless-route declaration is checked only when a routed IPv4 network exists. The name must
+  already be bound, at global scope, to option code 121 as an array of 8-bit integers; dhcpd 4.4.3 accepts that
+  declaration with or without spaces around `=`, rejects the name until that definition, and a later definition
+  replaces an earlier one. A subnet inherits that option from its `shared-network`, or from the global declaration,
+  when it does not set one, wherever that declaration sits. A commented nginx line is not an allow. A `#` or an
+  opening quote starts only at a token boundary, so `foo#bar` and `it's` stay one token. A newline starts a new
+  token unless a quoted string is still open. Quote state continues across lines. A quoted directive or block name
+  is the same directive. A backslash keeps the next character inside a quoted nginx string. A relative nginx
+  `include` is resolved from `nginx/conf` and read in the block that includes it; an include outside the checkout
+  is left alone. `nginx/conf/nginx.conf` itself must resolve inside the checkout. A wildcard include expands `*`,
+  `?` and `[` only in the include pattern, and a component that does not start with a dot does not match a hidden
+  name. A path that is not a directory is skipped when the pattern continues past it. A pattern that matches
+  nothing, including one whose directory is absent, is left alone. A wildcard include directory that cannot be
+  listed fails the check, and so does an include path that cannot be examined or read. `${...}` in a directive is
+  text, not a configuration block. An OpenVPN `#` or `;` comment starts only at the start of a token. An OpenVPN
+  server directory that cannot be listed fails both VPN checks, and so does a `.conf` path that is a dangling
+  symlink or is not a file. A Postfix directory or `main.cf` that cannot be examined, or that is not a file, fails
+  the VPN network check. A hostname `fixed-address` is resolved only when `domains` in `dns/zones.yml` is a list.
+  A Postfix relay is checked only for the address families its `inet_protocols` enables.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
 
 Each check is `ok`, `fail` or `skip` (no file of that kind exists, or DHCP, which they compare with, is not readable:
-`catalog-readable` has already failed on that). `vpn-networks-agree` fails, rather than skips, when OpenVPN servers
-exist and `dhcp/dhcpd.conf` cannot be read, because the route back to the VPN host cannot be checked. Read-only and
-offline.
+`catalog-readable` has already failed on that). `vpn-networks-agree` fails, rather than skips, when a routed IPv4
+VPN network exists and `dhcp/dhcpd.conf` cannot be read, because the route back to the VPN host cannot be checked.
+Read-only and offline.
 """
 
 from __future__ import annotations
@@ -523,8 +526,10 @@ def _in_scope_relays(home_dir: Path) -> tuple[list[str], list[str]]:
         if main_state == "unreadable":
             problems.append(f"postfix/{entry.name}/etc/postfix/main.cf cannot be examined")
             continue
-        if main_state == "file":
-            hosts.append(entry.name)
+        if main_state != "file":
+            problems.append(f"postfix/{entry.name}/etc/postfix/main.cf cannot be read")
+            continue
+        hosts.append(entry.name)
     return hosts, problems
 
 
@@ -688,6 +693,14 @@ def _nginx_deny_lists(
     if not _exists(root):
         problems.append("nginx/conf/nginx.conf does not exist")
         return [], problems
+    try:
+        inside = root.resolve().is_relative_to(home_dir.resolve())
+    except OSError:
+        problems.append("nginx/conf/nginx.conf cannot be resolved")
+        return [], problems
+    if not inside:
+        problems.append("nginx/conf/nginx.conf resolves outside the checkout")
+        return [], problems
     root_block: dict[str, object] = {
         "children": [],
         "rules": [],
@@ -714,8 +727,9 @@ def _nginx_directive(word: str) -> str:
 def _nginx_glob_matches(base: Path, pattern: str) -> list[Path]:
     """Paths matching an nginx include pattern. `base` and every literal component stay literal.
 
-    A missing directory, or a pattern that matches nothing, yields no paths. A directory that exists and cannot be
-    listed raises OSError, because an empty result would hide files nginx may still read.
+    A missing directory, or a pattern that matches nothing, yields no paths. A path that is not a directory is skipped
+    when the pattern continues past it, which nginx 1.28.3 also does. A directory that exists and cannot be listed
+    raises OSError, because an empty result would hide files nginx may still read.
     """
     parts = [part for part in pattern.split("/") if part not in ("", ".")]
     current = [Path("/")] if pattern.startswith("/") else [base]
@@ -736,7 +750,7 @@ def _nginx_glob_matches(base: Path, pattern: str) -> list[Path]:
                 continue
             try:
                 entries = list(directory.iterdir())
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 continue
             for entry in entries:
                 if entry.name.startswith(".") and not part.startswith("."):
@@ -1236,7 +1250,7 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
     allowed = _recursor_allow_from(home_dir / "dns" / "recursor.yml")
     if allowed is None:
         problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
-    dhcp = _read(home_dir / "dhcp" / "dhcpd.conf")
+    dhcp: str | None = None
     scopes: list[
         tuple[
             str,
@@ -1245,14 +1259,16 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         ]
     ] = []
     addresses: dict[str, set[str]] = {}
-    if dhcp is None:
-        problems.append("dhcp/dhcpd.conf cannot be read, so the VPN routes cannot be checked")
-    else:
-        scopes, addresses, route_problem = _dhcp_vpn_scopes(dhcp)
-        if route_problem:
-            problems.append(route_problem)
+    if any(routed and isinstance(network, ipaddress.IPv4Network) for _, network, routed in servers):
+        dhcp = _read(home_dir / "dhcp" / "dhcpd.conf")
+        if dhcp is None:
+            problems.append("dhcp/dhcpd.conf cannot be read, so the VPN routes cannot be checked")
         else:
-            addresses = _resolved_fixed_addresses(addresses, _zones_for_fixed_addresses(home_dir))
+            scopes, addresses, route_problem = _dhcp_vpn_scopes(dhcp)
+            if route_problem:
+                problems.append(route_problem)
+            else:
+                addresses = _resolved_fixed_addresses(addresses, _zones_for_fixed_addresses(home_dir))
     for path, network, routed in servers:
         name = _relative(path, home_dir)
         for where, rules in nginx_lists:
@@ -1407,8 +1423,11 @@ def _vpn_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
             if child_state == "unreadable":
                 problems.append(f"{_relative(child, home_dir)} cannot be examined")
                 continue
-            if child_state == "file":
+            if child_state == "file" or (child_state == "missing" and child.is_symlink()):
                 found.append(child)
+                continue
+            if child_state != "missing":
+                problems.append(f"{_relative(child, home_dir)} cannot be read")
     return found
 
 
@@ -1425,7 +1444,7 @@ def _vpn_server_networks(
     for path in _vpn_server_files(home_dir, problems):
         text = _read(path)
         if text is not None:
-            text = re.sub(r"(?m)^([ \t]*)--", r"\1", text)
+            text = _vpn_without_comments(re.sub(r"(?m)^([ \t]*)--", r"\1", text))
         if text is None:
             problems.append(f"{_relative(path, home_dir)} cannot be read")
             continue
@@ -1467,6 +1486,45 @@ def _vpn_server_networks(
                 continue
             found.extend((path, network, False) for network in problem)
     return found, problems
+
+
+def _vpn_without_comments(text: str) -> str:
+    """OpenVPN text with comments removed. `#` and `;` start a comment only at the start of a token.
+
+    OpenVPN 2.7.0 accepts `server-bridge 192.0.2.1 255.255.255.0 192.0.2.100 192.0.2.200 # LAN pool` and the same
+    line with `;`. A `#` glued to the last address is part of that address, and a quoted `#` is not a comment.
+    """
+    lines: list[str] = []
+    for line in text.splitlines():
+        quote = ""
+        boundary = True
+        cut = len(line)
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if quote:
+                if quote == '"' and char == "\\":
+                    index += 2
+                    boundary = False
+                    continue
+                if char == quote:
+                    quote = ""
+                index += 1
+                boundary = False
+                continue
+            if char in " \t":
+                boundary = True
+                index += 1
+                continue
+            if boundary and char in "#;":
+                cut = index
+                break
+            if boundary and char in "\"'":
+                quote = char
+            boundary = False
+            index += 1
+        lines.append(line[:cut])
+    return "\n".join(lines)
 
 
 def _without_nginx_comment(line: str, quote: str, boundary: bool) -> tuple[str, str, bool]:
