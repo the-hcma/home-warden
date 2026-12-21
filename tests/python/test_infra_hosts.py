@@ -369,7 +369,7 @@ def test_a_bridge_servers_explicit_network_is_checked_against_the_recursor(tmp_p
     bridge = "server-bridge 203.0.113.1 255.255.255.0 203.0.113.100 203.0.113.200\n" + VPN.split("\n", 1)[1]
     _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", bridge)
     status, detail = _results(home)[CHECK_VPN]
-    assert status == "fail" and "203.0.113.0/24" in detail
+    assert status == "fail" and "203.0.113.100" in detail
 
 
 def test_a_negated_recursor_entry_is_not_guessed_at(tmp_path: Path) -> None:
@@ -1723,3 +1723,90 @@ def test_a_bridge_only_vpn_does_not_require_the_classless_route_binding(tmp_path
     _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN)
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "option 121" in detail
+
+
+def test_an_escaped_nginx_space_does_not_hide_a_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    set $note x\\ #tag;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_an_escaped_nginx_brace_does_not_unbalance_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    set $note x\\{y;\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    set $note x\\{y;\n    allow 192.0.2.0/24;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_hash_after_a_braced_nginx_variable_does_not_hide_a_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    set $note ${host}#tag; deny all;\n    root /srv/www;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_hash_after_an_nginx_block_close_is_a_comment(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n}#tail\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_bridge_pool_in_the_recursor_passes_the_vpn_push_check(tmp_path: Path) -> None:
+    import ipaddress
+
+    home = _home(tmp_path)
+    bridge = "server-bridge 192.0.2.1 255.255.255.0 192.0.2.100 192.0.2.200\n" + "\n".join(VPN.splitlines()[1:]) + "\n"
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", bridge)
+    pool = list(
+        ipaddress.summarize_address_range(ipaddress.IPv4Address("192.0.2.100"), ipaddress.IPv4Address("192.0.2.200"))
+    )
+    allows = "".join(f"    - {network}\n" for network in pool)
+    _write(home, "dns/recursor.yml", "incoming:\n  allow_from:\n" + allows)
+    nginx = "server {\n" + "".join(f"    allow {network};\n" for network in pool) + "    deny all;\n}\n"
+    _write(home, "nginx/conf/nginx.conf", nginx)
+    networks = ", ".join(str(network) for network in pool)
+    for host in ("alpha", "beta"):
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            "myhostname = host.example.test\ninet_protocols = ipv4\n"
+            f"mynetworks = 127.0.0.0/8, {networks}\nrelayhost = [mail.example.test]:587\n",
+        )
+    results = _results(home)
+    assert results[CHECK_VPN][0] == "ok", results[CHECK_VPN][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+
+
+def test_an_nginx_include_symlink_loop_fails_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    conf = home / "nginx" / "conf"
+    (conf / "loop-a.conf").symlink_to("loop-b.conf")
+    (conf / "loop-b.conf").symlink_to("loop-a.conf")
+    _write(home, "nginx/conf/nginx.conf", "include loop-a.conf;\n" + NGINX)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "cannot be resolved" in detail

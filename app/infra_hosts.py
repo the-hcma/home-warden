@@ -16,7 +16,8 @@ a host is adding a directory.
   `ipv6`) has `mynetworks` entries that together cover every `subnet6` DHCP serves (any non-loopback, non-link-local
   IPv6 network, when DHCP declares none).
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
-  out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
+  out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`. A
+  `server-bridge` is checked as its client pool, the same network `vpn-networks-agree` uses.
 - `vpn-networks-agree`: every client network an OpenVPN server hands out (`server` and `server-ipv6`) and every
   `server-bridge` client pool is permitted by every nginx access list that contains a `deny`, by `mynetworks` of each
   Postfix relay whose host has a `hosts/<host>/` directory (none of those relays is not a failure: `relays-agree`
@@ -28,19 +29,23 @@ a host is adding a directory.
   `deny` replaces the inherited list even when it is the only rule in the block. Each routed IPv4 VPN network is also
   a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of the host named by
   `server-at-<host>/` that lies on that subnet. A bridge client pool is on the bridged LAN, so it needs no such
-  route, and the classless-route declaration is checked only when a routed IPv4 network exists. The name must
-  already be bound, at global scope, to option code 121 as an array of 8-bit integers; dhcpd 4.4.3 accepts that
-  declaration with or without spaces around `=`, rejects the name until that definition, and a later definition
-  replaces an earlier one. A subnet inherits that option from its `shared-network`, or from the global declaration,
-  when it does not set one, wherever that declaration sits. A commented nginx line is not an allow. A `#` or an
-  opening quote starts only at a token boundary, so `foo#bar` and `it's` stay one token. A newline starts a new
-  token unless a quoted string is still open. Quote state continues across lines. A quoted directive or block name
-  is the same directive. A backslash keeps the next character inside a quoted nginx string. A relative nginx
-  `include` is resolved from `nginx/conf` and read in the block that includes it; an include outside the checkout
-  is left alone. `nginx/conf/nginx.conf` itself must resolve inside the checkout. A wildcard include expands `*`,
-  `?` and `[` only in the include pattern, and a component that does not start with a dot does not match a hidden
-  name. A path that is not a directory is skipped when the pattern continues past it. A pattern that matches
-  nothing, including one whose directory is absent, is left alone. A wildcard include directory that cannot be
+  route, and the classless-route declaration is checked only when a routed IPv4 network exists. The recursor
+  check in `vpn-pushes-dhcp-settings` uses that same client pool. The name must already be bound, at global
+  scope, to option code 121 as an array of 8-bit integers; dhcpd 4.4.3 accepts that declaration with or without
+  spaces around `=`, rejects the name until that definition, and a later definition replaces an earlier one. A
+  subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set
+  one, wherever that declaration sits. A commented nginx line is not an allow. A `#` or an opening quote starts
+  only at a token boundary, so `foo#bar` and `it's` stay one token. A newline starts a new token unless a quoted
+  string is still open. Quote state continues across lines. A quoted directive or block name is the same
+  directive. A backslash keeps the next character inside the current nginx token, including outside quotes, so
+  an escaped space, `#`, `;`, `{` or `}` is not a delimiter. The `}` of `${...}` stays inside that token. A
+  relative nginx `include` is resolved from `nginx/conf` and read in the block that includes it; an include
+  outside the checkout is left alone. `nginx/conf/nginx.conf` itself must resolve inside the checkout. An
+  include path that cannot be resolved, including a symlink loop, fails the check. A wildcard include expands
+  `*`, `?` and `[` only in the include pattern, and a component that does not start with a dot does not match
+  a hidden name. A path that is not a directory is skipped when the pattern continues past it. A pattern that
+  matches nothing, including one whose directory is absent, is left alone. A wildcard include directory that
+  cannot be
   listed fails the check, and so does an include path that cannot be examined or read. `${...}` in a directive is
   text, not a configuration block. An OpenVPN `#` or `;` comment starts only at the start of a token. An OpenVPN
   server directory that cannot be listed fails both VPN checks, and so does a `.conf` path that is a dangling
@@ -585,7 +590,11 @@ def _nginx_deny_lists(
     problems: list[str] = []
 
     def walk(path: Path, blocks: list[dict[str, object]], active: set[Path]) -> None:
-        resolved = path.resolve()
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            problems.append(f"{_relative(path, home_dir)} cannot be resolved")
+            return
         if resolved in active:
             problems.append(f"{_relative(path, home_dir)} is included in a cycle, so its allow lists are not checked")
             return
@@ -695,7 +704,7 @@ def _nginx_deny_lists(
         return [], problems
     try:
         inside = root.resolve().is_relative_to(home_dir.resolve())
-    except OSError:
+    except (OSError, RuntimeError):
         problems.append("nginx/conf/nginx.conf cannot be resolved")
         return [], problems
     if not inside:
@@ -786,7 +795,7 @@ def _nginx_include(
         for match in matches:
             try:
                 inside = match.resolve().is_relative_to(home_dir.resolve())
-            except OSError:
+            except (OSError, RuntimeError):
                 problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be resolved")
                 return
             if not inside:
@@ -803,7 +812,7 @@ def _nginx_include(
         return
     try:
         inside = pattern.resolve().is_relative_to(home_dir.resolve())
-    except OSError:
+    except (OSError, RuntimeError):
         problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be resolved")
         return
     if inside:
@@ -837,8 +846,8 @@ def _nginx_pattern_inside(included: str, prefix: Path, home_dir: Path) -> bool:
         current = current.parent
     try:
         home = home_dir.resolve()
-    except OSError:
-        return False
+    except (OSError, RuntimeError):
+        return True
     while True:
         state = _path_state(current)
         if state == "unreadable":
@@ -846,8 +855,8 @@ def _nginx_pattern_inside(included: str, prefix: Path, home_dir: Path) -> bool:
         if state != "missing":
             try:
                 return current.resolve().is_relative_to(home)
-            except OSError:
-                return False
+            except (OSError, RuntimeError):
+                return True
         if current.parent == current:
             return False
         current = current.parent
@@ -876,6 +885,10 @@ def _nginx_statement_end(text: str) -> int | None:
             quote = char
             boundary = False
             index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            index += 2
+            boundary = False
             continue
         if char == "$" and text.startswith("${", index):
             close = text.find("}", index + 2)
@@ -977,7 +990,7 @@ def _relative(path: Path, home_dir: Path) -> str:
         pass
     try:
         return str(path.resolve().relative_to(home_dir.resolve()))
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return str(path)
 
 
@@ -1125,8 +1138,12 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
             )
         if re.search(r"(?m)^[ \t]*config\s", text):
             problems.append(f"{name} has a config directive (an include), so its pushes are not all read")
-        bridge = re.search(r"(?m)^[ \t]*server-bridge(?:[ \t]+(\S+)(?:[ \t]+(\S+))?)?", text)
-        if bridge and (bridge.group(1) in (None, "nogw") or bridge.group(2) is None):
+        plain = _vpn_without_comments(text)
+        bridge = re.search(r"(?m)^[ \t]*server-bridge(?:[ \t]+(\S+)(?:[ \t]+(\S+))?)?", plain)
+        bridges = list(
+            re.finditer(r"(?m)^[ \t]*server-bridge[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", plain)
+        )
+        if bridge and not bridges and (bridge.group(1) in (None, "nogw") or bridge.group(2) is None):
             problems.append(
                 f"{name} is a server-bridge with no explicit network, so allow_from coverage is not checked"
             )
@@ -1139,11 +1156,14 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         if searches is not None and tuple(pushed_search) != searches:
             pushed = ", ".join(pushed_search) or "none"
             problems.append(f"{name} pushes the search list {pushed}, DHCP {', '.join(searches) or 'none'}")
-        specs = [
-            f"{m.group(1)}/{m.group(2)}"
-            for m in re.finditer(r"(?m)^[ \t]*server(?:-bridge)?[ \t]+(\S+)[ \t]+(\S+)", text)
-        ]
-        specs += re.findall(r"(?m)^[ \t]*server-ipv6[ \t]+(\S+)", text)
+        specs = [f"{m.group(1)}/{m.group(2)}" for m in re.finditer(r"(?m)^[ \t]*server[ \t]+(\S+)[ \t]+(\S+)", plain)]
+        specs += re.findall(r"(?m)^[ \t]*server-ipv6[ \t]+(\S+)", plain)
+        for match in bridges:
+            pool = _vpn_bridge_pool(path, home_dir, match.group(1), match.group(2), match.group(3), match.group(4))
+            if isinstance(pool, str):
+                problems.append(pool)
+                continue
+            specs.extend(str(network) for network in pool)
         if not specs and re.search(r"(?m)^[ \t]*server(?:-ipv6)?[ \t]*$", text):
             problems.append(f"{name} has a server directive with no network, so allow_from coverage is not checked")
         if allowed is None:
@@ -1531,7 +1551,8 @@ def _without_nginx_comment(line: str, quote: str, boundary: bool) -> tuple[str, 
     """`line` up to a `#` that starts a comment, plus the quote and token-boundary state at the end.
 
     nginx 1.28.3 starts a comment or a quoted string only at a token boundary. A newline is that boundary
-    unless a quoted string is still open. Quote state continues across lines.
+    unless a quoted string is still open. Quote state continues across lines. A backslash keeps the next
+    character in the token, and the braces of `${...}` do not end that token.
     """
     index = 0
     while index < len(line):
@@ -1549,6 +1570,17 @@ def _without_nginx_comment(line: str, quote: str, boundary: bool) -> tuple[str, 
             quote = char
             boundary = False
             index += 1
+            continue
+        if char == "\\" and index + 1 < len(line):
+            index += 2
+            boundary = False
+            continue
+        if char == "$" and line.startswith("${", index):
+            close = line.find("}", index + 2)
+            if close < 0:
+                return line, quote, False
+            index = close + 1
+            boundary = False
             continue
         if char == "#" and boundary:
             return line[:index], quote, boundary
