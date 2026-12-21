@@ -47,6 +47,7 @@ def test_every_check_agrees_when_the_files_agree(tmp_path: Path) -> None:
         "chrony-serves-the-house-lan-only": "skip",
         "relays-agree": "skip",
         "search-domains-match-dhcp": "skip",
+        "vpn-networks-agree": "skip",
         "vpn-pushes-dhcp-settings": "skip",
         # no dns/rpz-*.zone files either (thehcma/home#143)
         "rpz-allow-covers-forward-zones": "skip",
