@@ -1075,7 +1075,7 @@ def test_an_unreadable_nginx_include_directory_fails(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(Path, "iterdir", unreadable)
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
-    assert status == "fail" and "cannot be listed" in detail and "snippets/*.conf" in detail
+    assert status == "fail" and "cannot be examined" in detail and "snippets/*.conf" in detail
     monkeypatch.undo()
     vhosts = home / "nginx" / "conf" / "vhosts"
     _write(home, "nginx/conf/vhosts/one/access.conf", "allow 192.0.2.0/24;\nallow 198.51.100.0/24;\ndeny all;\n")
@@ -1088,7 +1088,7 @@ def test_an_unreadable_nginx_include_directory_fails(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(Path, "iterdir", unreadable_parent)
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
-    assert status == "fail" and "cannot be listed" in detail and "vhosts/*/access.conf" in detail
+    assert status == "fail" and "cannot be examined" in detail and "vhosts/*/access.conf" in detail
 
 
 def test_a_parent_wildcard_nginx_include_is_read(tmp_path: Path) -> None:
@@ -2213,3 +2213,44 @@ def test_quoted_openvpn_server_tokens_are_read(tmp_path: Path) -> None:
     results = _results(home)
     assert results[CHECK_VPN][0] == "ok", results[CHECK_VPN][1]
     assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+
+
+def test_a_postfix_file_for_an_in_scope_host_fails_both_relay_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    entry = home / "postfix" / "alpha"
+    _remove_tree(entry)
+    entry.write_text("not a directory\n")
+    results = _results(home)
+    for check in (CHECK_RELAYS, CHECK_VPN_NETWORKS):
+        status, detail = results[check]
+        assert status == "fail" and "postfix/alpha" in detail and "cannot be examined" in detail
+
+
+def test_an_absolute_wildcard_nginx_include_inside_the_checkout_is_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    snippets = home / "nginx" / "conf" / "snippets"
+    snippets.mkdir()
+    (snippets / "deny.conf").write_text("deny all;\n")
+    abs_pattern = str(snippets / "*.conf")
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        f"server {{\n    allow 192.0.2.0/24;\n    include {abs_pattern};\n}}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_wildcard_nginx_include_symlink_loop_fails_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    snippets = home / "nginx" / "conf" / "snippets"
+    snippets.mkdir()
+    (snippets / "loop.conf").symlink_to("loop.conf")
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n"
+        "    include snippets/*.conf;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "cannot be examined" in detail

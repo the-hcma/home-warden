@@ -58,13 +58,15 @@ a host is adding a directory.
   (`"server"`, `server "198.51.100.0" "255.255.255.0"`). An OpenVPN server directory that cannot be listed,
   including a dangling directory symlink, a `server-at-<host>` path that is not a directory, or a dangling
   `openvpn-clients-servers` symlink, fails both VPN checks, and so does a `.conf` path that is a dangling
-  symlink or is not a file. A Postfix directory, an intermediate `etc` or `etc/postfix` path, or `main.cf`
-  that cannot be examined, including a dangling symlink or a file where a directory is required, or that is
-  not a file, fails both relay checks. A DHCP `host` name may be double-quoted; the quotes are stripped
-  before matching `server-at-<host>/`. A hostname `fixed-address` is resolved only when `domains` in
-  `dns/zones.yml` is a list. A Postfix relay is checked only for the address families its `inet_protocols`
-  enables. `relays-agree` and `vpn-networks-agree` share the same in-scope Postfix host list (a hidden
-  `postfix/.…` name is skipped).
+  symlink or is not a file. A Postfix directory (including a file where a directory is required for an
+  in-scope host), an intermediate `etc` or `etc/postfix` path, or `main.cf` that cannot be examined,
+  including a dangling symlink, or that is not a file, fails both relay checks. An absolute nginx include
+  glob that stays inside the checkout is expanded from its literal prefix. A wildcard match that cannot be
+  resolved fails the check. A DHCP `host` name may be double-quoted; the quotes are stripped before matching
+  `server-at-<host>/`. A hostname `fixed-address` is resolved only when `domains` in `dns/zones.yml` is a
+  list. A Postfix relay is checked only for the address families its `inet_protocols` enables.
+  `relays-agree` and `vpn-networks-agree` share the same in-scope Postfix host list (a hidden `postfix/.…`
+  name is skipped).
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
@@ -558,6 +560,7 @@ def _in_scope_relays(home_dir: Path) -> tuple[list[str], list[str]]:
             problems.append(f"{_relative(entry, home_dir)} cannot be examined")
             continue
         if state != "dir":
+            problems.append(f"{_relative(entry, home_dir)} cannot be examined")
             continue
         chain = entry
         chain_ok = True
@@ -855,14 +858,27 @@ def _nginx_glob_matches(base: Path, pattern: str, home_dir: Path) -> list[Path]:
     A missing directory, or a pattern that matches nothing, yields no paths. A path that is not a directory is skipped
     when the pattern continues past it, which nginx 1.28.3 also does. A directory that exists and cannot be listed
     raises OSError, because an empty result would hide files nginx may still read. A directory that resolves outside
-    the checkout is left alone, so a symlink escape cannot list outside the checkout.
+    the checkout is left alone, so a symlink escape cannot list outside the checkout. An absolute pattern starts at
+    its literal directory prefix inside the checkout, so a match under the checkout is not skipped because `/` is
+    outside.
     """
     try:
         home = home_dir.resolve()
     except (OSError, RuntimeError) as error:
         raise PermissionError(home_dir) from error
     parts = [part for part in pattern.split("/") if part not in ("", ".")]
-    current = [Path("/")] if pattern.startswith("/") else [base]
+    if pattern.startswith("/"):
+        start = Path("/")
+        index = 0
+        while index < len(parts) and not any(char in parts[index] for char in "*?["):
+            start = start / parts[index]
+            index += 1
+        if not _nginx_path_inside(start, home):
+            return []
+        current = [start]
+        parts = parts[index:]
+    else:
+        current = [base]
     for part in parts:
         nxt: list[Path] = []
         wildcard = any(char in part for char in "*?[")
@@ -914,7 +930,7 @@ def _nginx_include(
         try:
             matches = _nginx_glob_matches(prefix, included, home_dir)
         except OSError:
-            problems.append(f"{_relative(current, home_dir)} includes {included}, whose directory cannot be listed")
+            problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be examined")
             return
         for match in matches:
             try:
@@ -967,11 +983,14 @@ def _nginx_name_matches(name: str, pattern: str) -> bool:
 
 
 def _nginx_path_inside(path: Path, home: Path) -> bool:
-    """Whether `path` resolves inside the already-resolved checkout root."""
+    """Whether `path` resolves inside the already-resolved checkout root.
+
+    Raises OSError when `path` cannot be resolved, so a symlink loop is reported rather than treated as outside.
+    """
     try:
         return path.resolve().is_relative_to(home)
-    except (OSError, RuntimeError):
-        return False
+    except RuntimeError as error:
+        raise OSError(path) from error
 
 
 def _nginx_pattern_inside(included: str, prefix: Path, home_dir: Path) -> bool:
