@@ -258,6 +258,11 @@ def test_nginx_statement_parser_splits_directives_that_share_a_line(tmp_path: Pa
         "load_module /home/example-operator/module.so",
         'include "/tmp/other.conf"',
     ]
+    split = tmp_path / "split.conf"
+    split.write_text('pid "/tmp/scratch/x\n/../../etc/cron.d/evil.pid";\n')
+    refused = bash(f'hw_deploy_nginx_each_statement "{split}"')
+    assert refused.returncode != 0
+    assert refused.stdout == ""
 
 
 def test_helper_pins_reload_commands_and_generated_dropins() -> None:

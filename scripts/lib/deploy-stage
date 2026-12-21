@@ -195,6 +195,11 @@ hw_deploy_nginx_each_statement() {
   while ((i < length)); do
     char="${content:i:1}"
     if [[ -n "${quote}" ]]; then
+      # A newline inside quotes would split one statement across the lines the
+      # helper reads back, so a later fragment could skip the pid and log check.
+      if [[ "${char}" == $'\n' || "${char}" == $'\r' ]]; then
+        return 1
+      fi
       statement+="${char}"
       if [[ "${char}" == "\\" && "${quote}" == '"' && $((i + 1)) -lt ${length} ]]; then
         i=$((i + 1))
