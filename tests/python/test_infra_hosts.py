@@ -1512,6 +1512,111 @@ def test_an_unsearchable_postfix_directory_fails_the_vpn_network_check(tmp_path:
         locked.chmod(0o700)
 
 
+def test_a_dangling_nginx_include_symlink_fails_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    snippets = home / "nginx" / "conf" / "snippets"
+    snippets.mkdir()
+    (snippets / "gone.conf").symlink_to("missing.conf")
+    _write(home, "nginx/conf/nginx.conf", NGINX + "include snippets/*.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "cannot be read" in detail
+
+
+def test_a_multiline_nginx_quote_does_not_hide_a_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        'server {\n    allow 192.0.2.0/24;\n    set $note "first\nsecond"; # banner\n    deny all;\n}\n',
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_quote_inside_an_nginx_token_does_not_hide_a_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n"
+        "    allow 192.0.2.0/24;\n"
+        "    allow 198.51.100.0/24;\n"
+        "    add_header X-Note it's;\n"
+        "    deny all;\n"
+        "}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        'server {\n    allow 192.0.2.0/24;\n    set $note foo"bar;\n    deny all;\n}\n',
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_newline_starts_an_nginx_comment_after_a_continued_directive(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow\n# the VPN network\n    198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_bracket_in_the_checkout_path_does_not_hide_an_nginx_include(tmp_path: Path) -> None:
+    root = tmp_path / "home[1]"
+    root.mkdir()
+    home = _home(root)
+    _write(home, "nginx/conf/snippets/deny.conf", "deny all;\n")
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    include snippets/*.conf;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_classless_route_declaration_may_omit_spaces_around_equals(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(DHCP4.replace("code 121 = array", "code 121=array"))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_non_ascii_classless_route_option_code_fails_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(DHCP4.replace("code 121", "code 12²"))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "option 121" in detail
+
+
+def test_a_server_bridge_pool_needs_no_classless_route(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    bridge = "server-bridge 192.0.2.1 255.255.255.0 192.0.2.100 192.0.2.200\n" + "\n".join(VPN.splitlines()[1:]) + "\n"
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", bridge)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/25;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "192.0.2." in detail
+
+
+def test_a_server_bridge_without_a_client_pool_fails_the_vpn_network_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", "server-bridge\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "client pool" in detail
+
+
 def test_a_non_list_domains_value_does_not_abort_the_vpn_check(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "dns" / "zones.yml").write_text("domains: 1\n")

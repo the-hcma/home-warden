@@ -17,28 +17,31 @@ a host is adding a directory.
   IPv6 network, when DHCP declares none).
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`.
-- `vpn-networks-agree`: every client network an OpenVPN server hands out (`server`, `server-bridge` and `server-ipv6`)
-  is permitted by every nginx access list that contains a `deny`, by `mynetworks` of each Postfix relay whose host has
-  a `hosts/<host>/` directory (none of those relays is not a failure: `relays-agree` skips the same absence), and by the
-  recursor's `allow_from`. nginx rules are read in order, so a `deny all` before
+- `vpn-networks-agree`: every client network an OpenVPN server hands out (`server` and `server-ipv6`) and every
+  `server-bridge` client pool is permitted by every nginx access list that contains a `deny`, by `mynetworks` of each
+  Postfix relay whose host has a `hosts/<host>/` directory (none of those relays is not a failure: `relays-agree`
+  skips the same absence), and by the recursor's `allow_from`. nginx rules are read in order, so a `deny all` before
   an `allow` does not count that allow. A server list is not required when every location defines its own access
   rules and a prefix `location /` covers every URI, because nginx then never applies the server list. Access rules
   are applied after the enclosing block has been read, so a parent `deny` written after a child still restricts that
   child, and a child with no access rules of its own inherits the parent's finished list. A Unix-socket `allow` or
-  `deny` replaces the inherited list even when it is the only rule in the block. Each IPv4 VPN network is also a DHCP
-  classless static route (option 121) in every subnet, via a `fixed-address` of the host named by `server-at-<host>/`
-  that lies on that subnet. The name must already be bound, at global scope, to option code 121 as an array of
-  8-bit integers; dhcpd 4.4.3 rejects the name until that definition, and a later definition replaces an earlier one.
-  A subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set one,
-  wherever that declaration sits. A commented nginx line is not an allow. A `#` starts a comment only at a token
-  boundary, so `foo#bar` stays one token. A backslash keeps the next character inside a quoted nginx string. A
-  relative nginx `include` is resolved from `nginx/conf` and read in the block that includes it; an include outside
-  the checkout is left alone. A wildcard include expands `*`, `?` and `[` in every path component, and a component
-  that does not start with a dot does not match a hidden name. A pattern that matches nothing, including one whose
-  directory is absent, is left alone. A wildcard include directory that cannot be listed fails the check, and so
-  does an include path that cannot be examined. `${...}` in a directive is text, not a configuration block. An
-  OpenVPN server directory that cannot be listed fails both VPN checks. A Postfix directory or `main.cf` that cannot
-  be examined fails the VPN network check. A hostname `fixed-address` is resolved only when `domains` in
+  `deny` replaces the inherited list even when it is the only rule in the block. Each routed IPv4 VPN network is also
+  a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of the host named by
+  `server-at-<host>/` that lies on that subnet. A bridge client pool is on the bridged LAN, so it needs no such
+  route. The name must already be bound, at global scope, to option code 121 as an array of 8-bit integers; dhcpd
+  4.4.3 accepts that declaration with or without spaces around `=`, rejects the name until that definition, and a
+  later definition replaces an earlier one. A subnet inherits that option from its `shared-network`, or from the
+  global declaration, when it does not set one, wherever that declaration sits. A commented nginx line is not an
+  allow. A `#` or an opening quote starts only at a token boundary, so `foo#bar` and `it's` stay one token. A newline
+  starts a new token unless a quoted string is still open. Quote state continues across lines. A backslash keeps the
+  next character inside a quoted nginx string. A relative nginx `include` is resolved from `nginx/conf` and read in
+  the block that includes it; an include outside the checkout is left alone. A wildcard include expands `*`, `?` and
+  `[` only in the include pattern, and a component that does not start with a dot does not match a hidden name. A
+  pattern that matches nothing, including one whose directory is absent, is left alone. A wildcard include directory
+  that cannot be listed fails the check, and so does an include
+  path that cannot be examined or read. `${...}` in a directive is text, not a configuration block. An OpenVPN
+  server directory that cannot be listed fails both VPN checks. A Postfix directory or `main.cf` that cannot be
+  examined fails the VPN network check. A hostname `fixed-address` is resolved only when `domains` in
   `dns/zones.yml` is a list. A Postfix relay is checked only for the address families its `inet_protocols` enables.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
@@ -325,12 +328,15 @@ def _dhcp6_problem(dhcp6: str | None, exists: bool) -> str | None:
 
 def _classless_binding(statement: str) -> tuple[int, bool] | None:
     """The code and whether the type is an RFC 3442 byte array, or None when the definition is not readable."""
-    words = [word.lower() for word in statement.split()]
-    if len(words) < 8 or words[0] != "option" or words[2] != "code" or words[4] != "=" or not words[3].isdigit():
+    words = [word.lower() for word in statement.replace("=", " = ").split()]
+    code = words[3] if len(words) > 3 else ""
+    if len(words) < 8 or words[0] != "option" or words[2] != "code" or words[4] != "=":
+        return None
+    if not code.isascii() or not code.isdigit():
         return None
     kind = words[5:]
     type_ok = kind in (["array", "of", "integer", "8"], ["array", "of", "unsigned", "integer", "8"])
-    return int(words[3]), type_ok
+    return int(code), type_ok
 
 
 def _dhcp_vpn_scopes(
@@ -585,8 +591,13 @@ def _nginx_deny_lists(
             return
         pending = ""
         start = 0
+        quote = ""
+        boundary = True
         for number, raw in enumerate(text.splitlines(), 1):
-            line = _without_nginx_comment(raw).strip()
+            if not quote:
+                boundary = True
+            line, quote, boundary = _without_nginx_comment(raw, quote, boundary)
+            line = line.strip()
             if not line and not pending:
                 continue
             if not pending:
@@ -689,45 +700,40 @@ def _nginx_deny_lists(
     return lists, problems
 
 
-def _nginx_glob_matches(pattern: str) -> list[Path]:
-    """Paths matching an nginx include pattern.
+def _nginx_glob_matches(base: Path, pattern: str) -> list[Path]:
+    """Paths matching an nginx include pattern. `base` and every literal component stay literal.
 
     A missing directory, or a pattern that matches nothing, yields no paths. A directory that exists and cannot be
     listed raises OSError, because an empty result would hide files nginx may still read.
     """
-    if not any(char in pattern for char in "*?["):
-        path = Path(pattern)
-        state = _path_state(path)
-        if state == "missing":
-            return []
-        if state == "unreadable":
-            raise PermissionError(path)
-        return [path]
-    directory, name = pattern.rsplit("/", 1) if "/" in pattern else ("", pattern)
-    found: list[Path] = []
-    if any(char in directory for char in "*?["):
-        for match in _nginx_glob_matches(directory):
-            state = _path_state(match)
-            if state == "unreadable":
-                raise PermissionError(match)
-            if state == "dir":
-                found.extend(_nginx_glob_matches(f"{match}/{name}"))
-        return sorted(found)
-    base = Path(directory) if directory else Path(".")
-    try:
-        entries = list(base.iterdir())
-    except FileNotFoundError:
-        return []
-    for entry in entries:
-        if any(char in name for char in "*?["):
-            if entry.name.startswith(".") and not name.startswith("."):
+    parts = [part for part in pattern.split("/") if part not in ("", ".")]
+    current = [Path("/")] if pattern.startswith("/") else [base]
+    for part in parts:
+        nxt: list[Path] = []
+        wildcard = any(char in part for char in "*?[")
+        for directory in current:
+            if not wildcard:
+                candidate = directory / part
+                state = _path_state(candidate)
+                if state == "missing":
+                    if candidate.is_symlink():
+                        nxt.append(candidate)
+                    continue
+                if state == "unreadable":
+                    raise PermissionError(candidate)
+                nxt.append(candidate)
                 continue
-            if not fnmatch.fnmatchcase(entry.name, name):
+            try:
+                entries = list(directory.iterdir())
+            except FileNotFoundError:
                 continue
-        elif entry.name != name:
-            continue
-        found.append(entry)
-    return sorted(found)
+            for entry in entries:
+                if entry.name.startswith(".") and not part.startswith("."):
+                    continue
+                if fnmatch.fnmatchcase(entry.name, part):
+                    nxt.append(entry)
+        current = nxt
+    return sorted(current)
 
 
 def _nginx_include(
@@ -745,10 +751,10 @@ def _nginx_include(
     distro file and is left alone."""
     pattern = Path(included) if Path(included).is_absolute() else prefix / included
     if any(char in included for char in "*?["):
-        if not _nginx_pattern_inside(pattern, home_dir):
+        if not _nginx_pattern_inside(included, prefix, home_dir):
             return
         try:
-            matches = _nginx_glob_matches(str(pattern))
+            matches = _nginx_glob_matches(prefix, included)
         except OSError:
             problems.append(f"{_relative(current, home_dir)} includes {included}, whose directory cannot be listed")
             return
@@ -761,6 +767,9 @@ def _nginx_include(
             if not inside:
                 continue
             state = _path_state(match)
+            if state == "missing":
+                problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be read")
+                return
             if state == "unreadable":
                 problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be examined")
                 return
@@ -787,16 +796,19 @@ def _nginx_location_covers_all(header: str) -> bool:
     return args == ["/"]
 
 
-def _nginx_pattern_inside(pattern: Path, home_dir: Path) -> bool:
+def _nginx_pattern_inside(included: str, prefix: Path, home_dir: Path) -> bool:
     """Whether the literal prefix of an include pattern resolves inside the checkout."""
-    text = str(pattern)
-    cut = len(text)
-    for index, char in enumerate(text):
+    cut = len(included)
+    for index, char in enumerate(included):
         if char in "*?[":
             cut = index
             break
-    current = Path(text[:cut] or ".")
-    if cut < len(text) and not text[:cut].endswith("/"):
+    literal = included[:cut]
+    if included.startswith("/"):
+        current = Path(literal or "/")
+    else:
+        current = prefix / literal if literal else prefix
+    if cut < len(included) and not literal.endswith("/"):
         current = current.parent
     try:
         home = home_dir.resolve()
@@ -822,6 +834,7 @@ def _nginx_statement_end(text: str) -> int | None:
     None means the statement is unfinished. The braces of `${host}` are part of the variable, not a block.
     """
     quote = ""
+    boundary = True
     index = 0
     while index < len(text):
         char = text[index]
@@ -831,10 +844,12 @@ def _nginx_statement_end(text: str) -> int | None:
                 continue
             if char == quote:
                 quote = ""
+            boundary = False
             index += 1
             continue
-        if char in "\"'":
+        if char in "\"'" and boundary:
             quote = char
+            boundary = False
             index += 1
             continue
         if char == "$" and text.startswith("${", index):
@@ -842,9 +857,11 @@ def _nginx_statement_end(text: str) -> int | None:
             if close < 0:
                 return None
             index = close + 1
+            boundary = False
             continue
         if char in ";{}":
             return index + 1
+        boundary = char.isspace()
         index += 1
     return None
 
@@ -1225,7 +1242,7 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
             problems.append(route_problem)
         else:
             addresses = _resolved_fixed_addresses(addresses, _zones_for_fixed_addresses(home_dir))
-    for path, network in servers:
+    for path, network, routed in servers:
         name = _relative(path, home_dir)
         for where, rules in nginx_lists:
             if not _nginx_permits(network, rules):
@@ -1239,7 +1256,7 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
                 problems.append(f"postfix/{host}/etc/postfix/main.cf: mynetworks does not cover VPN network {network}")
         if allowed is not None and not _covered(network, allowed):
             problems.append(f"dns/recursor.yml: allow_from does not cover VPN network {network} from {name}")
-        if not isinstance(network, ipaddress.IPv4Network) or dhcp is None or not scopes:
+        if not routed or not isinstance(network, ipaddress.IPv4Network) or dhcp is None or not scopes:
             continue
         host = _vpn_host(path)
         gateways = _vpn_gateways(host, addresses) if host else set()
@@ -1266,7 +1283,7 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
                 problems.append(f"dhcp/dhcpd.conf {scope} {wrong}")
     if problems:
         return AgreementResult(CHECK_VPN_NETWORKS, "; ".join(dict.fromkeys(problems)), "fail")
-    nets = ", ".join(sorted({str(network) for _, network in servers}))
+    nets = ", ".join(sorted({str(network) for _, network, _routed in servers}))
     return AgreementResult(CHECK_VPN_NETWORKS, f"VPN networks {nets} are allowed and routed", "ok")
 
 
@@ -1283,6 +1300,22 @@ def _resolved_fixed_addresses(addresses: dict[str, set[str]], zones: dict | None
                     found.update(_a_records(zones, value))
         resolved[name] = found
     return resolved
+
+
+def _vpn_bridge_pool(
+    path: Path, home_dir: Path, gateway: str, netmask: str, start: str, end: str
+) -> list[ipaddress.IPv4Network] | str:
+    """The networks covering a server-bridge client pool, or a problem when the pool cannot be read."""
+    name = _relative(path, home_dir)
+    try:
+        lan = ipaddress.ip_network(f"{gateway}/{netmask}", strict=False)
+        first = ipaddress.IPv4Address(start)
+        last = ipaddress.IPv4Address(end)
+    except ValueError:
+        return f"{name} has a server-bridge pool that is not an IPv4 range"
+    if not isinstance(lan, ipaddress.IPv4Network) or first not in lan or last not in lan or first > last:
+        return f"{name} has a server-bridge pool outside its bridged network"
+    return list(ipaddress.summarize_address_range(first, last))
 
 
 def _vpn_gateways(host: str, addresses: dict[str, set[str]]) -> set[str]:
@@ -1370,9 +1403,13 @@ def _vpn_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
 
 def _vpn_server_networks(
     home_dir: Path,
-) -> tuple[list[tuple[Path, ipaddress.IPv4Network | ipaddress.IPv6Network]], list[str]]:
-    """Each OpenVPN server network, and a problem for a server file or directive that cannot be read as one."""
-    found: list[tuple[Path, ipaddress.IPv4Network | ipaddress.IPv6Network]] = []
+) -> tuple[list[tuple[Path, ipaddress.IPv4Network | ipaddress.IPv6Network, bool]], list[str]]:
+    """Each OpenVPN server network, and a problem for a server file or directive that cannot be read as one.
+
+    The flag is true for a routed `server` or `server-ipv6` network, which needs a DHCP return route. A
+    `server-bridge` client pool is on the bridged LAN, so it is checked and not routed.
+    """
+    found: list[tuple[Path, ipaddress.IPv4Network | ipaddress.IPv6Network, bool]] = []
     problems: list[str] = []
     for path in _vpn_server_files(home_dir, problems):
         text = _read(path)
@@ -1393,25 +1430,40 @@ def _vpn_server_networks(
             continue
         specs = [
             f"{match.group(1)}/{match.group(2)}"
-            for match in re.finditer(r"(?m)^[ \t]*server(?:-bridge)?[ \t]+(\S+)[ \t]+(\S+)", text)
+            for match in re.finditer(r"(?m)^[ \t]*server[ \t]+(\S+)[ \t]+(\S+)", text)
         ]
         specs += re.findall(r"(?m)^[ \t]*server-ipv6[ \t]+(\S+)", text)
-        if not specs:
-            problems.append(f"{_relative(path, home_dir)} has a server directive with no network")
+        bridges = list(
+            re.finditer(r"(?m)^[ \t]*server-bridge[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", text)
+        )
+        bare_bridge = re.search(r"(?m)^[ \t]*server-bridge(?:[ \t]+nogw)?[ \t]*$", text)
+        if bare_bridge and not bridges:
+            problems.append(f"{_relative(path, home_dir)} has a server-bridge with no client pool")
+        if not specs and not bridges:
+            if not bare_bridge:
+                problems.append(f"{_relative(path, home_dir)} has a server directive with no network")
             continue
         for spec in specs:
             try:
-                found.append((path, ipaddress.ip_network(spec, strict=False)))
+                found.append((path, ipaddress.ip_network(spec, strict=False), True))
             except ValueError:
                 problems.append(f"{_relative(path, home_dir)} has a server directive ({spec}) that is not a network")
+        for match in bridges:
+            problem = _vpn_bridge_pool(path, home_dir, match.group(1), match.group(2), match.group(3), match.group(4))
+            if isinstance(problem, str):
+                problems.append(problem)
+                continue
+            found.extend((path, network, False) for network in problem)
     return found, problems
 
 
-def _without_nginx_comment(line: str) -> str:
-    """`line` up to a `#` that starts a comment. nginx 1.28.3 starts a comment only at a token boundary."""
-    quote = ""
+def _without_nginx_comment(line: str, quote: str, boundary: bool) -> tuple[str, str, bool]:
+    """`line` up to a `#` that starts a comment, plus the quote and token-boundary state at the end.
+
+    nginx 1.28.3 starts a comment or a quoted string only at a token boundary. A newline is that boundary
+    unless a quoted string is still open. Quote state continues across lines.
+    """
     index = 0
-    boundary = True
     while index < len(line):
         char = line[index]
         if quote:
@@ -1423,16 +1475,16 @@ def _without_nginx_comment(line: str) -> str:
             boundary = False
             index += 1
             continue
-        if char in "\"'":
+        if char in "\"'" and boundary:
             quote = char
             boundary = False
             index += 1
             continue
         if char == "#" and boundary:
-            return line[:index]
+            return line[:index], quote, boundary
         boundary = char.isspace() or char in ";{}"
         index += 1
-    return line
+    return line, quote, boundary
 
 
 def _zones_for_fixed_addresses(home_dir: Path) -> dict | None:
