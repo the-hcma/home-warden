@@ -46,7 +46,7 @@ import yaml
 
 from app.dns_declared import _load_yaml
 from app.infra_agreement import AgreementResult, _dhcp_view, _DhcpView
-from app.infra_catalog import _dhcp_statements
+from app.infra_catalog import _a_records, _dhcp_statements
 
 CHECK_CHRONY = "chrony-serves-the-house-lan-only"
 CHECK_RELAYS = "relays-agree"
@@ -329,15 +329,16 @@ def _dhcp_vpn_scopes(
     saw_subnet = False
     for statement, terminator in _dhcp_statements(text):
         words = statement.split()
-        if words[:1] == ["include"]:
+        keyword = words[0].lower() if words else ""
+        if keyword == "include":
             return [], {}, "dhcp/dhcpd.conf has an include statement, so the VPN routes are not all known"
         if terminator == "{":
-            kind = words[0] if words else ""
+            kind = keyword
             stack.append(kind)
             if kind == "shared-network":
                 shared_frames.append((None, False))
                 shared_depth.append(len(shared_frames) - 1)
-            elif kind == "subnet" and len(words) >= 4 and words[2] == "netmask":
+            elif kind == "subnet" and len(words) >= 4 and words[2].lower() == "netmask":
                 saw_subnet = True
                 subnet_name = f"{words[1]} netmask {words[3]}"
                 subnet_routes = None
@@ -357,7 +358,10 @@ def _dhcp_vpn_scopes(
             elif kind == "host":
                 host_name = ""
             continue
-        if words[:2] == ["option", "rfc3442-classless-static-routes"] and "=" not in statement:
+        if [word.lower() for word in words[:2]] == [
+            "option",
+            "rfc3442-classless-static-routes",
+        ] and "=" not in statement:
             parsed = _classless_routes(statement.split(None, 2)[2] if len(words) > 2 else "")
             if parsed is None:
                 return [], {}, "dhcp/dhcpd.conf has a classless static route list that is not RFC 3442"
@@ -372,11 +376,11 @@ def _dhcp_vpn_scopes(
             else:
                 where = stack[-1] if stack else "the file"
                 return [], {}, f"dhcp/dhcpd.conf sets classless static routes in a {where} block, which is not modelled"
-        if host_name and words[:1] == ["fixed-address"] and len(words) >= 2:
-            try:
-                addresses[host_name].add(str(ipaddress.IPv4Address(words[1])))
-            except ValueError:
-                continue
+        if host_name and keyword == "fixed-address" and len(words) >= 2:
+            for item in statement.split(None, 1)[1].split(","):
+                token = item.strip()
+                if token:
+                    addresses[host_name].add(token)
     if stack:
         return [], {}, "dhcp/dhcpd.conf has unbalanced braces, so the VPN routes are not checked"
     scopes: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None]] = []
@@ -445,8 +449,9 @@ def _nginx_deny_lists(
                 if cut is None:
                     break
                 statement, pending = pending[:cut].strip(), pending[cut:].strip()
-                if statement.startswith("include ") and statement.endswith(";"):
-                    included = statement[len("include ") : -1].strip().strip("\"'")
+                words = statement.split()
+                if words[:1] == ["include"] and statement.endswith(";"):
+                    included = statement.split(None, 1)[1][:-1].strip().strip("\"'")
                     _nginx_include(home_dir, prefix, path, included, blocks, active, walk, problems)
                 if statement.endswith("{"):
                     kind = statement[:-1].split()[0] if statement[:-1].split() else ""
@@ -459,20 +464,22 @@ def _nginx_deny_lists(
                         active.remove(resolved)
                         return
                     block = blocks.pop()
-                    if block.get("kind") in {"server", "location"}:
+                    if block.get("kind") in {"limit_except", "location", "server"}:
                         rules = _nginx_effective_rules(block, blocks)
                         if rules is not None:
                             where = f"{_relative(path, home_dir)} line {block['line'] or start}"
                             lists.append((where, rules))
-                elif statement.startswith(("allow ", "deny ")) and statement.endswith(";"):
+                elif words[:1] in (["allow"], ["deny"]) and statement.endswith(";"):
                     if not blocks:
                         problems.append(f"{_relative(path, home_dir)} line {start}: access rule outside a block")
                         continue
-                    action = "allow" if statement.startswith("allow ") else "deny"
-                    token = statement[len(action) + 1 : -1].strip()
+                    action = words[0]
+                    token = statement.split(None, 1)[1][:-1].strip() if len(words) > 1 else ""
                     network: ipaddress.IPv4Network | ipaddress.IPv6Network | None
                     if token == "all":
                         network = None
+                    elif token == "unix:" or token.startswith("unix:"):
+                        continue
                     else:
                         try:
                             network = ipaddress.ip_network(token, strict=False)
@@ -913,6 +920,8 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         scopes, addresses, route_problem = _dhcp_vpn_scopes(dhcp)
         if route_problem:
             problems.append(route_problem)
+        else:
+            addresses = _resolved_fixed_addresses(addresses, _zones_for_fixed_addresses(home_dir))
     for path, network in servers:
         name = _relative(path, home_dir)
         for where, rules in nginx_lists:
@@ -939,22 +948,28 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
             if routes is None:
                 problems.append(f"dhcp/dhcpd.conf {scope} hands out no classless route for VPN network {network}")
                 continue
-            overlapping = [
-                (route, gateway) for route, gateway in routes if route.prefixlen > 0 and route.overlaps(network)
-            ]
-            covering = [gateway for route, gateway in overlapping if network.subnet_of(route)]
-            wrong = sorted({str(gateway) for _, gateway in overlapping if str(gateway) not in gateways})
-            if not covering:
-                problems.append(f"dhcp/dhcpd.conf {scope} has no classless route for VPN network {network}")
-            elif wrong:
-                problems.append(
-                    f"dhcp/dhcpd.conf {scope} routes VPN network {network} via {', '.join(wrong)}, "
-                    f"not a fixed-address of {host}"
-                )
+            wrong = _vpn_route_problem(network, routes, gateways)
+            if wrong:
+                problems.append(f"dhcp/dhcpd.conf {scope} {wrong}")
     if problems:
         return AgreementResult(CHECK_VPN_NETWORKS, "; ".join(dict.fromkeys(problems)), "fail")
     nets = ", ".join(sorted({str(network) for _, network in servers}))
     return AgreementResult(CHECK_VPN_NETWORKS, f"VPN networks {nets} are allowed and routed", "ok")
+
+
+def _resolved_fixed_addresses(addresses: dict[str, set[str]], zones: dict | None) -> dict[str, set[str]]:
+    """`fixed-address` values as IPv4 addresses. A host name is read through the zones' `a` records, as dhcpd does."""
+    resolved: dict[str, set[str]] = {}
+    for name, values in addresses.items():
+        found: set[str] = set()
+        for value in values:
+            try:
+                found.add(str(ipaddress.IPv4Address(value)))
+            except ValueError:
+                if zones is not None:
+                    found.update(_a_records(zones, value))
+        resolved[name] = found
+    return resolved
 
 
 def _vpn_gateways(host: str, addresses: dict[str, set[str]]) -> set[str]:
@@ -965,6 +980,25 @@ def _vpn_gateways(host: str, addresses: dict[str, set[str]]) -> set[str]:
         if name == host or (name.startswith(prefix) and name[len(prefix) :].isdigit()):
             found.update(values)
     return found
+
+
+def _vpn_route_problem(
+    network: ipaddress.IPv4Network,
+    routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]],
+    gateways: set[str],
+) -> str | None:
+    """Why DHCP does not send `network` to one of `gateways`, or None when the longest matching routes do."""
+    overlapping = [(route, gateway) for route, gateway in routes if route.prefixlen > 0 and route.overlaps(network)]
+    covering = [(route, gateway) for route, gateway in overlapping if network.subnet_of(route)]
+    if not covering:
+        return f"has no classless route for VPN network {network}"
+    best = max(route.prefixlen for route, _ in covering)
+    used = [gateway for route, gateway in covering if route.prefixlen == best]
+    used += [gateway for route, gateway in overlapping if route.prefixlen > best]
+    wrong = sorted({str(gateway) for gateway in used if str(gateway) not in gateways})
+    if wrong:
+        return f"routes VPN network {network} via {', '.join(wrong)}, not a fixed-address of the VPN host"
+    return None
 
 
 def _vpn_server_networks(
@@ -980,7 +1014,10 @@ def _vpn_server_networks(
         if text is None:
             problems.append(f"{_relative(path, home_dir)} cannot be read")
             continue
-        if re.search(r"(?m)^[ \t]*config\s", text):
+        server_file = _vpn_host(path) is not None or re.search(
+            r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text
+        )
+        if re.search(r"(?m)^[ \t]*config\s", text) and server_file:
             problems.append(
                 f"{_relative(path, home_dir)} has a config directive (an include), so its network is not read"
             )
@@ -1015,3 +1052,15 @@ def _without_nginx_comment(line: str) -> str:
         elif char == "#":
             return line[:index]
     return line
+
+
+def _zones_for_fixed_addresses(home_dir: Path) -> dict | None:
+    """`dns/zones.yml` when it can be read as a mapping, so a hostname `fixed-address` can be resolved."""
+    path = home_dir / "dns" / "zones.yml"
+    if not _exists(path):
+        return None
+    try:
+        data = _load_yaml(path)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None

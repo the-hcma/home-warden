@@ -715,7 +715,7 @@ def test_a_vpn_network_with_no_dhcp_route_or_the_wrong_gateway_fails(tmp_path: P
     home = _home(tmp_path / "gateway")
     (home / "dhcp" / "dhcpd.conf").write_text(DHCP4.replace("192, 0, 2, 32", "192, 0, 2, 1"))
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
-    assert status == "fail" and "not a fixed-address of site" in detail
+    assert status == "fail" and "not a fixed-address of the VPN host" in detail
 
 
 def test_a_commented_nginx_allow_does_not_cover_a_vpn_network(tmp_path: Path) -> None:
@@ -910,6 +910,97 @@ def test_adding_a_vpn_network_without_the_other_files_fails(tmp_path: Path) -> N
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "203.0.113.0/24" in detail
     assert "nginx/conf/nginx.conf" in detail and "mynetworks" in detail and "allow_from" in detail
+
+
+def test_a_client_openvpn_config_include_does_not_fail_the_vpn_network_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/laptop/client.conf", "client\nconfig shared.conf\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_nginx_deny_separated_by_a_tab_still_restricts(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "nginx/conf/nginx.conf", "server {\n    allow 192.0.2.0/24;\n    deny\tall;\n}\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_an_nginx_unix_access_rule_does_not_fail_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    allow unix:;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_limit_except_deny_of_the_vpn_network_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n"
+        "    location / {\n        limit_except GET {\n            deny all;\n        }\n    }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_comma_separated_fixed_address_is_a_vpn_gateway(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace("fixed-address 192.0.2.32;", "fixed-address 192.0.2.32, 192.0.2.33;").replace(
+            "192, 0, 2, 32", "192, 0, 2, 33"
+        )
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_hostname_fixed_address_on_the_vpn_host_is_resolved(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    zones = (home / "dns" / "zones.yml").read_text()
+    (home / "dns" / "zones.yml").write_text(
+        zones.replace(
+            "    smtp.lan.example.test:\n",
+            "    site.lan.example.test:\n    - a:\n        content: 192.0.2.32\n        ttl: 3600\n"
+            "    smtp.lan.example.test:\n",
+        )
+    )
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace("fixed-address 192.0.2.32;", "fixed-address site.lan.example.test;")
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_uppercase_dhcp_keywords_are_read_for_the_vpn_route(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "SUBNET 192.0.2.0 NETMASK 255.255.255.0 {\n"
+        "OPTION RFC3442-CLASSLESS-STATIC-ROUTES 24, 198, 51, 100, 192, 0, 2, 32;\n"
+        "}\n"
+        "HOST site-0 {\n"
+        "FIXED-ADDRESS 192.0.2.32;\n"
+        "}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_less_specific_overlapping_route_does_not_fail_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace(
+            "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;",
+            "option rfc3442-classless-static-routes 16, 198, 51, 192, 0, 2, 1, 24, 198, 51, 100, 192, 0, 2, 32;",
+        )
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
 
 
 def test_a_path_under_an_unsearchable_directory_exists_as_far_as_the_check_is_concerned(tmp_path: Path) -> None:
