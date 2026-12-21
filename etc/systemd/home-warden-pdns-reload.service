@@ -3,7 +3,8 @@
 # Template: etc/systemd/home-warden-pdns-reload.service — same
 # @@PLACEHOLDER@@ convention as this repo's other unit templates.
 # Installed/enabled by scripts/setup-service, opt-in via PDNS_ZONES_YAML --
-# see docs/dns-tinydns-migration.md.
+# see docs/dns-tinydns-migration.md. journalctl for this unit needs
+# membership in systemd-journal, or sudo.
 # No [Install] — activated only by home-warden-pdns-reload.path.
 
 [Unit]

@@ -92,6 +92,7 @@ readonly installed_host_guard_dir="/usr/local/libexec/home-warden"
 readonly installed_host_guard="${installed_host_guard_dir}/host-guard"
 readonly installed_deploy_stage_lib="${installed_host_guard_dir}/deploy-stage"
 readonly installed_nginx_pid_lib="${installed_host_guard_dir}/nginx-pid"
+readonly deploy_frozen_ledger_file="/usr/local/etc/home-warden-deploy-frozen"
 readonly deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"
 readonly deploy_helper_source="${repo_dir}/scripts/setup-service-apply"
 readonly deploy_lock_file="/usr/local/etc/home-warden-deploy.lock"
@@ -792,6 +793,27 @@ acquire_deploy_lock() {
   deploy_lock_held=1
 }
 
+# recover_leftover_frozen_deploy — a killed helper can leave operator paths
+# immutable. The installed helper thaws that ledger and exits without applying.
+# Do this before prepare_scratch, which would otherwise fail to create a
+# directory whose parent is still frozen.
+recover_leftover_frozen_deploy() {
+  if ((dry_run)); then
+    return 0
+  fi
+  if [[ -L "${deploy_frozen_ledger_file}" ]]; then
+    echo "ERROR: frozen-path ledger is a symlink: ${deploy_frozen_ledger_file}" >&2
+    exit 1
+  fi
+  [[ -f "${deploy_frozen_ledger_file}" ]] || return 0
+  release_deploy_lock
+  if [[ ! -x "${deploy_helper_dest}" ]] || ! sudo -n "${deploy_helper_dest}"; then
+    echo "ERROR: could not clear a leftover frozen deploy" >&2
+    exit 1
+  fi
+  acquire_deploy_lock
+}
+
 release_deploy_lock() {
   if ((dry_run)) || ((!deploy_lock_held)); then
     return 0
@@ -829,7 +851,7 @@ require_service_account() {
   local -a fields=()
   local passwd_entry
 
-  if [[ "${service_user}" == "${owner}" ]]; then
+  if ((dry_run)) || [[ "${service_user}" == "${owner}" ]]; then
     return 0
   fi
   if ! passwd_entry="$(getent passwd "${service_user}")" || ! getent group "${service_group}" >/dev/null; then
@@ -2059,6 +2081,11 @@ main() {
     require_sudo
     check_prerequisites
     ensure_service_account
+    # Create the locks and hold the transaction lock before rewriting the
+    # helper, its libraries, the marker, or the sudoers rule.
+    install_deploy_lock
+    acquire_deploy_transaction_lock
+    trap release_deploy_transaction_lock EXIT
     install_privileged_slice
   else
     require_unattended_deploy
@@ -2069,6 +2096,7 @@ main() {
   acquire_deploy_transaction_lock
   trap release_deploy_transaction_lock EXIT
   acquire_deploy_lock
+  recover_leftover_frozen_deploy
   prepare_scratch
   init_deploy_stage
   # Validate after on-deploy so the dump used to render sockets, watches, and
@@ -2190,6 +2218,7 @@ main() {
   fi
 
   echo
+  echo "journalctl for these system units needs membership in systemd-journal, or sudo."
   echo "Follow logs:"
   echo "  journalctl --unit=home-warden-nginx.service --follow"
   echo "  tail --follow=name --retry ${scratch_dir}/logs/error.log"

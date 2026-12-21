@@ -968,6 +968,7 @@ refuse_nginx_module_load() {
   local already_seen=0
   local directive=""
   local file=""
+  local glob_dir=""
   local include=""
   local line=""
   local match=""
@@ -1041,7 +1042,17 @@ refuse_nginx_module_load() {
         if [[ "${resolved}" == *[\*\?\[]* ]]; then
           # Expand first, then validate and freeze each concrete path. Taking
           # dirname of the unresolved glob would freeze the wrong directory
-          # when the pattern itself contains a path separator.
+          # when the pattern itself contains a path separator. An empty match
+          # still freezes the directory the glob inspects, so a new file cannot
+          # appear between this expansion and nginx -T.
+          glob_dir="${resolved}"
+          while [[ "${glob_dir}" == *[\*\?\[]* ]]; do
+            glob_dir="$(dirname -- "${glob_dir}")"
+          done
+          if [[ -d "${glob_dir}" && ! -L "${glob_dir}" ]]; then
+            freeze_nginx_ancestors "${glob_dir}"
+            freeze_nginx_path "${glob_dir}"
+          fi
           matches="$(compgen -G "${resolved}" || true)"
           while IFS= read -r match || [[ -n "${match}" ]]; do
             [[ -n "${match}" ]] || continue
@@ -1329,17 +1340,25 @@ protect_unit_environment_files() {
   local copy_tmp=""
   local dest=""
   local env_path=""
+  local key_part=""
   local line=""
   local optional=""
   local rewritten=""
   local tmp=""
+  local trimmed=""
 
   install -d -o root -g root -m 755 "${protected_environment_dir}"
   tmp="$(mktemp)"
   while IFS= read -r line || [[ -n "${line}" ]]; do
     rewritten="${line}"
-    if [[ "${line}" == EnvironmentFile=* ]]; then
-      env_path="${line#EnvironmentFile=}"
+    trimmed="$(hw_deploy_trim "${line}")"
+    if [[ "${trimmed}" == *=* ]]; then
+      key_part="$(hw_deploy_trim "${trimmed%%=*}")"
+    else
+      key_part=""
+    fi
+    if [[ "${key_part}" == "EnvironmentFile" ]]; then
+      env_path="$(hw_deploy_trim "${trimmed#*=}")"
       optional=""
       if [[ "${env_path}" == -* ]]; then
         optional="-"
@@ -1359,12 +1378,16 @@ protect_unit_environment_files() {
             rm -f "${tmp}" "${copy_tmp}"
             exit 2
           fi
-          install -o root -g root -m 644 "${copy_tmp}" "${dest}"
+          install -o root -g root -m 600 "${copy_tmp}" "${dest}"
           rm -f "${copy_tmp}"
         elif [[ -z "${optional}" ]]; then
           echo "setup-service-apply: required EnvironmentFile is missing: ${env_path}" >&2
           rm -f "${tmp}"
           exit 2
+        else
+          # Drop a leftover copy so systemd skips the missing optional file
+          # instead of loading the previous snapshot.
+          rm -f -- "${dest}"
         fi
         rewritten="EnvironmentFile=${optional}${dest}"
       fi
@@ -1376,10 +1399,11 @@ protect_unit_environment_files() {
 }
 
 freeze_grant_paths() {
+  # Freeze the parents first. The conf and scratch directories themselves stay
+  # mutable until their group and mode are set: chattr +i makes chmod and chgrp
+  # fail with EPERM, including for root.
   freeze_nginx_ancestors "${plan_conf_dir}"
-  freeze_nginx_path "${plan_conf_dir}"
   freeze_nginx_ancestors "${plan_scratch_dir}"
-  freeze_nginx_path "${plan_scratch_dir}"
 }
 
 grant_service_access() {
@@ -1391,8 +1415,8 @@ grant_service_access() {
   if [[ "${plan_service_user}" == "${plan_owner}" ]]; then
     return 0
   fi
-  # Freeze the conf and scratch trees for the grant window so a rename cannot
-  # swap a directory between the symlink check and chgrp/chmod.
+  # Freeze the parents so a rename cannot swap a directory between the
+  # symlink check and chgrp/chmod. The directories themselves stay mutable.
   freeze_grant_paths
   if ! hw_deploy_cert_tree_ok "${plan_conf_dir}/certs"; then
     echo "setup-service-apply: refusing certificate symlink that leaves the certificate directory" >&2
@@ -1411,6 +1435,10 @@ grant_service_access() {
   require_symlink_free "${plan_scratch_dir}" "scratch directory"
   chgrp --no-dereference "${plan_service_group}" "${plan_conf_dir}" "${plan_scratch_dir}"
   chmod --no-dereference g=x "${plan_conf_dir}" "${plan_scratch_dir}"
+  # Freeze the directories only after their own metadata is set. A frozen
+  # directory still allows chmod and chgrp of the entries already inside it.
+  freeze_nginx_path "${plan_conf_dir}"
+  freeze_nginx_path "${plan_scratch_dir}"
   if [[ -L "${plan_conf_dir}/certs" ]]; then
     echo "setup-service-apply: refusing symlink certificate directory" >&2
     exit 2
@@ -1492,28 +1520,32 @@ flag() {
 
 mark_pending_activation() {
   local key=""
+  local tmp=""
   local value=""
 
   install -d -o root -g root -m 755 "$(dirname "${pending_activation_file}")"
-  {
-    printf 'pending=1\n'
-    for key in ipv6_socket_dropins_changed nginx_account_changed nginx_conf_changed \
-      on_deploy_changed pdns_dropin_changed reload_watch_dropin_changed \
-      resolved_dropin_changed; do
-      value="$(plan_value "${key}")"
-      if ! hw_deploy_flag_ok "${value}"; then
-        echo "setup-service-apply: plan flag ${key} is not 0 or 1" >&2
-        exit 2
-      fi
-      if flag "${key}"; then
-        printf '%s=1\n' "${key}"
-      else
-        printf '%s=0\n' "${key}"
-      fi
-    done
-  } >"${pending_activation_file}"
-  chown root:root "${pending_activation_file}"
-  chmod 644 "${pending_activation_file}"
+  # Read the recovered flags before replacing the marker. Truncating it first
+  # would make flag see an empty file and drop the interrupted apply's flags.
+  tmp="$(mktemp "$(dirname "${pending_activation_file}")/.home-warden-deploy-pending.XXXXXX")"
+  printf 'pending=1\n' >"${tmp}"
+  for key in ipv6_socket_dropins_changed nginx_account_changed nginx_conf_changed \
+    on_deploy_changed pdns_dropin_changed reload_watch_dropin_changed \
+    resolved_dropin_changed; do
+    value="$(plan_value "${key}")"
+    if ! hw_deploy_flag_ok "${value}"; then
+      echo "setup-service-apply: plan flag ${key} is not 0 or 1" >&2
+      rm -f -- "${tmp}"
+      exit 2
+    fi
+    if flag "${key}"; then
+      printf '%s=1\n' "${key}" >>"${tmp}"
+    else
+      printf '%s=0\n' "${key}" >>"${tmp}"
+    fi
+  done
+  chown root:root "${tmp}"
+  chmod 644 "${tmp}"
+  mv -f -- "${tmp}" "${pending_activation_file}"
 }
 
 clear_pending_activation() {

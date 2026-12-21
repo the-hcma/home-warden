@@ -52,7 +52,8 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # capabilities of its own.
 CapabilityBoundingSet=
 # Systemd / process logs go to the journal. nginx access/error stay under
-# @@SCRATCH_DIR@@/logs/. Follow with: journalctl --unit=home-warden-nginx.service
+# @@SCRATCH_DIR@@/logs/. Follow with journalctl --unit=home-warden-nginx.service
+# (needs membership in systemd-journal, or sudo).
 StandardOutput=journal
 StandardError=journal
 

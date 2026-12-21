@@ -382,6 +382,27 @@ def test_dropin_validator_accepts_generated_formats_and_refuses_an_exec_hook(tmp
         ).returncode
         == 0
     )
+    catch_all = _write(
+        tmp_path / "resolved-catch-all.conf",
+        header + "[Resolve]\nDNS=203.0.113.9\nDomains=~.\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_dropin_ok /etc/systemd/resolved.conf.d/home-warden-local-zones.conf "
+            f'"{catch_all}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    bad_dns = _write(
+        tmp_path / "resolved-bad-dns.conf",
+        header + "[Resolve]\nDNS=not-an-address\nDomains=~example.com\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_dropin_ok /etc/systemd/resolved.conf.d/home-warden-local-zones.conf "{bad_dns}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
     watch = _write(
         tmp_path / "watch.conf",
         header + f"[Path]\nPathModified={owner_home}/home/conf/pki/public\n",
@@ -802,6 +823,19 @@ def test_unit_keys_accept_a_generated_subset_and_refuse_unlisted_directives(tmp_
         "[Socket]\nListenStream=0.0.0.0:80\nListenSpecial=/dev/log\n",
     )
     assert bash(f'hw_deploy_unit_keys_ok "{special}" /etc/systemd/system/home-warden-nginx.socket').returncode != 0
+    path_listen = _write(
+        tmp_path / "path-listen.socket",
+        "[Socket]\nListenStream=/run/home-warden.sock\n",
+    )
+    assert bash(f'hw_deploy_unit_keys_ok "{path_listen}" /etc/systemd/system/home-warden-nginx.socket').returncode != 0
+    generated_listen = _write(
+        tmp_path / "generated-listen.socket",
+        "[Socket]\nListenStream=0.0.0.0:80\nListenStream=0.0.0.0:443\n",
+    )
+    assert (
+        bash(f'hw_deploy_unit_keys_ok "{generated_listen}" /etc/systemd/system/home-warden-nginx.socket').returncode
+        == 0
+    )
 
 
 def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> None:
@@ -867,6 +901,19 @@ def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> Non
     )
     assert sandbox(crl, "/etc/systemd/system/home-warden-client-pki-crl.service", etc_store) == 0
     assert sandbox(crl, "/etc/systemd/system/home-warden-client-pki-crl.service") != 0
+    spaced_bind = _write(
+        tmp_path / "nginx-spaced-bind.service",
+        "[Service]\nUser=home-warden-nginx\n"
+        f'BindPaths="{scratch}"\n'
+        f'BindReadOnlyPaths="{owner_home}/home/nginx/my conf"\n'
+        "CapabilityBoundingSet=\n",
+    )
+    assert sandbox(spaced_bind, "/etc/systemd/system/home-warden-nginx.service") == 0
+    spaced_rw = _write(
+        tmp_path / "reload-spaced-rw.service",
+        f'[Service]\nType=oneshot\nReadWritePaths="{scratch}/my dir"\n',
+    )
+    assert sandbox(spaced_rw, "/etc/systemd/system/home-warden-reload.service") == 0
 
 
 def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Path) -> None:
@@ -1249,6 +1296,17 @@ def test_unit_deps_pin_generated_requires_wants_and_after(tmp_path: Path) -> Non
         ),
     )
     assert bash(f'hw_deploy_unit_deps_ok "{extra}" /etc/systemd/system/home-warden-healthcheck.service').returncode != 0
+    nginx = _write(
+        tmp_path / "nginx-deps.service",
+        "[Unit]\nRequires=home-warden-nginx.socket\nAfter=network.target home-warden-nginx.socket\n",
+    )
+    assert bash(f'hw_deploy_unit_deps_ok "{nginx}" /etc/systemd/system/home-warden-nginx.service').returncode == 0
+    earlier = _write(
+        tmp_path / "nginx-earlier-requires.service",
+        "[Unit]\nRequires=sshd.service\nRequires=home-warden-nginx.socket\n"
+        "After=network.target home-warden-nginx.socket\n",
+    )
+    assert bash(f'hw_deploy_unit_deps_ok "{earlier}" /etc/systemd/system/home-warden-nginx.service').returncode != 0
 
 
 def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
@@ -1295,7 +1353,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "hw_deploy_root_unit_env_ok" in helper
     assert "hw_deploy_socket_service_ok" in helper
     assert "hw_deploy_environment_single" in stage
+    assert "hw_deploy_ip_literal_ok" in stage
+    assert "hw_deploy_routing_domains_ok" in stage
     assert "hw_deploy_sudoers_nopasswd_ok" in stage
+    assert "hw_deploy_unit_assignments" in stage
+    assert "hw_deploy_unit_path_tokens" in stage
     assert "fastcgi_cache_path" in stage
     assert 'compgen -G "${resolved}"' in helper
     assert "freeze_nginx_written_path" in helper
@@ -1308,6 +1370,9 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     pdns_reload = (ROOT / "scripts" / "pdns-test-and-reload").read_text()
     assert 'env "PATH=${owner_path}"' in pdns_reload
     assert "home-warden-deploy-frozen" in helper
+    assert 'install -o root -g root -m 600 "${copy_tmp}" "${dest}"' in helper
+    assert 'rm -f -- "${dest}"' in helper
+    assert "glob_dir=" in helper
     assert "ledger_present=1" in helper
     assert helper.index("ledger_present=1") < helper.index("\nthaw_frozen_ledger\n")
     assert "if ((ledger_present)) || stage_is_immutable; then" in helper
@@ -1365,6 +1430,13 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     )
     assert 'freeze_nginx_path "$(dirname -- "${path}")"' in helper
     assert "home-warden-deploy-transaction.lock" in setup
+    assert "home-warden-deploy-frozen" in setup
+    assert "recover_leftover_frozen_deploy" in setup
+    assert setup.index("recover_leftover_frozen_deploy\n  prepare_scratch") > 0
+    assert setup.index("install_deploy_lock\n    acquire_deploy_transaction_lock") < setup.index(
+        "    install_privileged_slice\n"
+    )
+    assert 'if ((dry_run)) || [[ "${service_user}" == "${owner}" ]]; then' in setup
     assert "flock --exclusive --timeout 600" in setup
     assert "chmod 660" in setup
     assert "pending=1" in helper

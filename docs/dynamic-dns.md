@@ -50,7 +50,7 @@ Leave the job disabled while an existing crontab publisher is still installed. T
 
 The scheduled `infra-health-check --alert` pass is what times the grace, mails, and so makes a drift fail; `setup-service` installs that timer only on a host whose `HOME_REPO_DIR` holds `dns/zones.yml` or `dhcp/dhcpd.conf`. Without it the Infrastructure page shows a mismatch as "not yet tracked", and a stale or failed job mails nothing beyond the job's own alerts.
 
-Set `DYNAMIC_DNS_MAX_AGE_SEC` and `DYNAMIC_DNS_DRIFT_GRACE_SEC` in `~/.config/home-warden-dynamic-dns-watch.env` (see `etc/home-warden-dynamic-dns-watch.env.example`). Both `home-warden-infra-health.service` and `home-warden.service` load it, so the page and the mail judge alike; restart `home-warden.service` after a change.
+Set `DYNAMIC_DNS_MAX_AGE_SEC` and `DYNAMIC_DNS_DRIFT_GRACE_SEC` in `~/.config/home-warden-dynamic-dns-watch.env` (see `etc/home-warden-dynamic-dns-watch.env.example`). Both `home-warden-infra-health.service` and `home-warden.service` load a root-owned copy of that file, so the page and the mail judge alike; re-run `./scripts/setup-service` after a change so that copy is refreshed. Restarting the unit alone keeps the previous snapshot.
 
 Not covered yet: a peer whose probe has been silent for a long time, and several changes of one name within an hour (two publishers alternating). Both need a history the state file does not keep.
 

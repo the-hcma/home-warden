@@ -140,6 +140,8 @@ hw_deploy_dropin_ok() {
     /etc/systemd/resolved.conf.d/home-warden-local-zones.conf)
       ((${#lines[@]} == 4)) || return 1
       [[ "${lines[1]}" == "[Resolve]" && "${lines[2]}" == DNS=* && "${lines[3]}" == Domains=* ]] || return 1
+      hw_deploy_ip_literal_ok "${lines[2]#DNS=}" || return 1
+      hw_deploy_routing_domains_ok "${lines[3]#Domains=}" || return 1
       ;;
     /etc/systemd/system/home-warden-reload.path.d/home-warden-client-pki.conf)
       ((${#lines[@]} >= 3)) || return 1
@@ -219,6 +221,61 @@ hw_deploy_exec_path() {
 # hw_deploy_flag_ok <value> — plan flags are 0 or 1.
 hw_deploy_flag_ok() {
   [[ "${1:-}" == "0" || "${1:-}" == "1" ]]
+}
+
+# hw_deploy_ip_literal_ok <value> — 0 when value is one IPv4 or IPv6 address.
+hw_deploy_ip_literal_ok() {
+  local -r value="${1:-}"
+  local count=0
+  local group=""
+  local head=""
+  local octet=""
+  local tail=""
+  local -a groups=()
+  local -a octets=()
+
+  if [[ "${value}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    IFS=. read -r -a octets <<<"${value}"
+    ((${#octets[@]} == 4)) || return 1
+    for octet in "${octets[@]}"; do
+      [[ "${octet}" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+      ((octet <= 255)) || return 1
+    done
+    return 0
+  fi
+  [[ "${value}" == *:* ]] || return 1
+  [[ "${value}" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+  [[ "${value}" != *:::* ]] || return 1
+  if [[ "${value}" == *::* ]]; then
+    head="${value%%::*}"
+    tail="${value#*::}"
+    [[ "${tail}" != *::* ]] || return 1
+  else
+    head="${value}"
+    tail=""
+  fi
+  if [[ -n "${head}" ]]; then
+    IFS=: read -r -a groups <<<"${head}"
+    for group in "${groups[@]}"; do
+      [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+    count=${#groups[@]}
+  fi
+  if [[ -n "${tail}" ]]; then
+    groups=()
+    IFS=: read -r -a groups <<<"${tail}"
+    for group in "${groups[@]}"; do
+      [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+    count=$((count + ${#groups[@]}))
+  fi
+  if [[ "${value}" == *::* ]]; then
+    # :: stands in for at least one group, so the written groups stay under 8.
+    ((count < 8)) || return 1
+  else
+    ((count == 8)) || return 1
+  fi
+  return 0
 }
 
 # hw_deploy_logrotate_stanza_ok <line> <scratch-dir> — 0 when every path on a
@@ -816,6 +873,23 @@ hw_deploy_root_unit_env_ok() {
   [[ "${workdir}" == "${repo}" ]]
 }
 
+# hw_deploy_routing_domains_ok <value> — 0 when every Domains= token is a
+# non-root routing domain. systemd-resolved treats ~. as every lookup.
+hw_deploy_routing_domains_ok() {
+  local -r value="${1:-}"
+  local token=""
+  local -a tokens=()
+
+  [[ -n "${value}" ]] || return 1
+  read -r -a tokens <<<"${value}"
+  ((${#tokens[@]} > 0)) || return 1
+  for token in "${tokens[@]}"; do
+    [[ "${token}" != "~." && "${token}" != "~" ]] || return 1
+    [[ "${token}" =~ ^~[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] ||
+      return 1
+  done
+}
+
 # hw_deploy_socket_service_ok <dest> <service-value> — 0 when a socket names no
 # Service=, so systemd starts the matching service, or names that matching
 # home-warden service.
@@ -950,6 +1024,46 @@ hw_deploy_unit_assignment() {
   printf '%s\n' "${value}"
 }
 
+# hw_deploy_unit_assignments <file> <key> [section] — every assignment of key,
+# joined with one space. systemd accumulates repeated Requires, Wants, and After.
+hw_deploy_unit_assignments() {
+  local -r file="${1:-}"
+  local -r key="${2:-}"
+  local -r section="${3:-}"
+  local current=""
+  local joined=""
+  local key_part=""
+  local line=""
+  local value=""
+
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="$(hw_deploy_trim "${line}")"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    if [[ "${line}" == *\\ ]]; then
+      return 1
+    fi
+    if [[ "${line}" == \[*] ]]; then
+      current="${line}"
+      continue
+    fi
+    if [[ -n "${section}" && "${current}" != "[${section}]" ]]; then
+      continue
+    fi
+    [[ "${line}" == *=* ]] || continue
+    key_part="$(hw_deploy_trim "${line%%=*}")"
+    if [[ "${key_part}" == "${key}" ]]; then
+      value="$(hw_deploy_trim "${line#*=}")"
+      if [[ -n "${joined}" ]]; then
+        joined+=" ${value}"
+      else
+        joined="${value}"
+      fi
+    fi
+  done <"${file}"
+  printf '%s\n' "${joined}"
+}
+
 # hw_deploy_unit_deps_ok <file> <dest> — 0 when Requires, Wants, and After
 # match the generated unit for that destination. An extra dependency would
 # start or wait on a unit this deploy does not own.
@@ -964,9 +1078,9 @@ hw_deploy_unit_deps_ok() {
   local wants=""
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
-  requires="$(hw_deploy_unit_assignment "${file}" Requires Unit)"
-  wants="$(hw_deploy_unit_assignment "${file}" Wants Unit)"
-  after="$(hw_deploy_unit_assignment "${file}" After Unit)"
+  requires="$(hw_deploy_unit_assignments "${file}" Requires Unit)"
+  wants="$(hw_deploy_unit_assignments "${file}" Wants Unit)"
+  after="$(hw_deploy_unit_assignments "${file}" After Unit)"
   case "${dest}" in
     /etc/systemd/system/home-warden-nginx.service)
       expected_requires="home-warden-nginx.socket"
@@ -1011,6 +1125,7 @@ hw_deploy_unit_keys_ok() {
   local allowed=""
   local key=""
   local line=""
+  local value=""
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
   case "${dest}" in
@@ -1042,7 +1157,39 @@ hw_deploy_unit_keys_ok() {
     [[ "${line}" == *=* ]] || return 1
     key="$(hw_deploy_trim "${line%%=*}")"
     [[ "${allowed}" == *" ${key} "* ]] || return 1
+    if [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.socket" && "${key}" == "ListenStream" ]]; then
+      value="$(hw_deploy_trim "${line#*=}")"
+      [[ "${value}" == "0.0.0.0:80" || "${value}" == "0.0.0.0:443" ]] || return 1
+    fi
   done <"${file}"
+}
+
+# hw_deploy_unit_path_tokens <value> — print each systemd path token. A quoted
+# token may contain spaces. An unmatched quote fails.
+hw_deploy_unit_path_tokens() {
+  local value="${1:-}"
+  local rest=""
+  local token=""
+
+  value="$(hw_deploy_trim "${value}")"
+  while [[ -n "${value}" ]]; do
+    value="$(hw_deploy_trim "${value}")"
+    [[ -n "${value}" ]] || break
+    if [[ "${value}" == \"* ]]; then
+      rest="${value:1}"
+      [[ "${rest}" == *\"* ]] || return 1
+      token="${rest%%\"*}"
+      value="${rest#*\"}"
+      if [[ -n "${value}" && "${value}" != [[:space:]]* ]]; then
+        return 1
+      fi
+    else
+      token="${value%%[[:space:]]*}"
+      value="${value#"${token}"}"
+    fi
+    [[ -n "${token}" ]] || return 1
+    printf '%s\n' "${token}"
+  done
 }
 
 # hw_deploy_unit_privilege_ok <file> <dest> <client-pki-secret> <scratch-dir>
@@ -1194,6 +1341,7 @@ hw_deploy_unit_sandbox_ok() {
   local key=""
   local line=""
   local token=""
+  local tokens_text=""
   local value=""
   local -a tokens=()
 
@@ -1206,17 +1354,30 @@ hw_deploy_unit_sandbox_ok() {
     [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
     key="$(hw_deploy_trim "${line%%=*}")"
     value="$(hw_deploy_trim "${line#*=}")"
-    value="${value//\"/}"
     case "${key}" in
       CapabilityBoundingSet)
+        value="${value//\"/}"
         [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" && -z "${value}" ]] || return 1
         ;;
       BindPaths)
-        [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" && "${value}" == "${scratch}" ]] || return 1
+        tokens_text="$(hw_deploy_unit_path_tokens "${value}")" || return 1
+        tokens=()
+        while IFS= read -r token || [[ -n "${token}" ]]; do
+          [[ -n "${token}" ]] || continue
+          tokens+=("${token}")
+        done <<<"${tokens_text}"
+        ((${#tokens[@]} == 1)) || return 1
+        [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" && "${tokens[0]}" == "${scratch}" ]] ||
+          return 1
         ;;
       BindReadOnlyPaths)
         [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" ]] || return 1
-        read -r -a tokens <<<"${value}"
+        tokens_text="$(hw_deploy_unit_path_tokens "${value}")" || return 1
+        tokens=()
+        while IFS= read -r token || [[ -n "${token}" ]]; do
+          [[ -n "${token}" ]] || continue
+          tokens+=("${token}")
+        done <<<"${tokens_text}"
         ((${#tokens[@]} > 0)) || return 1
         for token in "${tokens[@]}"; do
           # A leading '-' lets systemd skip a path that has disappeared.
@@ -1226,7 +1387,12 @@ hw_deploy_unit_sandbox_ok() {
         done
         ;;
       ReadWritePaths)
-        read -r -a tokens <<<"${value}"
+        tokens_text="$(hw_deploy_unit_path_tokens "${value}")" || return 1
+        tokens=()
+        while IFS= read -r token || [[ -n "${token}" ]]; do
+          [[ -n "${token}" ]] || continue
+          tokens+=("${token}")
+        done <<<"${tokens_text}"
         ((${#tokens[@]} > 0)) || return 1
         for token in "${tokens[@]}"; do
           hw_deploy_abs_path_ok "${token}" || return 1
