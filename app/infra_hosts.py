@@ -21,8 +21,10 @@ a host is adding a directory.
   is permitted by every nginx access list that contains a `deny`, by `mynetworks` of each Postfix relay whose host has
   a `hosts/<host>/` directory (none of those relays is not a failure: `relays-agree` skips the same absence), and by the
   recursor's `allow_from`. nginx rules are read in order, so a `deny all` before
-  an `allow` does not count that allow. Each IPv4 VPN network is also a DHCP classless static route (option 121) in
-  every subnet, via a `fixed-address` of the host named by `server-at-<host>/`. A subnet inherits that option from its
+  an `allow` does not count that allow. A server list is not required when every location defines its own access
+  rules and a prefix `location /` covers every URI, because nginx then never applies the server list. Each IPv4 VPN
+  network is also a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of the host named
+  by `server-at-<host>/`. A subnet inherits that option from its
   `shared-network`, or from the global declaration, when it does not set one, wherever that declaration sits. A
   commented nginx line is not an allow. A relative nginx `include` is resolved from `nginx/conf` and read in the block
   that includes it; an include outside the checkout is left alone.
@@ -458,7 +460,18 @@ def _nginx_deny_lists(
                     _nginx_include(home_dir, prefix, path, included, blocks, active, walk, problems)
                 if statement.endswith("{"):
                     kind = statement[:-1].split()[0] if statement[:-1].split() else ""
-                    blocks.append({"rules": [], "own": False, "line": 0, "kind": kind})
+                    blocks.append(
+                        {
+                            "rules": [],
+                            "own": False,
+                            "line": 0,
+                            "kind": kind,
+                            "header": statement,
+                            "locations": 0,
+                            "own_locations": 0,
+                            "covers_all": False,
+                        }
+                    )
                 elif statement == "}":
                     if not blocks:
                         problems.append(
@@ -467,8 +480,25 @@ def _nginx_deny_lists(
                         active.remove(resolved)
                         return
                     block = blocks.pop()
+                    if block.get("kind") == "location" and blocks and blocks[-1].get("kind") == "server":
+                        parent = blocks[-1]
+                        locations = parent.get("locations")
+                        own_locations = parent.get("own_locations")
+                        parent["locations"] = (locations if isinstance(locations, int) else 0) + 1
+                        if block.get("own"):
+                            parent["own_locations"] = (own_locations if isinstance(own_locations, int) else 0) + 1
+                        if _nginx_location_covers_all(str(block.get("header") or "")):
+                            parent["covers_all"] = True
                     if block.get("kind") in {"limit_except", "location", "server"}:
-                        rules = _nginx_effective_rules(block, blocks)
+                        locations = block.get("locations")
+                        replaced = (
+                            block.get("kind") == "server"
+                            and block.get("covers_all") is True
+                            and isinstance(locations, int)
+                            and locations > 0
+                            and locations == block.get("own_locations")
+                        )
+                        rules = None if replaced else _nginx_effective_rules(block, blocks)
                         if rules is not None:
                             where = f"{_relative(path, home_dir)} line {block['line'] or start}"
                             lists.append((where, rules))
@@ -548,6 +578,17 @@ def _nginx_include(
         return
     if inside:
         walk(target, blocks, active)
+
+
+def _nginx_location_covers_all(header: str) -> bool:
+    """Whether a location header matches every URI. Prefix `/` and `^~ /` do; an exact or regex location does not."""
+    words = [word.strip("\"'") for word in header[:-1].split()]
+    if words[:1] != ["location"]:
+        return False
+    args = words[1:]
+    if args[:1] == ["^~"]:
+        args = args[1:]
+    return args == ["/"]
 
 
 def _nginx_effective_rules(

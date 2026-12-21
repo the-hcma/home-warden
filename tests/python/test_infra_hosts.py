@@ -904,6 +904,35 @@ def test_a_server_allow_list_overrides_an_http_deny(tmp_path: Path) -> None:
     assert status == "ok", detail
 
 
+def test_a_location_allow_list_replaces_a_server_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    deny all;\n    location / {\n        allow 192.0.2.0/24;\n"
+        "        allow 198.51.100.0/24;\n        deny all;\n    }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    deny all;\n    location / {\n        allow 192.0.2.0/24;\n"
+        "        allow 198.51.100.0/24;\n        deny all;\n    }\n    location /admin {\n"
+        "        root /srv/admin;\n    }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    deny all;\n    location /public {\n        allow 192.0.2.0/24;\n"
+        "        allow 198.51.100.0/24;\n        deny all;\n    }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
 def test_an_openvpn_config_include_fails_the_vpn_network_check(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _write(
