@@ -293,6 +293,61 @@ hw_deploy_ip_literal_ok() {
 # logrotate opening line stays under the scratch directory. Glob characters are
 # allowed; a "." or ".." segment is not. hw_deploy_abs_path_ok rejects globs, so
 # this check walks segments itself.
+# hw_deploy_logrotate_file_ok <file> <scratch-dir> <owner> — 0 when the file is
+# exactly one complete stanza, every path stays under the scratch directory,
+# and that stanza rotates as the operator. A second stanza can omit su and
+# would otherwise run as root.
+hw_deploy_logrotate_file_ok() {
+  local -r file="${1:-}"
+  local -r scratch_dir="${2:-}"
+  local -r owner="${3:-}"
+  local directive=""
+  local in_stanza=0
+  local line=""
+  local stanza_count=0
+  local su_in_stanza=0
+
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  [[ -n "${scratch_dir}" && -n "${owner}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    if [[ "${line}" == *"{" ]]; then
+      ((in_stanza == 0)) || return 1
+      stanza_count=$((stanza_count + 1))
+      ((stanza_count == 1)) || return 1
+      hw_deploy_logrotate_stanza_ok "${line}" "${scratch_dir}" || return 1
+      in_stanza=1
+      su_in_stanza=0
+      continue
+    fi
+    if [[ "${line}" == "}" ]]; then
+      ((in_stanza)) || return 1
+      ((su_in_stanza == 1)) || return 1
+      in_stanza=0
+      continue
+    fi
+    ((in_stanza)) || return 1
+    directive="${line%%[[:space:]]*}"
+    case "${directive}" in
+      compress | copytruncate | daily | delaycompress | missingok | notifempty)
+        ;;
+      maxsize | rotate)
+        ;;
+      su)
+        [[ "${line}" == "su ${owner} ${owner}" ]] || return 1
+        su_in_stanza=$((su_in_stanza + 1))
+        ((su_in_stanza == 1)) || return 1
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  done <"${file}"
+  ((stanza_count == 1 && in_stanza == 0))
+}
+
 hw_deploy_logrotate_stanza_ok() {
   local -r line="${1:-}"
   local -r scratch_dir="${2:-}"
@@ -542,8 +597,7 @@ hw_deploy_nginx_execution_ok() {
     perl | perl_modules | perl_require | perl_set | ssl_engine) return 1 ;;
     js_* | lua_* | *_by_lua | *_by_lua_block | *_by_lua_file) return 1 ;;
     ssl_certificate | ssl_certificate_key | *_ssl_certificate | *_ssl_certificate_key)
-      value="${statement#"${statement%%[![:space:]]*}"}"
-      value="${value#"${directive}"}"
+      value="$(hw_deploy_nginx_rest "${statement}")" || return 1
       value="$(hw_deploy_nginx_arg "${value}")" || return 1
       [[ "${value}" != engine:* ]] || return 1
       ;;
@@ -637,6 +691,7 @@ hw_deploy_nginx_module_ok() {
   local path="${1:-}"
   local -r scratch_dir="${2:-}"
   local base=""
+  local resolved=""
 
   path="$(hw_deploy_nginx_unquote "${path}")"
   [[ -n "${path}" ]] || return 1
@@ -646,7 +701,192 @@ hw_deploy_nginx_module_ok() {
   fi
   base="${path##*/}"
   hw_deploy_nginx_module_name_ok "${base}" || return 1
+  resolved="$(realpath --canonicalize-existing -- "${path}")" || return 1
+  hw_deploy_nginx_module_name_ok "${resolved##*/}" || return 1
   hw_deploy_protected_file_ok "${path}" /usr/lib/nginx/modules
+}
+
+# hw_deploy_nginx_reload_config_ok <conf> <scratch-dir> — 0 when the config and
+# its includes do not execute operator code or load a refused module. A glob
+# include is expanded and each match is scanned. Relative includes resolve
+# from the main configuration directory.
+hw_deploy_nginx_reload_config_ok() {
+  local -r conf="${1:-}"
+  local -r scratch_dir="${2:-}"
+  local already_seen=0
+  local directive=""
+  local file=""
+  local include=""
+  local line=""
+  local match=""
+  local module_path=""
+  local resolved=""
+  local rest=""
+  local seen_file=""
+  local statements=""
+  local -a pending=()
+  local -a seen=()
+
+  [[ -f "${conf}" && ! -L "${conf}" ]] || return 1
+  pending=("${conf}")
+  while ((${#pending[@]})); do
+    file="${pending[0]}"
+    pending=("${pending[@]:1}")
+    if [[ -L "${file}" ]]; then
+      hw_deploy_protected_file_ok "${file}" /etc/nginx /usr/share/nginx || return 1
+      resolved="$(realpath --canonicalize-existing -- "${file}")" || return 1
+      file="${resolved}"
+    fi
+    [[ -f "${file}" && ! -L "${file}" ]] || return 1
+    already_seen=0
+    for seen_file in "${seen[@]}"; do
+      if [[ "${seen_file}" == "${file}" ]]; then
+        already_seen=1
+        break
+      fi
+    done
+    if ((already_seen)); then
+      continue
+    fi
+    seen+=("${file}")
+    ((${#seen[@]} <= 64)) || return 1
+    statements="$(hw_deploy_nginx_each_statement "${file}")" || return 1
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      [[ -z "${line}" ]] && continue
+      directive="$(hw_deploy_nginx_arg "${line}")" || return 1
+      hw_deploy_nginx_execution_ok "${line}" || return 1
+      if [[ "${directive}" == "load_module" ]]; then
+        rest="$(hw_deploy_nginx_rest "${line}")" || return 1
+        module_path="$(hw_deploy_nginx_arg "${rest}")" || return 1
+        hw_deploy_nginx_module_ok "${module_path}" "${scratch_dir}" || return 1
+      fi
+      if [[ "${directive}" == "include" ]]; then
+        rest="$(hw_deploy_nginx_rest "${line}")" || return 1
+        include="$(hw_deploy_nginx_arg "${rest}")" || return 1
+        resolved="$(hw_deploy_nginx_include_path "${include}" "${conf}")" || return 1
+        if [[ "${resolved}" == *[\*\?\[]* ]]; then
+          while IFS= read -r -d '' match; do
+            [[ -n "${match}" ]] || continue
+            [[ -e "${match}" || -L "${match}" ]] || continue
+            pending+=("${match}")
+          done < <(hw_deploy_nginx_glob_matches "${resolved}")
+        else
+          pending+=("${resolved}")
+        fi
+      fi
+    done <<<"${statements}"
+  done
+  return 0
+}
+
+# hw_deploy_nginx_reload_paths <conf> <scratch-dir> — print each scanned config
+# file, NUL delimited. The caller freezes those files before nginx -t.
+hw_deploy_nginx_reload_paths() {
+  local -r conf="${1:-}"
+  local -r scratch_dir="${2:-}"
+  local already_seen=0
+  local directive=""
+  local encountered=""
+  local file=""
+  local include=""
+  local line=""
+  local match=""
+  local resolved=""
+  local rest=""
+  local seen_file=""
+  local statements=""
+  local -a pending=()
+  local -a seen=()
+
+  hw_deploy_nginx_reload_config_ok "${conf}" "${scratch_dir}" || return 1
+  pending=("${conf}")
+  while ((${#pending[@]})); do
+    file="${pending[0]}"
+    pending=("${pending[@]:1}")
+    encountered="${file}"
+    if [[ -L "${file}" ]]; then
+      resolved="$(realpath --canonicalize-existing -- "${file}")" || return 1
+      file="${resolved}"
+    fi
+    # Print the path nginx opens, including a symlink, so the caller can freeze
+    # that name and its parent before nginx -t follows it.
+    printf '%s\0' "${encountered}"
+    if [[ "${encountered}" != "${file}" ]]; then
+      printf '%s\0' "${file}"
+    fi
+    already_seen=0
+    for seen_file in "${seen[@]}"; do
+      if [[ "${seen_file}" == "${file}" ]]; then
+        already_seen=1
+        break
+      fi
+    done
+    if ((already_seen)); then
+      continue
+    fi
+    seen+=("${file}")
+    statements="$(hw_deploy_nginx_each_statement "${file}")" || return 1
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      [[ -z "${line}" ]] && continue
+      directive="$(hw_deploy_nginx_arg "${line}")" || return 1
+      if [[ "${directive}" == "include" ]]; then
+        rest="$(hw_deploy_nginx_rest "${line}")" || return 1
+        include="$(hw_deploy_nginx_arg "${rest}")" || return 1
+        resolved="$(hw_deploy_nginx_include_path "${include}" "${conf}")" || return 1
+        if [[ "${resolved}" == *[\*\?\[]* ]]; then
+          # Freeze the glob directory so a new match cannot appear after the scan.
+          printf '%s\0' "$(dirname -- "${resolved}")"
+          while IFS= read -r -d '' match; do
+            [[ -n "${match}" ]] || continue
+            [[ -e "${match}" || -L "${match}" ]] || continue
+            pending+=("${match}")
+          done < <(hw_deploy_nginx_glob_matches "${resolved}")
+        else
+          pending+=("${resolved}")
+        fi
+      fi
+    done <<<"${statements}"
+  done
+}
+
+# hw_deploy_nginx_rest <statement> — print the statement after the raw first
+# token, including a quoted directive name. Stripping the unquoted name from
+# the raw line would treat `"include" /path` as an include of `include`.
+hw_deploy_nginx_rest() {
+  local text="${1:-}"
+  local char=""
+  local i=0
+  local length=0
+  local quote=""
+
+  text="${text#"${text%%[![:space:]]*}"}"
+  [[ -n "${text}" ]] || return 1
+  length=${#text}
+  char="${text:0:1}"
+  if [[ "${char}" == '"' || "${char}" == "'" ]]; then
+    quote="${char}"
+    i=1
+    while ((i < length)); do
+      char="${text:i:1}"
+      if [[ "${char}" == "\\" ]]; then
+        i=$((i + 2))
+        ((i <= length)) || return 1
+        continue
+      fi
+      if [[ "${char}" == "${quote}" ]]; then
+        printf '%s\n' "${text:i+1}"
+        return 0
+      fi
+      i=$((i + 1))
+    done
+    return 1
+  fi
+  while ((i < length)); do
+    char="${text:i:1}"
+    [[ "${char}" == [[:space:]] ]] && break
+    i=$((i + 1))
+  done
+  printf '%s\n' "${text:i}"
 }
 
 # hw_deploy_nginx_restart_needed — 0 when active nginx must restart.
@@ -690,8 +930,7 @@ hw_deploy_nginx_user_ok() {
 
   directive="$(hw_deploy_nginx_arg "${statement}")" || return 1
   [[ "${directive}" == "user" ]] || return 0
-  rest="${statement#"${statement%%[![:space:]]*}"}"
-  rest="${rest#"${directive}"}"
+  rest="$(hw_deploy_nginx_rest "${statement}")" || return 1
   user="$(hw_deploy_nginx_arg "${rest}")" || return 1
   [[ "${user}" == "${service_user}" ]]
 }
@@ -714,8 +953,7 @@ hw_deploy_nginx_write_path_ok() {
       fastcgi_cache_path | scgi_cache_path | uwsgi_cache_path) ;;
     *) return 0 ;;
   esac
-  rest="${statement#"${statement%%[![:space:]]*}"}"
-  rest="${rest#"${directive}"}"
+  rest="$(hw_deploy_nginx_rest "${statement}")" || return 1
   path="$(hw_deploy_nginx_arg "${rest}")" || return 1
   # off disables access_log only. On nginx 1.28, pid off and error_log off name a file.
   if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then
@@ -915,6 +1153,51 @@ hw_deploy_resolve_commit() {
   commit="$(git -C "${repo_dir}" rev-parse HEAD)" || return 1
   [[ "${commit}" =~ ^[0-9a-f]{40}$ || "${commit}" =~ ^[0-9a-f]{64}$ ]] || return 1
   printf '%s\n' "${commit}"
+}
+
+# hw_deploy_root_ancestry_ok <path> — 0 when every existing ancestor is a
+# root-owned directory that is not group- or world-writable and is not a
+# symlink, and an existing path is a root-owned regular file with the same
+# write restriction. A missing tail is allowed so a not-yet-created secret
+# can still have its parent checked.
+hw_deploy_root_ancestry_ok() {
+  local -r path="${1:-}"
+  local mode=""
+  local prefix=""
+  local segment=""
+  local uid=""
+  local -a segments=()
+
+  hw_deploy_abs_path_ok "${path}" || return 1
+  hw_deploy_path_symlink_free "${path}" || return 1
+  if mode="$(stat -c '%a' / 2>/dev/null)"; then
+    uid="$(stat -c '%u' /)" || return 1
+  else
+    mode="$(stat -f '%OLp' /)" || return 1
+    uid="$(stat -f '%u' /)" || return 1
+  fi
+  [[ "${uid}" == "0" ]] || return 1
+  (( (8#${mode} & 8#022) == 0 )) || return 1
+  IFS=/ read -r -a segments <<<"${path#/}"
+  for segment in "${segments[@]}"; do
+    prefix="${prefix}/${segment}"
+    [[ -e "${prefix}" || -L "${prefix}" ]] || break
+    [[ ! -L "${prefix}" ]] || return 1
+    if mode="$(stat -c '%a' "${prefix}" 2>/dev/null)"; then
+      uid="$(stat -c '%u' "${prefix}")" || return 1
+    else
+      mode="$(stat -f '%OLp' "${prefix}")" || return 1
+      uid="$(stat -f '%u' "${prefix}")" || return 1
+    fi
+    [[ "${uid}" == "0" ]] || return 1
+    (( (8#${mode} & 8#022) == 0 )) || return 1
+    if [[ "${prefix}" != "${path}" ]]; then
+      [[ -d "${prefix}" ]] || return 1
+    elif [[ ! -f "${prefix}" ]]; then
+      return 1
+    fi
+  done
+  return 0
 }
 
 # hw_deploy_root_unit_env_ok <file> <dest> <home> <scratch> <nginx-conf> <owner>
@@ -1256,11 +1539,11 @@ hw_deploy_unit_keys_ok() {
     *.service)
       allowed=" After BindPaths BindReadOnlyPaths CapabilityBoundingSet ConditionHost"
       allowed+=" Description Documentation Environment EnvironmentFile ExecReload ExecStart"
-      allowed+=" ExecStartPost ExecStopPost Group LoadCredential NoNewPrivileges PrivateTmp"
-      allowed+=" ProtectHome ProtectSystem ReadWritePaths Requires Restart RestartSec"
-      allowed+=" RestrictAddressFamilies StandardError StandardOutput StartLimitBurst"
-      allowed+=" StartLimitIntervalSec SupplementaryGroups TimeoutStartSec TimeoutStopSec"
-      allowed+=" Type UnsetEnvironment User WantedBy Wants WorkingDirectory "
+      allowed+=" ExecStartPost ExecStopPost Group LoadCredential NoNewPrivileges OnFailure"
+      allowed+=" OnSuccess PrivateTmp ProtectHome ProtectSystem ReadWritePaths Requires"
+      allowed+=" Restart RestartSec RestrictAddressFamilies StandardError StandardOutput"
+      allowed+=" StartLimitBurst StartLimitIntervalSec SupplementaryGroups TimeoutStartSec"
+      allowed+=" TimeoutStopSec Type User WantedBy Wants WorkingDirectory "
       ;;
     *.socket)
       allowed=" Accept ConditionHost Description Documentation FreeBind ListenStream Service WantedBy "
@@ -1320,8 +1603,9 @@ hw_deploy_unit_path_tokens() {
 # <owner-home> — 0 when the unit's privileged directives are the ones that
 # destination is allowed to use. Standard output must not open a file. An
 # owner-run EnvironmentFile must stay under the operator home or the
-# root-owned copy directory, and must not be a symlink. UnsetEnvironment is
-# accepted only in [Service].
+# root-owned copy directory, and must not be a symlink. OnSuccess and
+# OnFailure may name only home-warden-reload.service, and only on the
+# certbot and catalog-heal units.
 hw_deploy_unit_privilege_ok() {
   local -r file="${1:-}"
   local -r dest="${2:-}"
@@ -1336,8 +1620,6 @@ hw_deploy_unit_privilege_ok() {
   local key=""
   local line=""
   local privileged=0
-  local privileged_hook=0
-  local unset_environment=""
   local value=""
   local -r protected_environment="/usr/local/etc/home-warden/environment"
 
@@ -1369,21 +1651,17 @@ hw_deploy_unit_privilege_ok() {
         fi
         privileged=0
         # systemd prefixes combine. : disables expansion, + and ! keep privileges.
-        while [[ "${command}" == [-@:+!]* ]]; do
+        # systemd 259 also accepts | as a shell prefix, including |+ and +|.
+        while [[ "${command}" == [-@:+!\|]* ]]; do
+          if [[ "${command}" == \|* ]]; then
+            return 1
+          fi
           if [[ "${command}" == +* || "${command}" == !* ]]; then
             privileged=1
           fi
           command="${command:1}"
         done
         if ((privileged)); then
-          if [[ "${command}" == "/usr/bin/systemctl start home-warden-reload.service" ]] &&
-            { [[ "${dest}" == "/etc/systemd/system/home-warden-certbot.service" &&
-              "${key}" == "ExecStartPost" ]] ||
-              [[ "${dest}" == "/etc/systemd/system/home-warden-catalog-heal.service" &&
-              "${key}" == "ExecStopPost" ]]; }; then
-            privileged_hook=1
-            continue
-          fi
           return 1
         fi
         ;;
@@ -1421,6 +1699,19 @@ hw_deploy_unit_privilege_ok() {
         [[ "${dest}" == "/etc/systemd/system/home-warden-client-pki-crl.service" &&
           "${value}" == "tiny-pki-key:${secret}" ]] || return 1
         ;;
+      OnFailure | OnSuccess)
+        [[ "${value}" == "home-warden-reload.service" ]] || return 1
+        case "${dest}" in
+          /etc/systemd/system/home-warden-certbot.service)
+            [[ "${key}" == "OnSuccess" ]] || return 1
+            ;;
+          /etc/systemd/system/home-warden-catalog-heal.service)
+            ;;
+          *)
+            return 1
+            ;;
+        esac
+        ;;
       StandardError | StandardOutput)
         hw_deploy_stdio_path_ok "${value}" || return 1
         ;;
@@ -1428,19 +1719,8 @@ hw_deploy_unit_privilege_ok() {
         [[ "${dest}" == "/etc/systemd/system/home-warden-healthcheck.service" &&
           "${value}" == "systemd-journal" ]] || return 1
         ;;
-      UnsetEnvironment)
-        [[ "${current}" == "[Service]" ]] || return 1
-        case "${dest}" in
-          /etc/systemd/system/home-warden-certbot.service | \
-            /etc/systemd/system/home-warden-catalog-heal.service) ;;
-          *) return 1 ;;
-        esac
-        [[ "${value}" == \
-          "BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS" ]] ||
-          return 1
-        unset_environment="${value}"
-        ;;
-      AmbientCapabilities | BindPaths | BindReadOnlyPaths | CapabilityBoundingSet | LoadCredentialEncrypted | PAMName | RootDirectory | RootImage | SetCredential)
+      AmbientCapabilities | BindPaths | BindReadOnlyPaths | CapabilityBoundingSet | LoadCredentialEncrypted | \
+        PAMName | RootDirectory | RootImage | SetCredential | UnsetEnvironment)
         if [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" ]]; then
           case "${key}" in
             BindPaths | BindReadOnlyPaths | CapabilityBoundingSet) continue ;;
@@ -1450,11 +1730,6 @@ hw_deploy_unit_privilege_ok() {
         ;;
     esac
   done <"${file}"
-  # UnsetEnvironment is applied after EnvironmentFile, so the root hook cannot inherit loader variables.
-  if ((privileged_hook)); then
-    [[ "${unset_environment}" == \
-      "BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS" ]] || return 1
-  fi
   return 0
 }
 

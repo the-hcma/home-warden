@@ -163,6 +163,30 @@ def test_the_first_run_only_records_the_listens_and_reloads(tmp_path) -> None:
     assert saved == listens(CONF)
 
 
+def test_nginx_reload_refuses_a_lua_directive_before_nginx_runs(tmp_path) -> None:
+    bin_dir = tmp_path / "bin"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    conf_path = tmp_path / "nginx.conf"
+    conf_path.write_text("server {\n    content_by_lua_block {}\n}\n")
+    stub(bin_dir, "nginx", "exit 0\n")
+    stub(bin_dir, "ps", "exit 0\n")
+    stub(bin_dir, "systemctl", "exit 0\n")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME_WARDEN_SKIP_HOST_GUARD": "1",
+        "SCRATCH_DIR": str(scratch),
+        "HOME_NGINX_CONF": str(conf_path),
+        "OWNER": "",
+    }
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "nginx-test-and-reload")], capture_output=True, text=True, env=env
+    )
+    assert result.returncode != 0
+    assert "executes operator code or loads a refused module" in result.stdout + result.stderr
+
+
 # ---- recursor config, through its function -----------------------------------------------------------------------
 
 

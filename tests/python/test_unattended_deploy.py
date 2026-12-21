@@ -516,15 +516,9 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     owner_home = str(Path(os.path.realpath(tmp_path)) / "example-operator")
     scratch = f"{owner_home}/scratch/home-warden"
     Path(scratch).mkdir(parents=True)
-    unset_environment = (
-        "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT "
-        "LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n"
-    )
     certbot = _write(
         tmp_path / "certbot.service",
-        "[Service]\nUser=example-operator\n"
-        "ExecStartPost=-+/usr/bin/systemctl start home-warden-reload.service\n"
-        f"{unset_environment}",
+        "[Unit]\nOnSuccess=home-warden-reload.service\n[Service]\nUser=example-operator\n",
     )
     assert (
         bash(
@@ -544,11 +538,22 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
         ).returncode
         != 0
     )
+    certbot_failure = _write(
+        tmp_path / "certbot-failure.service",
+        "[Unit]\nOnFailure=home-warden-reload.service\n[Service]\nUser=example-operator\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_privilege_ok "
+            f'"{certbot_failure}" /etc/systemd/system/home-warden-certbot.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
     heal = _write(
         tmp_path / "heal.service",
-        "[Service]\nUser=example-operator\n"
-        "ExecStopPost=-+/usr/bin/systemctl start home-warden-reload.service\n"
-        f"{unset_environment}",
+        "[Unit]\nOnFailure=home-warden-reload.service\nOnSuccess=home-warden-reload.service\n"
+        "[Service]\nUser=example-operator\n",
     )
     bare_hook = _write(
         tmp_path / "bare-hook.service",
@@ -568,6 +573,42 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
             f'"{heal}" /etc/systemd/system/home-warden-catalog-heal.service "{secret}" "{scratch}" "{owner_home}"'
         ).returncode
         == 0
+    )
+    other_reload = _write(
+        tmp_path / "other-reload.service",
+        "[Unit]\nOnSuccess=home-warden-reload.service\n[Service]\nUser=example-operator\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_privilege_ok "
+            f'"{other_reload}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    pipe_hook = _write(
+        tmp_path / "pipe-hook.service",
+        "[Service]\nUser=example-operator\nExecStart=|+/usr/bin/id\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_privilege_ok "
+            f'"{pipe_hook}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    plus_pipe = _write(
+        tmp_path / "plus-pipe.service",
+        "[Service]\nUser=example-operator\nExecStart=+|/usr/bin/id\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_privilege_ok "
+            f'"{plus_pipe}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
     )
     other = _write(
         tmp_path / "other.service",
@@ -717,11 +758,10 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     )
     unset_outside = _write(
         tmp_path / "unset-outside.service",
-        "[Unit]\n"
-        "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT "
-        "LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n"
+        "[Unit]\nOnSuccess=home-warden-reload.service\n"
         "[Service]\nUser=example-operator\n"
-        "ExecStartPost=-+/usr/bin/systemctl start home-warden-reload.service\n",
+        "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT "
+        "LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n",
     )
     assert (
         bash(
@@ -970,6 +1010,7 @@ def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Pa
     logs = scratch / "logs"
     logs.mkdir(parents=True)
     assert bash(f'hw_deploy_nginx_write_path_ok "pid {scratch}/nginx.pid" "{scratch}"').returncode == 0
+    assert bash(f'hw_deploy_nginx_write_path_ok \'"pid" {scratch}/nginx.pid\' "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "error_log logs/error.log" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "error_log \\"logs/request trace.log\\"" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "access_log off" "{scratch}"').returncode == 0
@@ -1015,6 +1056,7 @@ def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Pa
     assert bash('hw_deploy_nginx_user_ok "user home-warden-nginx" home-warden-nginx').returncode == 0
     assert bash('hw_deploy_nginx_user_ok "user root" home-warden-nginx').returncode != 0
     assert bash('hw_deploy_nginx_user_ok "worker_processes 1" home-warden-nginx').returncode == 0
+    assert bash("hw_deploy_nginx_user_ok '\"user\" root' home-warden-nginx").returncode != 0
 
 
 def test_logrotate_stanza_checks_every_path_and_refuses_a_parent_segment() -> None:
@@ -1026,6 +1068,35 @@ def test_logrotate_stanza_checks_every_path_and_refuses_a_parent_segment() -> No
     parent = f"{scratch}/../../etc/foo {{"
     assert bash(f'hw_deploy_logrotate_stanza_ok "{parent}" "{scratch}"').returncode != 0
     assert bash(f'hw_deploy_logrotate_stanza_ok "{{" "{scratch}"').returncode != 0
+
+
+def test_logrotate_file_requires_one_stanza_that_rotates_as_the_operator(tmp_path: Path) -> None:
+    scratch = "/home/example-operator/scratch/home-warden"
+    owner = "example-operator"
+    accepted = tmp_path / "accepted"
+    accepted.write_text(f"{scratch}/*.log {{\n    daily\n    su {owner} {owner}\n}}\n")
+    assert bash(f'hw_deploy_logrotate_file_ok "{accepted}" "{scratch}" "{owner}"').returncode == 0
+    missing_su = tmp_path / "missing-su"
+    missing_su.write_text(f"{scratch}/*.log {{\n    daily\n}}\n")
+    assert bash(f'hw_deploy_logrotate_file_ok "{missing_su}" "{scratch}" "{owner}"').returncode != 0
+    second = tmp_path / "second"
+    second.write_text(f"{scratch}/*.log {{\n    su {owner} {owner}\n}}\n{scratch}/logs/*.log {{\n    daily\n}}\n")
+    assert bash(f'hw_deploy_logrotate_file_ok "{second}" "{scratch}" "{owner}"').returncode != 0
+
+
+def test_quoted_nginx_directive_names_keep_the_following_argument() -> None:
+    rest = bash("hw_deploy_nginx_rest '\"include\" /etc/nginx/mime.types'")
+    assert rest.returncode == 0
+    assert rest.stdout.strip() == "/etc/nginx/mime.types"
+    assert bash("hw_deploy_nginx_execution_ok '\"ssl_certificate\" engine:pkcs11:id'").returncode != 0
+    assert bash("hw_deploy_nginx_execution_ok '\"ssl_certificate\" /etc/ssl/cert.pem'").returncode == 0
+
+
+def test_root_ancestry_refuses_a_user_owned_path(tmp_path: Path) -> None:
+    secret = Path(os.path.realpath(tmp_path)) / "client-pki-key-secret"
+    secret.write_text("sentinel\n")
+    secret.chmod(0o600)
+    assert bash(f'hw_deploy_root_ancestry_ok "{secret}"').returncode != 0
 
 
 def test_timer_and_path_units_must_name_the_matching_service() -> None:
@@ -1203,6 +1274,38 @@ def test_nginx_execution_directives_and_script_modules_are_refused() -> None:
         assert bash(f"hw_deploy_nginx_module_name_ok {name!r}").returncode != 0
         assert bash(f"hw_deploy_nginx_module_ok /usr/lib/nginx/modules/{name} /tmp").returncode != 0
     assert bash("hw_deploy_nginx_module_name_ok ngx_http_ssl_module.so").returncode == 0
+
+
+def test_nginx_module_check_refuses_a_safe_name_that_resolves_to_lua(tmp_path: Path) -> None:
+    base = Path(os.path.realpath(tmp_path))
+    target = base / "ngx_http_lua_module.so"
+    target.write_text("module\n")
+    link = base / "safe.so"
+    link.symlink_to(target)
+    assert bash("hw_deploy_nginx_module_name_ok safe.so").returncode == 0
+    assert bash("hw_deploy_nginx_module_name_ok ngx_http_lua_module.so").returncode != 0
+    assert bash(f'hw_deploy_nginx_module_ok "{link}" "{base}"').returncode != 0
+    assert 'hw_deploy_nginx_module_name_ok "${resolved##*/}"' in STAGE_LIB.read_text()
+
+
+def test_nginx_reload_scan_accepts_a_plain_server_and_refuses_lua(tmp_path: Path) -> None:
+    base = Path(os.path.realpath(tmp_path))
+    conf = base / "nginx.conf"
+    conf.write_text("server {\n    listen 443 ssl;\n}\n")
+    assert bash(f'hw_deploy_nginx_reload_config_ok "{conf}" "{base}"').returncode == 0
+    lua = base / "lua.conf"
+    lua.write_text("server {\n    content_by_lua_block {{}}\n}\n")
+    assert bash(f'hw_deploy_nginx_reload_config_ok "{lua}" "{base}"').returncode != 0
+    included = base / "conf.d"
+    included.mkdir()
+    (included / "site.conf").write_text("server {\n    listen 443 ssl;\n}\n")
+    conf.write_text(f"include {included}/*.conf;\n")
+    listed = bash(f'hw_deploy_nginx_reload_paths "{conf}" "{base}"')
+    assert listed.returncode == 0
+    paths = [part for part in listed.stdout.split("\0") if part]
+    assert str(conf) in paths
+    assert str(included) in paths
+    assert str(included / "site.conf") in paths
 
 
 def test_protected_nginx_files_refuse_a_user_owned_or_foreign_path(tmp_path: Path) -> None:
@@ -1408,7 +1511,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert command_lines == [f'example-operator ALL=(root) NOPASSWD: {DEPLOY_HELPER} ""']
     helper = HELPER_SOURCE.read_text()
     assert helper.index("if [[ $# -ne 0 ]]; then") < helper.index("if ((EUID != 0)); then")
-    assert "hw_deploy_logrotate_stanza_ok" in helper
+    assert "hw_deploy_logrotate_file_ok" in helper
     assert "hw_deploy_timer_path_unit_ok" in helper
     assert "hw_deploy_environment_value" in helper
     assert "hw_deploy_nginx_restart_needed" in helper
@@ -1441,8 +1544,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "UnsetEnvironment" in stage
     assert 'if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then' in stage
     assert "require_logrotate_file" in helper
+    assert "hw_deploy_logrotate_file_ok" in helper
+    assert "thaw_immutable_path" in helper
     assert "refusing nginx load_module" in helper
     assert "hw_deploy_nginx_module_ok" in helper
+    assert "hw_deploy_nginx_reload_config_ok" in (ROOT / "scripts" / "nginx-test-and-reload").read_text()
     assert "hw_deploy_root_unit_env_ok" in helper
     assert "hw_deploy_socket_service_ok" in helper
     assert "hw_deploy_environment_single" in stage
@@ -1468,6 +1574,12 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     nginx_reload = (ROOT / "scripts" / "nginx-test-and-reload").read_text()
     assert "setpriv --reuid" in nginx_reload
     assert "--ambient-caps +net_bind_service" in nginx_reload
+    assert nginx_reload.index("if ! freeze_reload_scan; then") < nginx_reload.index(
+        'if ! hw_deploy_nginx_reload_config_ok "${home_nginx_conf}" "${scratch_dir}"; then'
+    )
+    assert nginx_reload.index(
+        'if ! hw_deploy_nginx_reload_config_ok "${home_nginx_conf}" "${scratch_dir}"; then'
+    ) < nginx_reload.index("--ambient-caps +net_bind_service")
     assert 'runuser -u "${owner}" -- nginx "$@"' not in nginx_reload
     assert nginx_reload.index("hw_fix_nginx_pid_ownership") < nginx_reload.index("nginx -t -c")
     fingerprint = (ROOT / "scripts" / "lib" / "config-fingerprint").read_text()
@@ -1493,7 +1605,13 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "plan service account does not match the install marker" in helper
     setup = SETUP_SERVICE.read_text()
     assert "nginx-conf-statements" in setup
-    assert "home-warden-reload.service" in (ROOT / "etc" / "systemd" / "home-warden-certbot.service").read_text()
+    certbot_unit = (ROOT / "etc" / "systemd" / "home-warden-certbot.service").read_text()
+    heal_unit = (ROOT / "etc" / "systemd" / "home-warden-catalog-heal.service").read_text()
+    assert "OnSuccess=home-warden-reload.service" in certbot_unit
+    assert "ExecStartPost=" not in certbot_unit
+    assert "OnSuccess=home-warden-reload.service" in heal_unit
+    assert "OnFailure=home-warden-reload.service" in heal_unit
+    assert "ExecStopPost=" not in heal_unit
     assert "install_reload_scripts" in setup
     assert "require_installed_reload_scripts" in setup
     assert "deploy_helper_nopasswd" in setup

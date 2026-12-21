@@ -22,6 +22,10 @@ Description=home-warden catalog auto-heal (oneshot)
 Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/host-prerequisites.md
 After=network-online.target home-warden-nginx.service
 Wants=network-online.target
+# catalog-heal exits 1 on a routine alert-only result, so both outcomes start
+# the root reload unit. That unit has no operator EnvironmentFile.
+OnFailure=home-warden-reload.service
+OnSuccess=home-warden-reload.service
 
 [Service]
 Type=oneshot
@@ -51,15 +55,6 @@ Environment=HOME_WARDEN_RELOAD=0
 Environment=SERVICE_GROUP=@@SERVICE_GROUP@@
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-catalog-heal.env
 ExecStart=@@REPO_DIR@@/scripts/catalog-heal --apply-cert
-# ExecStopPost (not ExecStartPost): catalog-heal exits 1 on any routine
-# alert-only/cooldown/failed dimension (e.g. one unrelated service's
-# upstream being down), not just on a real run failure -- ExecStartPost
-# only fires after a oneshot's ExecStart exits 0, so gating the reload on
-# it would skip reloading a genuinely renewed cert whenever anything else
-# in the catalog also needed attention. ExecStopPost always runs.
-ExecStopPost=-+/usr/bin/systemctl start home-warden-reload.service
-# The privileged hook inherits the unit environment. Drop loader and shell startup variables after EnvironmentFile.
-UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS
 # Baseline hardening (home-warden#225). Alerts use Python SMTP, not setgid sendmail.
 # ReadWritePaths covers CONF_DIR and SCRATCH_DIR when an operator places either under /etc
 # (ProtectSystem=full). A CERTBOT_CONFIG_DIR override outside CONF_DIR needs a drop-in of its own.

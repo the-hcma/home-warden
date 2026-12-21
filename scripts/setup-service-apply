@@ -98,14 +98,112 @@ record_frozen_path() {
   local -r path="$1"
 
   install -d -o root -g root -m 755 "$(dirname "${frozen_ledger_file}")"
-  printf '%s\0' "${path}" >>"${frozen_ledger_file}"
+  # Record the inode opened without following a replaced parent. Recovery
+  # refuses to clear a different inode that later occupies the same pathname.
+  # The ledger record contains NUL bytes, so Python appends it directly.
+  if ! python3 -I - "${path}" "${frozen_ledger_file}" <<'PY'
+import os
+import sys
+
+path, ledger = sys.argv[1:]
+parts = [part for part in path.split("/") if part]
+if not parts:
+    raise SystemExit(1)
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for part in parts[:-1]:
+        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = next_fd
+    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+try:
+    info = os.fstat(fd)
+finally:
+    os.close(fd)
+record = b"\x01" + str(info.st_dev).encode() + b"\0" + str(info.st_ino).encode() + b"\0"
+record += path.encode() + b"\0"
+with open(ledger, "ab") as out:
+    out.write(record)
+PY
+  then
+    echo "setup-service-apply: could not record frozen path ${path}" >&2
+    exit 2
+  fi
   chown root:root "${frozen_ledger_file}"
   chmod 644 "${frozen_ledger_file}"
 }
 
+# thaw_immutable_path <path> [dev] [ino] — clear the immutable flag on the inode
+# reached without following a symlink. A recorded device and inode must match.
+thaw_immutable_path() {
+  local -r path="$1"
+  local -r expect_dev="${2:-}"
+  local -r expect_ino="${3:-}"
+
+  python3 -I - "${path}" "${expect_dev}" "${expect_ino}" <<'PY'
+import array
+import fcntl
+import os
+import sys
+
+path, expect_dev, expect_ino = sys.argv[1:]
+parts = [part for part in path.split("/") if part]
+if not parts:
+    raise SystemExit(0)
+try:
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError:
+    raise SystemExit(2)
+try:
+    info = os.fstat(fd)
+    if expect_dev and expect_ino and (str(info.st_dev) != expect_dev or str(info.st_ino) != expect_ino):
+        raise SystemExit(2)
+    immutable_flag = 0x10
+
+    def ioctl_flags(number):
+        for size in (8, 4):
+            direction = 2 if number == 1 else 1
+            request = (direction << 30) | (size << 16) | (ord("f") << 8) | number
+            buf = array.array("B", b"\0" * size)
+            try:
+                fcntl.ioctl(fd, request, buf, True)
+            except OSError:
+                continue
+            return int.from_bytes(buf.tobytes(), "little"), size
+        return None, 0
+
+    flags, size = ioctl_flags(1)
+    if flags is None:
+        raise SystemExit(0)
+    if flags & immutable_flag:
+        flags &= ~immutable_flag
+        request = (1 << 30) | (size << 16) | (ord("f") << 8) | 2
+        buf = array.array("B", flags.to_bytes(size, "little"))
+        fcntl.ioctl(fd, request, buf, True)
+finally:
+    os.close(fd)
+PY
+}
+
 thaw_frozen_ledger() {
   local decoded=""
+  local expect_dev=""
+  local expect_ino=""
   local path=""
+  local thaw_failed=0
+  local thawed=0
 
   if [[ -L "${frozen_ledger_file}" ]]; then
     echo "setup-service-apply: frozen-path ledger is a symlink" >&2
@@ -113,28 +211,107 @@ thaw_frozen_ledger() {
   fi
   [[ -f "${frozen_ledger_file}" ]] || return 0
   decoded="$(mktemp /tmp/home-warden-frozen.XXXXXX)"
-  # A pathname may contain a newline. New ledgers are NUL-delimited. A ledger
-  # left by the previous helper is still newline-delimited and is read that way.
+  # A pathname may contain a newline. Current records are device, inode, and
+  # path. A ledger left by the previous helper is path-only and still read.
   if ! python3 -I - "${frozen_ledger_file}" >"${decoded}" <<'PY'
 import sys
 
 data = open(sys.argv[1], "rb").read()
 parts = data.split(b"\0") if b"\0" in data else data.split(b"\n")
-for part in parts:
-    if part:
-        sys.stdout.buffer.write(part + b"\0")
+index = 0
+while index < len(parts):
+    part = parts[index]
+    index += 1
+    if not part:
+        continue
+    if part.startswith(b"\x01") and index + 1 < len(parts):
+        sys.stdout.buffer.write(part[1:] + b"\0" + parts[index] + b"\0" + parts[index + 1] + b"\0")
+        index += 2
+        continue
+    sys.stdout.buffer.write(b"\0\0" + part + b"\0")
 PY
   then
     rm -f -- "${decoded}"
     echo "setup-service-apply: could not read the frozen-path ledger" >&2
     exit 2
   fi
-  while IFS= read -r -d '' path || [[ -n "${path}" ]]; do
+  while IFS= read -r -d '' expect_dev || [[ -n "${expect_dev}" ]]; do
+    IFS= read -r -d '' expect_ino || true
+    IFS= read -r -d '' path || true
     [[ -n "${path}" ]] || continue
-    chattr -i "${path}" 2>/dev/null || true
+    if ! thaw_immutable_path "${path}" "${expect_dev}" "${expect_ino}"; then
+      thaw_failed=1
+      break
+    fi
+    thawed=1
   done <"${decoded}"
   rm -f -- "${decoded}"
-  rm -f -- "${frozen_ledger_file}"
+  if ((thaw_failed)); then
+    echo "setup-service-apply: refusing to thaw a replaced frozen path ${path}" >&2
+    exit 2
+  fi
+  if ((thawed)) || [[ -f "${frozen_ledger_file}" ]]; then
+    rm -f -- "${frozen_ledger_file}"
+  fi
+}
+
+# drop_frozen_ledger_paths <path...> — remove successfully thawed paths so a
+# later cleanup cannot chattr a pathname the operator has since replaced.
+drop_frozen_ledger_paths() {
+  local decoded=""
+  local expect_dev=""
+  local expect_ino=""
+  local path=""
+  local drop=""
+  local keep=1
+
+  [[ -f "${frozen_ledger_file}" && ! -L "${frozen_ledger_file}" ]] || return 0
+  decoded="$(mktemp /tmp/home-warden-frozen.XXXXXX)"
+  if ! python3 -I - "${frozen_ledger_file}" >"${decoded}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\0") if b"\0" in data else data.split(b"\n")
+index = 0
+while index < len(parts):
+    part = parts[index]
+    index += 1
+    if not part:
+        continue
+    if part.startswith(b"\x01") and index + 1 < len(parts):
+        sys.stdout.buffer.write(part[1:] + b"\0" + parts[index] + b"\0" + parts[index + 1] + b"\0")
+        index += 2
+        continue
+    sys.stdout.buffer.write(b"\0\0" + part + b"\0")
+PY
+  then
+    rm -f -- "${decoded}"
+    echo "setup-service-apply: could not read the frozen-path ledger" >&2
+    exit 2
+  fi
+  : >"${frozen_ledger_file}"
+  while IFS= read -r -d '' expect_dev || [[ -n "${expect_dev}" ]]; do
+    IFS= read -r -d '' expect_ino || true
+    IFS= read -r -d '' path || true
+    [[ -n "${path}" ]] || continue
+    keep=1
+    for drop in "$@"; do
+      if [[ "${drop}" == "${path}" ]]; then
+        keep=0
+        break
+      fi
+    done
+    if ((keep)); then
+      if [[ -n "${expect_dev}" && -n "${expect_ino}" ]]; then
+        printf '\x01%s\0%s\0%s\0' "${expect_dev}" "${expect_ino}" "${path}" >>"${frozen_ledger_file}"
+      else
+        printf '%s\0' "${path}" >>"${frozen_ledger_file}"
+      fi
+    fi
+  done <"${decoded}"
+  rm -f -- "${decoded}"
+  chown root:root "${frozen_ledger_file}"
+  chmod 644 "${frozen_ledger_file}"
 }
 
 path_is_immutable() {
@@ -199,6 +376,12 @@ require_symlink_free "${stage_dir}" "stage directory"
 require_symlink_free "${marker_scratch_dir}" "scratch directory"
 require_symlink_free "${marker_conf_dir}" "conf directory"
 require_symlink_free "${marker_client_pki_key_secret}" "client CA secret"
+if [[ -e "${marker_client_pki_key_secret}" || -L "${marker_client_pki_key_secret}" ]]; then
+  if ! hw_deploy_root_ancestry_ok "${marker_client_pki_key_secret}"; then
+    echo "setup-service-apply: client CA secret ancestry is not root-controlled" >&2
+    exit 2
+  fi
+fi
 require_symlink_free "${marker_repo_dir}" "checkout"
 require_symlink_free "${marker_client_pki_store}" "client CA store"
 # A leftover ledger means the previous helper was killed after it froze paths.
@@ -212,12 +395,16 @@ thaw_frozen_ledger
 if ((ledger_present)) || stage_is_immutable; then
   # Only root can set the immutable flag. Clear any flag the ledger missed
   # and stop: setup-service rewrites the stage.
-  chattr -i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
-    "${stage_dir}/plan" "${stage_dir}/install.list" "${stage_dir}/nginx.dump" 2>/dev/null || true
+  thaw_immutable_path "${stage_dir}" || true
+  thaw_immutable_path "${stage_dir}/files" || true
+  thaw_immutable_path "${stage_dir}/phase" || true
+  thaw_immutable_path "${stage_dir}/plan" || true
+  thaw_immutable_path "${stage_dir}/install.list" || true
+  thaw_immutable_path "${stage_dir}/nginx.dump" || true
   if [[ -d "${stage_dir}/files" && ! -L "${stage_dir}/files" ]]; then
     for entry in "${stage_dir}/files/"*; do
       [[ -e "${entry}" || -L "${entry}" ]] || continue
-      chattr -i "${entry}" 2>/dev/null || true
+      thaw_immutable_path "${entry}" || true
     done
   fi
   echo "setup-service-apply: cleared a leftover immutable deploy stage"
@@ -289,11 +476,15 @@ thaw_stage() {
   if ((stage_frozen == 0)); then
     return 0
   fi
-  chattr -i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
-    "${stage_dir}/plan" "${stage_dir}/install.list" "${stage_dir}/nginx.dump" 2>/dev/null || true
+  thaw_immutable_path "${stage_dir}" || true
+  thaw_immutable_path "${stage_dir}/files" || true
+  thaw_immutable_path "${stage_dir}/phase" || true
+  thaw_immutable_path "${stage_dir}/plan" || true
+  thaw_immutable_path "${stage_dir}/install.list" || true
+  thaw_immutable_path "${stage_dir}/nginx.dump" || true
   for entry in "${stage_dir}/files/"*; do
     [[ -e "${entry}" || -L "${entry}" ]] || continue
-    chattr -i "${entry}" 2>/dev/null || true
+    thaw_immutable_path "${entry}" || true
   done
   stage_frozen=0
 }
@@ -331,13 +522,76 @@ snapshot_stage() {
   fi
 }
 
-thaw_nginx_scan() {
+# frozen_ledger_identity <path> — print the recorded device and inode for a
+# path, or nothing when the ledger has no matching v2 record.
+frozen_ledger_identity() {
+  local -r want="$1"
+  local decoded=""
+  local expect_dev=""
+  local expect_ino=""
+  local found=""
   local path=""
+
+  [[ -f "${frozen_ledger_file}" && ! -L "${frozen_ledger_file}" ]] || return 0
+  decoded="$(mktemp /tmp/home-warden-frozen.XXXXXX)"
+  if ! python3 -I - "${frozen_ledger_file}" >"${decoded}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\0") if b"\0" in data else data.split(b"\n")
+index = 0
+while index < len(parts):
+    part = parts[index]
+    index += 1
+    if not part:
+        continue
+    if part.startswith(b"\x01") and index + 1 < len(parts):
+        sys.stdout.buffer.write(part[1:] + b"\0" + parts[index] + b"\0" + parts[index + 1] + b"\0")
+        index += 2
+        continue
+    sys.stdout.buffer.write(b"\0\0" + part + b"\0")
+PY
+  then
+    rm -f -- "${decoded}"
+    echo "setup-service-apply: could not read the frozen-path ledger" >&2
+    exit 2
+  fi
+  while IFS= read -r -d '' expect_dev || [[ -n "${expect_dev}" ]]; do
+    IFS= read -r -d '' expect_ino || true
+    IFS= read -r -d '' path || true
+    if [[ "${path}" == "${want}" && -n "${expect_dev}" && -n "${expect_ino}" ]]; then
+      found="${expect_dev} ${expect_ino}"
+      break
+    fi
+  done <"${decoded}"
+  rm -f -- "${decoded}"
+  if [[ -n "${found}" ]]; then
+    printf '%s\n' "${found}"
+  fi
+}
+
+thaw_nginx_scan() {
+  local expect_dev=""
+  local expect_ino=""
+  local identity=""
+  local path=""
+  local -a thawed=()
 
   for path in "${nginx_scan_frozen[@]}"; do
     [[ -n "${path}" ]] || continue
-    chattr -i "${path}" 2>/dev/null || true
+    identity="$(frozen_ledger_identity "${path}")"
+    expect_dev="${identity%% *}"
+    expect_ino="${identity#* }"
+    if [[ -n "${identity}" ]]; then
+      thaw_immutable_path "${path}" "${expect_dev}" "${expect_ino}" || true
+    else
+      thaw_immutable_path "${path}" || true
+    fi
+    thawed+=("${path}")
   done
+  if ((${#thawed[@]})); then
+    drop_frozen_ledger_paths "${thawed[@]}"
+  fi
   nginx_scan_frozen=()
 }
 
@@ -411,7 +665,7 @@ refuse_unit_privilege_escape() {
     exit 2
   fi
   # systemd's + prefix runs the command as root even when User= is set.
-  # The certbot and catalog-heal reload hooks are the only allowed privileged commands.
+  # No generated unit may carry a privileged Exec command.
   if ! hw_deploy_unit_privilege_ok "${file}" "${dest}" "${marker_client_pki_key_secret}" \
     "${plan_scratch_dir}" "${owner_home}"; then
     echo "setup-service-apply: refusing a privileged directive in ${dest}" >&2
@@ -452,45 +706,9 @@ staged_exec_path() {
 # A later su or a compresscmd would run as root when logrotate rotates.
 require_logrotate_file() {
   local -r file="$1"
-  local directive=""
-  local line=""
-  local su_count=0
 
-  while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "${line}" || "${line}" == \#* ]] && continue
-    if [[ "${line}" == "}" ]]; then
-      continue
-    fi
-    if [[ "${line}" == *"{" ]]; then
-      if ! hw_deploy_logrotate_stanza_ok "${line}" "${plan_scratch_dir}"; then
-        echo "setup-service-apply: logrotate paths must stay under ${plan_scratch_dir}" >&2
-        exit 2
-      fi
-      continue
-    fi
-    directive="${line%%[[:space:]]*}"
-    case "${directive}" in
-      compress | copytruncate | daily | delaycompress | missingok | notifempty)
-        ;;
-      maxsize | rotate)
-        ;;
-      su)
-        if [[ "${line}" != "su ${plan_owner} ${plan_owner}" ]]; then
-          echo "setup-service-apply: logrotate file must rotate as ${plan_owner}" >&2
-          exit 2
-        fi
-        su_count=$((su_count + 1))
-        ;;
-      *)
-        echo "setup-service-apply: refusing logrotate directive ${directive}" >&2
-        exit 2
-        ;;
-    esac
-  done <"${file}"
-  if ((su_count != 1)); then
-    echo "setup-service-apply: logrotate file must rotate as ${plan_owner}" >&2
+  if ! hw_deploy_logrotate_file_ok "${file}" "${plan_scratch_dir}" "${plan_owner}"; then
+    echo "setup-service-apply: logrotate file must be one scratch stanza that rotates as ${plan_owner}" >&2
     exit 2
   fi
 }
@@ -1094,6 +1312,15 @@ refuse_nginx_module_load() {
     written="${pending[0]}"
     pending=("${pending[@]:1}")
     freeze_nginx_written_path "${written}"
+    # Keep the written scratch alias even when its target was already scanned.
+    # The overlay copies only scratch-prefixed paths, and nginx opens the alias.
+    case "${written}" in
+      "${plan_scratch_dir}"/*)
+        if [[ -L "${written}" ]]; then
+          nginx_keep_paths+=("${written}")
+        fi
+        ;;
+    esac
     file="$(resolve_nginx_include "${written}")"
     already_seen=0
     for seen_file in "${seen[@]}"; do
@@ -1137,9 +1364,8 @@ refuse_nginx_module_load() {
         exit 2
       fi
       if [[ "${directive}" == "load_module" ]]; then
-        module_path="${line#"${line%%[![:space:]]*}"}"
-        module_path="${module_path#"${directive}"}"
-        if ! module_path="$(hw_deploy_nginx_arg "${module_path}")" ||
+        if ! module_path="$(hw_deploy_nginx_rest "${line}")" ||
+          ! module_path="$(hw_deploy_nginx_arg "${module_path}")" ||
           ! hw_deploy_nginx_module_ok "${module_path}" "${plan_scratch_dir}"; then
           echo "setup-service-apply: refusing nginx load_module in ${file}" >&2
           exit 2
@@ -1152,9 +1378,8 @@ refuse_nginx_module_load() {
       require_nginx_write_path "${line}" "${file}"
       record_nginx_keep_path "${line}"
       if [[ "${directive}" == "include" ]]; then
-        include="${line#"${line%%[![:space:]]*}"}"
-        include="${include#"${directive}"}"
-        if ! include="$(hw_deploy_nginx_arg "${include}")" ||
+        if ! include="$(hw_deploy_nginx_rest "${line}")" ||
+          ! include="$(hw_deploy_nginx_arg "${include}")" ||
           ! resolved="$(hw_deploy_nginx_include_path "${include}" "${plan_home_nginx_conf}")"; then
           echo "setup-service-apply: refusing nginx include ${include}" >&2
           exit 2
@@ -1213,8 +1438,7 @@ record_nginx_keep_path() {
       *_ssl_password_file | *_ssl_trusted_certificate) ;;
     *) return 0 ;;
   esac
-  rest="${statement#"${statement%%[![:space:]]*}"}"
-  rest="${rest#"${directive}"}"
+  rest="$(hw_deploy_nginx_rest "${statement}")" || return 0
   path="$(hw_deploy_nginx_arg "${rest}")" || return 0
   # A runtime value is not a pathname yet. nginx expands it during the dump.
   [[ "${path}" != *'$'* && "${path}" != data:* && "${path}" != engine:* ]] || return 0
@@ -1244,8 +1468,7 @@ record_nginx_write_path() {
       fastcgi_cache_path | scgi_cache_path | uwsgi_cache_path) ;;
     *) return 0 ;;
   esac
-  rest="${statement#"${statement%%[![:space:]]*}"}"
-  rest="${rest#"${directive}"}"
+  rest="$(hw_deploy_nginx_rest "${statement}")" || return 0
   path="$(hw_deploy_nginx_arg "${rest}")" || return 0
   if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then
     return 0
@@ -1440,9 +1663,20 @@ def copy_keep(path):
     except FileNotFoundError as exc:
         raise SystemExit("setup-service-apply: nginx config path changed") from exc
     if stat.S_ISLNK(info.st_mode):
+        target = os.readlink(path)
         source = os.path.realpath(path)
-        if source != scratch_dir and not source.startswith(scratch_dir.rstrip("/") + "/"):
+        protected = False
+        for tree in ("/etc/nginx", "/usr/share/nginx"):
+            if source == tree or source.startswith(tree.rstrip("/") + "/"):
+                protected = True
+                break
+        if not protected or not os.path.isfile(source) or os.path.islink(source):
             raise SystemExit("setup-service-apply: nginx config path changed")
+        source_info = os.stat(source)
+        if source_info.st_uid != 0 or (source_info.st_mode & 0o022):
+            raise SystemExit("setup-service-apply: nginx config path changed")
+        os.symlink(target, dest)
+        return
     readable = subprocess.run(
         [
             "setpriv",
@@ -1612,6 +1846,10 @@ write_client_pki_secret_presence() {
   fi
   require_symlink_free "${secret}" "client CA secret"
   if [[ -f "${secret}" && ! -L "${secret}" ]]; then
+    if ! hw_deploy_root_ancestry_ok "${secret}"; then
+      echo "setup-service-apply: client CA secret ancestry is not root-controlled" >&2
+      exit 2
+    fi
     write_stage_result "${stage_dir}/client-pki-key-secret-present" $'1\n'
   else
     write_stage_result "${stage_dir}/client-pki-key-secret-present" $'0\n'
@@ -1946,15 +2184,27 @@ freeze_grant_paths() {
 
 # thaw_grant_conf — unfreeze conf when this grant froze it as a scratch ancestor.
 thaw_grant_conf() {
+  local expect_dev=""
+  local expect_ino=""
   local frozen=""
+  local identity=""
   local -a kept=()
 
   for frozen in "${nginx_scan_frozen[@]}"; do
     if [[ "${frozen}" == "${plan_conf_dir}" ]]; then
-      if ! chattr -i "${plan_conf_dir}"; then
+      identity="$(frozen_ledger_identity "${plan_conf_dir}")"
+      expect_dev="${identity%% *}"
+      expect_ino="${identity#* }"
+      if [[ -n "${identity}" ]]; then
+        if ! thaw_immutable_path "${plan_conf_dir}" "${expect_dev}" "${expect_ino}"; then
+          echo "setup-service-apply: could not thaw the conf directory before the group grant" >&2
+          exit 2
+        fi
+      elif ! thaw_immutable_path "${plan_conf_dir}"; then
         echo "setup-service-apply: could not thaw the conf directory before the group grant" >&2
         exit 2
       fi
+      drop_frozen_ledger_paths "${plan_conf_dir}"
     else
       kept+=("${frozen}")
     fi

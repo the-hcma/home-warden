@@ -574,6 +574,15 @@ client_pki_key_is_encrypted() {
 # tiny-pki looks for itself. Empty when no secret file is provisioned.
 client_pki_key_credential_line() {
   if client_pki_key_secret_exists; then
+    # A visible secret must sit under a root-controlled ancestry. A root-only
+    # directory can hide the file from this operator process; the helper then
+    # repeats the ancestry check as root before it records the secret.
+    if [[ -e "${client_pki_key_secret}" || -L "${client_pki_key_secret}" ]]; then
+      if ! hw_deploy_root_ancestry_ok "${client_pki_key_secret}"; then
+        echo "ERROR: client CA secret ancestry is not root-controlled: ${client_pki_key_secret}" >&2
+        exit 1
+      fi
+    fi
     printf 'LoadCredential=tiny-pki-key:%s\n' "${client_pki_key_secret}"
   fi
 }
@@ -1716,6 +1725,10 @@ require_installed_reload_scripts() {
       fail_missing_unattended_deploy "reload library is not installed: ${path}"
     fi
   done
+  path="${installed_deploy_stage_lib}"
+  if [[ ! -f "${path}" || -L "${path}" ]]; then
+    fail_missing_unattended_deploy "reload library is not installed: ${path}"
+  fi
 }
 
 install_deploy_libraries() {

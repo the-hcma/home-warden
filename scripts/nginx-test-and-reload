@@ -41,6 +41,17 @@ source "${script_dir}/lib/service-group"
 source "${script_dir}/lib/config-fingerprint"
 # shellcheck source=scripts/lib/timestamp
 source "${script_dir}/lib/timestamp"
+if [[ -r "${script_dir}/lib/deploy-stage" ]]; then
+  # shellcheck source=scripts/lib/deploy-stage
+  source "${script_dir}/lib/deploy-stage"
+elif [[ -r "${script_dir}/deploy-stage" ]]; then
+  # Installed reload copies live beside the root-owned deploy-stage library.
+  # shellcheck disable=SC1091
+  source "${script_dir}/deploy-stage"
+else
+  echo "ERROR: deploy-stage library is missing" >&2
+  exit 2
+fi
 
 scratch_dir="${SCRATCH_DIR:-${HOME}/scratch/home-warden}"
 home_nginx_conf="${HOME_NGINX_CONF:-}"
@@ -53,6 +64,69 @@ log() {
   ts="$(hw_format_timestamp now)"
   mkdir -p "${scratch_dir}"
   printf '%s %s\n' "${ts}" "${msg}"
+}
+
+reload_frozen=()
+
+# freeze_reload_path <path> — pin a scanned config file while nginx reads it.
+# Distro files stay untouched. A symlink is protected by freezing its parent.
+freeze_reload_path() {
+  local -r path="$1"
+  local frozen=""
+  local parent=""
+
+  case "${path}" in
+    /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*) return 0 ;;
+  esac
+  for frozen in "${reload_frozen[@]}"; do
+    if [[ "${frozen}" == "${path}" ]]; then
+      return 0
+    fi
+  done
+  if [[ -L "${path}" ]]; then
+    parent="$(dirname -- "${path}")"
+    freeze_reload_path "${parent}"
+    return 0
+  fi
+  [[ -e "${path}" ]] || return 0
+  if ! chattr +i "${path}"; then
+    log "ERROR: could not freeze nginx config ${path}"
+    return 1
+  fi
+  reload_frozen+=("${path}")
+}
+
+thaw_reload_scan() {
+  local path=""
+
+  for path in "${reload_frozen[@]}"; do
+    [[ -n "${path}" ]] || continue
+    chattr -i "${path}" || true
+  done
+  reload_frozen=()
+}
+
+freeze_reload_scan() {
+  local freeze_failed=0
+  local path=""
+  local paths_file=""
+
+  paths_file="$(mktemp)"
+  if ! hw_deploy_nginx_reload_paths "${home_nginx_conf}" "${scratch_dir}" >"${paths_file}"; then
+    rm -f -- "${paths_file}"
+    return 1
+  fi
+  while IFS= read -r -d '' path; do
+    [[ -n "${path}" ]] || continue
+    if ! freeze_reload_path "${path}" || ! freeze_reload_path "$(dirname -- "${path}")"; then
+      freeze_failed=1
+      break
+    fi
+  done <"${paths_file}"
+  rm -f -- "${paths_file}"
+  if ((freeze_failed)); then
+    return 1
+  fi
 }
 
 if [[ -z "${home_nginx_conf}" ]]; then
@@ -72,9 +146,24 @@ if [[ ! -f "${home_nginx_conf}" ]]; then
   exit 2
 fi
 
+if [[ "$(id -u)" -eq 0 ]]; then
+  trap thaw_reload_scan EXIT
+  if ! freeze_reload_scan; then
+    log "ERROR: could not freeze the nginx config for validation"
+    exit 1
+  fi
+fi
+# Scan after the freeze so nginx -t reads the same files the scan accepted.
+if ! hw_deploy_nginx_reload_config_ok "${home_nginx_conf}" "${scratch_dir}"; then
+  log "ERROR: nginx config executes operator code or loads a refused module"
+  exit 1
+fi
+
 # run_nginx <args> — config-watch validation must not parse operator config as
 # root. When this process is root, nginx runs as OWNER. nginx -t still binds
 # the configured listeners, so that process keeps only CAP_NET_BIND_SERVICE.
+# The scan refuses a module or directive that would execute operator code
+# before that capability is granted.
 run_nginx() {
   local owner_gid=""
 
@@ -125,6 +214,10 @@ if [[ "${nginx_dump}" == *"# configuration file "* ]]; then
   fi
 else
   log "WARN: nginx -T printed no configuration; the listen fingerprint is neither compared nor recorded this run"
+fi
+if [[ "$(id -u)" -eq 0 ]]; then
+  thaw_reload_scan
+  trap - EXIT
 fi
 # this script runs as root: keep the state file (and a scratch directory it creates) the operator's
 HW_STATE_OWNER="${owner}"
