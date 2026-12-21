@@ -475,6 +475,24 @@ hw_deploy_proc_environ_value() {
   printf '%s\n' "${value}"
 }
 
+# hw_deploy_resolve_commit <explicit> <repo-dir> — print the commit stamped on
+# the nginx unit. An explicit value must be a git object name. An empty value
+# uses the checkout HEAD, so an unattended deploy still records the commit.
+hw_deploy_resolve_commit() {
+  local -r explicit="${1:-}"
+  local -r repo_dir="${2:-}"
+  local commit=""
+
+  if [[ -n "${explicit}" ]]; then
+    [[ "${explicit}" =~ ^[0-9a-f]{7,64}$ ]] || return 1
+    printf '%s\n' "${explicit}"
+    return 0
+  fi
+  commit="$(git -C "${repo_dir}" rev-parse HEAD)" || return 1
+  [[ "${commit}" =~ ^[0-9a-f]{40}$ || "${commit}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "${commit}"
+}
+
 # hw_deploy_stage_name_ok <name> — a single path segment inside the stage.
 hw_deploy_stage_name_ok() {
   local -r name="${1:-}"

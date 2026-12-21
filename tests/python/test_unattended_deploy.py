@@ -598,6 +598,46 @@ def test_on_deploy_activation_stays_pending_until_apply_succeeds(tmp_path: Path)
     assert bash(f'hw_deploy_on_deploy_activation_needed 1 "{marker}"').returncode == 0
 
 
+def test_deployed_commit_defaults_to_the_checkout_head(tmp_path: Path) -> None:
+    repo = Path(os.path.realpath(tmp_path)) / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=ops@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+        check=True,
+    )
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    resolved = bash(f'hw_deploy_resolve_commit "" "{repo}"')
+    assert resolved.returncode == 0
+    assert resolved.stdout.strip() == head
+    explicit = bash(f'hw_deploy_resolve_commit "abc1234" "{repo}"')
+    assert explicit.returncode == 0
+    assert explicit.stdout.strip() == "abc1234"
+    assert bash(f'hw_deploy_resolve_commit "not-a-commit" "{repo}"').returncode != 0
+    setup = SETUP_SERVICE.read_text()
+    assert 'hw_deploy_resolve_commit "${DEPLOYED_COMMIT:-}" "${repo_dir}"' in setup
+
+
 def test_deployed_commit_is_read_from_the_unit_and_the_process_environment(tmp_path: Path) -> None:
     unit = _write(
         tmp_path / "nginx.service",

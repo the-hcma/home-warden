@@ -184,7 +184,11 @@ if ! hw_deploy_abs_path_ok "${scratch_dir}" || ! hw_deploy_abs_path_ok "${conf_d
   echo "ERROR: SCRATCH_DIR, CONF_DIR, and CLIENT_PKI_KEY_SECRET_FILE must be canonical absolute paths" >&2
   exit 1
 fi
-deployed_commit="${DEPLOYED_COMMIT:-}"
+deployed_commit="$(hw_deploy_resolve_commit "${DEPLOYED_COMMIT:-}" "${repo_dir}")" || {
+  echo "ERROR: DEPLOYED_COMMIT must be a git object name, or the checkout HEAD must be readable" >&2
+  exit 1
+}
+readonly deployed_commit
 nginx_dump=""
 nginx_extra_read_paths=""
 owner_home="$(getent passwd "${owner}" | cut -d: -f6 || true)"
