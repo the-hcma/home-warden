@@ -636,6 +636,9 @@ hw_deploy_nginx_glob_dirs_at() {
   local nullglob_was_set=0
   local remainder=""
   local -a matches=()
+  # Empty IFS keeps a space inside one glob component. The expansion is
+  # intentionally unquoted so bash performs pathname expansion only.
+  local IFS=
 
   [[ -n "${rest}" ]] || return 0
   [[ -d "${directory}" && ! -L "${directory}" ]] || return 0

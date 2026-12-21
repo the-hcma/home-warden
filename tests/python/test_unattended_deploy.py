@@ -1329,6 +1329,17 @@ def test_nginx_reload_scan_accepts_a_plain_server_and_refuses_lua(tmp_path: Path
     assert str(nested) in nested_paths
 
 
+def test_nginx_glob_dirs_keep_a_space_inside_the_component(tmp_path: Path) -> None:
+    base = Path(os.path.realpath(tmp_path))
+    matched = base / "sites" / "site foo"
+    matched.mkdir(parents=True)
+    listed = bash(f"hw_deploy_nginx_glob_dirs '{base}/sites/site */*.conf'")
+    assert listed.returncode == 0
+    paths = [part for part in listed.stdout.split("\0") if part]
+    assert str(base / "sites") in paths
+    assert str(matched) in paths
+
+
 def test_nginx_pid_path_uses_the_configured_file_under_scratch(tmp_path: Path) -> None:
     base = Path(os.path.realpath(tmp_path))
     conf = base / "nginx.conf"
@@ -1596,6 +1607,10 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "require_logrotate_file" in helper
     assert "hw_deploy_logrotate_file_ok" in helper
     assert "thaw_immutable_path" in helper
+    assert "could not thaw frozen nginx path" in helper
+    assert "grant_owner_write_paths" in helper
+    assert 'if [[ "${plan_service_user}" == "${plan_owner}" ]]; then' in helper
+    assert helper.index("grant_owner_write_paths") < helper.index("grant_service_access()")
     assert "refusing nginx load_module" in helper
     assert "hw_deploy_nginx_module_ok" in helper
     assert "hw_deploy_nginx_reload_config_ok" in (ROOT / "scripts" / "nginx-test-and-reload").read_text()
@@ -1626,6 +1641,15 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "--ambient-caps +net_bind_service" in nginx_reload
     assert "freeze_reload_scan" not in nginx_reload
     assert "chattr" not in nginx_reload
+    assert 'validate_conf="$(snapshot_reload_config)"' not in nginx_reload
+    assert 'validate_conf="${reload_snapshot}${home_nginx_conf}"' in nginx_reload
+    assert 'handle.write(source.encode() + b"\\0")' in nginx_reload
+    assert 'snapshot_path(source) + ".orig"' not in nginx_reload
+    assert "orig_path(source)" in nginx_reload
+    assert '["runuser", "--user", owner, "--", "test", "-r", path]' in nginx_reload
+    assert "An embedded # stays in the token." in nginx_reload
+    assert "grep -Fxq" not in nginx_reload
+    assert "os.symlink(source, snapshot_path(path))" in nginx_reload
     assert nginx_reload.index("snapshot_reload_config") < nginx_reload.index(
         'if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then'
     )

@@ -585,9 +585,19 @@ thaw_nginx_scan() {
     expect_dev="${identity%% *}"
     expect_ino="${identity#* }"
     if [[ -n "${identity}" ]]; then
-      thaw_immutable_path "${path}" "${expect_dev}" "${expect_ino}" || true
-    else
-      thaw_immutable_path "${path}" || true
+      if ! thaw_immutable_path "${path}" "${expect_dev}" "${expect_ino}"; then
+        if ((${#thawed[@]})); then
+          drop_frozen_ledger_paths "${thawed[@]}"
+        fi
+        echo "setup-service-apply: could not thaw frozen nginx path ${path}" >&2
+        exit 2
+      fi
+    elif ! thaw_immutable_path "${path}"; then
+      if ((${#thawed[@]})); then
+        drop_frozen_ledger_paths "${thawed[@]}"
+      fi
+      echo "setup-service-apply: could not thaw frozen nginx path ${path}" >&2
+      exit 2
     fi
     thawed+=("${path}")
   done
@@ -1255,6 +1265,9 @@ freeze_nginx_glob_at() {
   local nullglob_was_set=0
   local remainder=""
   local -a matches=()
+  # Empty IFS keeps a space inside one glob component. The expansion is
+  # intentionally unquoted so bash performs pathname expansion only.
+  local IFS=
 
   [[ -n "${rest}" ]] || return 0
   [[ -d "${directory}" && ! -L "${directory}" ]] || return 0
@@ -2390,6 +2403,59 @@ for root in roots:
 PY
 }
 
+# grant_owner_write_paths — hand root-created scratch write paths to the operator.
+# Validation can create a custom log or cache path as root. When nginx runs as
+# the operator, that account must own the new path or the live service cannot
+# open it.
+grant_owner_write_paths() {
+  local path=""
+  local -a paths=()
+
+  for path in logs client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
+    paths+=("${plan_scratch_dir}/${path}")
+  done
+  for path in "${nginx_write_paths[@]}"; do
+    paths+=("${path}")
+  done
+  python3 -I - "${plan_owner}" "${plan_scratch_dir}" "${paths[@]}" <<'PY'
+import os
+import pwd
+import stat
+import sys
+
+owner, scratch, *paths = sys.argv[1:]
+uid = pwd.getpwnam(owner).pw_uid
+
+
+def under_scratch(path):
+    return path == scratch or path.startswith(scratch.rstrip("/") + "/")
+
+
+def grant(path):
+    if not under_scratch(path):
+        return
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise SystemExit(f"setup-service-apply: refusing symlink scratch path {path}")
+    if info.st_uid == 0:
+        os.chown(path, uid, -1, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            os.chmod(path, stat.S_IMODE(info.st_mode) | 0o700, follow_symlinks=False)
+        elif stat.S_ISREG(info.st_mode):
+            os.chmod(path, stat.S_IMODE(info.st_mode) | 0o600, follow_symlinks=False)
+
+
+for path in paths:
+    parent = path
+    while under_scratch(parent) and parent != scratch:
+        grant(parent)
+        parent = os.path.dirname(parent)
+PY
+}
+
 grant_service_access() {
   local index=0
   local parent=""
@@ -2399,6 +2465,7 @@ grant_service_access() {
   local -a writable_files=()
 
   if [[ "${plan_service_user}" == "${plan_owner}" ]]; then
+    grant_owner_write_paths
     return 0
   fi
   # Freeze the parents so a rename cannot swap a directory between the

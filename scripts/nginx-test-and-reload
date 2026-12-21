@@ -103,28 +103,33 @@ acquire_reload_lock() {
   fi
 }
 
-# snapshot_reload_config — copy scanned operator config into a root-owned tree
+# snapshot_reload_config — copy scanned operator config into a private tree
 # and rewrite includes so validation reads only those copies. Distro files stay
-# on their live paths. Prints the snapshot main config.
+# on their live paths. The snapshot directory stays in reload_snapshot.
 snapshot_reload_config() {
   local paths_file=""
-  local snapshot_conf=""
 
+  if [[ -z "${owner}" || "${owner}" == "root" ]]; then
+    log "ERROR: nginx snapshot must be readable by the operator, not root"
+    return 1
+  fi
   reload_snapshot="$(mktemp -d /tmp/home-warden-reload.XXXXXX)"
-  chmod 755 "${reload_snapshot}"
+  chmod 700 "${reload_snapshot}"
   paths_file="$(mktemp)"
   if ! hw_deploy_nginx_reload_paths "${home_nginx_conf}" "${scratch_dir}" >"${paths_file}"; then
     rm -f -- "${paths_file}"
     return 1
   fi
-  if ! snapshot_conf="$(
-    python3 -I - "${home_nginx_conf}" "${reload_snapshot}" "${paths_file}" <<'PY'
+  if ! python3 -I - "${home_nginx_conf}" "${reload_snapshot}" "${paths_file}" "${owner}" <<'PY'
 import os
+import pwd
 import stat
+import subprocess
 import sys
 
-live_conf, snapshot_root, paths_file = sys.argv[1:]
+live_conf, snapshot_root, paths_file, owner = sys.argv[1:]
 distro = ("/etc/nginx", "/usr/share/nginx")
+orig_root = os.path.join(snapshot_root, "orig")
 
 
 def under(path, root):
@@ -137,6 +142,19 @@ def distro_path(path):
 
 def snapshot_path(path):
     return snapshot_root + path
+
+
+def orig_path(path):
+    return orig_root + path
+
+
+def operator_can_read(path):
+    completed = subprocess.run(
+        ["runuser", "--user", owner, "--", "test", "-r", path],
+        check=False,
+        timeout=10,
+    )
+    return completed.returncode == 0
 
 
 def open_nofollow(path):
@@ -153,8 +171,8 @@ def open_nofollow(path):
 
 
 def ensure_dir(path):
-    os.makedirs(path, mode=0o755, exist_ok=True)
-    os.chmod(path, 0o755)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
 
 
 def copy_regular(src, dest):
@@ -164,7 +182,7 @@ def copy_regular(src, dest):
         info = os.fstat(src_fd)
         if not stat.S_ISREG(info.st_mode):
             raise SystemExit("nginx-test-and-reload: config path changed")
-        out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             while True:
                 chunk = os.read(src_fd, 1048576)
@@ -200,19 +218,25 @@ for item in raw:
     if stat.S_ISLNK(info.st_mode):
         source = os.path.realpath(path)
         if distro_path(source):
+            if not os.path.isfile(source) or os.path.islink(source):
+                raise SystemExit("nginx-test-and-reload: config path changed")
+            ensure_dir(os.path.dirname(snapshot_path(path)))
+            os.symlink(source, snapshot_path(path))
             continue
     if source in copied:
         continue
     if not os.path.isfile(source) or os.path.islink(source):
         raise SystemExit("nginx-test-and-reload: config path changed")
+    if not operator_can_read(source):
+        raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
     copy_regular(source, snapshot_path(source))
-    copy_regular(source, snapshot_path(source) + ".orig")
+    copy_regular(source, orig_path(source))
     copied.add(source)
 
 manifest = os.path.join(snapshot_root, "manifest")
-with open(manifest, "w", encoding="utf-8") as handle:
+with open(manifest, "wb") as handle:
     for source in sorted(copied):
-        handle.write(source + "\n")
+        handle.write(source.encode() + b"\0")
 
 # Rewrite include arguments so nginx -t opens the snapshot copies. Relative
 # includes become absolute snapshot paths, matching the scanner's resolution
@@ -254,11 +278,13 @@ def snapshot_include(token):
         return None
     if any(char in resolved for char in "*?["):
         return snapshot_path(resolved)
+    if os.path.lexists(snapshot_path(resolved)):
+        return snapshot_path(resolved)
     source = resolved
     if os.path.islink(resolved):
         source = os.path.realpath(resolved)
         if distro_path(source):
-            return None
+            return source
     if source in copied:
         return snapshot_path(source)
     return None
@@ -321,7 +347,8 @@ def rewrite_includes(text):
             at_token_start = True
             continue
         start = index
-        while index < length and not text[index].isspace() and text[index] not in ";{}#\"'":
+        # A # at a token boundary is a comment. An embedded # stays in the token.
+        while index < length and not text[index].isspace() and text[index] not in ";{}\"'":
             index += 1
         word = text[start:index]
         out.append(word)
@@ -347,34 +374,50 @@ for source in sorted(copied):
     if rewritten != original:
         with open(dest, "w", encoding="utf-8", errors="surrogateescape") as handle:
             handle.write(rewritten)
-        os.chmod(dest, 0o644)
+        os.chmod(dest, 0o600)
 
-print(snapshot_path(live_conf))
+owner_uid = pwd.getpwnam(owner).pw_uid
+for root, dirs, files in os.walk(snapshot_root):
+    os.chown(root, owner_uid, -1)
+    os.chmod(root, 0o700)
+    for name in dirs:
+        path = os.path.join(root, name)
+        if not os.path.islink(path):
+            os.chown(path, owner_uid, -1)
+            os.chmod(path, 0o700)
+    for name in files:
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            os.lchown(path, owner_uid, -1)
+            continue
+        os.chown(path, owner_uid, -1)
+        os.chmod(path, 0o600)
 PY
-  )"; then
+  then
     rm -f -- "${paths_file}"
     return 1
   fi
   rm -f -- "${paths_file}"
-  printf '%s\n' "${snapshot_conf}"
 }
 
 # reload_snapshot_matches_live — 0 when every copied operator file still matches
 # the live tree. A checkout that changed during validation is refused so the
 # path unit can retry.
 reload_snapshot_matches_live() {
+  local entry=""
   local match_failed=0
   local path=""
   local manifest=""
   local paths_file=""
   local source=""
+  local found=0
 
   manifest="${reload_snapshot}/manifest"
   [[ -f "${manifest}" && ! -L "${manifest}" ]] || return 1
-  while IFS= read -r path || [[ -n "${path}" ]]; do
+  while IFS= read -r -d '' path || [[ -n "${path}" ]]; do
     [[ -n "${path}" ]] || continue
     [[ -f "${path}" && ! -L "${path}" ]] || return 1
-    if ! cmp -s -- "${path}" "${reload_snapshot}${path}.orig"; then
+    if ! cmp -s -- "${path}" "${reload_snapshot}/orig${path}"; then
       return 1
     fi
   done <"${manifest}"
@@ -402,7 +445,14 @@ reload_snapshot_matches_live() {
       /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*) continue ;;
     esac
     [[ -f "${source}" && ! -L "${source}" ]] || continue
-    if ! grep -Fxq -- "${source}" "${manifest}"; then
+    found=0
+    while IFS= read -r -d '' entry || [[ -n "${entry}" ]]; do
+      if [[ "${entry}" == "${source}" ]]; then
+        found=1
+        break
+      fi
+    done <"${manifest}"
+    if ((found == 0)); then
       match_failed=1
       break
     fi
@@ -437,10 +487,11 @@ if [[ "$(id -u)" -eq 0 ]]; then
   if ! acquire_reload_lock; then
     exit 1
   fi
-  if ! validate_conf="$(snapshot_reload_config)"; then
+  if ! snapshot_reload_config; then
     log "ERROR: could not snapshot the nginx config for validation"
     exit 1
   fi
+  validate_conf="${reload_snapshot}${home_nginx_conf}"
 fi
 # Scan the snapshot when root so nginx -t reads the same files the scan accepted.
 if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then
