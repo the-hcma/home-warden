@@ -16,7 +16,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 CI_DIR = REPO / ".github" / "ci"
 WORKFLOWS = REPO / ".github" / "workflows"
-ACTION = "the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8"
+ACTION = "the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd"
 
 # wrapper -> tools whose temp layout it must request, outermost first
 WRAPPERS = {

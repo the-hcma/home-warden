@@ -1343,7 +1343,7 @@ hw_deploy_protected_file_ok() {
 # uses the checkout HEAD, so an unattended deploy still records the commit.
 hw_deploy_resolve_commit() {
   local -r explicit="${1:-}"
-  local -r repo_dir="${2:-}"
+  local -r checkout="${2:-}"
   local commit=""
 
   if [[ -n "${explicit}" ]]; then
@@ -1351,7 +1351,7 @@ hw_deploy_resolve_commit() {
     printf '%s\n' "${explicit}"
     return 0
   fi
-  commit="$(git -C "${repo_dir}" rev-parse HEAD)" || return 1
+  commit="$(git -C "${checkout}" rev-parse HEAD)" || return 1
   [[ "${commit}" =~ ^[0-9a-f]{40}$ || "${commit}" =~ ^[0-9a-f]{64}$ ]] || return 1
   printf '%s\n' "${commit}"
 }
