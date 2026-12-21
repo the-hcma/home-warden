@@ -638,7 +638,15 @@ def _networks_in(value: str | None) -> list[ipaddress.IPv4Network | ipaddress.IP
 
 
 def _relative(path: Path, home_dir: Path) -> str:
-    return str(path.relative_to(home_dir))
+    """`path` as a name under the checkout. An absolute include is still named relative to a relative `--home-dir`."""
+    try:
+        return str(path.relative_to(home_dir))
+    except ValueError:
+        pass
+    try:
+        return str(path.resolve().relative_to(home_dir.resolve()))
+    except (OSError, ValueError):
+        return str(path)
 
 
 def _resolved(value: str | None, settings: dict[str, str]) -> str | None:

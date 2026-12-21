@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.infra_hosts import CHECK_CHRONY, CHECK_RELAYS, CHECK_SEARCH, CHECK_VPN, CHECK_VPN_NETWORKS, check_hosts
 from tests.python.infra_fixtures import make_home
 
@@ -727,6 +729,26 @@ def test_a_commented_nginx_allow_does_not_cover_a_vpn_network(tmp_path: Path) ->
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_an_absolute_nginx_include_is_read_when_home_dir_is_relative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _home(tmp_path)
+    snippet = home / "nginx" / "conf" / "snippets" / "vpn.conf"
+    _write(
+        home,
+        "nginx/conf/snippets/vpn.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    _write(home, "nginx/conf/nginx.conf", f"include {snippet};\n")
+    monkeypatch.chdir(home)
+    status, detail = _results(Path("."))[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    missing = home / "nginx" / "conf" / "snippets" / "missing.conf"
+    _write(home, "nginx/conf/nginx.conf", f"include {missing};\n")
+    status, detail = _results(Path("."))[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "cannot be read" in detail and "snippets/missing.conf" in detail
 
 
 def test_an_nginx_include_inside_a_server_block_supplies_the_allow_list(tmp_path: Path) -> None:
