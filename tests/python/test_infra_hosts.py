@@ -484,7 +484,7 @@ def test_server_bridge_without_an_explicit_network_is_reported(tmp_path: Path) -
     home = _home(tmp_path)
     _write(home, "openvpn-clients-servers/server-at-site/a-server.conf", VPN + "server-bridge nogw\n")
     status, detail = _results(home)[CHECK_VPN]
-    assert status == "fail" and "no explicit network" in detail
+    assert status == "fail" and "no client pool" in detail
 
 
 def test_a_parameter_used_by_another_compared_setting_is_resolved(tmp_path: Path) -> None:
@@ -2029,3 +2029,102 @@ def test_a_stream_deny_inherited_by_a_stream_server_fails(tmp_path: Path) -> Non
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_dangling_postfix_entry_without_a_hosts_directory_is_left_alone(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    old = home / "postfix" / "old"
+    old.mkdir()
+    _remove_tree(old)
+    old.symlink_to("missing-old")
+    results = _results(home)
+    assert results[CHECK_RELAYS][0] == "ok", results[CHECK_RELAYS][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+
+
+def test_a_classless_route_statement_without_a_semicolon_is_not_accepted(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8\n"
+        "option domain-name-servers 192.0.2.10, 192.0.2.20;\n"
+        'option domain-search "lan.example.test", "example.test";\n'
+        "subnet 192.0.2.0 netmask 255.255.255.0 {\n"
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
+        "}\n"
+        "host site-0 {\nfixed-address 192.0.2.32;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "option 121" in detail
+    home = _home(tmp_path / "route")
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
+        "option domain-name-servers 192.0.2.10, 192.0.2.20;\n"
+        "subnet 192.0.2.0 netmask 255.255.255.0 { }\n"
+        "host site-0 {\nfixed-address 192.0.2.32;\n}\n"
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "classless route" in detail
+
+
+def test_unreadable_openvpn_inputs_fail_when_dhcp_is_unreadable(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").unlink()
+    root = home / "openvpn-clients-servers"
+    _remove_tree(root)
+    root.symlink_to("missing-openvpn")
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "openvpn-clients-servers" in detail and "dhcp/dhcpd.conf" in detail
+
+
+def test_a_server_bridge_without_a_client_pool_fails_the_push_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        "server-bridge 203.0.113.1 255.255.255.0\n" + "\n".join(VPN.splitlines()[1:]) + "\n",
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "no client pool" in detail
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "no client pool" in detail
+
+
+def test_an_oversized_classless_route_token_is_a_parse_problem(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    huge = "9" * 4301
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        f"option rfc3442-classless-static-routes code {huge} = array of integer 8;\n"
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
+        "subnet 192.0.2.0 netmask 255.255.255.0 { }\n"
+        "host site-0 {\nfixed-address 192.0.2.32;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "option 121" in detail
+    home = _home(tmp_path / "value")
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
+        f"option rfc3442-classless-static-routes {huge};\n"
+        "subnet 192.0.2.0 netmask 255.255.255.0 { }\n"
+        "host site-0 {\nfixed-address 192.0.2.32;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "RFC 3442" in detail
+
+
+def test_a_wildcard_nginx_include_does_not_list_outside_the_checkout(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    outside = tmp_path / "outside-snippets"
+    outside.mkdir()
+    (outside / "secret.conf").write_text("deny all;\n")
+    snippets = home / "nginx" / "conf" / "snippets"
+    snippets.mkdir()
+    (snippets / "escape").symlink_to(outside)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n"
+        "    include snippets/escape/*.conf;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail

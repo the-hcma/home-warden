@@ -51,7 +51,8 @@ a host is adding a directory.
   or `!` negation, and a component that does not start with a dot does not match a hidden name. A path that is
   not a directory is skipped when the pattern continues past it. A pattern that matches nothing, including one
   whose directory is absent, is left alone. A wildcard include directory that cannot be listed fails the check,
-  and so does an include path that cannot be examined or read, including a match that is a directory.
+  and so does an include path that cannot be examined or read, including a match that is a directory. A
+  wildcard include does not list a directory that resolves outside the checkout.
   `${...}` in a directive is text, not a
   configuration block. An OpenVPN `#` or `;` comment starts only at the start of a token. An OpenVPN server
   directory that cannot be listed, including a dangling directory symlink or a dangling
@@ -357,7 +358,12 @@ def _classless_binding(statement: str) -> tuple[int, bool] | None:
         return None
     kind = words[5:]
     type_ok = kind in (["array", "of", "integer", "8"], ["array", "of", "unsigned", "integer", "8"])
-    return int(code), type_ok
+    try:
+        number = int(code)
+    except ValueError:
+        # int() rejects a decimal string above sys.get_int_max_str_digits() (4300 by default).
+        return None
+    return number, type_ok
 
 
 def _dhcp_vpn_scopes(
@@ -439,15 +445,24 @@ def _dhcp_vpn_scopes(
             elif kind == "host":
                 host_name = ""
             continue
-        if [word.lower() for word in words[:2]] == ["option", "rfc3442-classless-static-routes"] and "=" in statement:
+        if (
+            [word.lower() for word in words[:2]] == ["option", "rfc3442-classless-static-routes"]
+            and "=" in statement
+            and terminator == ";"
+        ):
             if stack:
                 return [], {}, "dhcp/dhcpd.conf defines the classless static route option inside a block"
             binding = _classless_binding(statement)
             continue
-        if [word.lower() for word in words[:2]] == [
-            "option",
-            "rfc3442-classless-static-routes",
-        ] and "=" not in statement:
+        if (
+            [word.lower() for word in words[:2]]
+            == [
+                "option",
+                "rfc3442-classless-static-routes",
+            ]
+            and "=" not in statement
+            and terminator == ";"
+        ):
             if binding is None or binding[0] != 121 or not binding[1]:
                 return (
                     [],
@@ -526,17 +541,19 @@ def _in_scope_relays(home_dir: Path) -> tuple[list[str], list[str]]:
     hosts: list[str] = []
     problems: list[str] = []
     for entry in entries:
-        state = _path_state(entry)
-        if state == "unreadable" or (state == "missing" and entry.is_symlink()):
-            problems.append(f"{_relative(entry, home_dir)} cannot be examined")
-            continue
-        if state != "dir" or entry.name.startswith("."):
+        if entry.name.startswith("."):
             continue
         host_dir = _path_state(home_dir / "hosts" / entry.name)
         if host_dir == "unreadable":
             problems.append(f"hosts/{entry.name} cannot be examined")
             continue
         if host_dir != "dir":
+            continue
+        state = _path_state(entry)
+        if state == "unreadable" or (state == "missing" and entry.is_symlink()):
+            problems.append(f"{_relative(entry, home_dir)} cannot be examined")
+            continue
+        if state != "dir":
             continue
         main_cf = entry / "etc" / "postfix" / "main.cf"
         main_state = _path_state(main_cf)
@@ -814,29 +831,37 @@ def _nginx_fnmatch() -> Callable[..., int]:
     return matcher
 
 
-def _nginx_glob_matches(base: Path, pattern: str) -> list[Path]:
+def _nginx_glob_matches(base: Path, pattern: str, home_dir: Path) -> list[Path]:
     """Paths matching an nginx include pattern. `base` and every literal component stay literal.
 
     A missing directory, or a pattern that matches nothing, yields no paths. A path that is not a directory is skipped
     when the pattern continues past it, which nginx 1.28.3 also does. A directory that exists and cannot be listed
-    raises OSError, because an empty result would hide files nginx may still read.
+    raises OSError, because an empty result would hide files nginx may still read. A directory that resolves outside
+    the checkout is left alone, so a symlink escape cannot list outside the checkout.
     """
+    try:
+        home = home_dir.resolve()
+    except (OSError, RuntimeError) as error:
+        raise PermissionError(home_dir) from error
     parts = [part for part in pattern.split("/") if part not in ("", ".")]
     current = [Path("/")] if pattern.startswith("/") else [base]
     for part in parts:
         nxt: list[Path] = []
         wildcard = any(char in part for char in "*?[")
         for directory in current:
+            if not _nginx_path_inside(directory, home):
+                continue
             if not wildcard:
                 candidate = directory / part
                 state = _path_state(candidate)
                 if state == "missing":
-                    if candidate.is_symlink():
+                    if candidate.is_symlink() and _nginx_path_inside(candidate, home):
                         nxt.append(candidate)
                     continue
                 if state == "unreadable":
                     raise PermissionError(candidate)
-                nxt.append(candidate)
+                if _nginx_path_inside(candidate, home):
+                    nxt.append(candidate)
                 continue
             try:
                 entries = list(directory.iterdir())
@@ -845,7 +870,7 @@ def _nginx_glob_matches(base: Path, pattern: str) -> list[Path]:
             for entry in entries:
                 if entry.name.startswith(".") and not part.startswith("."):
                     continue
-                if _nginx_name_matches(entry.name, part):
+                if _nginx_name_matches(entry.name, part) and _nginx_path_inside(entry, home):
                     nxt.append(entry)
         current = nxt
     return sorted(current)
@@ -869,7 +894,7 @@ def _nginx_include(
         if not _nginx_pattern_inside(included, prefix, home_dir):
             return
         try:
-            matches = _nginx_glob_matches(prefix, included)
+            matches = _nginx_glob_matches(prefix, included, home_dir)
         except OSError:
             problems.append(f"{_relative(current, home_dir)} includes {included}, whose directory cannot be listed")
             return
@@ -903,15 +928,6 @@ def _nginx_include(
         walk(pattern, blocks, active)
 
 
-def _nginx_name_matches(name: str, pattern: str) -> bool:
-    """Whether one path component matches an nginx include pattern.
-
-    nginx 1.28.3 uses POSIX globbing: `[[:alpha:]]` is a character class and `[^x]` negates the class. The C library
-    `fnmatch` implements that; Python's `fnmatch` does not.
-    """
-    return _nginx_fnmatch()(os.fsencode(pattern), os.fsencode(name), 0) == 0
-
-
 def _nginx_location_covers_all(header: str) -> bool:
     """Whether a location header matches every URI. Prefix `/` and `^~ /` do; an exact or regex location does not."""
     words = [word.strip("\"'") for word in header[:-1].split()]
@@ -921,6 +937,23 @@ def _nginx_location_covers_all(header: str) -> bool:
     if args[:1] == ["^~"]:
         args = args[1:]
     return args == ["/"]
+
+
+def _nginx_name_matches(name: str, pattern: str) -> bool:
+    """Whether one path component matches an nginx include pattern.
+
+    nginx 1.28.3 uses POSIX globbing: `[[:alpha:]]` is a character class and `[^x]` negates the class. The C library
+    `fnmatch` implements that; Python's `fnmatch` does not.
+    """
+    return _nginx_fnmatch()(os.fsencode(pattern), os.fsencode(name), 0) == 0
+
+
+def _nginx_path_inside(path: Path, home: Path) -> bool:
+    """Whether `path` resolves inside the already-resolved checkout root."""
+    try:
+        return path.resolve().is_relative_to(home)
+    except (OSError, RuntimeError):
+        return False
 
 
 def _nginx_pattern_inside(included: str, prefix: Path, home_dir: Path) -> bool:
@@ -1219,6 +1252,12 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
     if not servers and not unreadable:
         return AgreementResult(CHECK_VPN, "no OpenVPN server configuration exists", "skip")
     if view is None:
+        if unreadable:
+            return AgreementResult(
+                CHECK_VPN,
+                "; ".join([*unreadable, "dhcp/dhcpd.conf is not readable"]),
+                "fail",
+            )
         return AgreementResult(CHECK_VPN, "dhcp/dhcpd.conf is not readable", "skip")
     problems: list[str] = [*unreadable, *view.resolver_order_overrides, *view.search_overrides]
     resolvers, problem = _lan_lists_problem(view.resolver_lists, "resolver list")
@@ -1243,10 +1282,8 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         bridges = list(
             re.finditer(r"(?m)^[ \t]*server-bridge[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", plain)
         )
-        if bridge and not bridges and (bridge.group(1) in (None, "nogw") or bridge.group(2) is None):
-            problems.append(
-                f"{name} is a server-bridge with no explicit network, so allow_from coverage is not checked"
-            )
+        if bridge and not bridges:
+            problems.append(f"{name} is a server-bridge with no client pool, so allow_from coverage is not checked")
         pushed_dns = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DNS\s+(\S+)\s*["']""", text)
         pushed_search = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)\s*["']""", text)
         if resolvers is not None and tuple(pushed_dns) != resolvers:
@@ -1286,7 +1323,11 @@ def _classless_routes(value: str) -> list[tuple[ipaddress.IPv4Network, ipaddress
     parts = [part.strip() for part in value.split(",")]
     if not parts or any(not part.isascii() or not part.isdigit() for part in parts):
         return None
-    numbers = [int(part) for part in parts]
+    try:
+        numbers = [int(part) for part in parts]
+    except ValueError:
+        # int() rejects a decimal string above sys.get_int_max_str_digits() (4300 by default).
+        return None
     if any(number > 255 for number in numbers):
         return None
     routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] = []
@@ -1589,11 +1630,11 @@ def _vpn_server_networks(
         bridges = list(
             re.finditer(r"(?m)^[ \t]*server-bridge[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]*$", text)
         )
-        bare_bridge = re.search(r"(?m)^[ \t]*server-bridge(?:[ \t]+nogw)?[ \t]*$", text)
-        if bare_bridge and not bridges:
+        bridge = re.search(r"(?m)^[ \t]*server-bridge(?:\s|$)", text)
+        if bridge and not bridges:
             problems.append(f"{_relative(path, home_dir)} has a server-bridge with no client pool")
         if not specs and not bridges:
-            if not bare_bridge:
+            if not bridge:
                 problems.append(f"{_relative(path, home_dir)} has a server directive with no network")
             continue
         for spec in specs:
