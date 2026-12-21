@@ -1617,6 +1617,27 @@ def test_a_server_bridge_without_a_client_pool_fails_the_vpn_network_check(tmp_p
     assert status == "fail" and "client pool" in detail
 
 
+def test_a_quoted_nginx_deny_directive_is_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "nginx/conf/nginx.conf", 'server {\n    "deny" all;\n}\n')
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        'server {\n    "allow" 192.0.2.0/24;\n    "allow" 198.51.100.0/24;\n    "deny" all;\n}\n',
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_openvpn_client_config_does_not_fail_the_vpn_network_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "openvpn-clients-servers/server-at-site/client.conf", "client\nconfig shared.conf\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
 def test_a_non_list_domains_value_does_not_abort_the_vpn_check(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "dns" / "zones.yml").write_text("domains: 1\n")

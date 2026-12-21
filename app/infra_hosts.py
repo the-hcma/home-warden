@@ -33,8 +33,9 @@ a host is adding a directory.
   later definition replaces an earlier one. A subnet inherits that option from its `shared-network`, or from the
   global declaration, when it does not set one, wherever that declaration sits. A commented nginx line is not an
   allow. A `#` or an opening quote starts only at a token boundary, so `foo#bar` and `it's` stay one token. A newline
-  starts a new token unless a quoted string is still open. Quote state continues across lines. A backslash keeps the
-  next character inside a quoted nginx string. A relative nginx `include` is resolved from `nginx/conf` and read in
+  starts a new token unless a quoted string is still open. Quote state continues across lines. A quoted directive or
+  block name is the same directive. A backslash keeps the next character inside a quoted nginx string. A relative
+  nginx `include` is resolved from `nginx/conf` and read in
   the block that includes it; an include outside the checkout is left alone. A wildcard include expands `*`, `?` and
   `[` only in the include pattern, and a component that does not start with a dot does not match a hidden name. A
   pattern that matches nothing, including one whose directory is absent, is left alone. A wildcard include directory
@@ -609,11 +610,14 @@ def _nginx_deny_lists(
                     break
                 statement, pending = pending[:cut].strip(), pending[cut:].strip()
                 words = statement.split()
+                if words:
+                    words[0] = _nginx_directive(words[0])
                 if words[:1] == ["include"] and statement.endswith(";"):
                     included = statement.split(None, 1)[1][:-1].strip().strip("\"'")
                     _nginx_include(home_dir, prefix, path, included, blocks, active, walk, problems)
                 if statement.endswith("{"):
-                    kind = statement[:-1].split()[0] if statement[:-1].split() else ""
+                    head = statement[:-1].split()
+                    kind = _nginx_directive(head[0]) if head else ""
                     block: dict[str, object] = {
                         "children": [],
                         "rules": [],
@@ -698,6 +702,13 @@ def _nginx_deny_lists(
         return lists, problems
     _nginx_collect_lists(root_block, [], lists)
     return lists, problems
+
+
+def _nginx_directive(word: str) -> str:
+    """An nginx directive or block name. A surrounding quote pair is not part of the name."""
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
+        return word[1:-1]
+    return word
 
 
 def _nginx_glob_matches(base: Path, pattern: str) -> list[Path]:
@@ -1418,15 +1429,16 @@ def _vpn_server_networks(
         if text is None:
             problems.append(f"{_relative(path, home_dir)} cannot be read")
             continue
-        server_file = _vpn_host(path) is not None or re.search(
-            r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text
-        )
+        server_directive = re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text)
+        if re.search(r"(?m)^[ \t]*(?:client|tls-client)(?:\s|$)", text) and not server_directive:
+            continue
+        server_file = _vpn_host(path) is not None or server_directive
         if re.search(r"(?m)^[ \t]*config\s", text) and server_file:
             problems.append(
                 f"{_relative(path, home_dir)} has a config directive (an include), so its network is not read"
             )
             continue
-        if not re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text):
+        if not server_directive:
             continue
         specs = [
             f"{match.group(1)}/{match.group(2)}"
