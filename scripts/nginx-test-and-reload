@@ -124,6 +124,7 @@ snapshot_reload_config() {
     return 1
   fi
   if ! python3 -I - "${home_nginx_conf}" "${reload_snapshot}" "${paths_file}" "${owner}" "${scratch_dir}" <<'PY'
+import fnmatch
 import glob
 import os
 import pwd
@@ -270,17 +271,22 @@ def copy_snapshot_bytes(src, dest):
 def next_nginx_token(text, index):
     # A quote or # starts a quoted token or a comment only at a token boundary.
     # ${ keeps the brace inside the token, matching nginx 1.28.
+    # } ends a statement only at the start of a token, so /srv/a}b stays one path.
     length = len(text)
-    while index < length and text[index].isspace():
-        index += 1
-    if index >= length:
-        return None, index, index
-    if text[index] == "#":
+    while True:
+        while index < length and text[index].isspace():
+            index += 1
+        if index >= length:
+            return None, index, index
+        if text[index] != "#":
+            break
         end = text.find("\n", index)
         if end < 0:
             return None, length, length
-        return next_nginx_token(text, end + 1)
+        index = end + 1
     start = index
+    if text[index] in ";{}":
+        return text[index], start, index + 1
     if text[index] in "\"'":
         quote = text[index]
         index += 1
@@ -314,7 +320,7 @@ def next_nginx_token(text, index):
             index += 1
             variable = False
             continue
-        if char.isspace() or char in ";{}":
+        if char.isspace() or char in ";{":
             break
         token.append(char)
         index += 1
@@ -344,6 +350,8 @@ def load_modules_pinned(path):
         if word is None:
             break
         index = end
+        if word in ";{}":
+            continue
         if word != "load_module":
             continue
         arg, _tail = decode_arg(text[index:])
@@ -353,11 +361,72 @@ def load_modules_pinned(path):
     return True
 
 
+def keep_path_directive(word):
+    if word in (
+        "auth_basic_user_file",
+        "ssl_certificate",
+        "ssl_certificate_key",
+        "ssl_client_certificate",
+        "ssl_crl",
+        "ssl_dhparam",
+        "ssl_password_file",
+        "ssl_session_ticket_key",
+        "ssl_stapling_file",
+        "ssl_trusted_certificate",
+    ):
+        return True
+    return word.endswith(
+        (
+            "_ssl_certificate",
+            "_ssl_certificate_key",
+            "_ssl_crl",
+            "_ssl_password_file",
+            "_ssl_trusted_certificate",
+        )
+    )
+
+
+def relative_config_token(token):
+    return bool(token) and not token.startswith("/") and "$" not in token and not token.startswith(
+        ("data:", "engine:")
+    )
+
+
+def distro_file_paths_absolute(path):
+    # Changing -c to the snapshot also changes nginx's configuration prefix, so a
+    # live distro file cannot keep a relative include or a relative read path.
+    try:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    index = 0
+    length = len(text)
+    while index < length:
+        word, _start, end = next_nginx_token(text, index)
+        if word is None:
+            break
+        index = end
+        if word in ";{}":
+            continue
+        if word == "include" or keep_path_directive(word):
+            while True:
+                arg, _arg_start, arg_end = next_nginx_token(text, index)
+                if arg is None or arg in ";{}":
+                    break
+                index = arg_end
+                if relative_config_token(arg):
+                    return False
+                if word == "include":
+                    break
+    return True
+
+
 def leave_distro_live(path):
     if not distro_path(path) or not root_controlled(path):
         return False
     if os.path.isfile(path) and not os.path.islink(path):
-        return load_modules_pinned(path)
+        return load_modules_pinned(path) and distro_file_paths_absolute(path)
     return True
 
 
@@ -382,6 +451,8 @@ def include_tokens(text):
         if word is None:
             break
         index = end
+        if word in ";{}":
+            continue
         if word != "include":
             continue
         arg, _tail = decode_arg(text[index:])
@@ -402,6 +473,78 @@ def read_config(path):
             return handle.read()
     except OSError:
         raise SystemExit("nginx-test-and-reload: config path changed")
+
+
+def glob_prefix(pattern):
+    kept = []
+    for part in pattern.split("/"):
+        if any(char in part for char in "*?["):
+            break
+        kept.append(part)
+    prefix = "/".join(kept)
+    return prefix if prefix.startswith("/") else "/" + prefix
+
+
+def glob_name_matches(name, pattern):
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def glob_walk_live(directory, rest):
+    if not root_controlled(directory) or os.path.islink(directory):
+        return False
+    if not rest:
+        return True
+    component, separator, remainder = rest.partition("/")
+    if not any(char in component for char in "*?["):
+        child = os.path.join(directory, component)
+        if not separator:
+            if os.path.lexists(child) and not match_left_live(child):
+                return False
+            resolved = os.path.realpath(child) if os.path.islink(child) else child
+            return child not in must_snapshot and resolved not in must_snapshot
+        if not os.path.lexists(child):
+            return True
+        if os.path.islink(child) or not os.path.isdir(child):
+            return False
+        return glob_walk_live(child, remainder)
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return False
+    for name in names:
+        if not glob_name_matches(name, component):
+            continue
+        child = os.path.join(directory, name)
+        if separator:
+            if os.path.islink(child):
+                return False
+            if not os.path.isdir(child):
+                continue
+            if not glob_walk_live(child, remainder):
+                return False
+            continue
+        if not match_left_live(child):
+            return False
+        resolved = os.path.realpath(child) if os.path.islink(child) else child
+        if child in must_snapshot or resolved in must_snapshot:
+            return False
+    return True
+
+
+def glob_stays_live(pattern):
+    prefix = glob_prefix(pattern)
+    if not leave_distro_live(prefix):
+        return False
+    rest = pattern[len(prefix) :].lstrip("/")
+    if rest and not glob_walk_live(prefix, rest):
+        return False
+    for match in glob.glob(pattern):
+        if not match_left_live(match):
+            return False
+        resolved = os.path.realpath(match) if os.path.islink(match) else match
+        if match in must_snapshot or resolved in must_snapshot:
+            return False
+    return True
 
 
 scanned = []
@@ -430,29 +573,6 @@ for path in scanned:
         must_snapshot.add(path)
         if stat.S_ISLNK(info.st_mode):
             must_snapshot.add(os.path.realpath(path))
-
-
-def glob_prefix(pattern):
-    kept = []
-    for part in pattern.split("/"):
-        if any(char in part for char in "*?["):
-            break
-        kept.append(part)
-    prefix = "/".join(kept)
-    return prefix if prefix.startswith("/") else "/" + prefix
-
-
-def glob_stays_live(pattern):
-    prefix = glob_prefix(pattern)
-    if not leave_distro_live(prefix):
-        return False
-    for match in glob.glob(pattern):
-        if not match_left_live(match):
-            return False
-        resolved = os.path.realpath(match) if os.path.islink(match) else match
-        if match in must_snapshot or resolved in must_snapshot:
-            return False
-    return True
 
 
 changed = True
@@ -575,31 +695,6 @@ with open(manifest, "wb") as handle:
 # reads resolve from the main configuration directory.
 
 
-def keep_path_directive(word):
-    if word in (
-        "auth_basic_user_file",
-        "ssl_certificate",
-        "ssl_certificate_key",
-        "ssl_client_certificate",
-        "ssl_crl",
-        "ssl_dhparam",
-        "ssl_password_file",
-        "ssl_session_ticket_key",
-        "ssl_stapling_file",
-        "ssl_trusted_certificate",
-    ):
-        return True
-    return word.endswith(
-        (
-            "_ssl_certificate",
-            "_ssl_certificate_key",
-            "_ssl_crl",
-            "_ssl_password_file",
-            "_ssl_trusted_certificate",
-        )
-    )
-
-
 def quote_path(path):
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -668,21 +763,16 @@ def rewrite_includes(text):
     while index < length:
         word, start, end = next_nginx_token(text, index)
         if word is None:
-            cursor = index
-            while cursor < length and text[cursor].isspace():
-                cursor += 1
-            if cursor < length and text[cursor] in ";{}":
-                out.append(text[index : cursor + 1])
-                index = cursor + 1
-                continue
             out.append(text[index:])
             break
         out.append(text[index:start])
         out.append(text[start:end])
         index = end
+        if word in ";{}":
+            continue
         if word in ("include", "load_module"):
             arg, arg_start, arg_end = next_nginx_token(text, index)
-            if arg is None:
+            if arg is None or arg in ";{}":
                 continue
             replacement = snapshot_include(arg) if word == "include" else snapshot_module(arg)
             if replacement is not None:
@@ -699,7 +789,7 @@ def rewrite_includes(text):
             if cursor >= length or text[cursor] in ";{}":
                 break
             arg, arg_start, arg_end = next_nginx_token(text, index)
-            if arg is None:
+            if arg is None or arg in ";{}":
                 break
             replacement = snapshot_read_path(arg)
             out.append(text[index:arg_start])

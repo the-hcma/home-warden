@@ -186,7 +186,7 @@ try:
 
     flags, size = ioctl_flags(1)
     if flags is None:
-        raise SystemExit(0)
+        raise SystemExit(2)
     if flags & immutable_flag:
         flags &= ~immutable_flag
         request = (1 << 30) | (size << 16) | (ord("f") << 8) | 2
@@ -1141,8 +1141,13 @@ import sys
 
 parent, path = sys.argv[1:]
 name = os.path.basename(path)
-dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+parts = [part for part in parent.split("/") if part]
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
 try:
+    for part in parts:
+        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = next_fd
     try:
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
     except FileExistsError:
@@ -1290,7 +1295,13 @@ freeze_nginx_glob_at() {
         return 0
       fi
       freeze_nginx_glob_at "${child}" "${remainder}"
+      return 0
     fi
+    # A literal leaf such as sites/*/site.conf can be absent while its parent
+    # directory already exists. Freeze that directory so the file cannot appear
+    # after the scan.
+    freeze_nginx_ancestors "${directory}"
+    freeze_nginx_path "${directory}"
     return 0
   fi
   freeze_nginx_ancestors "${directory}"

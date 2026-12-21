@@ -225,14 +225,10 @@ hw_deploy_exec_command_ok() {
 
   command="$(hw_deploy_trim "${command}")"
   [[ -n "${command}" ]] || return 1
-  # A quoted executable hides the privilege prefix from a raw scan.
-  if [[ "${command}" == \"* ]]; then
-    command="${command#\"}"
-    command="${command%%\"*}"
-  elif [[ "${command}" == \'* ]]; then
-    command="${command#\'}"
-    command="${command%%\'*}"
-  fi
+  # systemd removes quotes before it interprets a privilege prefix, including
+  # a partial quote such as -"+/path".
+  command="${command//\"/}"
+  command="${command//\'/}"
   while [[ "${command}" == [-@:+!\|]* ]]; do
     if [[ "${command}" == \|* ]]; then
       return 1

@@ -10,7 +10,9 @@ import os
 import pwd
 import stat
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_ENTRY = ROOT / "scripts" / "deploy"
@@ -474,6 +476,13 @@ def test_exec_path_strips_quotes_and_arguments() -> None:
     quoted = bash("hw_deploy_exec_path '\"/home/example-operator/home-warden/scripts/healthcheck\" --alert'")
     assert quoted.returncode == 0
     assert quoted.stdout.strip() == "/home/example-operator/home-warden/scripts/healthcheck"
+
+
+def test_exec_prefix_check_strips_partial_quotes() -> None:
+    assert bash("hw_deploy_exec_command_ok '/usr/bin/true'").returncode == 0
+    assert bash("hw_deploy_exec_command_ok '-\"+/home/example-operator/script\"'").returncode != 0
+    assert bash("hw_deploy_exec_command_ok \"-+'/home/example-operator/script'\"").returncode != 0
+    assert bash("hw_deploy_exec_command_ok '\"+/home/example-operator/script\"'").returncode != 0
 
 
 def test_root_reload_unit_allows_only_exec_start(tmp_path: Path) -> None:
@@ -1829,3 +1838,150 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "chmod 660" in setup
     assert "pending=1" in helper
     assert "if flag resolved_dropin_changed; then" in helper
+    assert 'command="${command//\\"/}"' in stage
+    assert "raise SystemExit(2)" in helper
+    assert 'log "FAIL: dns-zones-yaml-check is missing" >&2' in pdns_reload
+    assert "A literal leaf such as sites/*/site.conf" in helper
+    assert 'os.open("/", os.O_RDONLY | os.O_DIRECTORY)' in helper
+
+
+def _reload_snapshot_namespace() -> dict[str, Any]:
+    text = (ROOT / "scripts" / "nginx-test-and-reload").read_text()
+    start = text.index("\ndef under(")
+    end = text.index("\nscanned = []\n")
+    namespace: dict[str, Any] = {
+        "glob": __import__("glob"),
+        "fnmatch": __import__("fnmatch"),
+        "os": os,
+        "stat": __import__("stat"),
+        "must_snapshot": set(),
+        "scratch_dir": "/scratch",
+    }
+    exec(text[start:end], namespace)
+    return namespace
+
+
+def _snapshot_call(namespace: dict[str, Any], name: str, *args: object) -> Any:
+    function = cast(Callable[..., Any], namespace[name])
+    return function(*args)
+
+
+def test_reload_tokenizer_keeps_a_mid_token_brace_and_scans_past_delimiters() -> None:
+    namespace = _reload_snapshot_namespace()
+    text = "include /home/example-operator/a}b;\nload_module modules/ngx_http_mod.so;\n"
+    tokens = _snapshot_call(namespace, "include_tokens", text)
+    assert tokens == ["/home/example-operator/a}b"]
+    word, _start, end = _snapshot_call(namespace, "next_nginx_token", "};", 0)
+    assert word == "}"
+    assert end == 1
+    comments = "# one\n" * 1000 + "include later.conf;\n"
+    assert _snapshot_call(namespace, "include_tokens", comments) == ["later.conf"]
+    braced = "# before\n}\ninclude after.conf;\n"
+    assert _snapshot_call(namespace, "include_tokens", braced) == ["after.conf"]
+
+
+def test_reload_distro_file_with_a_relative_read_path_is_not_left_live(tmp_path: Path) -> None:
+    namespace = _reload_snapshot_namespace()
+    snippet = tmp_path / "site.conf"
+    snippet.write_text("ssl_certificate certs/site.pem;\n")
+    assert _snapshot_call(namespace, "distro_file_paths_absolute", str(snippet)) is False
+    snippet.write_text("ssl_certificate /etc/nginx/certs/site.pem;\ninclude extra.conf;\n")
+    assert _snapshot_call(namespace, "distro_file_paths_absolute", str(snippet)) is False
+    snippet.write_text("ssl_certificate /etc/nginx/certs/site.pem;\ninclude /etc/nginx/extra.conf;\n")
+    assert _snapshot_call(namespace, "distro_file_paths_absolute", str(snippet)) is True
+
+
+def test_reload_glob_walk_refuses_an_empty_writable_directory(tmp_path: Path) -> None:
+    namespace = _reload_snapshot_namespace()
+    sites = tmp_path / "sites"
+    empty = sites / "a"
+    empty.mkdir(parents=True)
+    namespace["root_controlled"] = lambda path: Path(path) != empty
+    namespace["match_left_live"] = lambda _path: True
+    namespace["leave_distro_live"] = lambda _path: True
+    assert _snapshot_call(namespace, "glob_walk_live", str(sites), "*/*.conf") is False
+    namespace["root_controlled"] = lambda _path: True
+    assert _snapshot_call(namespace, "glob_walk_live", str(sites), "*/*.conf") is True
+
+
+def test_literal_glob_leaf_freezes_the_containing_directory(tmp_path: Path) -> None:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("freeze_nginx_glob_at() {")
+    end = helper.index("\n# refuse_nginx_module_load")
+    sites = tmp_path / "sites" / "a"
+    sites.mkdir(parents=True)
+    frozen = tmp_path / "frozen"
+    script = f"""
+freeze_nginx_ancestors() {{ :; }}
+freeze_nginx_path() {{ printf '%s\\n' "$1" >>"{frozen}"; }}
+{helper[start:end]}
+freeze_nginx_glob_at "{tmp_path / "sites"}" "*/site.conf"
+"""
+    result = subprocess.run(["bash", "-c", f"set -euo pipefail\n{script}"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert str(sites) in frozen.read_text().splitlines()
+
+
+def test_nginx_write_file_refuses_a_symlinked_parent(tmp_path: Path) -> None:
+    helper = HELPER_SOURCE.read_text()
+    marker = 'python3 -I - "${parent}" "${path}" <<\'PY\'\n'
+    start = helper.index(marker, helper.index("freeze_nginx_write_destination() {")) + len(marker)
+    end = helper.index("\nPY\n", start)
+    root = tmp_path.resolve()
+    real_parent = root / "scratch" / "proxy_temp"
+    real_parent.mkdir(parents=True)
+    outside = root / "outside"
+    outside.mkdir()
+    linked = root / "scratch" / "alias"
+    linked.symlink_to(real_parent)
+    target = linked / "created"
+    result = subprocess.run(
+        ["python3", "-I", "-", str(linked), str(target)],
+        input=helper[start:end],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert not (real_parent / "created").exists()
+    assert not (outside / "created").exists()
+
+
+def test_thaw_fails_when_immutable_flags_cannot_be_read(tmp_path: Path) -> None:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("thaw_immutable_path() {")
+    body_start = helper.index("import array\n", start)
+    body_end = helper.index("\nPY\n", body_start)
+    target = tmp_path / "frozen.conf"
+    target.write_text("ok\n")
+    script = (
+        "import fcntl\n"
+        "def _refuse(*_args, **_kwargs):\n"
+        "    raise OSError('flags unreadable')\n"
+        "fcntl.ioctl = _refuse\n" + helper[body_start:body_end]
+    )
+    result = subprocess.run(
+        ["python3", "-I", "-c", script, str(target), "", ""],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+
+
+def test_pdns_missing_checker_diagnostic_goes_to_stderr(tmp_path: Path) -> None:
+    script = (ROOT / "scripts" / "pdns-test-and-reload").read_text()
+    start = script.index("zones_check_wrapper() {")
+    end = script.index("\nrun_zones_check() {")
+    runner = tmp_path / "run"
+    runner.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'script_dir="$1"\n'
+        "log() { printf '%s\\n' \"$*\"; }\n"
+        f"{script[start:end]}\n"
+        "zones_check_wrapper\n"
+    )
+    runner.chmod(0o755)
+    result = subprocess.run([str(runner), str(tmp_path)], capture_output=True, text=True, cwd=tmp_path)
+    assert result.returncode != 0
+    assert "dns-zones-yaml-check is missing" in result.stderr
+    assert "dns-zones-yaml-check is missing" not in result.stdout
