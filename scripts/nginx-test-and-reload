@@ -105,7 +105,8 @@ acquire_reload_lock() {
 
 # snapshot_reload_config — copy scanned operator config into a private tree
 # and rewrite includes so validation reads only those copies. Distro files stay
-# on their live paths. The snapshot directory stays in reload_snapshot.
+# on their live paths. The snapshot stays root-owned; the operator can read it.
+# The snapshot directory stays in reload_snapshot.
 snapshot_reload_config() {
   local paths_file=""
 
@@ -175,25 +176,40 @@ def ensure_dir(path):
     os.chmod(path, 0o700)
 
 
-def copy_regular(src, dest):
+def copy_bytes(src_fd, dest):
     ensure_dir(os.path.dirname(dest))
+    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        while True:
+            chunk = os.read(src_fd, 1048576)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                wrote = os.write(out, view)
+                view = view[wrote:]
+    finally:
+        os.close(out)
+
+
+def copy_regular(src, dest):
     src_fd = open_nofollow(src)
     try:
         info = os.fstat(src_fd)
         if not stat.S_ISREG(info.st_mode):
             raise SystemExit("nginx-test-and-reload: config path changed")
-        out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            while True:
-                chunk = os.read(src_fd, 1048576)
-                if not chunk:
-                    break
-                view = memoryview(chunk)
-                while view:
-                    wrote = os.write(out, view)
-                    view = view[wrote:]
-        finally:
-            os.close(out)
+        copy_bytes(src_fd, dest)
+    finally:
+        os.close(src_fd)
+
+
+def copy_snapshot_bytes(src, dest):
+    src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(src_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        copy_bytes(src_fd, dest)
     finally:
         os.close(src_fd)
 
@@ -220,8 +236,13 @@ for item in raw:
         if distro_path(source):
             if not os.path.isfile(source) or os.path.islink(source):
                 raise SystemExit("nginx-test-and-reload: config path changed")
-            ensure_dir(os.path.dirname(snapshot_path(path)))
-            os.symlink(source, snapshot_path(path))
+            dest = snapshot_path(path)
+            ensure_dir(os.path.dirname(dest))
+            if os.path.lexists(dest):
+                if not os.path.islink(dest) or os.path.realpath(dest) != source:
+                    raise SystemExit("nginx-test-and-reload: config path changed")
+                continue
+            os.symlink(source, dest)
             continue
     if source in copied:
         continue
@@ -230,7 +251,7 @@ for item in raw:
     if not operator_can_read(source):
         raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
     copy_regular(source, snapshot_path(source))
-    copy_regular(source, orig_path(source))
+    copy_snapshot_bytes(snapshot_path(source), orig_path(source))
     copied.add(source)
 
 manifest = os.path.join(snapshot_root, "manifest")
@@ -244,8 +265,25 @@ with open(manifest, "wb") as handle:
 main_dir = os.path.dirname(live_conf)
 
 
+def skip_ws_and_comments(text):
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index].isspace():
+            index += 1
+            continue
+        if text[index] == "#":
+            end = text.find("\n", index)
+            if end < 0:
+                return ""
+            index = end + 1
+            continue
+        break
+    return text[index:]
+
+
 def decode_arg(text):
-    text = text.lstrip()
+    text = skip_ws_and_comments(text)
     if not text:
         return None, text
     if text[0] in "\"'":
@@ -376,22 +414,31 @@ for source in sorted(copied):
             handle.write(rewritten)
         os.chmod(dest, 0o600)
 
-owner_uid = pwd.getpwnam(owner).pw_uid
+owner_gid = pwd.getpwnam(owner).pw_gid
 for root, dirs, files in os.walk(snapshot_root):
-    os.chown(root, owner_uid, -1)
-    os.chmod(root, 0o700)
+    os.chown(root, 0, owner_gid)
+    os.chmod(root, 0o750)
     for name in dirs:
         path = os.path.join(root, name)
-        if not os.path.islink(path):
-            os.chown(path, owner_uid, -1)
+        if os.path.islink(path):
+            continue
+        if path == orig_root or path.startswith(orig_root + os.sep):
+            os.chown(path, 0, 0)
             os.chmod(path, 0o700)
+            continue
+        os.chown(path, 0, owner_gid)
+        os.chmod(path, 0o750)
     for name in files:
         path = os.path.join(root, name)
         if os.path.islink(path):
-            os.lchown(path, owner_uid, -1)
+            os.lchown(path, 0, owner_gid)
             continue
-        os.chown(path, owner_uid, -1)
-        os.chmod(path, 0o600)
+        if path == manifest or path.startswith(orig_root + os.sep):
+            os.chown(path, 0, 0)
+            os.chmod(path, 0o600)
+            continue
+        os.chown(path, 0, owner_gid)
+        os.chmod(path, 0o640)
 PY
   then
     rm -f -- "${paths_file}"
@@ -409,6 +456,8 @@ reload_snapshot_matches_live() {
   local path=""
   local manifest=""
   local paths_file=""
+  local snap_link=""
+  local snap_target=""
   local source=""
   local found=0
 
@@ -442,7 +491,24 @@ reload_snapshot_matches_live() {
       fi
     fi
     case "${source}" in
-      /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*) continue ;;
+      /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*)
+        if [[ -L "${path}" ]]; then
+          snap_link="${reload_snapshot}${path}"
+          if [[ ! -L "${snap_link}" ]]; then
+            match_failed=1
+            break
+          fi
+          if ! snap_target="$(realpath --canonicalize-existing -- "${snap_link}")"; then
+            match_failed=1
+            break
+          fi
+          if [[ "${snap_target}" != "${source}" ]]; then
+            match_failed=1
+            break
+          fi
+        fi
+        continue
+        ;;
     esac
     [[ -f "${source}" && ! -L "${source}" ]] || continue
     found=0

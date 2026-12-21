@@ -1616,6 +1616,25 @@ os.makedirs(scratch_overlay, mode=0o755)
 owner_gid = pwd.getpwnam(owner).pw_gid
 
 
+def operator_can_read(path):
+    readable = subprocess.run(
+        [
+            "setpriv",
+            "--reuid",
+            owner,
+            "--regid",
+            str(owner_gid),
+            "--init-groups",
+            "--",
+            "test",
+            "-r",
+            path,
+        ],
+        check=False,
+    )
+    return readable.returncode == 0
+
+
 def rel(path):
     prefix = scratch_dir.rstrip("/") + "/"
     if not path.startswith(prefix):
@@ -1691,6 +1710,8 @@ def copy_keep(path):
             source_info = os.stat(source)
             if source_info.st_mode & 0o022:
                 raise SystemExit("setup-service-apply: nginx config path changed")
+            if not operator_can_read(source):
+                raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
             src = open_nofollow(source, False)
             try:
                 info = os.fstat(src)
@@ -1715,22 +1736,7 @@ def copy_keep(path):
             raise SystemExit("setup-service-apply: nginx config path changed")
         os.symlink(target, dest)
         return
-    readable = subprocess.run(
-        [
-            "setpriv",
-            "--reuid",
-            owner,
-            "--regid",
-            str(owner_gid),
-            "--init-groups",
-            "--",
-            "test",
-            "-r",
-            source,
-        ],
-        check=False,
-    )
-    if readable.returncode != 0:
+    if not operator_can_read(source):
         raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
     src = open_nofollow(source, False)
     try:
@@ -2431,21 +2437,40 @@ def under_scratch(path):
     return path == scratch or path.startswith(scratch.rstrip("/") + "/")
 
 
+def open_nofollow(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def grant(path):
     if not under_scratch(path):
         return
     try:
-        info = os.lstat(path)
+        fd = open_nofollow(path)
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(info.st_mode):
-        raise SystemExit(f"setup-service-apply: refusing symlink scratch path {path}")
-    if info.st_uid == 0:
-        os.chown(path, uid, -1, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            os.chmod(path, stat.S_IMODE(info.st_mode) | 0o700, follow_symlinks=False)
-        elif stat.S_ISREG(info.st_mode):
-            os.chmod(path, stat.S_IMODE(info.st_mode) | 0o600, follow_symlinks=False)
+    except OSError as exc:
+        raise SystemExit(f"setup-service-apply: refusing symlink scratch path {path}") from exc
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISLNK(info.st_mode):
+            raise SystemExit(f"setup-service-apply: refusing symlink scratch path {path}")
+        if info.st_uid == 0:
+            os.fchown(fd, uid, -1)
+            if stat.S_ISDIR(info.st_mode):
+                os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o700)
+            elif stat.S_ISREG(info.st_mode):
+                os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o600)
+    finally:
+        os.close(fd)
 
 
 for path in paths:

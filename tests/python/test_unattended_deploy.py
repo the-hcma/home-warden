@@ -1611,6 +1611,12 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "grant_owner_write_paths" in helper
     assert 'if [[ "${plan_service_user}" == "${plan_owner}" ]]; then' in helper
     assert helper.index("grant_owner_write_paths") < helper.index("grant_service_access()")
+    grant_owner = helper.split("grant_owner_write_paths() {", 1)[1].split("grant_service_access() {", 1)[0]
+    assert "os.O_NOFOLLOW" in grant_owner
+    assert "os.fchown" in grant_owner
+    assert "os.fchmod" in grant_owner
+    assert "os.chown(path" not in grant_owner
+    assert "follow_symlinks=False" not in grant_owner
     assert "refusing nginx load_module" in helper
     assert "hw_deploy_nginx_module_ok" in helper
     assert "hw_deploy_nginx_reload_config_ok" in (ROOT / "scripts" / "nginx-test-and-reload").read_text()
@@ -1646,10 +1652,17 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'handle.write(source.encode() + b"\\0")' in nginx_reload
     assert 'snapshot_path(source) + ".orig"' not in nginx_reload
     assert "orig_path(source)" in nginx_reload
+    assert "copy_snapshot_bytes(snapshot_path(source), orig_path(source))" in nginx_reload
+    assert "copy_regular(source, orig_path(source))" not in nginx_reload
     assert '["runuser", "--user", owner, "--", "test", "-r", path]' in nginx_reload
     assert "An embedded # stays in the token." in nginx_reload
+    assert "skip_ws_and_comments" in nginx_reload
     assert "grep -Fxq" not in nginx_reload
-    assert "os.symlink(source, snapshot_path(path))" in nginx_reload
+    assert "os.symlink(source, dest)" in nginx_reload
+    assert "os.path.realpath(dest) != source" in nginx_reload
+    assert "os.chmod(path, 0o640)" in nginx_reload
+    assert "os.chown(path, owner_uid, -1)" not in nginx_reload
+    assert 'snap_link="${reload_snapshot}${path}"' in nginx_reload
     assert nginx_reload.index("snapshot_reload_config") < nginx_reload.index(
         'if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then'
     )
@@ -1674,7 +1687,8 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "freeze_nginx_glob_tree" not in helper
     assert "find -P" not in helper
     assert "os.walk(scratch_dir" not in helper
-    assert "refusing nginx input the operator cannot read" in helper
+    assert helper.count("refusing nginx input the operator cannot read") >= 2
+    assert "if not operator_can_read(source):" in helper
     assert "\"${path}\" != *'$'*" in helper
     assert '"${path}" != data:*' in helper
     assert "journalctl --unit=home-warden-nginx.service --lines 20" in helper
