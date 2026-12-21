@@ -934,6 +934,17 @@ def test_adding_a_vpn_network_without_the_other_files_fails(tmp_path: Path) -> N
     assert "nginx/conf/nginx.conf" in detail and "mynetworks" in detail and "allow_from" in detail
 
 
+def test_quoted_nginx_allow_and_deny_are_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        'server {\n    allow "192.0.2.0/24";\n    allow "198.51.100.0/24";\n    deny "all";\n}\n',
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
 def test_a_client_openvpn_config_include_does_not_fail_the_vpn_network_check(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _write(home, "openvpn-clients-servers/laptop/client.conf", "client\nconfig shared.conf\n")

@@ -476,7 +476,7 @@ def _nginx_deny_lists(
                         problems.append(f"{_relative(path, home_dir)} line {start}: access rule outside a block")
                         continue
                     action = words[0]
-                    token = statement.split(None, 1)[1][:-1].strip() if len(words) > 1 else ""
+                    token = statement.split(None, 1)[1][:-1].strip().strip("\"'") if len(words) > 1 else ""
                     network: ipaddress.IPv4Network | ipaddress.IPv6Network | None
                     if token == "all":
                         network = None
