@@ -11,10 +11,10 @@ a host is adding a directory.
   no `deny` or `cmddeny` (rule order is not modelled); `cmdallow` is held to the same networks as `allow`.
 - `relays-agree`: the Postfix `main.cf` of every host that has a directory under `hosts/` (a retired host's `postfix/`
   directory is left alone) sets the same relay and delivery settings and the same `mynetworks`, and `mynetworks` holds
-  only private, loopback or link-local networks, or a network (or part of one) that DHCP serves, which a relay for a
-  globally routed DHCP network has to trust. A relay that may use IPv6 (`inet_protocols` `all`, the default, or
-  `ipv6`) has `mynetworks` entries that together cover every `subnet6` DHCP serves (any non-loopback, non-link-local
-  IPv6 network, when DHCP declares none).
+  only private, loopback or link-local networks, or a network (or part of one) that DHCP serves or that an OpenVPN
+  server hands out, which a relay for a globally routed DHCP or VPN network has to trust. A wider network stays
+  rejected. A relay that may use IPv6 (`inet_protocols` `all`, the default, or `ipv6`) has `mynetworks` entries that
+  together cover every `subnet6` DHCP serves (any non-loopback, non-link-local IPv6 network, when DHCP declares none).
 - `vpn-pushes-dhcp-settings`: every OpenVPN server configuration pushes the resolvers and the search list DHCP hands
   out, in the same order (clients try them in sequence), and its VPN network is in the recursor's `allow_from`. A
   `server-bridge` is checked as its client pool, the same network `vpn-networks-agree` uses.
@@ -36,21 +36,24 @@ a host is adding a directory.
   subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set
   one, wherever that declaration sits. A commented nginx line is not an allow. A `#` or an opening quote starts
   only at a token boundary, so `foo#bar` and `it's` stay one token. A newline starts a new token unless a quoted
-  string is still open. Quote state continues across lines. A quoted directive or block name is the same
-  directive. A backslash keeps the next character inside the current nginx token, including outside quotes, so
-  an escaped space, `#`, `;`, `{` or `}` is not a delimiter. The `}` of `${...}` stays inside that token. A
-  relative nginx `include` is resolved from `nginx/conf` and read in the block that includes it; an include
-  outside the checkout is left alone. `nginx/conf/nginx.conf` itself must resolve inside the checkout. An
-  include path that cannot be resolved, including a symlink loop, fails the check. A wildcard include expands
-  `*`, `?` and `[` only in the include pattern, and a component that does not start with a dot does not match
-  a hidden name. A path that is not a directory is skipped when the pattern continues past it. A pattern that
-  matches nothing, including one whose directory is absent, is left alone. A wildcard include directory that
-  cannot be
-  listed fails the check, and so does an include path that cannot be examined or read. `${...}` in a directive is
-  text, not a configuration block. An OpenVPN `#` or `;` comment starts only at the start of a token. An OpenVPN
-  server directory that cannot be listed fails both VPN checks, and so does a `.conf` path that is a dangling
-  symlink or is not a file. A Postfix directory or `main.cf` that cannot be examined, or that is not a file, fails
-  the VPN network check. A hostname `fixed-address` is resolved only when `domains` in `dns/zones.yml` is a list.
+  string is still open, or an unquoted backslash escapes that newline. Quote state continues across lines. A
+  quoted directive or block name is the same directive. `allow` and `deny` are access rules only in `http`,
+  `server`, `location` and `limit_except`; the same words inside `map` are lookup keys. A backslash keeps the
+  next character inside the current nginx token, including outside quotes, so an escaped space, `#`, `;`, `{`
+  or `}` is not a delimiter. The `}` of `${...}` stays inside that token. A relative nginx `include` is
+  resolved from `nginx/conf` and read in the block that includes it; an include outside the checkout is left
+  alone. `nginx/conf/nginx.conf` itself must resolve inside the checkout. An include path that cannot be
+  resolved, including a symlink loop, fails the check. A wildcard include expands `*`, `?` and `[` only in the
+  include pattern, matching each component with POSIX globbing, including a character class and a leading `^`
+  or `!` negation, and a component that does not start with a dot does not match a hidden name. A path that is
+  not a directory is skipped when the pattern continues past it. A pattern that matches nothing, including one
+  whose directory is absent, is left alone. A wildcard include directory that cannot be listed fails the check,
+  and so does an include path that cannot be examined or read. `${...}` in a directive is text, not a
+  configuration block. An OpenVPN `#` or `;` comment starts only at the start of a token. An OpenVPN server
+  directory that cannot be listed, including a dangling directory symlink, fails both VPN checks, and so does a
+  `.conf` path that is a dangling symlink or is not a file. A Postfix directory or `main.cf` that cannot be
+  examined, or that is not a file, fails the VPN network check. A hostname `fixed-address` is resolved only when
+  `domains` in `dns/zones.yml` is a list.
   A Postfix relay is checked only for the address families its `inet_protocols` enables.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
@@ -64,8 +67,10 @@ Read-only and offline.
 
 from __future__ import annotations
 
-import fnmatch
+import ctypes
+import ctypes.util
 import ipaddress
+import os
 import re
 import stat
 from collections.abc import Callable
@@ -90,6 +95,7 @@ _CHRONY_FORBIDDEN = frozenset(
 )
 _RESOLVED_LIMIT = 8192
 _HOST_IDENTITY = frozenset({"mydomain", "myhostname", "myorigin"})
+_NGINX_ACCESS = frozenset({"http", "limit_except", "location", "server"})
 _RELAY_KEYS = (
     "inet_interfaces",
     "inet_protocols",
@@ -253,8 +259,8 @@ def _main_cf_settings(path: Path) -> dict[str, str] | None:
 
 
 def _within(network: ipaddress.IPv4Network | ipaddress.IPv6Network, served: set[str]) -> bool:
-    """Whether `network` is a network DHCP serves, or part of one: a relay for a globally routed DHCP network has to
-    trust it, and trusting exactly what DHCP serves is not trusting public address space at large."""
+    """Whether `network` is a served DHCP or VPN network, or part of one: a relay for a globally routed network has to
+    trust it, and trusting exactly those networks is not trusting public address space at large."""
     for item in served:
         candidate = ipaddress.ip_network(item, strict=False)
         if isinstance(network, ipaddress.IPv4Network) and isinstance(candidate, ipaddress.IPv4Network):
@@ -608,16 +614,25 @@ def _nginx_deny_lists(
         start = 0
         quote = ""
         boundary = True
+        continued = False
         for number, raw in enumerate(text.splitlines(), 1):
-            if not quote:
+            start_quote = quote
+            if not quote and not continued:
                 boundary = True
-            line, quote, boundary = _without_nginx_comment(raw, quote, boundary)
-            line = line.strip()
+            start_boundary = boundary
+            kept, quote, boundary = _without_nginx_comment(raw, quote, boundary)
+            continues = _nginx_escapes_newline(kept, start_quote, start_boundary)
+            line = kept.strip()
             if not line and not pending:
+                continued = continues
                 continue
             if not pending:
                 start = number
-            pending = f"{pending} {line}".strip()
+            if continued and pending:
+                pending = f"{pending}{line}"
+            else:
+                pending = f"{pending} {line}".strip()
+            continued = continues
             while pending:
                 cut = _nginx_statement_end(pending)
                 if cut is None:
@@ -670,6 +685,8 @@ def _nginx_deny_lists(
                 elif words[:1] in (["allow"], ["deny"]) and statement.endswith(";"):
                     if not blocks:
                         problems.append(f"{_relative(path, home_dir)} line {start}: access rule outside a block")
+                        continue
+                    if blocks[-1].get("kind") not in _NGINX_ACCESS:
                         continue
                     action = words[0]
                     token = statement.split(None, 1)[1][:-1].strip().strip("\"'") if len(words) > 1 else ""
@@ -733,6 +750,47 @@ def _nginx_directive(word: str) -> str:
     return word
 
 
+def _nginx_escapes_newline(line: str, quote: str, boundary: bool) -> bool:
+    """Whether `line` ends with an unquoted backslash that escapes the following newline.
+
+    nginx 1.28.3 keeps the next line inside the current token. An even number of trailing backslashes ends the
+    token, and a backslash inside a quoted string is left to the quote state.
+    """
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == "\\" and index + 1 < len(line):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            boundary = False
+            index += 1
+            continue
+        if char in "\"'" and boundary:
+            quote = char
+            boundary = False
+            index += 1
+            continue
+        if char == "\\" and index + 1 == len(line):
+            return True
+        if char == "\\" and index + 1 < len(line):
+            index += 2
+            boundary = False
+            continue
+        if char == "$" and line.startswith("${", index):
+            close = line.find("}", index + 2)
+            if close < 0:
+                return False
+            index = close + 1
+            boundary = False
+            continue
+        boundary = char.isspace() or char in ";{}"
+        index += 1
+    return False
+
+
 def _nginx_glob_matches(base: Path, pattern: str) -> list[Path]:
     """Paths matching an nginx include pattern. `base` and every literal component stay literal.
 
@@ -764,7 +822,7 @@ def _nginx_glob_matches(base: Path, pattern: str) -> list[Path]:
             for entry in entries:
                 if entry.name.startswith(".") and not part.startswith("."):
                     continue
-                if fnmatch.fnmatchcase(entry.name, part):
+                if _nginx_name_matches(entry.name, part):
                     nxt.append(entry)
         current = nxt
     return sorted(current)
@@ -817,6 +875,21 @@ def _nginx_include(
         return
     if inside:
         walk(pattern, blocks, active)
+
+
+def _nginx_name_matches(name: str, pattern: str) -> bool:
+    """Whether one path component matches an nginx include pattern.
+
+    nginx 1.28.3 uses POSIX globbing: `[[:alpha:]]` is a character class and `[^x]` negates the class. The C library
+    `fnmatch` implements that; Python's `fnmatch` does not.
+    """
+    library = ctypes.util.find_library("c")
+    if library is None:
+        raise OSError("C library fnmatch is unavailable")
+    matcher = ctypes.CDLL(library).fnmatch
+    matcher.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+    matcher.restype = ctypes.c_int
+    return matcher(os.fsencode(pattern), os.fsencode(name), 0) == 0
 
 
 def _nginx_location_covers_all(header: str) -> bool:
@@ -1024,6 +1097,9 @@ def _relays_agree(home_dir: Path, served: set[str], dhcp6_problem: str | None) -
         return AgreementResult(CHECK_RELAYS, "no host under hosts/ has a postfix/<host>/etc/postfix/main.cf", "skip")
     settings: dict[str, dict[str, str]] = {}
     problems: list[str] = []
+    trusted = set(served)
+    servers, _unread = _vpn_server_networks(home_dir)
+    trusted.update(str(network) for _path, network, _routed in servers)
     lan6 = {n for n in served if ":" in n}
     for host in hosts:
         found = _main_cf_settings(home_dir / "postfix" / host / "etc" / "postfix" / "main.cf")
@@ -1033,7 +1109,7 @@ def _relays_agree(home_dir: Path, served: set[str], dhcp6_problem: str | None) -
         settings[host] = found
         problems.extend(
             f"postfix/{host}: {problem}"
-            for problem in _mynetworks_problems(_resolved(found.get("mynetworks"), found), served)
+            for problem in _mynetworks_problems(_resolved(found.get("mynetworks"), found), trusted)
         )
         problems.extend(f"postfix/{host}: {problem}" for problem in _ipv6_problems(found, lan6))
     if len(settings) > 1:
@@ -1426,7 +1502,7 @@ def _vpn_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
     found: list[Path] = []
     for directory in entries:
         state = _path_state(directory)
-        if state == "unreadable":
+        if state == "unreadable" or (state == "missing" and directory.is_symlink()):
             problems.append(f"{_relative(directory, home_dir)} cannot be listed")
             continue
         if state != "dir" or directory.name.startswith("."):

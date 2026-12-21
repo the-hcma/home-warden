@@ -1810,3 +1810,103 @@ def test_an_nginx_include_symlink_loop_fails_the_vpn_check(tmp_path: Path) -> No
     _write(home, "nginx/conf/nginx.conf", "include loop-a.conf;\n" + NGINX)
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "cannot be resolved" in detail
+
+
+def test_a_trailing_nginx_backslash_keeps_the_next_line_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    set $note x\\\n#tag; deny all;\n    root /srv/www;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_map_lookup_named_deny_is_not_an_access_rule(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "map $arg_action $is_denied {\n    default 0;\n    deny 1;\n}\n" + NGINX,
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_posix_nginx_include_class_still_reads_a_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    snippets = home / "nginx" / "conf" / "snippets"
+    snippets.mkdir()
+    (snippets / "a.conf").write_text("deny all;\n")
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    include snippets/[[:alpha:]]*.conf;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_posix_nginx_include_negation_still_reads_a_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    snippets = home / "nginx" / "conf" / "snippets"
+    snippets.mkdir()
+    (snippets / "a.conf").write_text("deny all;\n")
+    (snippets / "x.conf").write_text("allow 192.0.2.0/24;\n")
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    include snippets/[^x].conf;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_dangling_openvpn_server_directory_fails_both_vpn_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "openvpn-clients-servers" / "server-at-other").symlink_to("missing-dir")
+    results = _results(home)
+    for check in (CHECK_VPN, CHECK_VPN_NETWORKS):
+        status, detail = results[check]
+        assert status == "fail" and "server-at-other" in detail and "cannot be listed" in detail
+
+
+def test_a_globally_routed_vpn_prefix_may_be_trusted_exactly_but_not_widened(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        VPN + "server-ipv6 3fff:1234::/48\n",
+    )
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    allow 3fff:1234::/48;\n    deny all;\n}\n",
+    )
+    _write(
+        home,
+        "dns/recursor.yml",
+        "incoming:\n  allow_from:\n    - 192.0.2.0/24\n    - 198.51.100.0/24\n    - 3fff:1234::/48\n",
+    )
+    for host in ("alpha", "beta"):
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            "myhostname = host.example.test\ninet_protocols = all\n"
+            "mynetworks = 127.0.0.0/8, 192.0.2.0/24, 198.51.100.0/24, [::1]/128, 2001:db8:1::/64, 3fff:1234::/48\n"
+            "relayhost = [mail.example.test]:587\n",
+        )
+    results = _results(home)
+    assert results[CHECK_RELAYS][0] == "ok", results[CHECK_RELAYS][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+    for host in ("alpha", "beta"):
+        _write(
+            home,
+            f"postfix/{host}/etc/postfix/main.cf",
+            "myhostname = host.example.test\ninet_protocols = all\n"
+            "mynetworks = 127.0.0.0/8, 192.0.2.0/24, 198.51.100.0/24, [::1]/128, 2001:db8:1::/64, 3fff:1234::/31\n"
+            "relayhost = [mail.example.test]:587\n",
+        )
+    status, detail = _results(home)[CHECK_RELAYS]
+    assert status == "fail" and "public address space" in detail
