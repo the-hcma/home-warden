@@ -58,8 +58,7 @@
 # GeoIP-backend YAML changes without a full restart.
 #
 # Logging: write to stdout/stderr only. When run from
-# home-warden-pdns-reload.service, systemd appends those streams to
-# ~/scratch/home-warden/pdns-test-and-reload.log.
+# home-warden-pdns-reload.service, systemd sends those streams to the journal.
 #
 # Refuses to run anywhere but the host pinned by
 # `scripts/setup-service --confirm-host` (see scripts/lib/host-guard).

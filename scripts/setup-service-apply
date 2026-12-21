@@ -21,6 +21,7 @@ readonly pending_activation_file="/usr/local/etc/home-warden-deploy-pending"
 readonly frozen_ledger_file="/usr/local/etc/home-warden-deploy-frozen"
 readonly deploy_lock_file="/usr/local/etc/home-warden-deploy.lock"
 readonly nginx_activation_file="/usr/local/etc/home-warden-nginx-activation"
+readonly protected_environment_dir="/usr/local/etc/home-warden/environment"
 
 usage() {
   echo "Usage: setup-service-apply" >&2
@@ -157,6 +158,8 @@ marker_client_pki_key_secret="$(marker_value client_pki_key_secret)"
 readonly marker_client_pki_key_secret
 marker_repo_dir="$(marker_value repo_dir)"
 readonly marker_repo_dir
+marker_client_pki_store="$(marker_value client_pki_store)"
+readonly marker_client_pki_store
 marker_service_user="$(marker_account service_user)"
 readonly marker_service_user
 marker_service_group="$(marker_account service_group)"
@@ -178,6 +181,7 @@ require_symlink_free "${marker_scratch_dir}" "scratch directory"
 require_symlink_free "${marker_conf_dir}" "conf directory"
 require_symlink_free "${marker_client_pki_key_secret}" "client CA secret"
 require_symlink_free "${marker_repo_dir}" "checkout"
+require_symlink_free "${marker_client_pki_store}" "client CA store"
 # A leftover ledger means the previous helper was killed after it froze paths.
 # Thaw first, then stop: the immutable check below would otherwise miss a stage
 # whose flags the ledger thaw already cleared, and apply the leftover stage.
@@ -374,12 +378,16 @@ refuse_unit_privilege_escape() {
   local -r file="$1"
   local -r dest="$2"
 
+  if ! hw_deploy_unit_deps_ok "${file}" "${dest}"; then
+    echo "setup-service-apply: refusing a dependency in ${dest}" >&2
+    exit 2
+  fi
   if ! hw_deploy_unit_keys_ok "${file}" "${dest}"; then
     echo "setup-service-apply: refusing an unlisted directive in ${dest}" >&2
     exit 2
   fi
   if ! hw_deploy_unit_sandbox_ok "${file}" "${dest}" "${plan_scratch_dir}" "${plan_conf_dir}" \
-    "${plan_repo_dir}" "${owner_home}"; then
+    "${plan_repo_dir}" "${owner_home}" "${marker_client_pki_store}"; then
     echo "setup-service-apply: refusing a sandbox path in ${dest}" >&2
     exit 2
   fi
@@ -721,14 +729,18 @@ readonly nginx_bin
 # Distro files stay untouched, and a flag that was already set is left alone.
 freeze_nginx_path() {
   local -r path="$1"
+  local frozen=""
+  local resolved=""
 
   case "${path}" in
     "${owner_home}" | "${owner_home}/"*) ;;
     *) return 0 ;;
   esac
-  if [[ " ${nginx_scan_frozen[*]} " == *" ${path} "* ]]; then
-    return 0
-  fi
+  for frozen in "${nginx_scan_frozen[@]}"; do
+    if [[ "${frozen}" == "${path}" ]]; then
+      return 0
+    fi
+  done
   if path_is_immutable "${path}"; then
     return 0
   fi
@@ -736,6 +748,14 @@ freeze_nginx_path() {
   # the link itself is not reliable, so the parent freeze is the guard.
   if [[ -L "${path}" ]]; then
     return 0
+  fi
+  # A path that walks through the scratch modules alias resolves to the distro
+  # module tree. Freezing that inode would pin a file this deploy does not own.
+  if resolved="$(realpath --canonicalize-existing -- "${path}")"; then
+    case "${resolved}" in
+      "${owner_home}" | "${owner_home}/"*) ;;
+      *) return 0 ;;
+    esac
   fi
   record_frozen_path "${path}"
   if ! chattr +i "${path}"; then
@@ -764,15 +784,30 @@ freeze_nginx_written_path() {
 # include so a parent rename cannot swap the file the scan already accepted.
 freeze_nginx_ancestors() {
   local parent=""
+  local resolved=""
   local -r path="$1"
 
   parent="$(dirname -- "${path}")"
   while [[ "${parent}" == "${owner_home}" || "${parent}" == "${owner_home}/"* ]]; do
-    if [[ -L "${parent}" || ! -d "${parent}" ]]; then
+    if [[ -L "${parent}" ]]; then
+      # setup-service creates this alias so a relative load_module can name a
+      # distro module. Freeze the scratch directory that holds the alias, and
+      # refuse any other symlink ancestor.
+      if [[ "${parent}" != "${plan_scratch_dir}/modules" ]]; then
+        echo "setup-service-apply: nginx include ancestor missing or a symlink: ${parent}" >&2
+        exit 2
+      fi
+      if ! resolved="$(realpath --canonicalize-existing -- "${parent}")" ||
+        [[ "${resolved}" != "/usr/lib/nginx/modules" ]]; then
+        echo "setup-service-apply: refusing nginx modules alias ${parent}" >&2
+        exit 2
+      fi
+    elif [[ ! -d "${parent}" ]]; then
       echo "setup-service-apply: nginx include ancestor missing or a symlink: ${parent}" >&2
       exit 2
+    else
+      freeze_nginx_path "${parent}"
     fi
-    freeze_nginx_path "${parent}"
     [[ "${parent}" == "${owner_home}" ]] && break
     parent="$(dirname -- "${parent}")"
   done
@@ -797,6 +832,15 @@ resolve_nginx_include() {
     echo "setup-service-apply: nginx include missing: ${path}" >&2
     exit 2
   fi
+  case "${path}" in
+    "${owner_home}" | "${owner_home}/"*) ;;
+    *)
+      if ! hw_deploy_protected_file_ok "${path}" /etc/nginx /usr/share/nginx; then
+        echo "setup-service-apply: refusing nginx include outside the operator home: ${path}" >&2
+        exit 2
+      fi
+      ;;
+  esac
   printf '%s\n' "${path}"
 }
 
@@ -806,9 +850,9 @@ resolve_nginx_include() {
 refuse_nginx_module_load() {
   local -a pending=("${plan_home_nginx_conf}")
   local -a seen=()
+  local already_seen=0
   local directive=""
   local file=""
-  local glob_dir=""
   local include=""
   local line=""
   local match=""
@@ -816,6 +860,7 @@ refuse_nginx_module_load() {
   local module_path=""
   local resolved=""
   local scan_copy=""
+  local seen_file=""
   local statements=""
   local written=""
 
@@ -824,7 +869,14 @@ refuse_nginx_module_load() {
     pending=("${pending[@]:1}")
     freeze_nginx_written_path "${written}"
     file="$(resolve_nginx_include "${written}")"
-    if [[ " ${seen[*]} " == *" ${file} "* ]]; then
+    already_seen=0
+    for seen_file in "${seen[@]}"; do
+      if [[ "${seen_file}" == "${file}" ]]; then
+        already_seen=1
+        break
+      fi
+    done
+    if ((already_seen)); then
       continue
     fi
     seen+=("${file}")
@@ -872,14 +924,9 @@ refuse_nginx_module_load() {
           exit 2
         fi
         if [[ "${resolved}" == *[\*\?\[]* ]]; then
-          glob_dir="$(dirname -- "${resolved}")"
-          if [[ -L "${glob_dir}" || ! -d "${glob_dir}" ]]; then
-            echo "setup-service-apply: nginx include directory missing or a symlink: ${glob_dir}" >&2
-            exit 2
-          fi
-          freeze_nginx_ancestors "${glob_dir}"
-          freeze_nginx_path "${glob_dir}"
-          # compgen -G keeps a match that contains spaces as one pathname.
+          # Expand first, then validate and freeze each concrete path. Taking
+          # dirname of the unresolved glob would freeze the wrong directory
+          # when the pattern itself contains a path separator.
           matches="$(compgen -G "${resolved}" || true)"
           while IFS= read -r match || [[ -n "${match}" ]]; do
             [[ -n "${match}" ]] || continue
@@ -932,14 +979,32 @@ require_nginx_write_path() {
   fi
 }
 
+refuse_nginx_default_temp_symlink() {
+  local name=""
+  local path=""
+
+  for name in client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
+    path="${plan_scratch_dir}/${name}"
+    if [[ -L "${path}" ]]; then
+      echo "setup-service-apply: refusing symlink nginx temp directory ${path}" >&2
+      exit 2
+    fi
+  done
+}
+
 validate_nginx() {
   local dump
 
   refuse_nginx_module_load
+  refuse_nginx_default_temp_symlink
   if ! dump="$("${nginx_bin}" -p "${plan_scratch_dir}/" -T -c "${plan_home_nginx_conf}")"; then
     echo "setup-service-apply: nginx -t failed — refusing to install" >&2
     exit 1
   fi
+  # nginx -T has finished reading the frozen tree. Thaw before publishing
+  # results or changing permissions so a later grant cannot race a still-frozen
+  # operator path, and so a failed publish does not leave the scan frozen.
+  thaw_nginx_scan
   hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}"
   printf '%s\n' "${dump}" >"${snapshot_dir}/nginx.dump"
   chmod 600 "${snapshot_dir}/nginx.dump"
@@ -1082,6 +1147,9 @@ install_staged_files() {
         install -d -o root -g root -m 755 "$(dirname "${dest}")"
         install -o root -g root -m 644 "${tmp}" "${dest}"
         rm -f "${tmp}"
+        if [[ "${dest}" == /etc/systemd/system/home-warden*.service ]]; then
+          protect_unit_environment_files "${dest}"
+        fi
         ;;
       *)
         echo "setup-service-apply: unknown stage action ${action}" >&2
@@ -1089,6 +1157,67 @@ install_staged_files() {
         ;;
     esac
   done <"${list}"
+}
+
+# protect_unit_environment_files <unit> — copy each operator EnvironmentFile
+# into a root-owned directory and point the installed unit at that copy.
+# systemd would otherwise reopen the operator path on every start.
+protect_unit_environment_files() {
+  local -r unit="$1"
+  local copy_tmp=""
+  local dest=""
+  local env_path=""
+  local line=""
+  local optional=""
+  local rewritten=""
+  local tmp=""
+
+  install -d -o root -g root -m 755 "${protected_environment_dir}"
+  tmp="$(mktemp)"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    rewritten="${line}"
+    if [[ "${line}" == EnvironmentFile=* ]]; then
+      env_path="${line#EnvironmentFile=}"
+      optional=""
+      if [[ "${env_path}" == -* ]]; then
+        optional="-"
+        env_path="${env_path#-}"
+      fi
+      if [[ "${env_path}" == "${owner_home}/"* ]]; then
+        dest="${protected_environment_dir}/$(basename -- "${env_path}")"
+        if [[ -L "${env_path}" ]]; then
+          echo "setup-service-apply: refusing symlink EnvironmentFile ${env_path}" >&2
+          rm -f "${tmp}"
+          exit 2
+        fi
+        if [[ -f "${env_path}" ]]; then
+          copy_tmp="$(mktemp)"
+          if ! runuser --user "${plan_owner}" -- cat -- "${env_path}" >"${copy_tmp}"; then
+            echo "setup-service-apply: could not read EnvironmentFile ${env_path} as ${plan_owner}" >&2
+            rm -f "${tmp}" "${copy_tmp}"
+            exit 2
+          fi
+          install -o root -g root -m 644 "${copy_tmp}" "${dest}"
+          rm -f "${copy_tmp}"
+        elif [[ -z "${optional}" ]]; then
+          echo "setup-service-apply: required EnvironmentFile is missing: ${env_path}" >&2
+          rm -f "${tmp}"
+          exit 2
+        fi
+        rewritten="EnvironmentFile=${optional}${dest}"
+      fi
+    fi
+    printf '%s\n' "${rewritten}" >>"${tmp}"
+  done <"${unit}"
+  install -o root -g root -m 644 "${tmp}" "${unit}"
+  rm -f "${tmp}"
+}
+
+freeze_grant_paths() {
+  freeze_nginx_ancestors "${plan_conf_dir}"
+  freeze_nginx_path "${plan_conf_dir}"
+  freeze_nginx_ancestors "${plan_scratch_dir}"
+  freeze_nginx_path "${plan_scratch_dir}"
 }
 
 grant_service_access() {
@@ -1100,6 +1229,9 @@ grant_service_access() {
   if [[ "${plan_service_user}" == "${plan_owner}" ]]; then
     return 0
   fi
+  # Freeze the conf and scratch trees for the grant window so a rename cannot
+  # swap a directory between the symlink check and chgrp/chmod.
+  freeze_grant_paths
   if ! hw_deploy_cert_tree_ok "${plan_conf_dir}/certs"; then
     echo "setup-service-apply: refusing certificate symlink that leaves the certificate directory" >&2
     exit 2
@@ -1165,9 +1297,22 @@ grant_service_access() {
     chgrp --no-dereference "${plan_service_group}" "${writable_files[@]}"
     chmod --no-dereference g+rw "${writable_files[@]}"
   fi
+  thaw_nginx_scan
 }
 
 resume_pending_activation=0
+pending_legacy=0
+
+pending_flag() {
+  local -r key="$1"
+  local value=""
+
+  if ((pending_legacy)); then
+    return 1
+  fi
+  value="$(hw_deploy_plan_get "${pending_activation_file}" "${key}" || true)"
+  [[ "${value}" == "1" ]]
+}
 
 flag() {
   local -r key="$1"
@@ -1177,21 +1322,34 @@ flag() {
     echo "setup-service-apply: plan flag ${key} is not 0 or 1" >&2
     exit 2
   fi
-  if ((resume_pending_activation)); then
-    case "${key}" in
-      ipv6_socket_dropins_changed | nginx_account_changed | nginx_conf_changed | \
-        on_deploy_changed | pdns_dropin_changed | reload_watch_dropin_changed | \
-        resolved_dropin_changed)
-        return 0
-        ;;
-    esac
+  if ((resume_pending_activation)) && pending_flag "${key}"; then
+    return 0
   fi
   [[ "${value}" == "1" ]]
 }
 
 mark_pending_activation() {
+  local key=""
+  local value=""
+
   install -d -o root -g root -m 755 "$(dirname "${pending_activation_file}")"
-  printf 'pending\n' >"${pending_activation_file}"
+  {
+    printf 'pending=1\n'
+    for key in ipv6_socket_dropins_changed nginx_account_changed nginx_conf_changed \
+      on_deploy_changed pdns_dropin_changed reload_watch_dropin_changed \
+      resolved_dropin_changed; do
+      value="$(plan_value "${key}")"
+      if ! hw_deploy_flag_ok "${value}"; then
+        echo "setup-service-apply: plan flag ${key} is not 0 or 1" >&2
+        exit 2
+      fi
+      if flag "${key}"; then
+        printf '%s=1\n' "${key}"
+      else
+        printf '%s=0\n' "${key}"
+      fi
+    done
+  } >"${pending_activation_file}"
   chown root:root "${pending_activation_file}"
   chmod 644 "${pending_activation_file}"
 }
@@ -1358,6 +1516,12 @@ if [[ -e "${pending_activation_file}" || -L "${pending_activation_file}" ]]; the
     exit 2
   fi
   resume_pending_activation=1
+  if ! grep -q '=' "${pending_activation_file}"; then
+    # A leftover marker from an earlier helper recorded only "pending". Resume
+    # with this plan's flags instead of forcing every activation, including a
+    # systemd-resolved restart this host never opted in to.
+    pending_legacy=1
+  fi
 fi
 
 case "${phase}" in

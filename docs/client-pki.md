@@ -144,7 +144,7 @@ Rotating to a new CA without locking any device out:
 
 ### Keeping the CRL fresh
 
-tiny-pki signs each CRL for 7 days by default (`crl --days N` changes that), and nginx rejects **every** client certificate once the CRL it loads has expired. Once the store has a CA, `./scripts/setup-service` installs `home-warden-client-pki-crl.timer`, which runs `scripts/client-pki crl` daily at 04:45 as the operator account and logs to `client-pki-crl.log` in the scratch directory. tiny-pki replaces `public/crl.pem` atomically, and the reload watch on `public/` picks up the new file, so no step of its own reloads nginx. A refresh takes the store lock like any other write, so it can't race a revoke and drop it.
+tiny-pki signs each CRL for 7 days by default (`crl --days N` changes that), and nginx rejects **every** client certificate once the CRL it loads has expired. Once the store has a CA, `./scripts/setup-service` installs `home-warden-client-pki-crl.timer`, which runs `scripts/client-pki crl` daily at 04:45 as the operator account and logs to the journal (`journalctl --unit=home-warden-client-pki-crl.service`). tiny-pki replaces `public/crl.pem` atomically, and the reload watch on `public/` picks up the new file, so no step of its own reloads nginx. A refresh takes the store lock like any other write, so it can't race a revoke and drop it.
 
 To refresh by hand: `sudo systemctl start home-warden-client-pki-crl.service`, or `./scripts/client-pki crl`.
 

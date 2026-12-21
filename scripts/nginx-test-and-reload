@@ -18,7 +18,7 @@
 #   2 — usage / missing conf
 #
 # Logging: write to stdout/stderr only. When run from home-warden-reload.service,
-# systemd appends those streams to ~/scratch/home-warden/nginx-test-and-reload.log.
+# systemd sends those streams to the journal.
 #
 # Refuses to run anywhere but the host pinned by
 # `scripts/setup-service --confirm-host` (see scripts/lib/host-guard).

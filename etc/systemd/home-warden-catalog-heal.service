@@ -70,5 +70,5 @@ ReadWritePaths="@@CONF_DIR@@" "@@SCRATCH_DIR@@"
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=1h
 TimeoutStopSec=2min
-StandardOutput=append:@@SCRATCH_DIR@@/catalog-heal.log
-StandardError=append:@@SCRATCH_DIR@@/catalog-heal.log
+StandardOutput=journal
+StandardError=journal

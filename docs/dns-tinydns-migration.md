@@ -128,7 +128,7 @@ When `pdns-recursor.service` is installed and active, the same run then:
 
 So adding a new zone apex to `zones.yml` fails the reload unit until the recursor forwards it. Add the zone to the recursor's config, then touch `zones.yml` to rerun the check. `PDNS_RECURSOR_SERVICE`, `PDNS_RECURSOR_ADDRESS` and `PDNS_AUTH_FORWARDER` override the unit name, the probe address and the suggested forwarder. A host with no recursor installed skips these steps.
 
-Logs: `~/scratch/home-warden/pdns-test-and-reload.log`.
+Logs: `journalctl --unit=home-warden-pdns-reload.service`.
 
 ## Host resolver
 

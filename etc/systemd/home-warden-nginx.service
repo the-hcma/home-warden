@@ -51,10 +51,10 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # Fds are inherited pre-opened from the socket; the worker needs no
 # capabilities of its own.
 CapabilityBoundingSet=
-# Systemd / process logs (nginx access/error also under @@SCRATCH_DIR@@/logs/).
-# Follow with: tail --follow=name --retry @@SCRATCH_DIR@@/home-warden.log
-StandardOutput=append:@@SCRATCH_DIR@@/home-warden.log
-StandardError=append:@@SCRATCH_DIR@@/home-warden.log
+# Systemd / process logs go to the journal. nginx access/error stay under
+# @@SCRATCH_DIR@@/logs/. Follow with: journalctl --unit=home-warden-nginx.service
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

@@ -37,7 +37,7 @@ Per-name options are read only by a release that includes them. Before rolling t
 
 A name this job owns (the job is enabled and the name is in the list) is refused by `dns-sync` (a catalog sync, `--declared`, and `--restore`), by `catalog-heal --apply-dns`, and by `catalog-register`. `catalog-heal` still reports that failed check as alert-only, and the refusal does not spend a heal attempt, so a later run still says the name is owned instead of reporting a cooldown. Writing it from one of those would put a different address back, and the next check would not notice until the address this host discovered had changed. See [declared-public-dns.md](declared-public-dns.md).
 
-Leave the job disabled while an existing crontab publisher is still installed. The timer may run in that state: it logs that it has nothing to publish. After `systemctl list-timers home-warden-dynamic-dns.timer` shows the timer and `dynamic-dns.log` shows a clean run, remove the crontab entry and the pipx install, then enable the job in Settings. Enabling both at once can alternate a temporary IPv6 address and the stable one. `scripts/dynamic-dns --dry-run` prints what the next run would do without writing.
+Leave the job disabled while an existing crontab publisher is still installed. The timer may run in that state: it logs that it has nothing to publish. After `systemctl list-timers home-warden-dynamic-dns.timer` shows the timer and `journalctl --unit=home-warden-dynamic-dns.service` shows a clean run, remove the crontab entry and the pipx install, then enable the job in Settings. Enabling both at once can alternate a temporary IPv6 address and the stable one. `scripts/dynamic-dns --dry-run` prints what the next run would do without writing.
 
 ## Monitoring
 

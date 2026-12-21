@@ -26,7 +26,8 @@
 # reset) is probed again up to HEALTHCHECK_ATTEMPTS times, HEALTHCHECK_RETRY_DELAY_SEC apart, because nginx can drop
 # one handshake while a worker exits or a reload runs. Only when every attempt fails is the host unhealthy. An HTTP
 # status that is not accepted, a failed unit and a missing socket fail at once. A probe that failed and then passed
-# prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to healthcheck.log and, through logger, to the journal, without mail. The retries are capped:
+# prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to the journal under systemd, or to healthcheck.log
+# otherwise, and a tagged logger copy, without mail. The retries are capped:
 # at most 5 attempts, a base pause of at most 10 seconds, and no new attempt that could end past
 # HEALTHCHECK_BUDGET_SEC (default 20, at most 90, which keeps a full outage inside the unit's TimeoutStartSec of
 # 2 minutes so the mail still goes out). With the defaults a refused or reset connection is confirmed in 9 to 13
@@ -202,7 +203,7 @@ fi
 mkdir -p "${scratch_dir}"
 : >>"${log_file}" 2>/dev/null || true
 
-# When run under systemd StandardOutput=append, avoid tee duplication.
+# When run under systemd, stdout already goes to the journal.
 log_out() {
   local msg=$1
   local ts
@@ -533,7 +534,7 @@ if ((healthy)); then
   if ((blip_attempts > 1)); then
     blip_note="NOTE: HEALTHCHECK_BLIP attempts=${blip_attempts} code=${blip_code}"
     log_out "${blip_note}"
-    # The unit appends stdout to healthcheck.log, so the journal gets its own copy for `journalctl | grep BLIP`.
+    # The unit writes stdout to the journal; logger keeps a tagged copy for `journalctl | grep BLIP`.
     if command -v logger >/dev/null 2>&1; then
       logger --tag home-warden-healthcheck --priority user.notice -- "${blip_note}" || true
     fi

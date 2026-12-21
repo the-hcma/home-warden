@@ -33,5 +33,5 @@ ProtectSystem=full
 ReadWritePaths="@@SCRATCH_DIR@@"
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=2min
-StandardOutput=append:@@SCRATCH_DIR@@/nginx-test-and-reload.log
-StandardError=append:@@SCRATCH_DIR@@/nginx-test-and-reload.log
+StandardOutput=journal
+StandardError=journal

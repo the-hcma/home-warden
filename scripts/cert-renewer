@@ -28,7 +28,7 @@
 # Usage:
 #   ./scripts/cert-renewer
 #   ./scripts/cert-renewer --dry-run   (changes nothing: an incomplete lineage is reported, not moved or re-issued)
-# Logs (timer): ~/scratch/home-warden/cert-renewer.log
+# Logs (timer): journalctl --unit=home-warden-certbot.service
 #
 # Refuses to run anywhere but the host pinned by
 # `scripts/setup-service --confirm-host` (see scripts/lib/host-guard).
@@ -226,7 +226,6 @@ if [[ "${certbot_email}" == "admin@example.com" && "${dry_run}" -eq 0 ]]; then
 fi
 
 mkdir -p "${certbot_config_dir}" "${scratch_dir}/logs/certbot" "${scratch_dir}/certbot-work"
-: >>"${scratch_dir}/cert-renewer.log" 2>/dev/null || true
 
 domains=()
 load_domains domains

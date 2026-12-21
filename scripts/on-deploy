@@ -2,7 +2,7 @@
 # scripts/on-deploy — deploy hook called by scripts/setup-service.
 #
 # This hook:
-#   1. Ensures scratch layout + durable conf/certs dirs + modules symlink + empty log files
+#   1. Ensures scratch layout + durable conf/certs dirs + modules symlink + empty nginx logs
 #   2. Leaves nginx -t to scripts/setup-service, which validates through the deploy helper
 #   3. Builds the web UI bundle (web/, esbuild) when the web UI is enabled (fqdn in config.toml) and the bundle is
 #      missing, older than its sources or stamped with another commit than HEAD; a host without the web UI needs
@@ -41,7 +41,6 @@ scratch_dir="${SCRATCH_DIR:-${HOME}/scratch/home-warden}"
 conf_dir="${CONF_DIR:-${HOME}/conf/home-warden}"
 home_nginx_conf="${HOME_NGINX_CONF:-}"
 readonly sha_file="${scratch_dir}/on-deploy-sha"
-readonly service_log="${scratch_dir}/home-warden.log"
 readonly error_log="${scratch_dir}/logs/error.log"
 readonly access_log="${scratch_dir}/logs/access.log"
 
@@ -75,12 +74,12 @@ prepare_scratch() {
     ln -sfn /usr/lib/nginx/modules "${scratch_dir}/modules"
   fi
   # Truncate-friendly files so ``tail --follow=name --retry`` works before first write.
-  : >>"${service_log}"
+  # Unit stdout goes to the journal; nginx still writes its own access and error logs.
   : >>"${error_log}"
   : >>"${access_log}"
   # OWNER keeps rw; setup-service grants SERVICE_GROUP (home-warden-nginx.service's
   # Group=) write on the nginx logs.
-  chmod u+rw "${service_log}" "${error_log}" "${access_log}" 2>/dev/null || true
+  chmod u+rw "${error_log}" "${access_log}" 2>/dev/null || true
 }
 
 validate_nginx_conf() {
@@ -185,7 +184,7 @@ main() {
     if deploy_is_unchanged "${deployed_sha}" "${current_sha}" "${web_ui_built}"; then
       echo "Already deployed at ${current_sha:0:7} — no change."
       echo "Logs:"
-      echo "  tail --follow=name --retry ${service_log}"
+      echo "  journalctl --unit=home-warden-nginx.service --follow"
       echo "  tail --follow=name --retry ${error_log}"
       echo "  tail --follow=name --retry ${access_log}"
       exit 1
@@ -196,7 +195,7 @@ main() {
   echo "Recorded deploy at ${current_sha:0:7} (${repo_dir})"
   echo "owner=${owner} scratch=${scratch_dir} conf=${home_nginx_conf}"
   echo "Logs:"
-  echo "  tail --follow=name --retry ${service_log}"
+  echo "  journalctl --unit=home-warden-nginx.service --follow"
   echo "  tail --follow=name --retry ${error_log}"
   echo "  tail --follow=name --retry ${access_log}"
   exit 0

@@ -271,8 +271,10 @@ hw_deploy_nginx_activation_matches() {
 # hw_deploy_nginx_each_statement <file> — print each nginx statement as one
 # line. Directives end at a semicolon, including when two directives share a
 # line. A quote or # starts a quoted token or a comment only at a token
-# boundary, matching nginx. A backslash escapes the next character. An
-# unclosed quote fails. Block braces end the current statement and are not
+# boundary, matching nginx 1.28. A backslash escapes the next character. An
+# unclosed quote fails. `${` stays inside the current token, the same way
+# nginx keeps a brace that follows `$`. A `}` inside a token is ordinary.
+# Block braces at a token boundary end the current statement and are not
 # printed.
 hw_deploy_nginx_each_statement() {
   local -r file="${1:-}"
@@ -285,6 +287,7 @@ hw_deploy_nginx_each_statement() {
   local quote=""
   local statement=""
   local trimmed=""
+  local variable=0
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
   content="$(cat -- "${file}")" || return 1
@@ -299,6 +302,7 @@ hw_deploy_nginx_each_statement() {
       fi
       escaped=0
       at_token_start=0
+      variable=0
       i=$((i + 1))
       continue
     fi
@@ -306,6 +310,7 @@ hw_deploy_nginx_each_statement() {
       statement+="${char}"
       escaped=1
       at_token_start=0
+      variable=0
       i=$((i + 1))
       continue
     fi
@@ -329,6 +334,7 @@ hw_deploy_nginx_each_statement() {
         fi
         statement+="${char}"
         at_token_start=0
+        variable=0
         ;;
       '#')
         if ((at_token_start)); then
@@ -336,10 +342,12 @@ hw_deploy_nginx_each_statement() {
             i=$((i + 1))
           done
           at_token_start=1
+          variable=0
           continue
         fi
         statement+="${char}"
         at_token_start=0
+        variable=0
         ;;
       ';')
         trimmed="${statement#"${statement%%[![:space:]]*}"}"
@@ -349,23 +357,51 @@ hw_deploy_nginx_each_statement() {
         fi
         statement=""
         at_token_start=1
+        variable=0
         ;;
-      '{' | '}')
-        trimmed="${statement#"${statement%%[![:space:]]*}"}"
-        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-        if [[ -n "${trimmed}" ]]; then
-          printf '%s\n' "${trimmed}"
+      '{')
+        if ((variable)); then
+          statement+="${char}"
+          at_token_start=0
+        else
+          trimmed="${statement#"${statement%%[![:space:]]*}"}"
+          trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+          if [[ -n "${trimmed}" ]]; then
+            printf '%s\n' "${trimmed}"
+          fi
+          statement=""
+          at_token_start=1
+          variable=0
         fi
-        statement=""
-        at_token_start=1
+        ;;
+      '}')
+        if ((at_token_start)); then
+          trimmed="${statement#"${statement%%[![:space:]]*}"}"
+          trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+          if [[ -n "${trimmed}" ]]; then
+            printf '%s\n' "${trimmed}"
+          fi
+          statement=""
+          variable=0
+        else
+          statement+="${char}"
+          variable=0
+        fi
         ;;
       $'\n' | $'\r' | $'\t' | ' ')
         statement+=" "
         at_token_start=1
+        variable=0
+        ;;
+      '$')
+        statement+="${char}"
+        at_token_start=0
+        variable=1
         ;;
       *)
         statement+="${char}"
         at_token_start=0
+        variable=0
         ;;
     esac
     i=$((i + 1))
@@ -387,6 +423,9 @@ hw_deploy_nginx_include_path() {
 
   include="$(hw_deploy_nginx_unquote "${include}")"
   [[ -n "${include}" ]] || return 1
+  # nginx decodes only a few backslash escapes. A remaining backslash can name
+  # a different file than the path this helper validates.
+  [[ "${include}" != *\\* ]] || return 1
   if [[ "${include}" == *"/../"* || "${include}" == "../"* || "${include}" == *"/.." || "${include}" == ".." ]]; then
     return 1
   fi
@@ -422,6 +461,7 @@ hw_deploy_nginx_module_ok() {
 
   path="$(hw_deploy_nginx_unquote "${path}")"
   [[ -n "${path}" ]] || return 1
+  [[ "${path}" != *\\* ]] || return 1
   if [[ "${path}" != /* ]]; then
     path="${scratch_dir}/${path}"
   fi
@@ -798,29 +838,21 @@ hw_deploy_stage_name_ok() {
   [[ "${name}" =~ ^[A-Za-z0-9._-]+$ ]]
 }
 
-# hw_deploy_stdio_path_ok <value> <scratch-dir> — 0 when a StandardOutput or
-# StandardError value does not open a file, or opens one under the scratch
-# directory. systemd opens those files as the service manager.
+# hw_deploy_stdio_path_ok <value> — 0 when a StandardOutput or StandardError
+# value does not open a file. File-backed stdio is refused: systemd would open
+# that path as the service manager, and a later symlink swap could redirect it.
 hw_deploy_stdio_path_ok() {
   local value="${1:-}"
-  local -r scratch_dir="${2:-}"
-  local path=""
 
   value="$(hw_deploy_trim "${value}")"
   case "${value}" in
     "" | inherit | null | tty | journal | kmsg | journal+console | kmsg+console | socket)
       return 0
       ;;
-    append:* | file:* | truncate:*)
-      path="${value#*:}"
-      ;;
     *)
       return 1
       ;;
   esac
-  hw_deploy_abs_path_ok "${path}" || return 1
-  [[ "${path}" == "${scratch_dir}"/* ]] || return 1
-  hw_deploy_path_symlink_free "${path}"
 }
 
 # hw_deploy_sudoers_nopasswd_ok <listing> <helper> — 0 when a sudo -l listing
@@ -834,7 +866,10 @@ hw_deploy_sudoers_nopasswd_ok() {
   [[ -n "${helper}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="$(hw_deploy_trim "${line}")"
-    if [[ "${line}" == *NOPASSWD:* && "${line}" == *"${helper} \"\""* ]]; then
+    # Match the generated root/no-argument grant only. A listing line that
+    # also names another command, or that requires a password for this helper,
+    # must not count as the unattended deploy grant.
+    if [[ "${line}" == "(root) NOPASSWD: ${helper} \"\"" ]]; then
       return 0
     fi
   done <<<"${listing}"
@@ -915,6 +950,58 @@ hw_deploy_unit_assignment() {
   printf '%s\n' "${value}"
 }
 
+# hw_deploy_unit_deps_ok <file> <dest> — 0 when Requires, Wants, and After
+# match the generated unit for that destination. An extra dependency would
+# start or wait on a unit this deploy does not own.
+hw_deploy_unit_deps_ok() {
+  local -r file="${1:-}"
+  local -r dest="${2:-}"
+  local after=""
+  local expected_after=""
+  local expected_requires=""
+  local expected_wants=""
+  local requires=""
+  local wants=""
+
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  requires="$(hw_deploy_unit_assignment "${file}" Requires Unit)"
+  wants="$(hw_deploy_unit_assignment "${file}" Wants Unit)"
+  after="$(hw_deploy_unit_assignment "${file}" After Unit)"
+  case "${dest}" in
+    /etc/systemd/system/home-warden-nginx.service)
+      expected_requires="home-warden-nginx.socket"
+      expected_after="network.target home-warden-nginx.socket"
+      ;;
+    /etc/systemd/system/home-warden-reload.service)
+      expected_requires="home-warden-nginx.socket"
+      expected_after="home-warden-nginx.service"
+      ;;
+    /etc/systemd/system/home-warden-catalog-heal.service | \
+      /etc/systemd/system/home-warden-certbot.service | \
+      /etc/systemd/system/home-warden.service | \
+      /etc/systemd/system/home-warden-healthcheck.service)
+      expected_wants="network-online.target"
+      expected_after="network-online.target home-warden-nginx.service"
+      ;;
+    /etc/systemd/system/home-warden-infra-health.service | \
+      /etc/systemd/system/home-warden-dynamic-dns.service | \
+      /etc/systemd/system/home-warden-declared-dns.service)
+      expected_wants="network-online.target"
+      expected_after="network-online.target"
+      ;;
+    /etc/systemd/system/home-warden-pdns-reload.service | \
+      /etc/systemd/system/home-warden-client-pki-crl.service | \
+      /etc/systemd/system/home-warden-nginx.socket | \
+      *.timer | *.path)
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  [[ "${requires}" == "${expected_requires}" && "${wants}" == "${expected_wants}" &&
+    "${after}" == "${expected_after}" ]]
+}
+
 # hw_deploy_unit_keys_ok <file> <dest> — 0 when every assignment key is one the
 # generated unit of that destination may carry. An unlisted key such as
 # StateDirectory or MakeDirectory is refused.
@@ -960,9 +1047,10 @@ hw_deploy_unit_keys_ok() {
 
 # hw_deploy_unit_privilege_ok <file> <dest> <client-pki-secret> <scratch-dir>
 # <owner-home> — 0 when the unit's privileged directives are the ones that
-# destination is allowed to use. File-backed standard output must stay under
-# the scratch directory. An owner-run EnvironmentFile must stay under the
-# operator home.
+# destination is allowed to use. Standard output must not open a file. An
+# owner-run EnvironmentFile must stay under the operator home or the
+# root-owned copy directory, and must not be a symlink. UnsetEnvironment is
+# accepted only in [Service].
 hw_deploy_unit_privilege_ok() {
   local -r file="${1:-}"
   local -r dest="${2:-}"
@@ -971,6 +1059,7 @@ hw_deploy_unit_privilege_ok() {
   local -r owner_home="${5:-}"
   local assignment=""
   local command=""
+  local current=""
   local env_name=""
   local env_path=""
   local key=""
@@ -979,12 +1068,17 @@ hw_deploy_unit_privilege_ok() {
   local privileged_hook=0
   local unset_environment=""
   local value=""
+  local -r protected_environment="/usr/local/etc/home-warden/environment"
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
   [[ -n "${scratch_dir}" && -n "${owner_home}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "${line}" || "${line}" == \#* ]] && continue
+    if [[ "${line}" == \[*] ]]; then
+      current="${line}"
+      continue
+    fi
     [[ "${line}" == *=* ]] || continue
     key="$(hw_deploy_trim "${line%%=*}")"
     value="$(hw_deploy_trim "${line#*=}")"
@@ -1037,20 +1131,28 @@ hw_deploy_unit_privilege_ok() {
         env_path="${value}"
         [[ "${env_path}" == -* ]] && env_path="${env_path#-}"
         hw_deploy_abs_path_ok "${env_path}" || return 1
-        [[ "${env_path}" == "${owner_home}/"* ]] || return 1
+        hw_deploy_path_symlink_free "${env_path}" || return 1
+        if [[ "${env_path}" == "${owner_home}/"* ]]; then
+          :
+        elif [[ "${env_path}" == "${protected_environment}/"* ]]; then
+          :
+        else
+          return 1
+        fi
         ;;
       LoadCredential)
         [[ "${dest}" == "/etc/systemd/system/home-warden-client-pki-crl.service" &&
           "${value}" == "tiny-pki-key:${secret}" ]] || return 1
         ;;
       StandardError | StandardOutput)
-        hw_deploy_stdio_path_ok "${value}" "${scratch_dir}" || return 1
+        hw_deploy_stdio_path_ok "${value}" || return 1
         ;;
       SupplementaryGroups)
         [[ "${dest}" == "/etc/systemd/system/home-warden-healthcheck.service" &&
           "${value}" == "systemd-journal" ]] || return 1
         ;;
       UnsetEnvironment)
+        [[ "${current}" == "[Service]" ]] || return 1
         case "${dest}" in
           /etc/systemd/system/home-warden-certbot.service | \
             /etc/systemd/system/home-warden-catalog-heal.service) ;;
@@ -1077,8 +1179,10 @@ hw_deploy_unit_privilege_ok() {
 }
 
 # hw_deploy_unit_sandbox_ok <file> <dest> <scratch> <conf> <repo> <owner-home>
-# — 0 when ReadWritePaths, BindPaths, BindReadOnlyPaths, and
-# CapabilityBoundingSet stay on the paths that destination may open.
+# <client-pki-store> — 0 when ReadWritePaths, BindPaths, BindReadOnlyPaths,
+# and CapabilityBoundingSet stay on the paths that destination may open. The
+# CRL unit may write the recorded client CA store, including a store under
+# /etc.
 hw_deploy_unit_sandbox_ok() {
   local -r file="${1:-}"
   local -r dest="${2:-}"
@@ -1086,6 +1190,7 @@ hw_deploy_unit_sandbox_ok() {
   local -r conf="${4:-}"
   local -r repo="${5:-}"
   local -r owner_home="${6:-}"
+  local -r client_pki_store="${7:-}"
   local key=""
   local line=""
   local token=""
@@ -1093,7 +1198,9 @@ hw_deploy_unit_sandbox_ok() {
   local -a tokens=()
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
-  [[ -n "${scratch}" && -n "${conf}" && -n "${repo}" && -n "${owner_home}" ]] || return 1
+  [[ -n "${scratch}" && -n "${conf}" && -n "${repo}" && -n "${owner_home}" &&
+    -n "${client_pki_store}" ]] || return 1
+  hw_deploy_abs_path_ok "${client_pki_store}" || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="$(hw_deploy_trim "${line}")"
     [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
@@ -1131,7 +1238,10 @@ hw_deploy_unit_sandbox_ok() {
             [[ "${token}" == "${conf}" || "${token}" == "${conf}/"* ]] && continue
           fi
           if [[ "${dest}" == "/etc/systemd/system/home-warden-client-pki-crl.service" ]]; then
-            [[ "${token}" == "${repo}" || "${token}" == "${repo}/"* || "${token}" == "${owner_home}/"* ]] && continue
+            if [[ "${token}" == "${repo}" || "${token}" == "${repo}/"* || "${token}" == "${owner_home}/"* ||
+              "${token}" == "${client_pki_store}" || "${token}" == "${client_pki_store}/"* ]]; then
+              continue
+            fi
           fi
           return 1
         done

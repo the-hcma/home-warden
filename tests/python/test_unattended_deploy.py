@@ -7,6 +7,7 @@ The stage validators refuse destinations and names the helper must not install.
 from __future__ import annotations
 
 import os
+import pwd
 import stat
 import subprocess
 from pathlib import Path
@@ -285,6 +286,14 @@ def test_nginx_statement_parser_splits_directives_that_share_a_line(tmp_path: Pa
         "include 'quoted.conf'",
         "error_log logs/e.log\\#x",
         "pid logs/other.pid",
+    ]
+    braced = tmp_path / "braced.conf"
+    braced.write_text('env X=${"; load_module /tmp/evil.so;\n')
+    braced_parsed = bash(f'hw_deploy_nginx_each_statement "{braced}"')
+    assert braced_parsed.returncode == 0
+    assert braced_parsed.stdout.splitlines() == [
+        'env X=${"',
+        "load_module /tmp/evil.so",
     ]
 
 
@@ -623,13 +632,79 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
         ).returncode
         != 0
     )
-    stdio_ok = _write(
-        tmp_path / "stdio-ok.service",
+    stdio_file = _write(
+        tmp_path / "stdio-file.service",
         f"[Service]\nUser=example-operator\nStandardOutput=append:{scratch}/healthcheck.log\n",
     )
     assert (
         bash(
+            f'hw_deploy_unit_privilege_ok "{stdio_file}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    stdio_ok = _write(
+        tmp_path / "stdio-ok.service",
+        "[Service]\nUser=example-operator\nStandardOutput=journal\n",
+    )
+    assert (
+        bash(
             f'hw_deploy_unit_privilege_ok "{stdio_ok}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        == 0
+    )
+    unset_outside = _write(
+        tmp_path / "unset-outside.service",
+        "[Unit]\n"
+        "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n"
+        "[Service]\nUser=example-operator\n"
+        "ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_privilege_ok "
+            f'"{unset_outside}" /etc/systemd/system/home-warden-certbot.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    env_dir = Path(owner_home) / ".config"
+    env_dir.mkdir(parents=True)
+    env_target = env_dir / "healthcheck.env"
+    env_target.write_text("HEALTHCHECK_EMAIL_TO=ops@example.com\n")
+    env_link = env_dir / "healthcheck-link.env"
+    env_link.symlink_to(env_target)
+    env_symlink = _write(
+        tmp_path / "env-symlink.service",
+        f"[Service]\nUser=example-operator\nEnvironmentFile=-{env_link}\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{env_symlink}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    env_ok = _write(
+        tmp_path / "env-ok.service",
+        f"[Service]\nUser=example-operator\nEnvironmentFile=-{env_target}\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{env_ok}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        == 0
+    )
+    env_protected = _write(
+        tmp_path / "env-protected.service",
+        "[Service]\nUser=example-operator\n"
+        "EnvironmentFile=-/usr/local/etc/home-warden/environment/home-warden-healthcheck.env\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{env_protected}" /etc/systemd/system/home-warden-healthcheck.service '
             f'"{secret}" "{scratch}" "{owner_home}"'
         ).returncode
         == 0
@@ -734,7 +809,14 @@ def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> Non
     scratch = f"{owner_home}/scratch/home-warden"
     conf = f"{owner_home}/conf/home-warden"
     repo = f"{owner_home}/home-warden"
+    pki = f"{owner_home}/conf/pki"
     Path(scratch).mkdir(parents=True)
+
+    def sandbox(unit: Path, dest: str, store: str = pki) -> int:
+        return bash(
+            f'hw_deploy_unit_sandbox_ok "{unit}" {dest} "{scratch}" "{conf}" "{repo}" "{owner_home}" "{store}"'
+        ).returncode
+
     nginx = _write(
         tmp_path / "nginx-sandbox.service",
         "[Service]\nUser=home-warden-nginx\n"
@@ -742,24 +824,19 @@ def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> Non
         f"BindReadOnlyPaths={owner_home}/home/nginx/conf -{owner_home}/home/nginx/certs\n"
         "CapabilityBoundingSet=\n",
     )
+    assert sandbox(nginx, "/etc/systemd/system/home-warden-nginx.service") == 0
     assert (
         bash(
             "hw_deploy_unit_sandbox_ok "
             f'"{nginx}" /etc/systemd/system/home-warden-nginx.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
         ).returncode
-        == 0
+        != 0
     )
     capable = _write(
         tmp_path / "nginx-capable.service",
         nginx.read_text().replace("CapabilityBoundingSet=\n", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"),
     )
-    assert (
-        bash(
-            "hw_deploy_unit_sandbox_ok "
-            f'"{capable}" /etc/systemd/system/home-warden-nginx.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
-        ).returncode
-        != 0
-    )
+    assert sandbox(capable, "/etc/systemd/system/home-warden-nginx.service") != 0
     outside = _write(
         tmp_path / "nginx-outside.service",
         "[Service]\nUser=home-warden-nginx\n"
@@ -767,46 +844,29 @@ def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> Non
         "BindReadOnlyPaths=/etc/nginx\n"
         "CapabilityBoundingSet=\n",
     )
-    assert (
-        bash(
-            "hw_deploy_unit_sandbox_ok "
-            f'"{outside}" /etc/systemd/system/home-warden-nginx.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
-        ).returncode
-        != 0
-    )
+    assert sandbox(outside, "/etc/systemd/system/home-warden-nginx.service") != 0
     writable = _write(
         tmp_path / "reload-sandbox.service",
         f'[Service]\nType=oneshot\nReadWritePaths="{scratch}"\n',
     )
-    assert (
-        bash(
-            "hw_deploy_unit_sandbox_ok "
-            f'"{writable}" /etc/systemd/system/home-warden-reload.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
-        ).returncode
-        == 0
-    )
+    assert sandbox(writable, "/etc/systemd/system/home-warden-reload.service") == 0
     certbot = _write(
         tmp_path / "certbot-sandbox.service",
         f'[Service]\nType=oneshot\nReadWritePaths="{conf}" "{scratch}"\n',
     )
-    assert (
-        bash(
-            "hw_deploy_unit_sandbox_ok "
-            f'"{certbot}" /etc/systemd/system/home-warden-certbot.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
-        ).returncode
-        == 0
-    )
+    assert sandbox(certbot, "/etc/systemd/system/home-warden-certbot.service") == 0
     escaped = _write(
         tmp_path / "reload-escaped.service",
         '[Service]\nType=oneshot\nReadWritePaths="/etc"\n',
     )
-    assert (
-        bash(
-            "hw_deploy_unit_sandbox_ok "
-            f'"{escaped}" /etc/systemd/system/home-warden-reload.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
-        ).returncode
-        != 0
+    assert sandbox(escaped, "/etc/systemd/system/home-warden-reload.service") != 0
+    etc_store = "/etc/home-warden-pki"
+    crl = _write(
+        tmp_path / "crl-sandbox.service",
+        f'[Service]\nType=oneshot\nReadWritePaths="{etc_store}" "{scratch}"\n',
     )
+    assert sandbox(crl, "/etc/systemd/system/home-warden-client-pki-crl.service", etc_store) == 0
+    assert sandbox(crl, "/etc/systemd/system/home-warden-client-pki-crl.service") != 0
 
 
 def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Path) -> None:
@@ -984,23 +1044,25 @@ def test_nginx_include_resolves_from_the_main_config_directory() -> None:
     assert absolute.returncode == 0
     assert absolute.stdout.strip() == "/etc/nginx/mime.types"
     assert bash(f'hw_deploy_nginx_include_path ../escape.conf "{main}"').returncode != 0
+    assert bash(f'hw_deploy_nginx_include_path "rel\\\\x.conf" "{main}"').returncode != 0
     unquoted = bash("hw_deploy_nginx_unquote \"'quoted.conf'\"")
     assert unquoted.returncode == 0
     assert unquoted.stdout.strip() == "quoted.conf"
 
 
 def test_nginx_include_must_be_readable_by_the_operator(tmp_path: Path) -> None:
+    owner = pwd.getpwuid(os.getuid()).pw_name
     readable = Path(os.path.realpath(tmp_path)) / "readable.conf"
     readable.write_text("worker_processes 1;\n")
-    assert bash(f'hw_deploy_nginx_include_readable "{readable}" example-operator').returncode == 0
+    assert bash(f'hw_deploy_nginx_include_readable "{readable}" "{owner}"').returncode == 0
     missing = Path(os.path.realpath(tmp_path)) / "missing.conf"
-    assert bash(f'hw_deploy_nginx_include_readable "{missing}" example-operator').returncode != 0
+    assert bash(f'hw_deploy_nginx_include_readable "{missing}" "{owner}"').returncode != 0
     if os.geteuid() != 0:
         hidden = Path(os.path.realpath(tmp_path)) / "hidden.conf"
         hidden.write_text("worker_processes 1;\n")
         hidden.chmod(0)
         try:
-            assert bash(f'hw_deploy_nginx_include_readable "{hidden}" example-operator').returncode != 0
+            assert bash(f'hw_deploy_nginx_include_readable "{hidden}" "{owner}"').returncode != 0
         finally:
             hidden.chmod(0o644)
 
@@ -1009,6 +1071,7 @@ def test_protected_nginx_files_refuse_a_user_owned_or_foreign_path(tmp_path: Pat
     base = Path(os.path.realpath(tmp_path))
     owned = base / "module.so"
     owned.write_text("module\n")
+    owned.chmod(0o666)
     assert bash(f'hw_deploy_protected_file_ok "{owned}" "{base}"').returncode != 0
     assert bash(f'hw_deploy_nginx_module_ok "{owned}" "{base}"').returncode != 0
     hosts = Path("/etc/hosts")
@@ -1053,6 +1116,8 @@ def test_sudoers_nopasswd_listing_requires_the_exact_no_argument_grant() -> None
     assert _sudoers_listing_ok(password, helper).returncode != 0
     preview = "    (root) NOPASSWD: /usr/local/libexec/home-warden/nginx-test\n"
     assert _sudoers_listing_ok(preview, helper).returncode != 0
+    mixed = f'    (root) NOPASSWD: /usr/bin/true, PASSWD: {helper} ""\n'
+    assert _sudoers_listing_ok(mixed, helper).returncode != 0
 
 
 def test_root_reload_environment_matches_the_generated_unit(tmp_path: Path) -> None:
@@ -1159,12 +1224,31 @@ def test_socket_units_must_activate_the_matching_service() -> None:
     assert bash(f'hw_deploy_socket_service_ok "{socket}" ssh.service').returncode != 0
 
 
-def test_stdio_paths_stay_under_scratch(tmp_path: Path) -> None:
-    scratch = str(Path(os.path.realpath(tmp_path)) / "scratch")
-    Path(scratch).mkdir()
-    assert bash(f'hw_deploy_stdio_path_ok "append:{scratch}/web.log" "{scratch}"').returncode == 0
-    assert bash(f'hw_deploy_stdio_path_ok journal "{scratch}"').returncode == 0
-    assert bash(f'hw_deploy_stdio_path_ok "append:/etc/sudoers" "{scratch}"').returncode != 0
+def test_stdio_paths_accept_journal_destinations_only() -> None:
+    assert bash("hw_deploy_stdio_path_ok journal").returncode == 0
+    assert bash("hw_deploy_stdio_path_ok inherit").returncode == 0
+    assert bash('hw_deploy_stdio_path_ok "append:/tmp/web.log"').returncode != 0
+    assert bash('hw_deploy_stdio_path_ok "append:/etc/sudoers"').returncode != 0
+
+
+def test_unit_deps_pin_generated_requires_wants_and_after(tmp_path: Path) -> None:
+    healthcheck = _write(
+        tmp_path / "healthcheck-deps.service",
+        "[Unit]\nAfter=network-online.target home-warden-nginx.service\nWants=network-online.target\n"
+        "[Service]\nUser=example-operator\nExecStart=/bin/true\n",
+    )
+    assert (
+        bash(f'hw_deploy_unit_deps_ok "{healthcheck}" /etc/systemd/system/home-warden-healthcheck.service').returncode
+        == 0
+    )
+    extra = _write(
+        tmp_path / "healthcheck-extra-deps.service",
+        healthcheck.read_text().replace(
+            "Wants=network-online.target\n",
+            "Wants=network-online.target\nRequires=sshd.service\n",
+        ),
+    )
+    assert bash(f'hw_deploy_unit_deps_ok "{extra}" /etc/systemd/system/home-warden-healthcheck.service').returncode != 0
 
 
 def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
@@ -1263,6 +1347,15 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "install_deploy_lock" in setup
     nginx_pid = (ROOT / "scripts" / "lib" / "nginx-pid").read_text()
     assert "os.fchown" in nginx_pid
-    assert "sudo python3" in nginx_pid
+    assert "sudo python3 -I" in nginx_pid
     assert "stage_dir=${stage_dir}" in setup
     assert 'rm -f -- "${scratch_dir}/on-deploy-activation-pending"' in setup
+    assert "hw_deploy_unit_deps_ok" in helper
+    assert "protect_unit_environment_files" in helper
+    assert "client_pki_store" in helper
+    assert "thaw_nginx_scan\n  hw_fix_nginx_pid_ownership" in helper
+    assert "home-warden-deploy-transaction.lock" in setup
+    assert "flock --exclusive --timeout 600" in setup
+    assert "chmod 660" in setup
+    assert "pending=1" in helper
+    assert "if flag resolved_dropin_changed; then" in helper

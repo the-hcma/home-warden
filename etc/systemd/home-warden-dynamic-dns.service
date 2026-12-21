@@ -45,5 +45,5 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # written. A kill there would drop the alert and snapshot again on the next run.
 TimeoutStartSec=45min
 TimeoutStopSec=30s
-StandardOutput=append:@@SCRATCH_DIR@@/dynamic-dns.log
-StandardError=append:@@SCRATCH_DIR@@/dynamic-dns.log
+StandardOutput=journal
+StandardError=journal

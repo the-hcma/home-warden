@@ -28,7 +28,7 @@ hw_fix_nginx_pid_ownership() {
   local -r pid_file="${logs_dir}/nginx.pid"
   local prefix=""
   local segment=""
-  local -a repair=(python3)
+  local -a repair=(python3 -I)
   local -a segments=()
 
   if [[ -L "${scratch_dir}" || -L "${logs_dir}" || -L "${pid_file}" ]]; then
@@ -50,7 +50,7 @@ hw_fix_nginx_pid_ownership() {
   # symlink walk must not redirect the ownership change. When this process is
   # not root, the same walk runs under sudo so the chown stays on that inode.
   if [[ "$(id -u)" -ne 0 ]]; then
-    repair=(sudo python3)
+    repair=(sudo python3 -I)
   fi
   if ! "${repair[@]}" - "${pid_file}" "${owner}" "${group}" <<'PY'
 import os

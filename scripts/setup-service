@@ -95,6 +95,7 @@ readonly installed_nginx_pid_lib="${installed_host_guard_dir}/nginx-pid"
 readonly deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"
 readonly deploy_helper_source="${repo_dir}/scripts/setup-service-apply"
 readonly deploy_lock_file="/usr/local/etc/home-warden-deploy.lock"
+readonly deploy_transaction_lock_file="/usr/local/etc/home-warden-deploy-transaction.lock"
 readonly deploy_stage_path_dest="/usr/local/etc/home-warden-deploy-stage"
 readonly deploy_sudoers_template="${repo_dir}/etc/sudoers/home-warden-deploy"
 readonly deploy_sudoers_dest="/etc/sudoers.d/home-warden-deploy"
@@ -106,6 +107,8 @@ readonly home_warden_config_path="${home_warden_config_dir}/config.toml"
 readonly legacy_service_account="home-warden"
 deploy_lock_fd=""
 deploy_lock_held=0
+deploy_transaction_lock_fd=""
+deploy_transaction_lock_held=0
 
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/host-guard
@@ -748,6 +751,7 @@ require_unattended_deploy() {
   require_marker_value conf_dir "${conf_dir}"
   require_marker_value client_pki_key_secret "${client_pki_key_secret}"
   require_marker_value repo_dir "${repo_dir}"
+  require_marker_value client_pki_store "${client_pki_store}"
   require_marker_value service_user "${service_user}"
   require_marker_value service_group "${service_group}"
   require_deploy_lock_file
@@ -765,6 +769,9 @@ require_deploy_lock_file() {
   fi
   if [[ -L "${deploy_lock_file}" || ! -f "${deploy_lock_file}" ]]; then
     fail_missing_unattended_deploy "deploy lock is missing: ${deploy_lock_file}"
+  fi
+  if [[ -L "${deploy_transaction_lock_file}" || ! -f "${deploy_transaction_lock_file}" ]]; then
+    fail_missing_unattended_deploy "deploy transaction lock is missing: ${deploy_transaction_lock_file}"
   fi
 }
 
@@ -791,6 +798,31 @@ release_deploy_lock() {
   fi
   flock --unlock "${deploy_lock_fd}"
   deploy_lock_held=0
+}
+
+# acquire_deploy_transaction_lock — held from before prepare through the last
+# helper call. The helper does not take this lock. The stage lock is still
+# released around sudo, because sudo does not inherit the locked descriptor.
+acquire_deploy_transaction_lock() {
+  if ((dry_run)) || ((deploy_transaction_lock_held)); then
+    return 0
+  fi
+  if [[ -z "${deploy_transaction_lock_fd}" ]]; then
+    exec {deploy_transaction_lock_fd}<>"${deploy_transaction_lock_file}"
+  fi
+  if ! flock --exclusive --timeout 600 "${deploy_transaction_lock_fd}"; then
+    echo "ERROR: could not lock the deploy transaction" >&2
+    exit 1
+  fi
+  deploy_transaction_lock_held=1
+}
+
+release_deploy_transaction_lock() {
+  if ((dry_run)) || ((!deploy_transaction_lock_held)); then
+    return 0
+  fi
+  flock --unlock "${deploy_transaction_lock_fd}"
+  deploy_transaction_lock_held=0
 }
 
 require_service_account() {
@@ -1234,20 +1266,11 @@ prepare_scratch() {
     run ln -sfn /usr/lib/nginx/modules "${scratch_dir}/modules"
   fi
   if ((dry_run)); then
-    echo "DRY-RUN: would touch ${scratch_dir}/{home-warden,cert-renewer,nginx-test-and-reload,healthcheck,catalog-heal,dynamic-dns,infra-health,declared-dns,client-pki-crl,web}.log and logs/{error,access}.log"
+    echo "DRY-RUN: would touch ${scratch_dir}/healthcheck.log and logs/{error,access}.log"
   else
     local log
     for log in \
-      "${scratch_dir}/home-warden.log" \
-      "${scratch_dir}/cert-renewer.log" \
-      "${scratch_dir}/nginx-test-and-reload.log" \
       "${scratch_dir}/healthcheck.log" \
-      "${scratch_dir}/catalog-heal.log" \
-      "${scratch_dir}/dynamic-dns.log" \
-      "${scratch_dir}/infra-health.log" \
-      "${scratch_dir}/declared-dns.log" \
-      "${scratch_dir}/client-pki-crl.log" \
-      "${scratch_dir}/web.log" \
       "${scratch_dir}/logs/error.log" \
       "${scratch_dir}/logs/access.log"; do
       if ! touch "${log}"; then
@@ -1664,7 +1687,7 @@ install_deploy_libraries() {
 
 install_deploy_lock() {
   if ((dry_run)); then
-    echo "DRY-RUN: would write ${deploy_lock_file}"
+    echo "DRY-RUN: would write ${deploy_lock_file} and ${deploy_transaction_lock_file}"
     return 0
   fi
   run sudo install -d -o root -g root -m 755 "$(dirname "${deploy_lock_file}")"
@@ -1673,10 +1696,21 @@ install_deploy_lock() {
     exit 1
   fi
   if [[ ! -f "${deploy_lock_file}" ]]; then
-    run sudo install -o root -g root -m 666 /dev/null "${deploy_lock_file}"
+    run sudo install -o root -g "${owner}" -m 660 /dev/null "${deploy_lock_file}"
   else
-    run sudo chown root:root "${deploy_lock_file}"
-    run sudo chmod 666 "${deploy_lock_file}"
+    run sudo chown "root:${owner}" "${deploy_lock_file}"
+    run sudo chmod 660 "${deploy_lock_file}"
+  fi
+  if [[ -L "${deploy_transaction_lock_file}" ||
+    ( -e "${deploy_transaction_lock_file}" && ! -f "${deploy_transaction_lock_file}" ) ]]; then
+    echo "ERROR: deploy transaction lock is not a regular file: ${deploy_transaction_lock_file}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${deploy_transaction_lock_file}" ]]; then
+    run sudo install -o root -g "${owner}" -m 660 /dev/null "${deploy_transaction_lock_file}"
+  else
+    run sudo chown "root:${owner}" "${deploy_transaction_lock_file}"
+    run sudo chmod 660 "${deploy_transaction_lock_file}"
   fi
 }
 
@@ -1722,6 +1756,7 @@ stage_dir=${stage_dir}
 scratch_dir=${scratch_dir}
 conf_dir=${conf_dir}
 client_pki_key_secret=${client_pki_key_secret}
+client_pki_store=${client_pki_store}
 repo_dir=${repo_dir}
 service_user=${service_user}
 service_group=${service_group}
@@ -1841,7 +1876,7 @@ print_status() {
     echo "  client CA store: ${client_pki_store} <no CA, CRL refresh timer skipped>"
   fi
   echo "  deployed commit: ${deployed_commit}"
-  echo "  service log:     ${scratch_dir}/home-warden.log"
+  echo "  service log:     journalctl --unit=home-warden-nginx.service"
   echo "  config.toml:     ${home_warden_config_path}"
   echo "  nginx error log: ${scratch_dir}/logs/error.log"
   echo "  nginx access log:${scratch_dir}/logs/access.log"
@@ -2031,6 +2066,8 @@ main() {
     check_prerequisites
   fi
   require_deploy_lock_file
+  acquire_deploy_transaction_lock
+  trap release_deploy_transaction_lock EXIT
   acquire_deploy_lock
   prepare_scratch
   init_deploy_stage
@@ -2154,23 +2191,23 @@ main() {
 
   echo
   echo "Follow logs:"
-  echo "  tail --follow=name --retry ${scratch_dir}/home-warden.log"
+  echo "  journalctl --unit=home-warden-nginx.service --follow"
   echo "  tail --follow=name --retry ${scratch_dir}/logs/error.log"
   echo "  tail --follow=name --retry ${scratch_dir}/logs/access.log"
-  echo "  tail --follow=name --retry ${scratch_dir}/cert-renewer.log"
-  echo "  tail --follow=name --retry ${scratch_dir}/nginx-test-and-reload.log"
-  echo "  tail --follow=name --retry ${scratch_dir}/healthcheck.log"
+  echo "  journalctl --unit=home-warden-certbot.service --follow"
+  echo "  journalctl --unit=home-warden-reload.service --follow"
+  echo "  journalctl --unit=home-warden-healthcheck.service --follow"
   if ((catalog_heal_enabled)); then
-    echo "  tail --follow=name --retry ${scratch_dir}/catalog-heal.log"
+    echo "  journalctl --unit=home-warden-catalog-heal.service --follow"
   fi
   if ((infra_health_enabled)); then
-    echo "  tail --follow=name --retry ${scratch_dir}/infra-health.log"
+    echo "  journalctl --unit=home-warden-infra-health.service --follow"
   fi
   if ((declared_dns_enabled)); then
-    echo "  tail --follow=name --retry ${scratch_dir}/declared-dns.log"
+    echo "  journalctl --unit=home-warden-declared-dns.service --follow"
   fi
   if ((client_pki_crl_enabled)); then
-    echo "  tail --follow=name --retry ${scratch_dir}/client-pki-crl.log"
+    echo "  journalctl --unit=home-warden-client-pki-crl.service --follow"
   fi
   echo "Certbot timer:     systemctl list-timers home-warden-certbot.timer"
   echo "Manual renew:      sudo systemctl start home-warden-certbot.service"
