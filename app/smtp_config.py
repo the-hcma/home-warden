@@ -167,7 +167,8 @@ def smtp_send_ready(config: SmtpConfig | None) -> bool:
 
 def _dump_toml(data: dict[str, object]) -> str:
     """Minimal TOML writer for this file's bounded shape: top-level scalars
-    (today: `fqdn`) and `admin_users` (a list of strings) plus tables (`[smtp]`, `[dynamic_dns]`). A table value
+    (today: `fqdn`) and `admin_users` (a list of strings) plus tables (`[smtp]`,
+    `[dynamic_dns]`, `[infra_health]`). A table value
     may be a scalar or an array of scalars, or one more table of scalars (`[dynamic_dns.records."<name>"]`, the
     per-name dynamic DNS options), written as its own `[table.sub]` section after the table's own keys.
     Regenerates the file from scratch rather than patching text in place --

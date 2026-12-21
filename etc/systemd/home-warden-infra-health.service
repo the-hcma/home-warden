@@ -5,8 +5,9 @@
 # No [Install] — activated only by home-warden-infra-health.timer (or manual
 # `systemctl start home-warden-infra-health.service`).
 #
-# Optional env: ~/.config/home-warden-infra-health.env (see etc/home-warden-infra-health.env.example) --
-# INFRA_HEALTH_ALERT_TO (plus the operator-saved SMTP settings) to receive mail instead of log-only alerts.
+# Optional env: ~/.config/home-warden-infra-health.env (see etc/home-warden-infra-health.env.example).
+# Mail uses the recipient saved on the Settings page, or a non-empty INFRA_HEALTH_ALERT_TO override, plus the
+# operator-saved SMTP settings. With neither recipient, the pass logs the alert and does not claim it was sent.
 
 [Unit]
 Description=home-warden infrastructure services check (oneshot)

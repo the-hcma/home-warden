@@ -10,8 +10,9 @@ Usage:
   infra-health-check --verbose
 
 Environment: `HOME_REPO_DIR` (the served-config checkout, default `~/home`); `CATALOG_HEALTH_TIMEOUT_SEC` (the default
-`--timeout`, 5); with `--alert` also `INFRA_HEALTH_ALERT_TO` (the recipient; none means a stderr line),
-`INFRA_HEALTH_RESEND_SEC` (the re-alert interval for a failure that persists, 6 hours) and `INFRA_HEALTH_STATE_FILE`
+`--timeout`, 5); with `--alert` the recipient is a non-empty `INFRA_HEALTH_ALERT_TO`, otherwise the
+`[infra_health] alert_to` saved in `config.toml` (none means a stderr line), plus `INFRA_HEALTH_RESEND_SEC`
+(the re-alert interval for a failure that persists, 6 hours) and `INFRA_HEALTH_STATE_FILE`
 (default `$SCRATCH_DIR/infra-health.state.json`); the SMTP relay is the one saved in `config.toml`.
 
 Exit: 0 every probed service answered, 1 any failed, 2 any other error the run reports: usage, config, an

@@ -11,6 +11,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from app.infra_alert_config import load_infra_alert_to
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALLED_HOST_GUARD = Path("/usr/local/libexec/home-warden/host-guard")
 
@@ -280,9 +282,16 @@ def infra_alert_resend_seconds() -> float:
 
 
 def infra_alert_to() -> str | None:
-    """Operator address the infrastructure check emails (`INFRA_HEALTH_ALERT_TO`); no default, as for
-    `heal_alert_to`."""
-    return os.environ.get("INFRA_HEALTH_ALERT_TO") or None
+    """Operator address the infrastructure check emails; no default, as for `heal_alert_to`.
+
+    A non-empty `INFRA_HEALTH_ALERT_TO` wins, so a host that already set that variable keeps it.
+    A blank value falls through to `[infra_health] alert_to` in `config.toml`, which Settings can change
+    without editing the unit environment.
+    """
+    env = (os.environ.get("INFRA_HEALTH_ALERT_TO") or "").strip()
+    if env:
+        return env
+    return load_infra_alert_to()
 
 
 def wardenette_reports_dir() -> Path:

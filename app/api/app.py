@@ -23,6 +23,7 @@ from app.api.catalog_crud_routes import router as catalog_crud_router
 from app.api.catalog_health_routes import router as catalog_health_router
 from app.api.dns_view_routes import router as dns_view_router
 from app.api.dynamic_dns_routes import router as dynamic_dns_router
+from app.api.infra_health_settings_routes import router as infra_health_settings_router
 from app.api.pki_view_routes import router as pki_view_router
 from app.api.smtp_routes import router as smtp_router
 from app.api.wardenette_routes import router as wardenette_router
@@ -83,6 +84,7 @@ def create_app(
     app.include_router(catalog_health_router, dependencies=[Depends(require_session)])
     app.include_router(dns_view_router, dependencies=[Depends(require_session)])
     app.include_router(dynamic_dns_router, dependencies=[Depends(require_session)])
+    app.include_router(infra_health_settings_router, dependencies=[Depends(require_session)])
     app.include_router(pki_view_router, dependencies=[Depends(require_session)])
     app.include_router(smtp_router, dependencies=[Depends(require_session)])
     # dist/ (esbuild output, web/build.mjs) is gitignored -- StaticFiles is
