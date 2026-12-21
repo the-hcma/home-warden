@@ -598,10 +598,14 @@ def _nginx_collect_lists(
     lists: list[tuple[str, list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]]]],
 ) -> None:
     """Record each server, location and limit_except whose finished access list contains a deny.
-    A block with its own rules, including a Unix-socket rule, does not inherit. A server list is left out when
-    every location defines its own rules and one of them matches every URI."""
+
+    A location or `limit_except` is reported only when it has its own rules. A server is reported when it may apply,
+    including when it inherits from `http` or `stream`. A server list is left out when every location defines its own
+    rules and one of them matches every URI.
+    """
     rules = block.get("rules")
-    source: list[object] = list(rules) if block.get("own") is True and isinstance(rules, list) else list(inherited)
+    own = block.get("own") is True
+    source: list[object] = list(rules) if own and isinstance(rules, list) else list(inherited)
     effective: list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]] = []
     for item in source:
         if (
@@ -612,15 +616,16 @@ def _nginx_collect_lists(
         ):
             effective.append((item[0], item[1]))
     locations = block.get("locations")
+    kind = block.get("kind")
     replaced = (
-        block.get("kind") == "server"
+        kind == "server"
         and block.get("covers_all") is True
         and isinstance(locations, int)
         and locations > 0
         and locations == block.get("own_locations")
     )
-    if block.get("kind") in {"limit_except", "location", "server"} and not replaced:
-        if any(action == "deny" for action, _ in effective):
+    if kind in {"limit_except", "location", "server"} and not replaced:
+        if any(action == "deny" for action, _ in effective) and (kind == "server" or own):
             lists.append((str(block.get("where") or ""), effective))
     children = block.get("children")
     if isinstance(children, list):

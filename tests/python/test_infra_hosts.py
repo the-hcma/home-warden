@@ -2113,7 +2113,7 @@ def test_an_oversized_classless_route_token_is_a_parse_problem(tmp_path: Path) -
 
 
 def test_a_wildcard_nginx_include_does_not_list_outside_the_checkout(tmp_path: Path) -> None:
-    home = _home(tmp_path)
+    home = _home(tmp_path / "home")
     outside = tmp_path / "outside-snippets"
     outside.mkdir()
     (outside / "secret.conf").write_text("deny all;\n")
@@ -2123,11 +2123,24 @@ def test_a_wildcard_nginx_include_does_not_list_outside_the_checkout(tmp_path: P
     _write(
         home,
         "nginx/conf/nginx.conf",
-        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n"
-        "    include snippets/escape/*.conf;\n    deny all;\n}\n",
+        "server {\n    allow 192.0.2.0/24;\n    include snippets/escape/*.conf;\n}\n",
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "ok", detail
+    assert not outside.resolve().is_relative_to(home.resolve())
+
+
+def test_inherited_location_access_lists_are_not_reported_again(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    deny all;\n"
+        "    location /a { }\n    location /b { }\n    location /c { }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and detail.count("198.51.100.0/24") == 1
+    assert "line 4" not in detail and "line 5" not in detail and "line 6" not in detail
 
 
 def test_an_intermediate_postfix_path_that_cannot_be_examined_fails_both_relay_checks(tmp_path: Path) -> None:
