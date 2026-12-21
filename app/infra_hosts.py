@@ -30,7 +30,9 @@ a host is adding a directory.
   such option falls back to `domain-name`, which these checks do not read.
 
 Each check is `ok`, `fail` or `skip` (no file of that kind exists, or DHCP, which they compare with, is not readable:
-`catalog-readable` has already failed on that). Read-only and offline.
+`catalog-readable` has already failed on that). `vpn-networks-agree` fails, rather than skips, when OpenVPN servers
+exist and `dhcp/dhcpd.conf` cannot be read, because the route back to the VPN host cannot be checked. Read-only and
+offline.
 """
 
 from __future__ import annotations
@@ -438,48 +440,53 @@ def _nginx_deny_lists(
             if not pending:
                 start = number
             pending = f"{pending} {line}".strip()
-            if not pending.endswith((";", "{", "}")):
-                continue
-            statement, pending = pending, ""
-            if statement.startswith("include ") and statement.endswith(";"):
-                included = statement[len("include ") : -1].strip().strip("\"'")
-                _nginx_include(home_dir, prefix, path, included, blocks, active, walk, problems)
-            if statement.endswith("{"):
-                blocks.append({"rules": [], "deny": False, "line": 0})
-            elif statement == "}":
-                if not blocks:
-                    problems.append(
-                        f"{_relative(path, home_dir)} line {start}: extra '}}', so its allow lists are not checked"
-                    )
-                    active.remove(resolved)
-                    return
-                block = blocks.pop()
-                rules = block["rules"]
-                if block["deny"] and isinstance(rules, list):
-                    where = f"{_relative(path, home_dir)} line {block['line'] or start}"
-                    lists.append((where, list(rules)))
-            elif statement.startswith(("allow ", "deny ")) and statement.endswith(";"):
-                if not blocks:
-                    problems.append(f"{_relative(path, home_dir)} line {start}: access rule outside a block")
-                    continue
-                action = "allow" if statement.startswith("allow ") else "deny"
-                token = statement[len(action) + 1 : -1].strip()
-                network: ipaddress.IPv4Network | ipaddress.IPv6Network | None
-                if token == "all":
-                    network = None
-                else:
-                    try:
-                        network = ipaddress.ip_network(token, strict=False)
-                    except ValueError:
-                        problems.append(f"{_relative(path, home_dir)} line {start}: {action} {token} is not an address")
+            while pending:
+                cut = _nginx_statement_end(pending)
+                if cut is None:
+                    break
+                statement, pending = pending[:cut].strip(), pending[cut:].strip()
+                if statement.startswith("include ") and statement.endswith(";"):
+                    included = statement[len("include ") : -1].strip().strip("\"'")
+                    _nginx_include(home_dir, prefix, path, included, blocks, active, walk, problems)
+                if statement.endswith("{"):
+                    kind = statement[:-1].split()[0] if statement[:-1].split() else ""
+                    blocks.append({"rules": [], "own": False, "line": 0, "kind": kind})
+                elif statement == "}":
+                    if not blocks:
+                        problems.append(
+                            f"{_relative(path, home_dir)} line {start}: extra '}}', so its allow lists are not checked"
+                        )
+                        active.remove(resolved)
+                        return
+                    block = blocks.pop()
+                    if block.get("kind") in {"server", "location"}:
+                        rules = _nginx_effective_rules(block, blocks)
+                        if rules is not None:
+                            where = f"{_relative(path, home_dir)} line {block['line'] or start}"
+                            lists.append((where, rules))
+                elif statement.startswith(("allow ", "deny ")) and statement.endswith(";"):
+                    if not blocks:
+                        problems.append(f"{_relative(path, home_dir)} line {start}: access rule outside a block")
                         continue
-                rules = blocks[-1]["rules"]
-                if isinstance(rules, list):
-                    rules.append((action, network))
-                if action == "deny":
-                    blocks[-1]["deny"] = True
-                if not blocks[-1]["line"]:
-                    blocks[-1]["line"] = start
+                    action = "allow" if statement.startswith("allow ") else "deny"
+                    token = statement[len(action) + 1 : -1].strip()
+                    network: ipaddress.IPv4Network | ipaddress.IPv6Network | None
+                    if token == "all":
+                        network = None
+                    else:
+                        try:
+                            network = ipaddress.ip_network(token, strict=False)
+                        except ValueError:
+                            problems.append(
+                                f"{_relative(path, home_dir)} line {start}: {action} {token} is not an address"
+                            )
+                            continue
+                    rules = blocks[-1]["rules"]
+                    if isinstance(rules, list):
+                        rules.append((action, network))
+                    blocks[-1]["own"] = True
+                    if not blocks[-1]["line"]:
+                        blocks[-1]["line"] = start
         if pending:
             problems.append(f"{_relative(path, home_dir)} line {start}: directive is not finished")
         active.remove(resolved)
@@ -487,7 +494,7 @@ def _nginx_deny_lists(
     if not _exists(root):
         problems.append("nginx/conf/nginx.conf does not exist")
         return [], problems
-    blocks: list[dict[str, object]] = [{"rules": [], "deny": False, "line": 0}]
+    blocks: list[dict[str, object]] = [{"rules": [], "own": False, "line": 0, "kind": ""}]
     walk(root, blocks, set())
     if len(blocks) != 1:
         problems.append("nginx/conf/nginx.conf has unbalanced braces, so its allow lists are not checked")
@@ -531,6 +538,35 @@ def _nginx_include(
         return
     if inside:
         walk(target, blocks, active)
+
+
+def _nginx_effective_rules(
+    block: dict[str, object], parents: list[dict[str, object]]
+) -> list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]] | None:
+    """The access rules nginx applies in this block: its own, or the nearest parent that has some.
+    None when neither this block nor a parent denies, so the block does not restrict clients."""
+    source = block if block.get("own") else next((parent for parent in reversed(parents) if parent.get("own")), None)
+    if source is None:
+        return None
+    rules = source.get("rules")
+    if not isinstance(rules, list) or not any(action == "deny" for action, _ in rules):
+        return None
+    return list(rules)
+
+
+def _nginx_statement_end(text: str) -> int | None:
+    """Index just past the first `;`, `{` or `}` that is outside quotes, or None when the statement is unfinished."""
+    quote = ""
+    for index, char in enumerate(text):
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in "\"'":
+            quote = char
+        elif char in ";{}":
+            return index + 1
+    return None
 
 
 def _nginx_permits(
@@ -922,10 +958,11 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
 
 
 def _vpn_gateways(host: str, addresses: dict[str, set[str]]) -> set[str]:
-    """Fixed addresses of DHCP host blocks named for `host`, including `host-0` and the other interfaces."""
+    """Fixed addresses of DHCP host blocks named for `host`, including numbered interfaces such as `host-0`."""
     found: set[str] = set()
+    prefix = f"{host}-"
     for name, values in addresses.items():
-        if name == host or name.startswith(f"{host}-"):
+        if name == host or (name.startswith(prefix) and name[len(prefix) :].isdigit()):
             found.update(values)
     return found
 
@@ -942,6 +979,11 @@ def _vpn_server_networks(
             text = re.sub(r"(?m)^([ \t]*)--", r"\1", text)
         if text is None:
             problems.append(f"{_relative(path, home_dir)} cannot be read")
+            continue
+        if re.search(r"(?m)^[ \t]*config\s", text):
+            problems.append(
+                f"{_relative(path, home_dir)} has a config directive (an include), so its network is not read"
+            )
             continue
         if not re.search(r"(?m)^[ \t]*(?:server|server-bridge|server-ipv6)(?:\s|$)", text):
             continue
@@ -963,10 +1005,13 @@ def _vpn_server_networks(
 
 def _without_nginx_comment(line: str) -> str:
     """`line` up to an unquoted `#`. nginx treats that as the start of a comment."""
-    quoted = False
+    quote = ""
     for index, char in enumerate(line):
-        if char == '"':
-            quoted = not quoted
-        elif char == "#" and not quoted:
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "#":
             return line[:index]
     return line

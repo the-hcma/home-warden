@@ -41,7 +41,7 @@ python3.12 -m venv /tmp/hw-venv   # home-warden needs Python 3.12 or later
 /tmp/hw-venv/bin/infra-agreement-check --home-dir ~/home-config
 ```
 
-For OpenVPN it compares the servers' pushes and networks with DHCP and the recursor; it does not compare a client configuration with its server, so a client with a wrong endpoint passes. Run it in the configuration repository's own CI as well, so a mistake in one file is found against the other before it is merged. A workflow step needs only the second form: check out the configuration repository, install the pinned commit, and run the command against the checkout (`--home-dir .`). Pinning the commit keeps a later change here from failing an unrelated pull request there; bump the pin in a pull request to take new checks. The command exits 0 when no check failed, 1 when one did, and 2 on any other error.
+For OpenVPN it compares the servers' pushes and networks with DHCP, nginx, Postfix and the recursor, and checks that DHCP routes each IPv4 VPN network back to the VPN host; it does not compare a client configuration with its server, so a client with a wrong endpoint passes. Run it in the configuration repository's own CI as well, so a mistake in one file is found against the other before it is merged. A workflow step needs only the second form: check out the configuration repository, install the pinned commit, and run the command against the checkout (`--home-dir .`). Pinning the commit keeps a later change here from failing an unrelated pull request there; bump the pin in a pull request to take new checks. The command exits 0 when no check failed, 1 when one did, and 2 on any other error.
 
 ## Pointing the tools at it
 

@@ -837,6 +837,56 @@ def test_an_extra_nginx_brace_fails_without_crashing(tmp_path: Path) -> None:
     assert status == "fail" and "nginx/conf/nginx.conf" in detail
 
 
+def test_a_one_line_nginx_deny_block_is_checked(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "nginx/conf/nginx.conf", "server { deny all; }\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_hash_inside_single_quotes_does_not_hide_the_next_nginx_allow(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    set $note 'foo#bar';\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_server_allow_list_overrides_an_http_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "http {\n    deny all;\n    server {\n        allow 192.0.2.0/24;\n"
+        "        allow 198.51.100.0/24;\n        deny all;\n    }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_openvpn_config_include_fails_the_vpn_network_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        "config shared.conf\n" + VPN,
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "config directive" in detail
+
+
+def test_a_vpn_route_via_a_management_reservation_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace("192, 0, 2, 32", "192, 0, 2, 40") + "host site-mgmt {\nfixed-address 192.0.2.40;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "192.0.2.40" in detail
+
+
 def test_a_vpn_route_in_a_host_block_is_not_guessed(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "dhcp" / "dhcpd.conf").write_text(
