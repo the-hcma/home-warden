@@ -129,6 +129,7 @@ import glob
 import os
 import pwd
 import stat
+import struct
 import subprocess
 import sys
 
@@ -193,6 +194,28 @@ def pinned_module(token):
     if not module_name_ok(os.path.basename(written)) or not module_name_ok(os.path.basename(resolved)):
         return None
     return resolved
+
+
+def grant_operator_snapshot_access(path, owner_uid, directory):
+    # Root keeps ownership. Only the operator receives read, and search on a
+    # directory. The primary group is not granted access.
+    owner_perm = 0o7 if directory else 0o6
+    operator_perm = 0o5 if directory else 0o4
+    undefined = 0xFFFFFFFF
+    entries = (
+        (0x01, owner_perm, undefined),
+        (0x02, operator_perm, owner_uid),
+        (0x04, 0, undefined),
+        (0x10, operator_perm, undefined),
+        (0x20, 0, undefined),
+    )
+    blob = struct.pack("<I", 2)
+    for tag, perm, ident in entries:
+        blob += struct.pack("<HHI", tag, perm, ident)
+    try:
+        os.setxattr(path, "system.posix_acl_access", blob)
+    except OSError as exc:
+        raise SystemExit(f"nginx-test-and-reload: could not grant snapshot access: {exc}") from exc
 
 
 def snapshot_path(path):
@@ -708,26 +731,20 @@ def snapshot_include(token):
         if glob_stays_live(resolved):
             return resolved if relative else None
         return snapshot_path(resolved)
+    if os.path.islink(resolved) and os.path.lexists(snapshot_path(resolved)):
+        # Validation opens the root-owned snapshot alias. The live include
+        # symlink can be replaced after the scan.
+        return snapshot_path(resolved)
     if resolved not in must_snapshot and match_left_live(resolved):
         # Changing -c moves relative includes under the snapshot directory.
         return resolved if relative else None
     if os.path.lexists(snapshot_path(resolved)):
-        snap = snapshot_path(resolved)
-        # The scan accepts a symlink include only under the distro trees, so a
-        # live-target alias stays on its live pathname during validation.
-        if os.path.islink(snap):
-            try:
-                live = os.path.realpath(snap)
-            except OSError:
-                live = ""
-            if live and leave_distro_live(live):
-                return resolved if relative else None
-        return snap
+        return snapshot_path(resolved)
     source = resolved
     if os.path.islink(resolved):
         source = os.path.realpath(resolved)
         if source not in must_snapshot and leave_distro_live(source):
-            return resolved if relative else None
+            raise SystemExit("nginx-test-and-reload: snapshot alias is missing")
     if source in copied:
         return snapshot_path(source)
     return None
@@ -831,31 +848,31 @@ for path in copy_paths:
             raise SystemExit("nginx-test-and-reload: config path changed")
     copy_snapshot_bytes(rewritten, dest)
 
-owner_gid = pwd.getpwnam(owner).pw_gid
+owner_uid = pwd.getpwnam(owner).pw_uid
 for root, dirs, files in os.walk(snapshot_root):
-    os.chown(root, 0, owner_gid)
-    os.chmod(root, 0o750)
+    os.chown(root, 0, 0)
+    os.chmod(root, 0o700)
+    if root != orig_root and not root.startswith(orig_root + os.sep):
+        grant_operator_snapshot_access(root, owner_uid, True)
     for name in dirs:
         path = os.path.join(root, name)
         if os.path.islink(path):
             continue
+        os.chown(path, 0, 0)
+        os.chmod(path, 0o700)
         if path == orig_root or path.startswith(orig_root + os.sep):
-            os.chown(path, 0, 0)
-            os.chmod(path, 0o700)
             continue
-        os.chown(path, 0, owner_gid)
-        os.chmod(path, 0o750)
+        grant_operator_snapshot_access(path, owner_uid, True)
     for name in files:
         path = os.path.join(root, name)
         if os.path.islink(path):
-            os.lchown(path, 0, owner_gid)
+            os.lchown(path, 0, 0)
             continue
+        os.chown(path, 0, 0)
+        os.chmod(path, 0o600)
         if path == manifest or path.startswith(orig_root + os.sep):
-            os.chown(path, 0, 0)
-            os.chmod(path, 0o600)
             continue
-        os.chown(path, 0, owner_gid)
-        os.chmod(path, 0o640)
+        grant_operator_snapshot_access(path, owner_uid, False)
 PY
   then
     rm -f -- "${paths_file}"

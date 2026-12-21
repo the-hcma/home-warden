@@ -1708,8 +1708,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "grep -Fxq" not in nginx_reload
     assert "os.symlink(source, dest)" in nginx_reload
     assert "os.path.realpath(dest) != source" in nginx_reload
-    assert "os.chmod(path, 0o640)" in nginx_reload
+    assert "os.chmod(path, 0o640)" not in nginx_reload
+    assert "grant_operator_snapshot_access" in nginx_reload
+    assert "system.posix_acl_access" in nginx_reload
     assert "os.chown(path, owner_uid, -1)" not in nginx_reload
+    assert "snapshot alias is missing" in nginx_reload
     assert 'snap_link="${reload_snapshot}${path}"' in nginx_reload
     assert nginx_reload.index("snapshot_reload_config") < nginx_reload.index(
         'if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then'
@@ -1920,6 +1923,87 @@ freeze_nginx_glob_at "{tmp_path / "sites"}" "*/site.conf"
     result = subprocess.run(["bash", "-c", f"set -euo pipefail\n{script}"], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert str(sites) in frozen.read_text().splitlines()
+
+
+def test_glob_symlink_directory_freezes_an_empty_target(tmp_path: Path) -> None:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("freeze_nginx_glob_at() {")
+    end = helper.index("\n# refuse_nginx_module_load")
+    sites = tmp_path / "sites"
+    target = tmp_path / "empty-target"
+    sites.mkdir()
+    target.mkdir()
+    (sites / "a").symlink_to(target)
+    frozen = tmp_path / "frozen"
+    script = f"""
+path_in_recorded_tree() {{ return 0; }}
+hw_deploy_root_controlled_ok() {{ return 1; }}
+freeze_nginx_ancestors() {{ :; }}
+freeze_nginx_path() {{ printf '%s\\n' "$1" >>"{frozen}"; }}
+{helper[start:end]}
+freeze_nginx_glob_at "{sites}" "*/site.conf"
+"""
+    result = subprocess.run(["bash", "-c", f"set -euo pipefail\n{script}"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert str(target) in frozen.read_text().splitlines()
+
+
+def test_glob_dirs_follow_an_empty_symlink_directory(tmp_path: Path) -> None:
+    base = Path(os.path.realpath(tmp_path))
+    sites = base / "sites"
+    target = base / "empty-target"
+    sites.mkdir()
+    target.mkdir()
+    (sites / "a").symlink_to(target)
+    listed = bash(f"hw_deploy_nginx_glob_dirs '{sites}/*/site.conf'")
+    assert listed.returncode == 0, listed.stderr
+    paths = [part for part in listed.stdout.split("\0") if part]
+    assert str(target) in paths
+
+
+def test_snapshot_include_rewrites_a_live_alias_to_the_snapshot(tmp_path: Path) -> None:
+    text = (ROOT / "scripts" / "nginx-test-and-reload").read_text()
+    start = text.index("\ndef snapshot_include(")
+    end = text.index("\ndef snapshot_module(")
+    live = tmp_path / "alias.conf"
+    snapshot = tmp_path / "snap" / "alias.conf"
+    snapshot.parent.mkdir()
+    target = tmp_path / "distro.conf"
+    target.write_text("ok\n")
+    live.symlink_to(target)
+    snapshot.symlink_to(target)
+    namespace: dict[str, Any] = {
+        "leave_distro_live": lambda _path: True,
+        "main_dir": str(tmp_path),
+        "match_left_live": lambda _path: True,
+        "must_snapshot": set(),
+        "os": os,
+        "snapshot_path": lambda path: str(snapshot) if path == str(live) else path,
+        "copied": set(),
+    }
+    exec(text[start:end], namespace)
+    rewrite = cast(Callable[[str], str | None], namespace["snapshot_include"])
+    assert rewrite(str(live)) == str(snapshot)
+    assert rewrite("alias.conf") == str(snapshot)
+
+
+def test_snapshot_acl_grants_only_the_named_operator(tmp_path: Path) -> None:
+    text = (ROOT / "scripts" / "nginx-test-and-reload").read_text()
+    start = text.index("\ndef grant_operator_snapshot_access(")
+    end = text.index("\ndef snapshot_path(")
+    namespace: dict[str, Any] = {"os": os, "struct": __import__("struct")}
+    exec(text[start:end], namespace)
+    grant = cast(Callable[[str, int, bool], None], namespace["grant_operator_snapshot_access"])
+    target = tmp_path / "site.conf"
+    target.write_text("ok\n")
+    target.chmod(0o600)
+    if not hasattr(os, "setxattr"):
+        return
+    grant(str(target), os.getuid(), False)
+    blob = os.getxattr(str(target), "system.posix_acl_access")
+    assert blob
+    mode = stat.S_IMODE(target.stat().st_mode)
+    assert mode & 0o007 == 0
 
 
 def test_nginx_write_file_refuses_a_symlinked_parent(tmp_path: Path) -> None:

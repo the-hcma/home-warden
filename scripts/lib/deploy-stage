@@ -686,7 +686,11 @@ hw_deploy_nginx_glob_dirs_at() {
       child="${directory}/${component}"
     fi
     if [[ -n "${remainder}" ]]; then
-      hw_deploy_nginx_glob_dirs_at "${child}" "${remainder}"
+      if [[ -L "${child}" && -d "${child}" ]]; then
+        hw_deploy_nginx_glob_dirs_symlink "${child}" "${remainder}"
+      else
+        hw_deploy_nginx_glob_dirs_at "${child}" "${remainder}"
+      fi
     fi
     return 0
   fi
@@ -702,9 +706,28 @@ hw_deploy_nginx_glob_dirs_at() {
     shopt -u nullglob
   fi
   for match in "${matches[@]}"; do
+    if [[ -L "${match}" && -d "${match}" ]]; then
+      hw_deploy_nginx_glob_dirs_symlink "${match}" "${remainder}"
+      continue
+    fi
     [[ -d "${match}" && ! -L "${match}" ]] || continue
     hw_deploy_nginx_glob_dirs_at "${match}" "${remainder}"
   done
+}
+
+# hw_deploy_nginx_glob_dirs_symlink <link> <remaining-pattern> — list the
+# directory a glob symlink enters, including an empty target.
+hw_deploy_nginx_glob_dirs_symlink() {
+  local -r link="$1"
+  local -r remainder="$2"
+  local target=""
+
+  target="$(realpath --canonicalize-existing -- "${link}")" || return 0
+  [[ -d "${target}" && ! -L "${target}" ]] || return 0
+  printf '%s\0' "${target}"
+  if [[ -n "${remainder}" ]]; then
+    hw_deploy_nginx_glob_dirs_at "${target}" "${remainder}"
+  fi
 }
 
 # hw_deploy_nginx_glob_matches <pattern> — print each pathname match, NUL

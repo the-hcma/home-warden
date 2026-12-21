@@ -1289,6 +1289,10 @@ freeze_nginx_glob_at() {
     if [[ -n "${remainder}" ]]; then
       # A missing literal directory can appear after the scan. Freeze the
       # nearest existing parent so that later match cannot be added unseen.
+      if [[ -L "${child}" && -d "${child}" ]]; then
+        freeze_nginx_glob_symlink "${child}" "${remainder}"
+        return 0
+      fi
       if [[ ! -d "${child}" || -L "${child}" ]]; then
         freeze_nginx_ancestors "${directory}"
         freeze_nginx_path "${directory}"
@@ -1317,9 +1321,44 @@ freeze_nginx_glob_at() {
     shopt -u nullglob
   fi
   for match in "${matches[@]}"; do
+    if [[ -L "${match}" && -d "${match}" ]]; then
+      # nginx follows a symlink directory. Freeze the target, including an
+      # empty one, so a file cannot appear there after the scan.
+      freeze_nginx_glob_symlink "${match}" "${remainder}"
+      continue
+    fi
     [[ -d "${match}" && ! -L "${match}" ]] || continue
     freeze_nginx_glob_at "${match}" "${remainder}"
   done
+}
+
+# freeze_nginx_glob_symlink <link> <remaining-pattern> — freeze the directory a
+# glob symlink enters. A target the operator can still change is refused when
+# it is outside the recorded trees and is not root-controlled.
+freeze_nginx_glob_symlink() {
+  local -r link="$1"
+  local -r remainder="$2"
+  local target=""
+
+  if ! target="$(realpath --canonicalize-existing -- "${link}")"; then
+    echo "setup-service-apply: refusing nginx include symlink directory ${link}" >&2
+    exit 2
+  fi
+  if [[ ! -d "${target}" || -L "${target}" ]]; then
+    echo "setup-service-apply: refusing nginx include symlink directory ${link}" >&2
+    exit 2
+  fi
+  if path_in_recorded_tree "${target}" || hw_deploy_root_controlled_ok "${target}"; then
+    if [[ -n "${remainder}" ]]; then
+      freeze_nginx_glob_at "${target}" "${remainder}"
+      return 0
+    fi
+    freeze_nginx_ancestors "${target}"
+    freeze_nginx_path "${target}"
+    return 0
+  fi
+  echo "setup-service-apply: refusing nginx include symlink directory ${link}" >&2
+  exit 2
 }
 
 # refuse_nginx_module_load — nginx loads load_module while parsing, including
