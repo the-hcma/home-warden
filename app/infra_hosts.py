@@ -26,13 +26,17 @@ a host is adding a directory.
   are applied after the enclosing block has been read, so a parent `deny` written after a child still restricts that
   child, and a child with no access rules of its own inherits the parent's finished list. A Unix-socket `allow` or
   `deny` replaces the inherited list even when it is the only rule in the block. Each IPv4 VPN network is also a DHCP
-  classless static route (option 121) in every subnet, via a `fixed-address` of the host named by `server-at-<host>/`.
+  classless static route (option 121) in every subnet, via a `fixed-address` of the host named by `server-at-<host>/`
+  that lies on that subnet. The name must already be bound, at global scope, to option code 121 as an array of
+  8-bit integers; dhcpd 4.4.3 rejects the name until that definition, and a later definition replaces an earlier one.
   A subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set one,
-  wherever that declaration sits. A commented nginx line is not an allow. A relative nginx `include` is resolved from
-  `nginx/conf` and read in the block that includes it; an include outside the checkout is left alone. A wildcard
-  include expands `*`, `?` and `[` in every path component. A pattern that matches nothing, including one whose
-  directory is absent, is left alone. A wildcard include directory that cannot be listed fails the check. `${...}` in
-  a directive is text, not a configuration block.
+  wherever that declaration sits. A commented nginx line is not an allow. A backslash keeps the next character inside
+  a quoted nginx string. A relative nginx `include` is resolved from `nginx/conf` and read in the block that includes
+  it; an include outside the checkout is left alone. A wildcard include expands `*`, `?` and `[` in every path
+  component, and a component that does not start with a dot does not match a hidden name. A pattern that matches
+  nothing, including one whose directory is absent, is left alone. A wildcard include directory that cannot be listed
+  fails the check. `${...}` in a directive is text, not a configuration block. A Postfix relay is checked only for
+  the address families its `inet_protocols` enables.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
@@ -246,6 +250,11 @@ def _within(network: ipaddress.IPv4Network | ipaddress.IPv6Network, served: set[
     return False
 
 
+def _may_use_ipv4(settings: dict[str, str]) -> bool:
+    protocols = (_resolved(settings.get("inet_protocols", "all"), settings) or "all").lower()
+    return "all" in protocols or "ipv4" in protocols or "$" in protocols  # unresolved: assume it may
+
+
 def _may_use_ipv6(settings: dict[str, str]) -> bool:
     protocols = (_resolved(settings.get("inet_protocols", "all"), settings) or "all").lower()
     return "all" in protocols or "ipv6" in protocols or "$" in protocols  # unresolved: assume it may
@@ -310,10 +319,26 @@ def _dhcp6_problem(dhcp6: str | None, exists: bool) -> str | None:
     return None
 
 
+def _classless_binding(statement: str) -> tuple[int, bool] | None:
+    """The code and whether the type is an RFC 3442 byte array, or None when the definition is not readable."""
+    words = [word.lower() for word in statement.split()]
+    if len(words) < 8 or words[0] != "option" or words[2] != "code" or words[4] != "=" or not words[3].isdigit():
+        return None
+    kind = words[5:]
+    type_ok = kind in (["array", "of", "integer", "8"], ["array", "of", "unsigned", "integer", "8"])
+    return int(words[3]), type_ok
+
+
 def _dhcp_vpn_scopes(
     text: str,
 ) -> tuple[
-    list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None]],
+    list[
+        tuple[
+            str,
+            list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None,
+            ipaddress.IPv4Network | None,
+        ]
+    ],
     dict[str, set[str]],
     str | None,
 ]:
@@ -321,17 +346,26 @@ def _dhcp_vpn_scopes(
 
     A scope is a `subnet` block, or the file itself when it has none. A subnet with no option of its own inherits the
     `shared-network` option, and otherwise the global option. None for a scope means that scope hands out no classless
-    routes. The string is a parse problem.
+    routes. The string is a parse problem. A route value counts only while the name is bound to option 121.
     """
+    binding: tuple[int, bool] | None = None
     global_routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None = None
     global_seen = False
-    pending: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None, int | None]] = []
+    pending: list[
+        tuple[
+            str,
+            list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None,
+            int | None,
+            ipaddress.IPv4Network | None,
+        ]
+    ] = []
     addresses: dict[str, set[str]] = {}
     stack: list[str] = []
     shared_frames: list[tuple[list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None, bool]] = []
     shared_depth: list[int] = []
     host_name = ""
     subnet_name = ""
+    subnet_network: ipaddress.IPv4Network | None = None
     subnet_routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None = None
     subnet_seen = False
     subnet_shared: int | None = None
@@ -350,6 +384,10 @@ def _dhcp_vpn_scopes(
             elif kind == "subnet" and len(words) >= 4 and words[2].lower() == "netmask":
                 saw_subnet = True
                 subnet_name = f"{words[1]} netmask {words[3]}"
+                try:
+                    subnet_network = ipaddress.IPv4Network(f"{words[1]}/{words[3]}", strict=False)
+                except ValueError:
+                    return [], {}, "dhcp/dhcpd.conf has a subnet that is not an IPv4 network"
                 subnet_routes = None
                 subnet_seen = False
                 subnet_shared = shared_depth[-1] if shared_depth else None
@@ -362,17 +400,32 @@ def _dhcp_vpn_scopes(
                 return [], {}, "dhcp/dhcpd.conf has unbalanced braces, so the VPN routes are not checked"
             kind = stack.pop()
             if kind == "subnet":
-                pending.append((subnet_name, subnet_routes if subnet_seen else None, subnet_shared))
+                pending.append((subnet_name, subnet_routes if subnet_seen else None, subnet_shared, subnet_network))
                 subnet_name = ""
+                subnet_network = None
             elif kind == "shared-network" and shared_depth:
                 shared_depth.pop()
             elif kind == "host":
                 host_name = ""
             continue
+        if [word.lower() for word in words[:2]] == ["option", "rfc3442-classless-static-routes"] and "=" in statement:
+            if stack:
+                return [], {}, "dhcp/dhcpd.conf defines the classless static route option inside a block"
+            binding = _classless_binding(statement)
+            continue
         if [word.lower() for word in words[:2]] == [
             "option",
             "rfc3442-classless-static-routes",
         ] and "=" not in statement:
+            if binding is None or binding[0] != 121 or not binding[1]:
+                return (
+                    [],
+                    {},
+                    (
+                        "dhcp/dhcpd.conf does not bind rfc3442-classless-static-routes to option 121 "
+                        "as an array of integer 8"
+                    ),
+                )
             parsed = _classless_routes(statement.split(None, 2)[2] if len(words) > 2 else "")
             if parsed is None:
                 return [], {}, "dhcp/dhcpd.conf has a classless static route list that is not RFC 3442"
@@ -394,18 +447,24 @@ def _dhcp_vpn_scopes(
                     addresses[host_name].add(token)
     if stack:
         return [], {}, "dhcp/dhcpd.conf has unbalanced braces, so the VPN routes are not checked"
-    scopes: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None]] = []
+    scopes: list[
+        tuple[
+            str,
+            list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None,
+            ipaddress.IPv4Network | None,
+        ]
+    ] = []
     if not saw_subnet:
-        scopes.append(("dhcp/dhcpd.conf", global_routes if global_seen else None))
-    for name, own, shared_index in pending:
+        scopes.append(("dhcp/dhcpd.conf", global_routes if global_seen else None, None))
+    for name, own, shared_index, network in pending:
         if own is not None:
-            scopes.append((name, own))
+            scopes.append((name, own, network))
         elif shared_index is not None and shared_frames[shared_index][1]:
-            scopes.append((name, shared_frames[shared_index][0]))
+            scopes.append((name, shared_frames[shared_index][0], network))
         elif global_seen:
-            scopes.append((name, global_routes))
+            scopes.append((name, global_routes, network))
         else:
-            scopes.append((name, None))
+            scopes.append((name, None, network))
     return scopes, addresses, None
 
 
@@ -613,6 +672,8 @@ def _nginx_glob_matches(pattern: str) -> list[Path]:
         return []
     for entry in entries:
         if any(char in name for char in "*?["):
+            if entry.name.startswith(".") and not name.startswith("."):
+                continue
             if not fnmatch.fnmatchcase(entry.name, name):
                 continue
         elif entry.name != name:
@@ -708,6 +769,9 @@ def _nginx_statement_end(text: str) -> int | None:
     while index < len(text):
         char = text[index]
         if quote:
+            if char == "\\" and index + 1 < len(text):
+                index += 2
+                continue
             if char == quote:
                 quote = ""
             index += 1
@@ -1057,20 +1121,28 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         for path in (home_dir / "postfix").glob("*/etc/postfix/main.cf")
         if (home_dir / "hosts" / path.parent.parent.parent.name).is_dir()
     )
-    relay_networks: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
+    relay_ipv4: dict[str, bool] = {}
     relay_ipv6: dict[str, bool] = {}
+    relay_networks: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
     for host in relays:
         settings = _main_cf_settings(home_dir / "postfix" / host / "etc" / "postfix" / "main.cf")
         if settings is None:
             problems.append(f"postfix/{host}/etc/postfix/main.cf cannot be read")
             continue
         relay_networks[host] = _networks_in(_resolved(settings.get("mynetworks"), settings))
+        relay_ipv4[host] = _may_use_ipv4(settings)
         relay_ipv6[host] = _may_use_ipv6(settings)
     allowed = _recursor_allow_from(home_dir / "dns" / "recursor.yml")
     if allowed is None:
         problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
     dhcp = _read(home_dir / "dhcp" / "dhcpd.conf")
-    scopes: list[tuple[str, list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None]] = []
+    scopes: list[
+        tuple[
+            str,
+            list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None,
+            ipaddress.IPv4Network | None,
+        ]
+    ] = []
     addresses: dict[str, set[str]] = {}
     if dhcp is None:
         problems.append("dhcp/dhcpd.conf cannot be read, so the VPN routes cannot be checked")
@@ -1088,6 +1160,8 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         for host, networks in relay_networks.items():
             if isinstance(network, ipaddress.IPv6Network) and not relay_ipv6.get(host):
                 continue
+            if isinstance(network, ipaddress.IPv4Network) and not relay_ipv4.get(host):
+                continue
             if not _covered(network, networks):
                 problems.append(f"postfix/{host}/etc/postfix/main.cf: mynetworks does not cover VPN network {network}")
         if allowed is not None and not _covered(network, allowed):
@@ -1102,11 +1176,19 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         if not gateways:
             problems.append(f"dhcp/dhcpd.conf has no fixed-address for {host}, the host that serves {network}")
             continue
-        for scope, routes in scopes:
+        for scope, routes, subnet in scopes:
             if routes is None:
                 problems.append(f"dhcp/dhcpd.conf {scope} hands out no classless route for VPN network {network}")
                 continue
-            wrong = _vpn_route_problem(network, routes, gateways)
+            usable = (
+                gateways if subnet is None else {addr for addr in gateways if ipaddress.IPv4Address(addr) in subnet}
+            )
+            if not usable:
+                problems.append(
+                    f"dhcp/dhcpd.conf {scope} has no fixed-address of {host} on that subnet for VPN network {network}"
+                )
+                continue
+            wrong = _vpn_route_problem(network, routes, usable)
             if wrong:
                 problems.append(f"dhcp/dhcpd.conf {scope} {wrong}")
     if problems:
@@ -1217,14 +1299,22 @@ def _vpn_server_networks(
 def _without_nginx_comment(line: str) -> str:
     """`line` up to an unquoted `#`. nginx treats that as the start of a comment."""
     quote = ""
-    for index, char in enumerate(line):
+    index = 0
+    while index < len(line):
+        char = line[index]
         if quote:
+            if char == "\\" and index + 1 < len(line):
+                index += 2
+                continue
             if char == quote:
                 quote = ""
-        elif char in "\"'":
+            index += 1
+            continue
+        if char in "\"'":
             quote = char
         elif char == "#":
             return line[:index]
+        index += 1
     return line
 
 

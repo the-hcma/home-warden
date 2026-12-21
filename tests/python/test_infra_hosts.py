@@ -11,6 +11,7 @@ from app.infra_hosts import CHECK_CHRONY, CHECK_RELAYS, CHECK_SEARCH, CHECK_VPN,
 from tests.python.infra_fixtures import make_home
 
 DHCP4 = """\
+option rfc3442-classless-static-routes code 121 = array of integer 8;
 option domain-name-servers 192.0.2.10, 192.0.2.20;
 option domain-search "lan.example.test", "example.test";
 subnet 192.0.2.0 netmask 255.255.255.0 {
@@ -787,12 +788,15 @@ def test_a_subnet_inherits_a_global_or_shared_network_vpn_route(tmp_path: Path) 
     home = _home(tmp_path)
     route = "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
     (home / "dhcp" / "dhcpd.conf").write_text(
-        route + "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\nhost site-0 {\nfixed-address 192.0.2.32;\n}\n"
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
+        + route
+        + "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\nhost site-0 {\nfixed-address 192.0.2.32;\n}\n"
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "ok", detail
     home = _home(tmp_path / "shared")
     (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
         "shared-network lan {\n"
         + route
         + "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\n}\nhost site-0 {\nfixed-address 192.0.2.32;\n}\n"
@@ -804,6 +808,7 @@ def test_a_subnet_inherits_a_global_or_shared_network_vpn_route(tmp_path: Path) 
 def test_a_global_vpn_route_written_after_the_subnet_still_counts(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
         "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\n"
         "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
         "host site-0 {\nfixed-address 192.0.2.32;\n}\n"
@@ -1184,6 +1189,7 @@ def test_a_hostname_fixed_address_on_the_vpn_host_is_resolved(tmp_path: Path) ->
 def test_uppercase_dhcp_keywords_are_read_for_the_vpn_route(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "dhcp" / "dhcpd.conf").write_text(
+        "OPTION RFC3442-CLASSLESS-STATIC-ROUTES CODE 121 = ARRAY OF INTEGER 8;\n"
         "SUBNET 192.0.2.0 NETMASK 255.255.255.0 {\n"
         "OPTION RFC3442-CLASSLESS-STATIC-ROUTES 24, 198, 51, 100, 192, 0, 2, 32;\n"
         "}\n"
@@ -1329,3 +1335,92 @@ def test_a_value_that_doubles_on_every_pass_is_cut_off_and_treated_as_unresolved
         )
     status, detail = _results(home)[CHECK_RELAYS]  # returns, and does not hang or exhaust memory
     assert status == "fail"
+
+
+def test_a_hidden_nginx_include_is_read_only_when_the_pattern_asks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "nginx/conf/snippets/.disabled.conf", "server {\n    deny all;\n}\n")
+    _write(home, "nginx/conf/nginx.conf", NGINX + "include snippets/*.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(home, "nginx/conf/nginx.conf", NGINX + "include snippets/.disabled.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    _write(
+        home,
+        "nginx/conf/vhosts/.secret/access.conf",
+        "server {\n    deny all;\n}\n",
+    )
+    _write(
+        home,
+        "nginx/conf/vhosts/one/access.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    _write(home, "nginx/conf/nginx.conf", "include vhosts/*/access.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_escaped_nginx_quote_does_not_expose_an_allow(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        'server {\n    set $note "x\\"; allow 198.51.100.0/24; ignored \\"y";\n    deny all;\n}\n',
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        'server {\n    allow 192.0.2.0/24; set $note "x\\"#"; allow 198.51.100.0/24; deny all;\n}\n',
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_ipv6_only_relay_is_not_required_to_trust_an_ipv4_vpn_network(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    for host in ("alpha", "beta"):
+        text = MAIN_CF.replace("HOST", host).replace("inet_protocols = ipv4", "inet_protocols = ipv6")
+        _write(home, f"postfix/{host}/etc/postfix/main.cf", text.replace(", 198.51.100.0/24", ""))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    text = MAIN_CF.replace("HOST", "alpha").replace(", 198.51.100.0/24", "")
+    _write(home, "postfix/alpha/etc/postfix/main.cf", text)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "postfix/alpha" in detail and "198.51.100.0/24" in detail
+
+
+def test_a_classless_route_name_bound_to_another_option_code_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(DHCP4.replace("code 121", "code 249"))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "option 121" in detail
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace("option rfc3442-classless-static-routes code 121 = array of integer 8;\n", "")
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "option 121" in detail
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace(
+            "option rfc3442-classless-static-routes code 121 = array of integer 8;\n",
+            "",
+        )
+        + "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "option 121" in detail
+
+
+def test_a_vpn_gateway_outside_the_client_subnet_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
+        "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\n"
+        "subnet 203.0.113.0 netmask 255.255.255.0 {\n}\n"
+        "host site-0 {\nfixed-address 192.0.2.32;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "203.0.113.0" in detail and "on that subnet" in detail
