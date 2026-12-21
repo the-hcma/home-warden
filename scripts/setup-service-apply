@@ -607,6 +607,7 @@ require_staged_identity() {
 snapshot_dir=""
 stage_frozen=0
 nginx_scan_frozen=()
+nginx_keep_paths=()
 nginx_write_directives=()
 nginx_write_paths=()
 trap cleanup_snapshot EXIT
@@ -775,9 +776,10 @@ ensure_nginx_scratch_directory() {
 }
 
 # freeze_nginx_default_write_paths — create missing scratch write destinations,
-# then freeze the directories that hold them. nginx -T must still write an
-# existing pid or log file, so those files themselves stay mutable. A frozen
-# parent cannot be replaced with a symlink before nginx opens the path.
+# then freeze the directories that hold them. The scratch directory itself stays
+# mutable so health jobs can still create and rename state files there. nginx -T
+# writes through a private mount overlay, so a replaced scratch entry cannot
+# redirect that root write.
 freeze_nginx_default_write_paths() {
   local index=0
   local name=""
@@ -795,7 +797,6 @@ freeze_nginx_default_write_paths() {
     freeze_nginx_write_destination "${nginx_write_directives[index]}" "${nginx_write_paths[index]}"
   done
   freeze_nginx_ancestors "${plan_scratch_dir}"
-  freeze_nginx_path "${plan_scratch_dir}"
   path="${plan_scratch_dir}/logs"
   freeze_nginx_path "${path}"
   for path in "${nginx_write_paths[@]}"; do
@@ -817,6 +818,11 @@ freeze_nginx_path() {
     "${owner_home}" | "${owner_home}/"*) ;;
     *) return 0 ;;
   esac
+  # Scratch stays mutable so health jobs can create and rename state files.
+  # nginx -T covers that directory with a private mount instead of freezing it.
+  if [[ "${path}" == "${plan_scratch_dir}" ]]; then
+    return 0
+  fi
   for frozen in "${nginx_scan_frozen[@]}"; do
     if [[ "${frozen}" == "${path}" ]]; then
       return 0
@@ -996,6 +1002,7 @@ refuse_nginx_module_load() {
       continue
     fi
     seen+=("${file}")
+    nginx_keep_paths+=("${file}")
     if ((${#seen[@]} > 64)); then
       echo "setup-service-apply: nginx include tree is too large to scan" >&2
       exit 2
@@ -1018,6 +1025,10 @@ refuse_nginx_module_load() {
     while IFS= read -r line || [[ -n "${line}" ]]; do
       [[ -z "${line}" ]] && continue
       directive="$(hw_deploy_nginx_unquote "${line%%[[:space:]]*}")"
+      if ! hw_deploy_nginx_execution_ok "${line}"; then
+        echo "setup-service-apply: refusing nginx directive that executes operator code in ${file}" >&2
+        exit 2
+      fi
       if [[ "${directive}" == "load_module" ]]; then
         module_path="${line#"${line%%[[:space:]]*}"}"
         module_path="${module_path#"${module_path%%[![:space:]]*}"}"
@@ -1164,13 +1175,220 @@ refuse_nginx_default_temp_symlink() {
   done
 }
 
+# run_nginx_dump — run nginx -T in a private mount namespace. The scratch
+# directory is replaced for that process only by a root-owned tree: write paths
+# are empty, and config files under scratch are copied from the frozen inode.
+# Health jobs keep writing the live scratch directory.
+run_nginx_dump() {
+  local name=""
+  local path=""
+  local validate_root="${snapshot_dir}/nginx-validate"
+  local -a specs=()
+
+  if ! mkdir -m 700 "${validate_root}"; then
+    echo "setup-service-apply: could not create the nginx validation overlay" >&2
+    return 2
+  fi
+  for name in client_body_temp fastcgi_temp logs proxy_temp scgi_temp uwsgi_temp; do
+    specs+=("dir" "${plan_scratch_dir}/${name}")
+  done
+  if ((${#nginx_write_paths[@]})); then
+    for path in "${nginx_write_paths[@]}"; do
+      case "${path}" in
+        "${plan_scratch_dir}"/*) ;;
+        *)
+          echo "setup-service-apply: nginx write path is outside the scratch directory" >&2
+          return 2
+          ;;
+      esac
+      if [[ -d "${path}" && ! -L "${path}" ]]; then
+        specs+=("dir" "${path}")
+      else
+        specs+=("file" "${path}")
+      fi
+    done
+  fi
+  if ((${#nginx_keep_paths[@]})); then
+    for path in "${nginx_keep_paths[@]}"; do
+      case "${path}" in
+        "${plan_scratch_dir}"/*) specs+=("keep" "${path}") ;;
+      esac
+    done
+  fi
+  case "${plan_home_nginx_conf}" in
+    "${plan_scratch_dir}"/*) specs+=("keep" "${plan_home_nginx_conf}") ;;
+  esac
+  python3 -I - "${nginx_bin}" "${plan_scratch_dir}" "${plan_home_nginx_conf}" \
+    "${validate_root}" "${specs[@]}" <<'PY'
+import os
+import stat
+import subprocess
+import sys
+
+nginx_bin, scratch_dir, conf, overlay_root, *specs = sys.argv[1:]
+if len(specs) % 2 != 0:
+    raise SystemExit("setup-service-apply: nginx overlay spec is invalid")
+write_dirs = set()
+write_files = set()
+keep_files = set()
+index = 0
+while index < len(specs):
+    kind = specs[index]
+    path = specs[index + 1]
+    if kind == "dir":
+        write_dirs.add(path)
+    elif kind == "file":
+        write_files.add(path)
+    elif kind == "keep":
+        keep_files.add(path)
+    else:
+        raise SystemExit("setup-service-apply: nginx overlay spec is invalid")
+    index += 2
+scratch_overlay = os.path.join(overlay_root, "scratch")
+os.makedirs(scratch_overlay, mode=0o755)
+
+
+def rel(path):
+    prefix = scratch_dir.rstrip("/") + "/"
+    if not path.startswith(prefix):
+        raise SystemExit("setup-service-apply: nginx overlay path is outside scratch")
+    relative = path[len(prefix) :]
+    if not relative or relative.startswith("/") or ".." in relative.split("/"):
+        raise SystemExit("setup-service-apply: nginx overlay path is unsafe")
+    return relative
+
+
+def ensure_parent(relative):
+    parent = os.path.dirname(relative)
+    if parent:
+        os.makedirs(os.path.join(scratch_overlay, parent), mode=0o755, exist_ok=True)
+
+
+def covered_by_write_dir(path):
+    for directory in write_dirs:
+        if path == directory or path.startswith(directory.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def open_nofollow(path, directory):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        if directory:
+            flags |= os.O_DIRECTORY
+        return os.open(parts[-1], flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def write_all(fd, payload):
+    view = memoryview(payload)
+    while view:
+        wrote = os.write(fd, view)
+        view = view[wrote:]
+
+
+def copy_keep(path):
+    relative = rel(path)
+    ensure_parent(relative)
+    dest = os.path.join(scratch_overlay, relative)
+    src = open_nofollow(path, False)
+    try:
+        info = os.fstat(src)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("setup-service-apply: nginx config path changed")
+        out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            while True:
+                chunk = os.read(src, 1048576)
+                if not chunk:
+                    break
+                write_all(out, chunk)
+        finally:
+            os.close(out)
+    finally:
+        os.close(src)
+
+
+modules = os.path.join(scratch_dir, "modules")
+try:
+    modules_info = os.lstat(modules)
+except FileNotFoundError:
+    modules_info = None
+if modules_info is not None:
+    if not stat.S_ISLNK(modules_info.st_mode):
+        raise SystemExit("setup-service-apply: refusing nginx modules path")
+    target = os.readlink(modules)
+    if target != "/usr/lib/nginx/modules":
+        raise SystemExit("setup-service-apply: refusing nginx modules alias")
+    os.symlink(target, os.path.join(scratch_overlay, "modules"))
+
+for path in sorted(write_dirs):
+    relative = rel(path)
+    ensure_parent(relative)
+    os.makedirs(os.path.join(scratch_overlay, relative), mode=0o755, exist_ok=True)
+
+for path in sorted(write_files):
+    if covered_by_write_dir(path):
+        continue
+    relative = rel(path)
+    ensure_parent(relative)
+    dest = os.path.join(scratch_overlay, relative)
+    created = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.close(created)
+
+for path in sorted(keep_files):
+    copy_keep(path)
+
+scratch_fd = open_nofollow(scratch_dir, True)
+try:
+    clone_newns = getattr(os, "CLONE_NEWNS", 0x00020000)
+    try:
+        os.unshare(clone_newns)
+    except OSError as exc:
+        message = f"setup-service-apply: could not isolate nginx validation: {exc}"
+        raise SystemExit(message) from exc
+    mounted = subprocess.run(["mount", "--make-rprivate", "/"], check=False)
+    if mounted.returncode != 0:
+        raise SystemExit("setup-service-apply: could not isolate nginx validation")
+    bound = None
+    old_cwd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fchdir(scratch_fd)
+        bound = subprocess.run(["mount", "--bind", scratch_overlay, "."], check=False)
+    finally:
+        os.fchdir(old_cwd)
+        os.close(old_cwd)
+    if bound is None or bound.returncode != 0:
+        raise SystemExit("setup-service-apply: could not mount the nginx validation overlay")
+finally:
+    os.close(scratch_fd)
+
+completed = subprocess.run(
+    [nginx_bin, "-p", f"{scratch_dir}/", "-T", "-c", conf],
+    check=False,
+)
+raise SystemExit(completed.returncode)
+PY
+}
+
 validate_nginx() {
   local dump
 
   refuse_nginx_module_load
   refuse_nginx_default_temp_symlink
   freeze_nginx_default_write_paths
-  if ! dump="$("${nginx_bin}" -p "${plan_scratch_dir}/" -T -c "${plan_home_nginx_conf}")"; then
+  if ! dump="$(run_nginx_dump)"; then
     echo "setup-service-apply: nginx -t failed — refusing to install" >&2
     exit 1
   fi
@@ -1205,32 +1423,148 @@ write_client_pki_secret_presence() {
   fi
 }
 
-# write_stage_result <dest> <content> — write through a root-owned temp and
-# rename over the destination. The temp is mode 600 and owned by the operator
-# before the rename, so the published dump is not world-readable. mv -T refuses
-# to treat the destination as a directory to move into.
+# write_stage_result <dest> <content> — publish into the stage directory through
+# a descriptor opened without following a symlink. Clearing the immutable flag
+# by path and then renaming would let the operator replace deploy-stage first.
 write_stage_result() {
   local -r dest="$1"
   local -r content="$2"
-  local tmp
+  local body=""
+  local name=""
 
-  # The stage directory stays immutable while the snapshot is copied. Root
-  # clears that flag only to publish the result files setup-service reads.
-  chattr -i "${stage_dir}" 2>/dev/null || true
-  chattr -i "${stage_dir}/nginx.dump" 2>/dev/null || true
-  if [[ -L "${stage_dir}" || ! -d "${stage_dir}" ]]; then
-    echo "setup-service-apply: stage directory missing or a symlink" >&2
+  name="${dest##*/}"
+  if [[ "${dest}" != "${stage_dir}/${name}" || -z "${name}" || "${name}" == */* ]]; then
+    echo "setup-service-apply: stage result is outside the stage directory" >&2
     exit 2
   fi
-  tmp="$(mktemp "${snapshot_dir}/result.XXXXXX")"
-  printf '%s' "${content}" >"${tmp}"
-  chmod 600 "${tmp}"
-  chown "${plan_owner}" "${tmp}"
-  mv -fT -- "${tmp}" "${dest}"
-  if [[ -L "${dest}" || ! -f "${dest}" ]]; then
-    echo "setup-service-apply: stage result is not a regular file: ${dest}" >&2
-    exit 2
-  fi
+  # The heredoc is python's program, so the body cannot also arrive on stdin.
+  body="${snapshot_dir}/publish-body"
+  printf '%s' "${content}" >"${body}"
+  python3 -I - "${stage_dir}" "${name}" "${plan_owner}" "${body}" <<'PY'
+import array
+import fcntl
+import os
+import pwd
+import stat
+import sys
+
+stage_dir, name, owner, body = sys.argv[1:]
+with open(body, "rb") as body_file:
+    content = body_file.read()
+immutable_flag = 0x10
+
+
+def ioctl_flags(fd, number):
+    for size in (8, 4):
+        direction = 2 if number == 1 else 1
+        request = (direction << 30) | (size << 16) | (ord("f") << 8) | number
+        buf = array.array("B", b"\0" * size)
+        try:
+            fcntl.ioctl(fd, request, buf, True)
+        except OSError:
+            continue
+        return int.from_bytes(buf.tobytes(), "little"), size
+    return None, 0
+
+
+def set_immutable(fd, enabled):
+    flags, size = ioctl_flags(fd, 1)
+    if flags is None:
+        raise SystemExit("setup-service-apply: could not read the immutable flag")
+    if enabled:
+        flags |= immutable_flag
+    else:
+        flags &= ~immutable_flag
+    request = (1 << 30) | (size << 16) | (ord("f") << 8) | 2
+    buf = array.array("B", flags.to_bytes(size, "little"))
+    fcntl.ioctl(fd, request, buf, True)
+
+
+def open_dir(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return dir_fd
+    except Exception:
+        os.close(dir_fd)
+        raise
+
+
+def write_all(fd, payload):
+    view = memoryview(payload)
+    while view:
+        wrote = os.write(fd, view)
+        view = view[wrote:]
+
+
+def same_inode(left, right):
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+dir_fd = open_dir(stage_dir)
+created = False
+try:
+    dir_info = os.fstat(dir_fd)
+    try:
+        probe = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        set_immutable(dir_fd, False)
+        created = True
+        file_fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    else:
+        try:
+            info = os.fstat(probe)
+            if not stat.S_ISREG(info.st_mode):
+                raise SystemExit("setup-service-apply: stage result is not a regular file")
+            set_immutable(probe, False)
+        finally:
+            os.close(probe)
+        file_fd = os.open(name, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("setup-service-apply: stage result is not a regular file")
+        write_all(file_fd, content)
+        os.fchown(file_fd, pwd.getpwnam(owner).pw_uid, -1)
+        os.fchmod(file_fd, 0o600)
+    finally:
+        os.close(file_fd)
+    if created:
+        set_immutable(dir_fd, True)
+        created = False
+    again = open_dir(stage_dir)
+    try:
+        if not same_inode(dir_info, os.fstat(again)):
+            raise SystemExit("setup-service-apply: stage directory changed while publishing")
+        check = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=again)
+        try:
+            if not stat.S_ISREG(os.fstat(check).st_mode):
+                raise SystemExit("setup-service-apply: stage result is not a regular file")
+        finally:
+            os.close(check)
+    finally:
+        os.close(again)
+finally:
+    if created:
+        try:
+            set_immutable(dir_fd, True)
+        except OSError:
+            pass
+    os.close(dir_fd)
+PY
 }
 
 write_preview_conf_path() {
@@ -1406,6 +1740,146 @@ freeze_grant_paths() {
   freeze_nginx_ancestors "${plan_scratch_dir}"
 }
 
+# apply_grant_metadata <mode> <path>... — change group and mode on the inode
+# reached by an O_NOFOLLOW walk. A path replaced after the symlink check cannot
+# redirect the change onto another file.
+apply_grant_metadata() {
+  local -r mode_spec="$1"
+  shift
+  python3 -I - "${plan_service_group}" "${mode_spec}" "$@" <<'PY'
+import grp
+import os
+import stat
+import sys
+
+group, mode_spec, *paths = sys.argv[1:]
+gid = grp.getgrnam(group).gr_gid
+
+
+def apply_mode(mode, spec):
+    if spec == "g=x":
+        # chmod g=x clears the setgid bit as well as the other group bits.
+        return (mode & ~0o2070) | 0o010
+    if spec == "g+rx":
+        return mode | 0o050
+    if spec == "g+rwxs":
+        return mode | 0o2070
+    if spec == "g+rw":
+        return mode | 0o060
+    raise SystemExit(f"setup-service-apply: unknown grant mode {spec}")
+
+
+def open_nofollow(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        return os.open(parts[-1], flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+for path in paths:
+    fd = open_nofollow(path)
+    try:
+        info = os.fstat(fd)
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise SystemExit(f"setup-service-apply: grant path is not a file or directory: {path}")
+        os.fchown(fd, -1, gid)
+        os.fchmod(fd, apply_mode(info.st_mode, mode_spec))
+    finally:
+        os.close(fd)
+PY
+}
+
+# apply_grant_tree <mode> <path>... — same inode change, walking a certificate
+# tree without following symlinks. Certbot live names stay links into archive.
+apply_grant_tree() {
+  local -r mode_spec="$1"
+  shift
+  python3 -I - "${plan_service_group}" "${mode_spec}" "$@" <<'PY'
+import errno
+import grp
+import os
+import stat
+import sys
+
+group, mode_spec, *roots = sys.argv[1:]
+gid = grp.getgrnam(group).gr_gid
+
+
+def apply_mode(mode, spec):
+    if spec != "g+rX,o-rwx":
+        raise SystemExit(f"setup-service-apply: unknown grant mode {spec}")
+    updated = (mode | 0o040) & ~0o007
+    if stat.S_ISDIR(mode) or mode & 0o111:
+        updated |= 0o010
+    return updated
+
+
+def names_of(dir_fd):
+    old = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fchdir(dir_fd)
+        return os.listdir(".")
+    finally:
+        os.fchdir(old)
+        os.close(old)
+
+
+def walk_fd(fd):
+    info = os.fstat(fd)
+    if stat.S_ISLNK(info.st_mode):
+        return
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise SystemExit("setup-service-apply: grant path is not a file or directory")
+    os.fchown(fd, -1, gid)
+    os.fchmod(fd, apply_mode(info.st_mode, mode_spec))
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    for name in names_of(fd):
+        try:
+            child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                continue
+            raise
+        try:
+            walk_fd(child)
+        finally:
+            os.close(child)
+
+
+def open_nofollow(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+for root in roots:
+    root_fd = open_nofollow(root)
+    try:
+        walk_fd(root_fd)
+    finally:
+        os.close(root_fd)
+PY
+}
+
 grant_service_access() {
   local path
   local -a cert_paths=()
@@ -1416,7 +1890,8 @@ grant_service_access() {
     return 0
   fi
   # Freeze the parents so a rename cannot swap a directory between the
-  # symlink check and chgrp/chmod. The directories themselves stay mutable.
+  # symlink check and the ownership change. The directories themselves stay
+  # mutable.
   freeze_grant_paths
   if ! hw_deploy_cert_tree_ok "${plan_conf_dir}/certs"; then
     echo "setup-service-apply: refusing certificate symlink that leaves the certificate directory" >&2
@@ -1433,27 +1908,25 @@ grant_service_access() {
   done
   require_symlink_free "${plan_conf_dir}" "conf directory"
   require_symlink_free "${plan_scratch_dir}" "scratch directory"
-  chgrp --no-dereference "${plan_service_group}" "${plan_conf_dir}" "${plan_scratch_dir}"
-  chmod --no-dereference g=x "${plan_conf_dir}" "${plan_scratch_dir}"
-  # Freeze the directories only after their own metadata is set. A frozen
-  # directory still allows chmod and chgrp of the entries already inside it.
+  # Change the verified inodes. The directories stay mutable so a health job
+  # can still create a state file in scratch while this grant runs.
+  apply_grant_metadata "g=x" "${plan_conf_dir}" "${plan_scratch_dir}"
+  # Conf can be frozen after its own metadata is set. Scratch stays mutable:
+  # health jobs create and rename state files there during the grant.
   freeze_nginx_path "${plan_conf_dir}"
-  freeze_nginx_path "${plan_scratch_dir}"
   if [[ -L "${plan_conf_dir}/certs" ]]; then
     echo "setup-service-apply: refusing symlink certificate directory" >&2
     exit 2
   fi
   if [[ -d "${plan_conf_dir}/certs" ]]; then
     require_symlink_free "${plan_conf_dir}/certs" "certificate directory"
-    chgrp --no-dereference "${plan_service_group}" "${plan_conf_dir}/certs"
-    chmod --no-dereference g+rx "${plan_conf_dir}/certs"
+    apply_grant_metadata "g+rx" "${plan_conf_dir}/certs"
   fi
   if ((${#cert_paths[@]})); then
     for path in "${cert_paths[@]}"; do
       require_symlink_free "${path}" "certificate directory"
     done
-    chgrp -R --no-dereference "${plan_service_group}" "${cert_paths[@]}"
-    chmod -R --no-dereference g+rX,o-rwx "${cert_paths[@]}"
+    apply_grant_tree "g+rX,o-rwx" "${cert_paths[@]}"
   fi
   for path in logs client_body_temp fastcgi_temp proxy_temp scgi_temp uwsgi_temp; do
     if [[ -L "${plan_scratch_dir}/${path}" ]]; then
@@ -1477,15 +1950,13 @@ grant_service_access() {
     for path in "${writable_dirs[@]}"; do
       require_symlink_free "${path}" "scratch directory"
     done
-    chgrp --no-dereference "${plan_service_group}" "${writable_dirs[@]}"
-    chmod --no-dereference g+rwxs "${writable_dirs[@]}"
+    apply_grant_metadata "g+rwxs" "${writable_dirs[@]}"
   fi
   if ((${#writable_files[@]})); then
     for path in "${writable_files[@]}"; do
       require_symlink_free "${path}" "scratch file"
     done
-    chgrp --no-dereference "${plan_service_group}" "${writable_files[@]}"
-    chmod --no-dereference g+rw "${writable_files[@]}"
+    apply_grant_metadata "g+rw" "${writable_files[@]}"
   fi
   thaw_nginx_scan
 }

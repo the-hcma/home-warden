@@ -469,6 +469,21 @@ hw_deploy_nginx_each_statement() {
   [[ -z "${trimmed}" ]] || return 1
 }
 
+# hw_deploy_nginx_execution_ok <statement> — 0 when the statement does not load
+# or run operator-controlled code. A root-owned Perl, Lua, or JavaScript module
+# can still execute a file the operator wrote, including during nginx -T.
+hw_deploy_nginx_execution_ok() {
+  local -r statement="${1:-}"
+  local directive=""
+
+  directive="$(hw_deploy_nginx_unquote "${statement%%[[:space:]]*}")"
+  case "${directive}" in
+    perl | perl_modules | perl_require | perl_set) return 1 ;;
+    js_* | lua_* | *_by_lua | *_by_lua_block | *_by_lua_file) return 1 ;;
+  esac
+  return 0
+}
+
 # hw_deploy_nginx_include_path <include> <main-conf> — print the absolute path
 # nginx opens for an include. A relative include, including one written inside
 # an included file, resolves from the directory of the main configuration file.
@@ -509,12 +524,27 @@ hw_deploy_nginx_include_readable() {
   [[ -r "${path}" ]]
 }
 
+# hw_deploy_nginx_module_name_ok <basename> — 0 when the module is not a Perl,
+# Lua, or JavaScript module. Those modules run operator-controlled code even
+# when the shared object itself is root-owned.
+hw_deploy_nginx_module_name_ok() {
+  local -r base="${1:-}"
+
+  [[ -n "${base}" ]] || return 1
+  case "${base}" in
+    *lua* | *njs* | *perl* | *_js_module.so) return 1 ;;
+  esac
+  return 0
+}
+
 # hw_deploy_nginx_module_ok <path> <scratch-dir> — 0 when a load_module path
 # resolves to a root-owned module under /usr/lib/nginx/modules. A relative path
-# resolves against the nginx prefix, which is the scratch directory.
+# resolves against the nginx prefix, which is the scratch directory. Perl, Lua,
+# and JavaScript modules are refused even when that file check passes.
 hw_deploy_nginx_module_ok() {
   local path="${1:-}"
   local -r scratch_dir="${2:-}"
+  local base=""
 
   path="$(hw_deploy_nginx_unquote "${path}")"
   [[ -n "${path}" ]] || return 1
@@ -522,6 +552,8 @@ hw_deploy_nginx_module_ok() {
   if [[ "${path}" != /* ]]; then
     path="${scratch_dir}/${path}"
   fi
+  base="${path##*/}"
+  hw_deploy_nginx_module_name_ok "${base}" || return 1
   hw_deploy_protected_file_ok "${path}" /usr/lib/nginx/modules
 }
 

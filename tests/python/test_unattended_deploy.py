@@ -1114,6 +1114,28 @@ def test_nginx_include_must_be_readable_by_the_operator(tmp_path: Path) -> None:
             hidden.chmod(0o644)
 
 
+def test_nginx_execution_directives_and_script_modules_are_refused() -> None:
+    refused = (
+        "perl_require /tmp/operator.pl",
+        "js_import main.js",
+        "content_by_lua_block {}",
+        "access_by_lua_file /tmp/operator.lua",
+    )
+    for statement in refused:
+        assert bash(f"hw_deploy_nginx_execution_ok {statement!r}").returncode != 0
+    assert bash("hw_deploy_nginx_execution_ok 'worker_processes 1'").returncode == 0
+    refused_modules = (
+        "ngx_http_perl_module.so",
+        "ngx_http_lua_module.so",
+        "ngx_http_js_module.so",
+        "ngx_stream_js_module.so",
+    )
+    for name in refused_modules:
+        assert bash(f"hw_deploy_nginx_module_name_ok {name!r}").returncode != 0
+        assert bash(f"hw_deploy_nginx_module_ok /usr/lib/nginx/modules/{name} /tmp").returncode != 0
+    assert bash("hw_deploy_nginx_module_name_ok ngx_http_ssl_module.so").returncode == 0
+
+
 def test_protected_nginx_files_refuse_a_user_owned_or_foreign_path(tmp_path: Path) -> None:
     base = Path(os.path.realpath(tmp_path))
     owned = base / "module.so"
@@ -1328,9 +1350,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "home-warden-deploy.lock" in helper
     assert "home-warden-nginx-activation" in helper
     assert 'sha256sum "${snapshot_dir}/nginx.dump"' in helper
-    assert 'chmod 600 "${tmp}"' in helper
-    assert "chgrp --no-dereference" in helper
-    assert "chmod --no-dereference" in helper
+    assert "apply_grant_metadata" in helper
+    assert "apply_grant_tree" in helper
+    assert "os.O_NOFOLLOW" in helper
+    assert "os.fchown" in helper
+    assert 'freeze_nginx_path "${plan_scratch_dir}"' not in helper
     assert "@@STAGE_PATH_FILE@@" in helper
     assert "marker_value scratch_dir" in helper
     assert "plan scratch dir does not match the install marker" in helper
@@ -1384,7 +1408,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "pdns_zones_yaml=${pdns_zones_yaml}" in setup
     assert "could not clear a leftover immutable deploy stage" in setup
     assert "refusing a command in" in helper
-    assert "mv -fT" in helper
+    assert "run_nginx_dump" in helper
     assert 'chmod 644 "${dest}"' not in helper
     assert "chattr +i" in helper
     assert "nginx config changed after the staged drop-ins were rendered" in helper
@@ -1423,7 +1447,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "freeze_nginx_write_destination" in helper
     assert "record_nginx_write_path" in helper
     assert helper.index("refuse_nginx_default_temp_symlink\n  freeze_nginx_default_write_paths") < helper.index(
-        '"${nginx_bin}" -p "${plan_scratch_dir}/" -T -c "${plan_home_nginx_conf}"'
+        'dump="$(run_nginx_dump)"'
     )
     assert helper.index("freeze_nginx_default_write_paths\n  if ! dump=") < helper.index(
         "thaw_nginx_scan\n  hw_fix_nginx_pid_ownership"
