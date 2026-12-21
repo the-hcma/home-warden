@@ -459,10 +459,12 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     owner_home = str(Path(os.path.realpath(tmp_path)) / "example-operator")
     scratch = f"{owner_home}/scratch/home-warden"
     Path(scratch).mkdir(parents=True)
+    unset_environment = "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n"
     certbot = _write(
         tmp_path / "certbot.service",
         "[Service]\nUser=example-operator\n"
-        "ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n",
+        "ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n"
+        f"{unset_environment}",
     )
     assert (
         bash(
@@ -486,7 +488,20 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     heal = _write(
         tmp_path / "heal.service",
         "[Service]\nUser=example-operator\n"
-        "ExecStopPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n",
+        "ExecStopPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n"
+        f"{unset_environment}",
+    )
+    bare_hook = _write(
+        tmp_path / "bare-hook.service",
+        "[Service]\nUser=example-operator\n"
+        "ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_privilege_ok "
+            f'"{bare_hook}" /etc/systemd/system/home-warden-certbot.service "{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
     )
     assert (
         bash(
@@ -760,11 +775,17 @@ def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Pa
     assert bash(f'hw_deploy_nginx_write_path_ok "pid {scratch}/nginx.pid" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "error_log logs/error.log" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "access_log off" "{scratch}"').returncode == 0
+    assert bash(f'hw_deploy_nginx_write_path_ok "pid off" "{scratch}"').returncode == 0
+    assert bash(f'hw_deploy_nginx_write_path_ok "error_log off" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "worker_processes 1" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "pid /etc/nginx.pid" "{scratch}"').returncode != 0
     assert bash(f'hw_deploy_nginx_write_path_ok "pid {scratch}/../nginx.pid" "{scratch}"').returncode != 0
     target = Path(os.path.realpath(tmp_path)) / "outside"
     target.write_text("keep\n")
+    (scratch / "off").symlink_to(target)
+    assert bash(f'hw_deploy_nginx_write_path_ok "pid off" "{scratch}"').returncode != 0
+    assert bash(f'hw_deploy_nginx_write_path_ok "error_log off" "{scratch}"').returncode != 0
+    (scratch / "off").unlink()
     (scratch / "nginx.pid").symlink_to(target)
     assert bash(f'hw_deploy_nginx_write_path_ok "pid {scratch}/nginx.pid" "{scratch}"').returncode != 0
     assert bash(f'hw_deploy_nginx_write_path_ok "client_body_temp_path client_body_temp" "{scratch}"').returncode == 0
@@ -1036,6 +1057,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "hw_deploy_copy_regular" in helper
     assert "umask 022" in helper
     assert "require_staged_identity" in helper
+    assert "check_staged_list_line" in helper
+    assert "Validate the whole snapshot before the first install or removal." in helper
+    stage = STAGE_LIB.read_text()
+    assert "UnsetEnvironment" in stage
+    assert 'if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then' in stage
     assert "require_logrotate_file" in helper
     assert "refusing nginx load_module" in helper
     assert "hw_deploy_nginx_module_ok" in helper

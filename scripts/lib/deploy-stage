@@ -474,9 +474,19 @@ hw_deploy_nginx_write_path_ok() {
   rest="${statement#"${statement%%[[:space:]]*}"}"
   rest="${rest#"${rest%%[![:space:]]*}"}"
   path="$(hw_deploy_nginx_unquote "${rest%%[[:space:]]*}")"
-  case "${path}" in
-    "" | off | stderr | memory:* | syslog:*) return 0 ;;
-  esac
+  # off disables access_log only. On nginx 1.28, pid off and error_log off name a file.
+  if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then
+    return 0
+  fi
+  if [[ "${directive}" == "error_log" ]]; then
+    case "${path}" in
+      stderr | memory:* | syslog:*) return 0 ;;
+    esac
+  fi
+  if [[ "${directive}" == "access_log" && "${path}" == syslog:* ]]; then
+    return 0
+  fi
+  [[ -n "${path}" ]] || return 1
   if [[ "${path}" != /* ]]; then
     path="${scratch_dir}/${path}"
   fi
@@ -881,7 +891,7 @@ hw_deploy_unit_keys_ok() {
       allowed+=" ProtectHome ProtectSystem ReadWritePaths Requires Restart RestartSec"
       allowed+=" RestrictAddressFamilies StandardError StandardOutput StartLimitBurst"
       allowed+=" StartLimitIntervalSec SupplementaryGroups TimeoutStartSec TimeoutStopSec"
-      allowed+=" Type User WantedBy Wants WorkingDirectory "
+      allowed+=" Type UnsetEnvironment User WantedBy Wants WorkingDirectory "
       ;;
     *.socket)
       allowed=" Accept ConditionHost Description Documentation FreeBind ListenStream Service WantedBy "
@@ -923,6 +933,8 @@ hw_deploy_unit_privilege_ok() {
   local key=""
   local line=""
   local privileged=0
+  local privileged_hook=0
+  local unset_environment=""
   local value=""
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
@@ -956,6 +968,7 @@ hw_deploy_unit_privilege_ok() {
           if [[ "${command}" == "/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service" ]] &&
             { [[ "${dest}" == "/etc/systemd/system/home-warden-certbot.service" && "${key}" == "ExecStartPost" ]] ||
               [[ "${dest}" == "/etc/systemd/system/home-warden-catalog-heal.service" && "${key}" == "ExecStopPost" ]]; }; then
+            privileged_hook=1
             continue
           fi
           return 1
@@ -995,6 +1008,15 @@ hw_deploy_unit_privilege_ok() {
         [[ "${dest}" == "/etc/systemd/system/home-warden-healthcheck.service" &&
           "${value}" == "systemd-journal" ]] || return 1
         ;;
+      UnsetEnvironment)
+        case "${dest}" in
+          /etc/systemd/system/home-warden-certbot.service | \
+            /etc/systemd/system/home-warden-catalog-heal.service) ;;
+          *) return 1 ;;
+        esac
+        [[ "${value}" == "BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS" ]] || return 1
+        unset_environment="${value}"
+        ;;
       AmbientCapabilities | BindPaths | BindReadOnlyPaths | CapabilityBoundingSet | LoadCredentialEncrypted | PAMName | RootDirectory | RootImage | SetCredential)
         if [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" ]]; then
           case "${key}" in
@@ -1005,6 +1027,10 @@ hw_deploy_unit_privilege_ok() {
         ;;
     esac
   done <"${file}"
+  # UnsetEnvironment is applied after EnvironmentFile, so the root hook cannot inherit LD_PRELOAD.
+  if ((privileged_hook)); then
+    [[ "${unset_environment}" == "BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS" ]] || return 1
+  fi
   return 0
 }
 

@@ -58,6 +58,8 @@ ExecStart=@@REPO_DIR@@/scripts/catalog-heal --apply-cert
 # it would skip reloading a genuinely renewed cert whenever anything else
 # in the catalog also needed attention. ExecStopPost always runs.
 ExecStopPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service
+# The privileged hook inherits the unit environment. Drop loader and shell startup variables after EnvironmentFile.
+UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS
 # Baseline hardening (home-warden#225). Alerts use Python SMTP, not setgid sendmail.
 # ReadWritePaths covers CONF_DIR and SCRATCH_DIR when an operator places either under /etc
 # (ProtectSystem=full). A CERTBOT_CONFIG_DIR override outside CONF_DIR needs a drop-in of its own.

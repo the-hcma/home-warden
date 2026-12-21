@@ -957,6 +957,41 @@ write_preview_conf_path() {
   chmod 644 "${preview_path_file}"
 }
 
+# check_staged_list_line <line> — refuse a list record before any /etc write.
+check_staged_list_line() {
+  local -r line="$1"
+  local action=""
+  local dest=""
+  local name=""
+  local parsed=""
+  local src=""
+
+  if ! parsed="$(hw_deploy_parse_list_line "${line}")"; then
+    echo "setup-service-apply: refusing stage list line" >&2
+    exit 2
+  fi
+  IFS=$'\t' read -r action _ dest name <<<"${parsed}"
+  if [[ -L "${dest}" ]]; then
+    echo "setup-service-apply: refusing symlink destination ${dest}" >&2
+    exit 2
+  fi
+  case "${action}" in
+    remove) ;;
+    install)
+      src="${snapshot_dir}/files/${name}"
+      if [[ ! -f "${src}" || -L "${src}" ]]; then
+        echo "setup-service-apply: staged file missing: ${src}" >&2
+        exit 2
+      fi
+      require_staged_identity "${dest}" "${src}"
+      ;;
+    *)
+      echo "setup-service-apply: unknown stage action ${action}" >&2
+      exit 2
+      ;;
+  esac
+}
+
 install_staged_files() {
   local action=""
   local dest=""
@@ -966,6 +1001,12 @@ install_staged_files() {
   local src=""
   local tmp=""
   local -r list="${snapshot_dir}/install.list"
+
+  # Validate the whole snapshot before the first install or removal.
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ -n "${line}" ]] || continue
+    check_staged_list_line "${line}"
+  done <"${list}"
 
   while IFS= read -r line || [[ -n "${line}" ]]; do
     [[ -n "${line}" ]] || continue
