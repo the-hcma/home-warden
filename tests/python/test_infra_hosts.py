@@ -1910,3 +1910,122 @@ def test_a_globally_routed_vpn_prefix_may_be_trusted_exactly_but_not_widened(tmp
         )
     status, detail = _results(home)[CHECK_RELAYS]
     assert status == "fail" and "public address space" in detail
+
+
+def _remove_tree(path: Path) -> None:
+    for child in sorted(path.rglob("*"), reverse=True):
+        if child.is_file() or child.is_symlink():
+            child.unlink()
+        elif child.is_dir():
+            child.rmdir()
+    path.rmdir()
+
+
+def test_an_escaped_nginx_newline_before_a_semicolon_keeps_the_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    set $note x\\\n; deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_brace_inside_an_nginx_token_does_not_invent_an_allow(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "http {\n    log_format example x} allow 198.51.100.0/24;\n    deny all;\n    server {\n    }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    set $note x}#; deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_wildcard_nginx_include_that_matches_a_directory_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    snippets = home / "nginx" / "conf" / "snippets"
+    snippets.mkdir()
+    (snippets / "broken.conf").mkdir()
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n"
+        "    include snippets/*.conf;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "snippets/*.conf" in detail and "cannot be read" in detail
+
+
+def test_a_dangling_openvpn_server_root_fails_both_vpn_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    root = home / "openvpn-clients-servers"
+    _remove_tree(root)
+    root.symlink_to("missing-openvpn")
+    results = _results(home)
+    for check in (CHECK_VPN, CHECK_VPN_NETWORKS):
+        status, detail = results[check]
+        assert status == "fail" and "openvpn-clients-servers" in detail and "cannot be listed" in detail
+
+
+def test_nginx_include_matching_loads_fnmatch_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes.util
+
+    from app.infra_hosts import _nginx_fnmatch, _nginx_name_matches
+
+    _nginx_fnmatch.cache_clear()
+    calls = {"count": 0}
+    real = ctypes.util.find_library
+
+    def counted(name: str) -> str | None:
+        calls["count"] += 1
+        return real(name)
+
+    monkeypatch.setattr(ctypes.util, "find_library", counted)
+    assert _nginx_name_matches("a.conf", "*.conf")
+    assert _nginx_name_matches("b.conf", "*.conf")
+    assert calls["count"] == 1
+
+
+def test_a_dangling_postfix_symlink_fails_the_vpn_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    main_cf = home / "postfix" / "alpha" / "etc" / "postfix" / "main.cf"
+    main_cf.unlink()
+    main_cf.symlink_to("missing-main.cf")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "main.cf" in detail and "cannot be examined" in detail
+
+    home = _home(tmp_path / "host")
+    host = home / "postfix" / "alpha"
+    _remove_tree(host)
+    host.symlink_to("missing-alpha")
+    results = _results(home)
+    assert results[CHECK_VPN_NETWORKS][0] == "fail" and "postfix/alpha" in results[CHECK_VPN_NETWORKS][1]
+    assert results[CHECK_RELAYS][0] == "fail" and "postfix/alpha" in results[CHECK_RELAYS][1]
+
+    home = _home(tmp_path / "root")
+    root = home / "postfix"
+    _remove_tree(root)
+    root.symlink_to("missing-postfix")
+    results = _results(home)
+    assert results[CHECK_VPN_NETWORKS][0] == "fail" and "postfix cannot be listed" in results[CHECK_VPN_NETWORKS][1]
+    assert results[CHECK_RELAYS][0] == "fail" and "postfix cannot be listed" in results[CHECK_RELAYS][1]
+
+
+def test_a_stream_deny_inherited_by_a_stream_server_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        NGINX + "stream {\n    deny all;\n    server {\n        listen 853;\n    }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
