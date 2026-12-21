@@ -1003,6 +1003,35 @@ def test_a_less_specific_overlapping_route_does_not_fail_the_vpn_check(tmp_path:
     assert status == "ok", detail
 
 
+def test_an_extra_dhcp_brace_fails_the_vpn_route_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(DHCP4 + "}\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "unbalanced" in detail
+
+
+def test_complementary_vpn_routes_via_the_vpn_host_pass(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace(
+            "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;",
+            "option rfc3442-classless-static-routes 25, 198, 51, 100, 0, 192, 0, 2, 32, "
+            "25, 198, 51, 100, 128, 192, 0, 2, 32;",
+        )
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_non_ascii_digit_in_a_vpn_route_list_fails_the_check(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        DHCP4.replace("24, 198, 51, 100, 192, 0, 2, 32", "24, 198, 51, 100, 192, 0, 2, 3²")
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "RFC 3442" in detail
+
+
 def test_a_path_under_an_unsearchable_directory_exists_as_far_as_the_check_is_concerned(tmp_path: Path) -> None:
     import os
 

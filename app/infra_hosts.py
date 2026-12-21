@@ -349,7 +349,9 @@ def _dhcp_vpn_scopes(
                 addresses.setdefault(host_name, set())
             continue
         if terminator == "}":
-            kind = stack.pop() if stack else ""
+            if not stack:
+                return [], {}, "dhcp/dhcpd.conf has unbalanced braces, so the VPN routes are not checked"
+            kind = stack.pop()
             if kind == "subnet":
                 pending.append((subnet_name, subnet_routes if subnet_seen else None, subnet_shared))
                 subnet_name = ""
@@ -822,7 +824,7 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
 def _classless_routes(value: str) -> list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]] | None:
     """RFC 3442 routes in an option-121 value, or None when the list is not a complete set of routes."""
     parts = [part.strip() for part in value.split(",")]
-    if not parts or any(not part.isdigit() for part in parts):
+    if not parts or any(not part.isascii() or not part.isdigit() for part in parts):
         return None
     numbers = [int(part) for part in parts]
     if any(number > 255 for number in numbers):
@@ -987,17 +989,33 @@ def _vpn_route_problem(
     routes: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address]],
     gateways: set[str],
 ) -> str | None:
-    """Why DHCP does not send `network` to one of `gateways`, or None when the longest matching routes do."""
+    """Why DHCP does not send `network` to one of `gateways`, or None when the longest matching routes do.
+    Several routes may cover the network together. The default route does not count."""
     overlapping = [(route, gateway) for route, gateway in routes if route.prefixlen > 0 and route.overlaps(network)]
-    covering = [(route, gateway) for route, gateway in overlapping if network.subnet_of(route)]
-    if not covering:
-        return f"has no classless route for VPN network {network}"
-    best = max(route.prefixlen for route, _ in covering)
-    used = [gateway for route, gateway in covering if route.prefixlen == best]
-    used += [gateway for route, gateway in overlapping if route.prefixlen > best]
-    wrong = sorted({str(gateway) for gateway in used if str(gateway) not in gateways})
+    pending: list[ipaddress.IPv4Network] = [network]
+    wrong: set[str] = set()
+    for prefix in sorted({route.prefixlen for route, _gateway in overlapping}, reverse=True):
+        for route, gateway in overlapping:
+            if route.prefixlen != prefix or not pending:
+                continue
+            kept: list[ipaddress.IPv4Network] = []
+            hit = False
+            for part in pending:
+                if not part.overlaps(route):
+                    kept.append(part)
+                    continue
+                hit = True
+                if part.subnet_of(route):
+                    continue
+                kept.extend(part.address_exclude(route))
+            if hit and str(gateway) not in gateways:
+                wrong.add(str(gateway))
+            pending = kept
     if wrong:
-        return f"routes VPN network {network} via {', '.join(wrong)}, not a fixed-address of the VPN host"
+        names = ", ".join(sorted(wrong))
+        return f"routes VPN network {network} via {names}, not a fixed-address of the VPN host"
+    if pending:
+        return f"has no classless route for VPN network {network}"
     return None
 
 
