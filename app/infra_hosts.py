@@ -22,12 +22,15 @@ a host is adding a directory.
   a `hosts/<host>/` directory (none of those relays is not a failure: `relays-agree` skips the same absence), and by the
   recursor's `allow_from`. nginx rules are read in order, so a `deny all` before
   an `allow` does not count that allow. A server list is not required when every location defines its own access
-  rules and a prefix `location /` covers every URI, because nginx then never applies the server list. Each IPv4 VPN
-  network is also a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of the host named
-  by `server-at-<host>/`. A subnet inherits that option from its
-  `shared-network`, or from the global declaration, when it does not set one, wherever that declaration sits. A
-  commented nginx line is not an allow. A relative nginx `include` is resolved from `nginx/conf` and read in the block
-  that includes it; an include outside the checkout is left alone.
+  rules and a prefix `location /` covers every URI, because nginx then never applies the server list. Access rules
+  are applied after the enclosing block has been read, so a parent `deny` written after a child still restricts that
+  child, and a child with no access rules of its own inherits the parent's finished list. A Unix-socket `allow` or
+  `deny` replaces the inherited list even when it is the only rule in the block. Each IPv4 VPN network is also a DHCP
+  classless static route (option 121) in every subnet, via a `fixed-address` of the host named by `server-at-<host>/`.
+  A subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set one,
+  wherever that declaration sits. A commented nginx line is not an allow. A relative nginx `include` is resolved from
+  `nginx/conf` and read in the block that includes it; an include outside the checkout is left alone. A wildcard
+  include whose directory cannot be listed fails the check.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
@@ -41,6 +44,7 @@ offline.
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -416,6 +420,43 @@ def _exists(path: Path) -> bool:
     return True
 
 
+def _nginx_collect_lists(
+    block: dict[str, object],
+    inherited: list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]],
+    lists: list[tuple[str, list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]]]],
+) -> None:
+    """Record each server, location and limit_except whose finished access list contains a deny.
+    A block with its own rules, including a Unix-socket rule, does not inherit. A server list is left out when
+    every location defines its own rules and one of them matches every URI."""
+    rules = block.get("rules")
+    source: list[object] = list(rules) if block.get("own") is True and isinstance(rules, list) else list(inherited)
+    effective: list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]] = []
+    for item in source:
+        if (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and (item[1] is None or isinstance(item[1], ipaddress.IPv4Network | ipaddress.IPv6Network))
+        ):
+            effective.append((item[0], item[1]))
+    locations = block.get("locations")
+    replaced = (
+        block.get("kind") == "server"
+        and block.get("covers_all") is True
+        and isinstance(locations, int)
+        and locations > 0
+        and locations == block.get("own_locations")
+    )
+    if block.get("kind") in {"limit_except", "location", "server"} and not replaced:
+        if any(action == "deny" for action, _ in effective):
+            lists.append((str(block.get("where") or ""), effective))
+    children = block.get("children")
+    if isinstance(children, list):
+        for child in children:
+            if isinstance(child, dict):
+                _nginx_collect_lists(child, effective, lists)
+
+
 def _nginx_deny_lists(
     home_dir: Path,
 ) -> tuple[
@@ -423,7 +464,8 @@ def _nginx_deny_lists(
     list[str],
 ]:
     """Every nginx block that contains a deny, as (where, rules in order).
-    A rule is `allow` or `deny`, and its network is None for `all`. Problems name a file that cannot be read."""
+    A rule is `allow` or `deny`, and its network is None for `all`. Problems name a file that cannot be read.
+    Inheritance is resolved after each block is complete, so a parent rule written after a child still applies."""
     root = home_dir / "nginx" / "conf" / "nginx.conf"
     prefix = root.parent
     lists: list[tuple[str, list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]]]] = []
@@ -460,26 +502,32 @@ def _nginx_deny_lists(
                     _nginx_include(home_dir, prefix, path, included, blocks, active, walk, problems)
                 if statement.endswith("{"):
                     kind = statement[:-1].split()[0] if statement[:-1].split() else ""
-                    blocks.append(
-                        {
-                            "rules": [],
-                            "own": False,
-                            "line": 0,
-                            "kind": kind,
-                            "header": statement,
-                            "locations": 0,
-                            "own_locations": 0,
-                            "covers_all": False,
-                        }
-                    )
+                    block: dict[str, object] = {
+                        "children": [],
+                        "rules": [],
+                        "own": False,
+                        "line": 0,
+                        "kind": kind,
+                        "header": statement,
+                        "locations": 0,
+                        "own_locations": 0,
+                        "covers_all": False,
+                        "where": "",
+                    }
+                    if blocks:
+                        children = blocks[-1].get("children")
+                        if isinstance(children, list):
+                            children.append(block)
+                    blocks.append(block)
                 elif statement == "}":
-                    if not blocks:
+                    if len(blocks) < 2:
                         problems.append(
                             f"{_relative(path, home_dir)} line {start}: extra '}}', so its allow lists are not checked"
                         )
                         active.remove(resolved)
                         return
                     block = blocks.pop()
+                    block["where"] = f"{_relative(path, home_dir)} line {block['line'] or start}"
                     if block.get("kind") == "location" and blocks and blocks[-1].get("kind") == "server":
                         parent = blocks[-1]
                         locations = parent.get("locations")
@@ -489,19 +537,6 @@ def _nginx_deny_lists(
                             parent["own_locations"] = (own_locations if isinstance(own_locations, int) else 0) + 1
                         if _nginx_location_covers_all(str(block.get("header") or "")):
                             parent["covers_all"] = True
-                    if block.get("kind") in {"limit_except", "location", "server"}:
-                        locations = block.get("locations")
-                        replaced = (
-                            block.get("kind") == "server"
-                            and block.get("covers_all") is True
-                            and isinstance(locations, int)
-                            and locations > 0
-                            and locations == block.get("own_locations")
-                        )
-                        rules = None if replaced else _nginx_effective_rules(block, blocks)
-                        if rules is not None:
-                            where = f"{_relative(path, home_dir)} line {block['line'] or start}"
-                            lists.append((where, rules))
                 elif words[:1] in (["allow"], ["deny"]) and statement.endswith(";"):
                     if not blocks:
                         problems.append(f"{_relative(path, home_dir)} line {start}: access rule outside a block")
@@ -512,6 +547,9 @@ def _nginx_deny_lists(
                     if token == "all":
                         network = None
                     elif token == "unix:" or token.startswith("unix:"):
+                        blocks[-1]["own"] = True
+                        if not blocks[-1]["line"]:
+                            blocks[-1]["line"] = start
                         continue
                     else:
                         try:
@@ -534,10 +572,19 @@ def _nginx_deny_lists(
     if not _exists(root):
         problems.append("nginx/conf/nginx.conf does not exist")
         return [], problems
-    blocks: list[dict[str, object]] = [{"rules": [], "own": False, "line": 0, "kind": ""}]
+    root_block: dict[str, object] = {
+        "children": [],
+        "rules": [],
+        "own": False,
+        "line": 0,
+        "kind": "",
+    }
+    blocks: list[dict[str, object]] = [root_block]
     walk(root, blocks, set())
     if len(blocks) != 1:
         problems.append("nginx/conf/nginx.conf has unbalanced braces, so its allow lists are not checked")
+        return lists, problems
+    _nginx_collect_lists(root_block, [], lists)
     return lists, problems
 
 
@@ -563,10 +610,16 @@ def _nginx_include(
             inside = False
         if not inside:
             return
-        matches = sorted(base.glob(Path(included).name))
-        if not matches and not base.is_dir():
+        try:
+            listed = base.is_dir()
+            if listed:
+                os.listdir(base)
+        except OSError:
+            listed = False
+        if not listed:
             problems.append(f"{_relative(current, home_dir)} includes {included}, whose directory cannot be listed")
             return
+        matches = sorted(base.glob(Path(included).name))
         for match in matches:
             walk(match, blocks, active)
         return
@@ -589,20 +642,6 @@ def _nginx_location_covers_all(header: str) -> bool:
     if args[:1] == ["^~"]:
         args = args[1:]
     return args == ["/"]
-
-
-def _nginx_effective_rules(
-    block: dict[str, object], parents: list[dict[str, object]]
-) -> list[tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network | None]] | None:
-    """The access rules nginx applies in this block: its own, or the nearest parent that has some.
-    None when neither this block nor a parent denies, so the block does not restrict clients."""
-    source = block if block.get("own") else next((parent for parent in reversed(parents) if parent.get("own")), None)
-    if source is None:
-        return None
-    rules = source.get("rules")
-    if not isinstance(rules, list) or not any(action == "deny" for action, _ in rules):
-        return None
-    return list(rules)
 
 
 def _nginx_statement_end(text: str) -> int | None:

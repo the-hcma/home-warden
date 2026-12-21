@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -1012,6 +1013,64 @@ def test_an_nginx_unix_access_rule_does_not_fail_the_vpn_check(tmp_path: Path) -
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "ok", detail
+
+
+def test_a_unix_only_nginx_access_list_replaces_an_inherited_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "nginx/conf/nginx.conf", "http {\n    deny all;\n    server {\n        allow unix:;\n    }\n}\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_nginx_deny_written_after_a_child_block_still_restricts(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "http {\n    server {\n        location / {\n            root /srv/www;\n        }\n    }\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    location / {\n        deny all;\n    }\n    allow 192.0.2.0/24;\n"
+        "    allow 198.51.100.0/24;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_server_allow_written_after_a_location_replaces_an_http_deny(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "http {\n    deny all;\n    server {\n        location / {\n            root /srv/www;\n        }\n"
+        "        allow 192.0.2.0/24;\n        allow 198.51.100.0/24;\n        deny all;\n    }\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_unreadable_nginx_include_directory_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = _home(tmp_path)
+    snippets = home / "nginx" / "conf" / "snippets"
+    snippets.mkdir()
+    (snippets / "vpn.conf").write_text("allow 192.0.2.0/24;\nallow 198.51.100.0/24;\ndeny all;\n")
+    _write(home, "nginx/conf/nginx.conf", "include snippets/*.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    real_listdir = os.listdir
+
+    def unreadable(path: str | os.PathLike[str]) -> list[str]:
+        if Path(path) == snippets:
+            raise PermissionError("denied")
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", unreadable)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "cannot be listed" in detail and "snippets/*.conf" in detail
 
 
 def test_a_limit_except_deny_of_the_vpn_network_fails(tmp_path: Path) -> None:
