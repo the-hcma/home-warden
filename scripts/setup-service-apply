@@ -23,13 +23,13 @@ usage() {
   echo "Usage: setup-service-apply" >&2
 }
 
-if ((EUID != 0)); then
-  echo "setup-service-apply: run via sudo/root" >&2
+if [[ $# -ne 0 ]]; then
+  usage
   exit 2
 fi
 
-if [[ $# -ne 0 ]]; then
-  usage
+if ((EUID != 0)); then
+  echo "setup-service-apply: run via sudo/root" >&2
   exit 2
 fi
 
@@ -231,20 +231,12 @@ require_locked_service_account() {
 staged_directive() {
   local -r file="$1"
   local -r key="$2"
-  local line=""
   local value=""
 
-  while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    [[ -z "${line}" || "${line}" == \#* ]] && continue
-    if [[ "${line}" == *\\ ]]; then
-      echo "setup-service-apply: refusing continued unit line in ${file}" >&2
-      return 1
-    fi
-    if [[ "${line}" == "${key}="* ]]; then
-      value="${line#"${key}="}"
-    fi
-  done <"${file}"
+  if ! value="$(hw_deploy_unit_assignment "${file}" "${key}")"; then
+    echo "setup-service-apply: refusing continued unit line in ${file}" >&2
+    return 1
+  fi
   printf '%s\n' "${value}"
 }
 
@@ -305,7 +297,7 @@ require_logrotate_file() {
       continue
     fi
     if [[ "${line}" == *"{" ]]; then
-      if [[ "${line}" != "${plan_scratch_dir}/"* ]]; then
+      if ! hw_deploy_logrotate_stanza_ok "${line}" "${plan_scratch_dir}"; then
         echo "setup-service-apply: logrotate paths must stay under ${plan_scratch_dir}" >&2
         exit 2
       fi
@@ -341,6 +333,7 @@ require_staged_identity() {
   local -r src="$2"
   local exec_start=""
   local group=""
+  local unit_name=""
   local user=""
   local expected_nginx=""
 
@@ -411,10 +404,19 @@ require_staged_identity() {
         echo "setup-service-apply: refusing service identity on ${dest}" >&2
         exit 2
       fi
-      # Socket units run as root. Any Exec* line is a root command.
-      if grep --extended-regexp --quiet '^[[:space:]]*Exec[A-Za-z]*=' "${src}"; then
+      # Socket, timer, and path units run as root. Any Exec* line is a root command.
+      if grep --extended-regexp --quiet '^[[:space:]]*Exec[A-Za-z]*[[:space:]]*=' "${src}"; then
         echo "setup-service-apply: refusing a command in ${dest}" >&2
         exit 2
+      fi
+      if [[ "${dest}" == *.timer || "${dest}" == *.path ]]; then
+        if ! unit_name="$(staged_directive "${src}" Unit)"; then
+          exit 2
+        fi
+        if ! hw_deploy_timer_path_unit_ok "${dest}" "${unit_name}"; then
+          echo "setup-service-apply: ${dest} must start its matching home-warden service" >&2
+          exit 2
+        fi
       fi
       ;;
     *)
@@ -596,11 +598,14 @@ refuse_nginx_module_load() {
         include="${include%"${include##*[![:space:]]}"}"
         include="${include#\"}"
         include="${include%\"}"
+        # nginx -p sets the prefix, and a relative include resolves against that
+        # prefix, not against the directory of the file that names it.
+        if [[ "${include}" == *"/../"* || "${include}" == "../"* || "${include}" == *"/.." || "${include}" == ".." ]]; then
+          echo "setup-service-apply: refusing nginx include with a parent segment: ${include}" >&2
+          exit 2
+        fi
         if [[ "${include}" != /* ]]; then
           resolved="${plan_scratch_dir}/${include}"
-          if [[ ! -e "${resolved}" && ! -L "${resolved}" ]]; then
-            resolved="$(dirname -- "${file}")/${include}"
-          fi
         else
           resolved="${include}"
         fi
@@ -784,15 +789,15 @@ grant_service_access() {
       cert_paths+=("${path}")
     fi
   done
-  chgrp "${plan_service_group}" "${plan_conf_dir}" "${plan_scratch_dir}"
-  chmod g=x "${plan_conf_dir}" "${plan_scratch_dir}"
+  chgrp --no-dereference "${plan_service_group}" "${plan_conf_dir}" "${plan_scratch_dir}"
+  chmod --no-dereference g=x "${plan_conf_dir}" "${plan_scratch_dir}"
   if [[ -L "${plan_conf_dir}/certs" ]]; then
     echo "setup-service-apply: refusing symlink certificate directory" >&2
     exit 2
   fi
   if [[ -d "${plan_conf_dir}/certs" ]]; then
-    chgrp "${plan_service_group}" "${plan_conf_dir}/certs"
-    chmod g+rx "${plan_conf_dir}/certs"
+    chgrp --no-dereference "${plan_service_group}" "${plan_conf_dir}/certs"
+    chmod --no-dereference g+rx "${plan_conf_dir}/certs"
   fi
   if ((${#cert_paths[@]})); then
     chgrp -R --no-dereference "${plan_service_group}" "${cert_paths[@]}"
@@ -817,12 +822,12 @@ grant_service_access() {
     fi
   done
   if ((${#writable_dirs[@]})); then
-    chgrp "${plan_service_group}" "${writable_dirs[@]}"
-    chmod g+rwxs "${writable_dirs[@]}"
+    chgrp --no-dereference "${plan_service_group}" "${writable_dirs[@]}"
+    chmod --no-dereference g+rwxs "${writable_dirs[@]}"
   fi
   if ((${#writable_files[@]})); then
     chgrp --no-dereference "${plan_service_group}" "${writable_files[@]}"
-    chmod g+rw "${writable_files[@]}"
+    chmod --no-dereference g+rw "${writable_files[@]}"
   fi
 }
 
@@ -860,7 +865,10 @@ clear_pending_activation() {
 }
 
 apply_units() {
+  local installed_commit=""
+  local main_pid=""
   local on_deploy_changed=0
+  local running_commit=""
 
   if systemctl list-unit-files nginx.service >/dev/null 2>&1; then
     systemctl disable --now nginx.service 2>/dev/null || true
@@ -926,9 +934,16 @@ apply_units() {
     on_deploy_changed=1
   fi
   if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
-    if ((on_deploy_changed)); then
-      systemctl restart home-warden-nginx.service
-    elif flag nginx_conf_changed || flag nginx_account_changed; then
+    # on-deploy records the commit before nginx validation. A retry at that
+    # commit reports no change, so the running process can still carry the
+    # previous DEPLOYED_COMMIT until this comparison restarts it.
+    installed_commit="$(hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true)"
+    main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
+    if [[ -n "${main_pid}" && "${main_pid}" != 0 && -r "/proc/${main_pid}/environ" ]]; then
+      running_commit="$(hw_deploy_proc_environ_value "/proc/${main_pid}/environ" DEPLOYED_COMMIT || true)"
+    fi
+    if ((on_deploy_changed)) || flag nginx_conf_changed || flag nginx_account_changed ||
+      [[ -n "${installed_commit}" && "${running_commit}" != "${installed_commit}" ]]; then
       systemctl restart home-warden-nginx.service
     fi
   else

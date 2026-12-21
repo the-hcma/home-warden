@@ -1956,6 +1956,13 @@ main() {
 
   if ((on_deploy_rc == 0)); then
     on_deploy_changed=1
+    if ((!dry_run)); then
+      # on-deploy records the commit before nginx validation. Keep this marker
+      # until apply succeeds so a same-commit retry still restarts nginx.
+      printf 'pending\n' >"${scratch_dir}/on-deploy-activation-pending"
+    fi
+  elif [[ -e "${scratch_dir}/on-deploy-activation-pending" || -L "${scratch_dir}/on-deploy-activation-pending" ]]; then
+    on_deploy_changed=1
   fi
   if ((web_ui_enabled)) && ((dry_run)); then
     # a dry run prints the on-deploy command without running it, so the bundle cannot have been built
@@ -2038,6 +2045,7 @@ main() {
   else
     write_deploy_plan "${nginx_conf_changed_flag}"
     run_deploy_helper apply
+    rm -f -- "${scratch_dir}/on-deploy-activation-pending"
     # the sockets and the service now match this config: clear the reload script's "listen directives changed" warning
     if ! hw_nginx_record_listens "${scratch_dir}" <"${stage_dir}/nginx.dump"; then
       echo "WARN: could not record the nginx listen fingerprint; the reload script will keep warning about changed listens" >&2

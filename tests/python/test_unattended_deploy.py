@@ -85,6 +85,7 @@ def test_helper_refuses_arguments_and_non_root() -> None:
         text=True,
     )
     assert refused_args.returncode == 2
+    assert "Usage: setup-service-apply" in refused_args.stderr
     refused_user = subprocess.run(
         _helper_command(),
         capture_output=True,
@@ -401,6 +402,16 @@ def test_root_reload_unit_allows_only_exec_start(tmp_path: Path) -> None:
         "ExecStopPost=/bin/true\n",
     )
     assert bash(f'hw_deploy_only_exec_start "{hooked}"').returncode != 0
+    spaced = _write(
+        tmp_path / "reload-spaced.service",
+        "[Service]\nExecStartPre = +/bin/sh\n"
+        "ExecStart=/home/example-operator/home-warden/scripts/nginx-test-and-reload\n",
+    )
+    assert bash(f'hw_deploy_only_exec_start "{spaced}"').returncode != 0
+    spaced_user = _write(tmp_path / "reload-user.service", "[Service]\nUser = root\nExecStart=/bin/true\n")
+    assigned = bash(f'hw_deploy_unit_assignment "{spaced_user}" User')
+    assert assigned.returncode == 0
+    assert assigned.stdout.strip() == "root"
     pre = _write(
         tmp_path / "reload-pre.service",
         "[Service]\nExecStartPre=/bin/true\nExecStart=/home/example-operator/home-warden/scripts/nginx-test-and-reload\n",
@@ -450,6 +461,17 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     assert (
         bash(
             f'hw_deploy_unit_privilege_ok "{other}" /etc/systemd/system/home-warden-healthcheck.service "{secret}"'
+        ).returncode
+        != 0
+    )
+    spaced_hook = _write(
+        tmp_path / "spaced-hook.service",
+        "[Service]\nUser=example-operator\nExecStartPre = +/bin/sh\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_privilege_ok "
+            f'"{spaced_hook}" /etc/systemd/system/home-warden-healthcheck.service "{secret}"'
         ).returncode
         != 0
     )
@@ -534,6 +556,42 @@ def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Pa
     assert bash(f'hw_deploy_nginx_write_path_ok "pid {scratch}/nginx.pid" "{scratch}"').returncode != 0
 
 
+def test_logrotate_stanza_checks_every_path_and_refuses_a_parent_segment() -> None:
+    scratch = "/home/example-operator/scratch/home-warden"
+    accepted = f"{scratch}/*.log {scratch}/logs/*.log {{"
+    assert bash(f'hw_deploy_logrotate_stanza_ok "{accepted}" "{scratch}"').returncode == 0
+    outside = f"{scratch}/x.log /etc/foo {{"
+    assert bash(f'hw_deploy_logrotate_stanza_ok "{outside}" "{scratch}"').returncode != 0
+    parent = f"{scratch}/../../etc/foo {{"
+    assert bash(f'hw_deploy_logrotate_stanza_ok "{parent}" "{scratch}"').returncode != 0
+    assert bash(f'hw_deploy_logrotate_stanza_ok "{{" "{scratch}"').returncode != 0
+
+
+def test_timer_and_path_units_must_name_the_matching_service() -> None:
+    timer = "/etc/systemd/system/home-warden-healthcheck.timer"
+    path = "/etc/systemd/system/home-warden-reload.path"
+    assert bash(f'hw_deploy_timer_path_unit_ok "{timer}" home-warden-healthcheck.service').returncode == 0
+    assert bash(f'hw_deploy_timer_path_unit_ok "{timer}" ""').returncode == 0
+    assert bash(f'hw_deploy_timer_path_unit_ok "{timer}" ssh.service').returncode != 0
+    assert bash(f'hw_deploy_timer_path_unit_ok "{path}" home-warden-reload.service').returncode == 0
+    assert bash(f'hw_deploy_timer_path_unit_ok "{path}" home-warden-healthcheck.service').returncode != 0
+
+
+def test_deployed_commit_is_read_from_the_unit_and_the_process_environment(tmp_path: Path) -> None:
+    unit = _write(
+        tmp_path / "nginx.service",
+        "[Service]\nEnvironment=NGINX=3:4;\nEnvironment = DEPLOYED_COMMIT=abc123\n",
+    )
+    commit = bash(f'hw_deploy_environment_value "{unit}" DEPLOYED_COMMIT')
+    assert commit.returncode == 0
+    assert commit.stdout.strip() == "abc123"
+    environ = tmp_path / "environ"
+    environ.write_bytes(b"PATH=/bin\0DEPLOYED_COMMIT=abc123\0")
+    running = bash(f'hw_deploy_proc_environ_value "{environ}" DEPLOYED_COMMIT')
+    assert running.returncode == 0
+    assert running.stdout.strip() == "abc123"
+
+
 def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     rendered = rendered_sudoers()
     command_lines = [
@@ -541,7 +599,12 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     ]
     assert command_lines == [f'example-operator ALL=(root) NOPASSWD: {DEPLOY_HELPER} ""']
     helper = HELPER_SOURCE.read_text()
-    assert "if [[ $# -ne 0 ]]; then" in helper
+    assert helper.index("if [[ $# -ne 0 ]]; then") < helper.index("if ((EUID != 0)); then")
+    assert "hw_deploy_logrotate_stanza_ok" in helper
+    assert "hw_deploy_timer_path_unit_ok" in helper
+    assert "hw_deploy_environment_value" in helper
+    assert "chgrp --no-dereference" in helper
+    assert "chmod --no-dereference" in helper
     assert "@@STAGE_PATH_FILE@@" in helper
     assert "marker_value scratch_dir" in helper
     assert "plan scratch dir does not match the install marker" in helper
@@ -574,3 +637,4 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"' in setup
     assert "s|@@DEPLOY_HELPER@@|${deploy_helper_dest}|g" in setup
     assert "stage_dir=${stage_dir}" in setup
+    assert "on-deploy-activation-pending" in setup

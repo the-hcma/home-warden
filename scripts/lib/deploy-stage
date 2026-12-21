@@ -157,6 +157,31 @@ hw_deploy_dropin_ok() {
   return 0
 }
 
+# hw_deploy_environment_value <file> <name> — last Environment=NAME= value.
+# systemd accepts whitespace around =, and a unit may set Environment more than once.
+hw_deploy_environment_value() {
+  local -r file="${1:-}"
+  local -r name="${2:-}"
+  local assignment=""
+  local key_part=""
+  local line=""
+  local value=""
+
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="$(hw_deploy_trim "${line}")"
+    [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
+    key_part="$(hw_deploy_trim "${line%%=*}")"
+    if [[ "${key_part}" == "Environment" ]]; then
+      assignment="$(hw_deploy_trim "${line#*=}")"
+      if [[ "${assignment}" == "${name}="* ]]; then
+        value="$(hw_deploy_trim "${assignment#"${name}="}")"
+      fi
+    fi
+  done <"${file}"
+  printf '%s\n' "${value}"
+}
+
 # hw_deploy_exec_path <value> — print the executable a unit line names, without quotes.
 hw_deploy_exec_path() {
   local value="${1:-}"
@@ -173,6 +198,35 @@ hw_deploy_exec_path() {
 # hw_deploy_flag_ok <value> — plan flags are 0 or 1.
 hw_deploy_flag_ok() {
   [[ "${1:-}" == "0" || "${1:-}" == "1" ]]
+}
+
+# hw_deploy_logrotate_stanza_ok <line> <scratch-dir> — 0 when every path on a
+# logrotate opening line stays under the scratch directory. Glob characters are
+# allowed; a "." or ".." segment is not. hw_deploy_abs_path_ok rejects globs, so
+# this check walks segments itself.
+hw_deploy_logrotate_stanza_ok() {
+  local -r line="${1:-}"
+  local -r scratch_dir="${2:-}"
+  local path=""
+  local paths_text=""
+  local segment=""
+  local -a paths=()
+  local -a segments=()
+
+  [[ "${line}" == *"{" ]] || return 1
+  paths_text="$(hw_deploy_trim "${line%\{}")"
+  [[ -n "${paths_text}" ]] || return 1
+  read -r -a paths <<<"${paths_text}"
+  ((${#paths[@]} > 0)) || return 1
+  for path in "${paths[@]}"; do
+    [[ "${path}" == "${scratch_dir}/"* ]] || return 1
+    [[ "${path}" != *//* ]] || return 1
+    IFS=/ read -r -a segments <<<"${path#/}"
+    for segment in "${segments[@]}"; do
+      [[ -n "${segment}" && "${segment}" != "." && "${segment}" != ".." ]] || return 1
+    done
+  done
+  return 0
 }
 
 # hw_deploy_nginx_each_statement <file> — print each nginx statement as one
@@ -294,7 +348,8 @@ hw_deploy_only_exec_start() {
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "${line}" || "${line}" == \#* ]] && continue
-    key="${line%%=*}"
+    [[ "${line}" == *=* ]] || continue
+    key="$(hw_deploy_trim "${line%%=*}")"
     if [[ "${key}" == Exec* && "${key}" != "ExecStart" ]]; then
       return 1
     fi
@@ -372,10 +427,91 @@ hw_deploy_plan_get() {
   return 1
 }
 
+# hw_deploy_proc_environ_value <environ-file> <name> — value of NAME in a
+# NUL-separated process environment, such as /proc/<pid>/environ.
+hw_deploy_proc_environ_value() {
+  local -r file="${1:-}"
+  local -r name="${2:-}"
+  local entry=""
+  local value=""
+
+  [[ -r "${file}" ]] || return 1
+  while IFS= read -r -d '' entry; do
+    if [[ "${entry}" == "${name}="* ]]; then
+      value="${entry#"${name}="}"
+    fi
+  done <"${file}"
+  printf '%s\n' "${value}"
+}
+
 # hw_deploy_stage_name_ok <name> — a single path segment inside the stage.
 hw_deploy_stage_name_ok() {
   local -r name="${1:-}"
   [[ "${name}" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+# hw_deploy_timer_path_unit_ok <dest> <unit-value> — 0 when a timer or path
+# unit names no Unit=, so systemd starts the matching service, or names that
+# matching home-warden service. An empty value is the systemd default.
+hw_deploy_timer_path_unit_ok() {
+  local -r dest="${1:-}"
+  local -r unit_value="${2:-}"
+  local base=""
+  local expected=""
+
+  [[ -z "${unit_value}" ]] && return 0
+  base="$(basename -- "${dest}")"
+  case "${base}" in
+    *.timer) expected="${base%.timer}.service" ;;
+    *.path) expected="${base%.path}.service" ;;
+    *) return 1 ;;
+  esac
+  [[ "${unit_value}" == "${expected}" ]]
+}
+
+# hw_deploy_tree_symlink_free <path> — 0 when the path and every entry under it
+# are free of symlinks. A missing path is free. find -P does not follow links.
+hw_deploy_tree_symlink_free() {
+  local -r root="${1:-}"
+  local found=""
+
+  hw_deploy_path_symlink_free "${root}" || return 1
+  [[ -d "${root}" ]] || return 0
+  found="$(find -P "${root}" -type l -print -quit)"
+  [[ -z "${found}" ]]
+}
+
+# hw_deploy_trim <text> — print text without leading or trailing whitespace.
+hw_deploy_trim() {
+  local value="${1:-}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s\n' "${value}"
+}
+
+# hw_deploy_unit_assignment <file> <key> — last assignment of key. systemd
+# ignores whitespace around =. Returns 1 when a line ends in a continuation.
+hw_deploy_unit_assignment() {
+  local -r file="${1:-}"
+  local -r key="${2:-}"
+  local key_part=""
+  local line=""
+  local value=""
+
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="$(hw_deploy_trim "${line}")"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    if [[ "${line}" == *\\ ]]; then
+      return 1
+    fi
+    [[ "${line}" == *=* ]] || continue
+    key_part="$(hw_deploy_trim "${line%%=*}")"
+    if [[ "${key_part}" == "${key}" ]]; then
+      value="$(hw_deploy_trim "${line#*=}")"
+    fi
+  done <"${file}"
+  printf '%s\n' "${value}"
 }
 
 # hw_deploy_unit_privilege_ok <file> <dest> <client-pki-secret> — 0 when the
@@ -393,9 +529,9 @@ hw_deploy_unit_privilege_ok() {
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "${line}" || "${line}" == \#* ]] && continue
-    key="${line%%=*}"
-    value="${line#*=}"
-    value="${value#"${value%%[![:space:]]*}"}"
+    [[ "${line}" == *=* ]] || continue
+    key="$(hw_deploy_trim "${line%%=*}")"
+    value="$(hw_deploy_trim "${line#*=}")"
     case "${key}" in
       ExecStart | ExecStartPre | ExecStartPost | ExecReload | ExecStop | ExecStopPost | ExecCondition)
         command="${value}"
@@ -430,16 +566,4 @@ hw_deploy_unit_privilege_ok() {
     esac
   done <"${file}"
   return 0
-}
-
-# hw_deploy_tree_symlink_free <path> — 0 when the path and every entry under it
-# are free of symlinks. A missing path is free. find -P does not follow links.
-hw_deploy_tree_symlink_free() {
-  local -r root="${1:-}"
-  local found=""
-
-  hw_deploy_path_symlink_free "${root}" || return 1
-  [[ -d "${root}" ]] || return 0
-  found="$(find -P "${root}" -type l -print -quit)"
-  [[ -z "${found}" ]]
 }
