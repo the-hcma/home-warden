@@ -2228,6 +2228,55 @@ def test_quoted_openvpn_server_tokens_are_read(tmp_path: Path) -> None:
     assert results[CHECK_VPN][0] == "ok", results[CHECK_VPN][1]
     assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
 
+    home = _home(tmp_path / "push")
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        '"server" 198.51.100.0 255.255.255.0\n'
+        '"push" "dhcp-option DNS 192.0.2.10"\n'
+        '"push" "dhcp-option DNS 192.0.2.20"\n'
+        '"push" "dhcp-option DOMAIN-SEARCH lan.example.test"\n'
+        '"push" "dhcp-option DOMAIN-SEARCH example.test"\n',
+    )
+    results = _results(home)
+    assert results[CHECK_VPN][0] == "ok", results[CHECK_VPN][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+
+    home = _home(tmp_path / "adjacent")
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        f'server "198.51.100.0""255.255.255.0"\n{pushes}',
+    )
+    results = _results(home)
+    assert results[CHECK_VPN][0] == "ok", results[CHECK_VPN][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "ok", results[CHECK_VPN_NETWORKS][1]
+
+
+def test_an_empty_quoted_openvpn_server_argument_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    pushes = "\n".join(VPN.splitlines()[1:]) + "\n"
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        f'server "" 198.51.100.0 255.255.255.0\n{pushes}',
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "not a network" in detail
+
+
+def test_a_second_server_bridge_without_a_pool_fails_both_vpn_checks(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    pushes = "\n".join(VPN.splitlines()[1:]) + "\n"
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        "server-bridge 192.0.2.1 255.255.255.0 192.0.2.100 192.0.2.200\nserver-bridge\n" + pushes,
+    )
+    results = _results(home)
+    assert results[CHECK_VPN][0] == "fail" and "no client pool" in results[CHECK_VPN][1]
+    assert results[CHECK_VPN_NETWORKS][0] == "fail" and "no client pool" in results[CHECK_VPN_NETWORKS][1]
+
 
 def test_a_postfix_file_for_an_in_scope_host_fails_both_relay_checks(tmp_path: Path) -> None:
     home = _home(tmp_path)

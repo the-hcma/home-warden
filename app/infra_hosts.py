@@ -658,6 +658,11 @@ def _nginx_deny_lists(
             problems.append(f"{_relative(path, home_dir)} is included in a cycle, so its allow lists are not checked")
             return
         active.add(resolved)
+        state = _path_state(path)
+        if state != "file":
+            problems.append(f"{_relative(path, home_dir)} cannot be read")
+            active.remove(resolved)
+            return
         text = _read(path)
         if text is None:
             problems.append(f"{_relative(path, home_dir)} cannot be read")
@@ -1309,18 +1314,16 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
         problems.append(search_problem or "")
     if allowed is None:
         problems.append("dns/recursor.yml has no readable allow_from list, so the VPN networks cannot be checked")
-    for path, text, directives in servers:
+    for path, _text, directives in servers:
         name = _relative(path, home_dir)
-        if re.search(r"""(?m)^[ \t]*push\s+["']dns\s""", text):
-            problems.append(
-                f"{name} pushes a dns option, which this check does not read (and which overrides dhcp-option)"
-            )
         if any(tokens[:1] == ["config"] for tokens in directives):
             problems.append(f"{name} has a config directive (an include), so its pushes are not all read")
         bridges: list[tuple[str, str, str, str]] = []
-        saw_bridge = False
+        bridge_directives = 0
         saw_empty_server = False
         specs: list[str] = []
+        pushed_dns: list[str] = []
+        pushed_search: list[str] = []
         for tokens in directives:
             option = tokens[0] if tokens else ""
             if option == "server":
@@ -1334,13 +1337,22 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
                 else:
                     saw_empty_server = True
             elif option == "server-bridge":
-                saw_bridge = True
+                bridge_directives += 1
                 if len(tokens) >= 5:
                     bridges.append((tokens[1], tokens[2], tokens[3], tokens[4]))
-        if saw_bridge and not bridges:
+            elif option == "push" and len(tokens) >= 2:
+                argument = tokens[1]
+                words = argument.split()
+                if words and words[0].lower() == "dns":
+                    problems.append(
+                        f"{name} pushes a dns option, which this check does not read (and which overrides dhcp-option)"
+                    )
+                elif len(words) >= 3 and words[0].lower() == "dhcp-option" and words[1].upper() == "DNS":
+                    pushed_dns.append(words[2])
+                elif len(words) >= 3 and words[0].lower() == "dhcp-option" and words[1].upper() == "DOMAIN-SEARCH":
+                    pushed_search.append(words[2])
+        if bridge_directives > len(bridges):
             problems.append(f"{name} is a server-bridge with no client pool, so allow_from coverage is not checked")
-        pushed_dns = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DNS\s+(\S+)\s*["']""", text)
-        pushed_search = re.findall(r"""(?m)^[ \t]*push\s+["']dhcp-option\s+DOMAIN-SEARCH\s+(\S+)\s*["']""", text)
         if resolvers is not None and tuple(pushed_dns) != resolvers:
             problems.append(
                 f"{name} pushes resolvers {', '.join(pushed_dns) or 'none'}, DHCP {', '.join(resolvers) or 'none'}"
@@ -1684,7 +1696,7 @@ def _vpn_server_networks(
             continue
         specs: list[str] = []
         bridges: list[tuple[str, str, str, str]] = []
-        saw_bridge = False
+        bridge_directives = 0
         saw_empty_server = False
         for tokens in directives:
             name = tokens[0] if tokens else ""
@@ -1699,13 +1711,13 @@ def _vpn_server_networks(
                 else:
                     saw_empty_server = True
             elif name == "server-bridge":
-                saw_bridge = True
+                bridge_directives += 1
                 if len(tokens) >= 5:
                     bridges.append((tokens[1], tokens[2], tokens[3], tokens[4]))
-        if saw_bridge and not bridges:
+        if bridge_directives > len(bridges):
             problems.append(f"{_relative(path, home_dir)} has a server-bridge with no client pool")
         if not specs and not bridges:
-            if saw_empty_server or not saw_bridge:
+            if saw_empty_server or bridge_directives == 0:
                 problems.append(f"{_relative(path, home_dir)} has a server directive with no network")
             continue
         for spec in specs:
@@ -1725,39 +1737,49 @@ def _vpn_server_networks(
 def _vpn_tokens(line: str) -> list[str]:
     """OpenVPN tokens on one line, with surrounding quotes removed.
 
-    A double- or single-quoted string is one token. A backslash inside double quotes escapes the next character.
+    A double- or single-quoted string is one token, including an empty `\"\"`. The closing quote ends that token, so
+    adjacent quoted arguments stay separate. A backslash inside double quotes escapes the next character.
     """
     tokens: list[str] = []
     current: list[str] = []
     quote = ""
+    started = False
     index = 0
     while index < len(line):
         char = line[index]
         if quote:
             if quote == '"' and char == "\\" and index + 1 < len(line):
                 current.append(line[index + 1])
+                started = True
                 index += 2
                 continue
             if char == quote:
                 quote = ""
+                tokens.append("".join(current))
+                current = []
+                started = False
                 index += 1
                 continue
             current.append(char)
+            started = True
             index += 1
             continue
         if char in " \t":
-            if current:
+            if started:
                 tokens.append("".join(current))
                 current = []
+                started = False
             index += 1
             continue
         if char in "\"'":
             quote = char
+            started = True
             index += 1
             continue
         current.append(char)
+        started = True
         index += 1
-    if current:
+    if started:
         tokens.append("".join(current))
     return tokens
 
