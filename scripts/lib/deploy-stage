@@ -472,14 +472,22 @@ hw_deploy_nginx_each_statement() {
 # hw_deploy_nginx_execution_ok <statement> — 0 when the statement does not load
 # or run operator-controlled code. A root-owned Perl, Lua, or JavaScript module
 # can still execute a file the operator wrote, including during nginx -T.
+# ssl_engine and an engine: certificate URI load operator-selected engine code.
 hw_deploy_nginx_execution_ok() {
   local -r statement="${1:-}"
   local directive=""
+  local value=""
 
   directive="$(hw_deploy_nginx_unquote "${statement%%[[:space:]]*}")"
   case "${directive}" in
-    perl | perl_modules | perl_require | perl_set) return 1 ;;
+    perl | perl_modules | perl_require | perl_set | ssl_engine) return 1 ;;
     js_* | lua_* | *_by_lua | *_by_lua_block | *_by_lua_file) return 1 ;;
+    ssl_certificate | ssl_certificate_key)
+      value="${statement#"${statement%%[[:space:]]*}"}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="$(hw_deploy_nginx_unquote "${value%%[[:space:]]*}")"
+      [[ "${value}" != engine:* ]] || return 1
+      ;;
   esac
   return 0
 }
@@ -507,6 +515,31 @@ hw_deploy_nginx_include_path() {
   fi
   conf_dir="$(dirname -- "${main_conf}")"
   printf '%s\n' "${conf_dir}/${include}"
+}
+
+# hw_deploy_nginx_glob_matches <pattern> — print each pathname match, NUL
+# delimited. A newline in a filename must stay inside that one match: nginx
+# still loads the file, and a line-oriented expansion would skip it.
+hw_deploy_nginx_glob_matches() {
+  local -r pattern="${1:-}"
+  local match=""
+  local nullglob_was_set=0
+  local -a matches=()
+
+  [[ -n "${pattern}" ]] || return 1
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+  # Empty IFS keeps spaces and newlines inside one filename. The expansion is
+  # intentionally unquoted so bash performs pathname expansion only.
+  local IFS=
+  # shellcheck disable=SC2206
+  matches=( ${pattern} )
+  if ((nullglob_was_set == 0)); then
+    shopt -u nullglob
+  fi
+  for match in "${matches[@]}"; do
+    printf '%s\0' "${match}"
+  done
 }
 
 # hw_deploy_nginx_include_readable <path> <owner> — 0 when the operator can
@@ -1264,6 +1297,9 @@ hw_deploy_unit_privilege_ok() {
     case "${key}" in
       ExecStart | ExecStartPre | ExecStartPost | ExecReload | ExecStop | ExecStopPost | ExecCondition)
         command="${value}"
+        # systemd decodes C escapes before it reads a privilege prefix, so
+        # \x2b becomes +. A backslash in an Exec token is refused outright.
+        [[ "${command}" != *\\* ]] || return 1
         # A quoted executable hides the privilege prefix from a raw scan.
         if [[ "${command}" == \"* ]]; then
           command="${command#\"}"

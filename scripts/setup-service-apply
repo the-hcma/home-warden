@@ -517,7 +517,8 @@ require_staged_identity() {
       refuse_unit_privilege_escape "${src}" "${dest}"
       ;;
     /etc/systemd/system/home-warden-reload.service)
-      if [[ -n "${user}" || -n "${group}" || "${exec_start}" != "${plan_repo_dir}/scripts/nginx-test-and-reload" ]]; then
+      if [[ -n "${user}" || -n "${group}" ||
+        "${exec_start}" != "/usr/local/libexec/home-warden/nginx-test-and-reload" ]]; then
         echo "setup-service-apply: reload unit must stay a root oneshot for nginx-test-and-reload" >&2
         exit 2
       fi
@@ -531,7 +532,8 @@ require_staged_identity() {
       fi
       ;;
     /etc/systemd/system/home-warden-pdns-reload.service)
-      if [[ -n "${user}" || -n "${group}" || "${exec_start}" != "${plan_repo_dir}/scripts/pdns-test-and-reload" ]]; then
+      if [[ -n "${user}" || -n "${group}" ||
+        "${exec_start}" != "/usr/local/libexec/home-warden/pdns-test-and-reload" ]]; then
         echo "setup-service-apply: pdns reload unit must stay a root oneshot for pdns-test-and-reload" >&2
         exit 2
       fi
@@ -978,7 +980,6 @@ refuse_nginx_module_load() {
   local include=""
   local line=""
   local match=""
-  local matches=""
   local module_path=""
   local resolved=""
   local scan_copy=""
@@ -1064,12 +1065,11 @@ refuse_nginx_module_load() {
             freeze_nginx_ancestors "${glob_dir}"
             freeze_nginx_path "${glob_dir}"
           fi
-          matches="$(compgen -G "${resolved}" || true)"
-          while IFS= read -r match || [[ -n "${match}" ]]; do
+          while IFS= read -r -d '' match; do
             [[ -n "${match}" ]] || continue
             [[ -e "${match}" || -L "${match}" ]] || continue
             pending+=("${match}")
-          done <<<"${matches}"
+          done < <(hw_deploy_nginx_glob_matches "${resolved}")
         else
           pending+=("${resolved}")
         fi
@@ -1219,13 +1219,14 @@ run_nginx_dump() {
     "${plan_scratch_dir}"/*) specs+=("keep" "${plan_home_nginx_conf}") ;;
   esac
   python3 -I - "${nginx_bin}" "${plan_scratch_dir}" "${plan_home_nginx_conf}" \
-    "${validate_root}" "${specs[@]}" <<'PY'
+    "${validate_root}" "${plan_owner}" "${specs[@]}" <<'PY'
 import os
+import pwd
 import stat
 import subprocess
 import sys
 
-nginx_bin, scratch_dir, conf, overlay_root, *specs = sys.argv[1:]
+nginx_bin, scratch_dir, conf, overlay_root, owner, *specs = sys.argv[1:]
 if len(specs) % 2 != 0:
     raise SystemExit("setup-service-apply: nginx overlay spec is invalid")
 write_dirs = set()
@@ -1350,6 +1351,22 @@ for path in sorted(write_files):
 for path in sorted(keep_files):
     copy_keep(path)
 
+# nginx -T runs as the operator. Write paths in the overlay must be writable
+# by that account; config copies stay root-owned and world-readable.
+owner_pw = pwd.getpwnam(owner)
+for dirpath, dirnames, filenames in os.walk(scratch_overlay):
+    os.chown(dirpath, owner_pw.pw_uid, owner_pw.pw_gid)
+    os.chmod(dirpath, 0o755)
+    for filename in filenames:
+        full = os.path.join(dirpath, filename)
+        if os.path.islink(full):
+            continue
+        relative = os.path.relpath(full, scratch_overlay)
+        live = os.path.join(scratch_dir, relative)
+        if live in keep_files:
+            continue
+        os.chown(full, owner_pw.pw_uid, owner_pw.pw_gid)
+
 scratch_fd = open_nofollow(scratch_dir, True)
 try:
     clone_newns = getattr(os, "CLONE_NEWNS", 0x00020000)
@@ -1375,7 +1392,7 @@ finally:
     os.close(scratch_fd)
 
 completed = subprocess.run(
-    [nginx_bin, "-p", f"{scratch_dir}/", "-T", "-c", conf],
+    ["runuser", "-u", owner, "--", nginx_bin, "-p", f"{scratch_dir}/", "-T", "-c", conf],
     check=False,
 )
 raise SystemExit(completed.returncode)
@@ -1651,12 +1668,17 @@ install_staged_files() {
         require_staged_identity "${dest}" "${src}"
         tmp="$(mktemp)"
         cp -- "${src}" "${tmp}"
+        if [[ "${dest}" == /etc/systemd/system/home-warden*.service ]]; then
+          # Rewrite before install. A failed EnvironmentFile copy must not
+          # leave the operator path in the unit systemd will start.
+          rewritten="$(mktemp)"
+          protect_unit_environment_files "${tmp}" "${rewritten}"
+          rm -f "${tmp}"
+          tmp="${rewritten}"
+        fi
         install -d -o root -g root -m 755 "$(dirname "${dest}")"
         install -o root -g root -m 644 "${tmp}" "${dest}"
         rm -f "${tmp}"
-        if [[ "${dest}" == /etc/systemd/system/home-warden*.service ]]; then
-          protect_unit_environment_files "${dest}"
-        fi
         ;;
       *)
         echo "setup-service-apply: unknown stage action ${action}" >&2
@@ -1666,11 +1688,12 @@ install_staged_files() {
   done <"${list}"
 }
 
-# protect_unit_environment_files <unit> — copy each operator EnvironmentFile
-# into a root-owned directory and point the installed unit at that copy.
-# systemd would otherwise reopen the operator path on every start.
+# protect_unit_environment_files <unit> <rewritten> — copy each operator
+# EnvironmentFile into a root-owned directory and write the unit with those
+# copies to <rewritten>. systemd would otherwise reopen the operator path.
 protect_unit_environment_files() {
   local -r unit="$1"
+  local -r rewritten_unit="$2"
   local copy_tmp=""
   local dest=""
   local env_path=""
@@ -1728,7 +1751,7 @@ protect_unit_environment_files() {
     fi
     printf '%s\n' "${rewritten}" >>"${tmp}"
   done <"${unit}"
-  install -o root -g root -m 644 "${tmp}" "${unit}"
+  cat -- "${tmp}" >"${rewritten_unit}"
   rm -f "${tmp}"
 }
 

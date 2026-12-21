@@ -152,14 +152,38 @@ probe_recursor_zone() {
   return 1
 }
 
+# zones_check_wrapper — the checkout script sits beside this file. An installed
+# copy lives under libexec, so the checker is the one in the unit's
+# WorkingDirectory, which the deploy helper pins to the recorded checkout.
+zones_check_wrapper() {
+  if [[ -f "${script_dir}/dns-zones-yaml-check" && ! -L "${script_dir}/dns-zones-yaml-check" ]]; then
+    printf '%s\n' "${script_dir}/dns-zones-yaml-check"
+    return 0
+  fi
+  if [[ -f "${PWD}/scripts/dns-zones-yaml-check" && ! -L "${PWD}/scripts/dns-zones-yaml-check" ]]; then
+    printf '%s\n' "${PWD}/scripts/dns-zones-yaml-check"
+    return 0
+  fi
+  log "FAIL: dns-zones-yaml-check is missing"
+  return 1
+}
+
 run_zones_check() {
   local -r zones_yaml="$1"
+  local checker=""
   local owner_home=""
   local owner_path=""
 
-  if [[ "$(id -u)" -ne 0 || -z "${owner}" || "${owner}" == "root" ]]; then
-    "${script_dir}/dns-zones-yaml-check" --list-zones "${zones_yaml}"
+  if ! checker="$(zones_check_wrapper)"; then
+    return 1
+  fi
+  if [[ "$(id -u)" -ne 0 ]]; then
+    "${checker}" --list-zones "${zones_yaml}"
     return
+  fi
+  if [[ -z "${owner}" || "${owner}" == "root" ]]; then
+    log "FAIL: dns-zones-yaml-check must run as the operator, not root"
+    return 1
   fi
   owner_home="$(getent passwd "${owner}" | awk -F: 'NR == 1 { print $6 }')"
   if [[ -z "${owner_home}" ]]; then
@@ -167,10 +191,11 @@ run_zones_check() {
     return 1
   fi
   # uv lives in the operator's ~/.local/bin. Add that directory only after
-  # dropping privileges, so the root process never searches it.
+  # dropping privileges, so the root process never searches it. The checkout
+  # checker is operator-writable, so root must not execute it either.
   owner_path="${owner_home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   runuser -u "${owner}" -- env "PATH=${owner_path}" \
-    "${script_dir}/dns-zones-yaml-check" --list-zones "${zones_yaml}"
+    "${checker}" --list-zones "${zones_yaml}"
 }
 
 # A malformed value would otherwise surface later as every zone "not

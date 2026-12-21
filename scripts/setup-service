@@ -742,6 +742,7 @@ require_unattended_deploy() {
   if [[ ! -x "${deploy_helper_dest}" ]]; then
     fail_missing_unattended_deploy "deploy helper is not installed: ${deploy_helper_dest}"
   fi
+  require_installed_reload_scripts
   # /etc/sudoers.d may be mode 0750, so the operator cannot test the fragment
   # with -f. The sudo -l listing must show the exact NOPASSWD no-argument grant.
   if ! deploy_helper_nopasswd; then
@@ -1697,6 +1698,26 @@ install_sudoers() {
   rm -f "${tmp}"
 }
 
+# require_installed_reload_scripts — the reload units execute root-owned copies.
+# A missing copy fails before the stage is touched and names the one-time install.
+require_installed_reload_scripts() {
+  local name=""
+  local path=""
+
+  for name in nginx-test-and-reload pdns-test-and-reload; do
+    path="${installed_host_guard_dir}/${name}"
+    if [[ ! -x "${path}" || -L "${path}" ]]; then
+      fail_missing_unattended_deploy "reload script is not installed: ${path}"
+    fi
+  done
+  for name in config-fingerprint host-guard nginx-pid service-group timestamp; do
+    path="${installed_host_guard_dir}/lib/${name}"
+    if [[ ! -f "${path}" || -L "${path}" ]]; then
+      fail_missing_unattended_deploy "reload library is not installed: ${path}"
+    fi
+  done
+}
+
 install_deploy_libraries() {
   if ((dry_run)); then
     echo "DRY-RUN: would write ${installed_deploy_stage_lib} and ${installed_nginx_pid_lib}"
@@ -1813,9 +1834,27 @@ install_deploy_sudoers() {
   rm -f "${tmp}"
 }
 
+install_reload_scripts() {
+  local name=""
+
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${installed_host_guard_dir}/nginx-test-and-reload"
+    echo "DRY-RUN: would write ${installed_host_guard_dir}/pdns-test-and-reload"
+    return 0
+  fi
+  run sudo install -d -o root -g root -m 755 "${installed_host_guard_dir}" "${installed_host_guard_dir}/lib"
+  for name in nginx-test-and-reload pdns-test-and-reload; do
+    run sudo install -o root -g root -m 755 "${script_dir}/${name}" "${installed_host_guard_dir}/${name}"
+  done
+  for name in config-fingerprint host-guard nginx-pid service-group timestamp; do
+    run sudo install -o root -g root -m 644 "${script_dir}/lib/${name}" "${installed_host_guard_dir}/lib/${name}"
+  done
+}
+
 install_privileged_slice() {
   install_host_guard_library
   install_deploy_libraries
+  install_reload_scripts
   install_preview_conf_path
   install_preview_helper
   install_sudoers

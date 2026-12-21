@@ -72,8 +72,22 @@ if [[ ! -f "${home_nginx_conf}" ]]; then
   exit 2
 fi
 
+# run_nginx <args> — config-watch validation must not parse operator config as
+# root. When this process is root, nginx runs as OWNER.
+run_nginx() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if [[ -z "${owner}" || "${owner}" == "root" ]]; then
+      log "ERROR: nginx validation must run as the operator, not root"
+      return 1
+    fi
+    runuser -u "${owner}" -- nginx "$@"
+    return
+  fi
+  nginx "$@"
+}
+
 log "nginx -t -c ${home_nginx_conf} -p ${scratch_dir}/"
-if ! nginx -p "${scratch_dir}/" -t -c "${home_nginx_conf}"; then
+if ! run_nginx -p "${scratch_dir}/" -t -c "${home_nginx_conf}"; then
   log "FAIL: nginx -t failed — refusing reload"
   exit 1
 fi
@@ -89,7 +103,7 @@ listen_state="${scratch_dir}/nginx-listens.sha256"
 listens_known=0
 listens_changed=0
 listen_now=""
-nginx_dump="$(nginx -p "${scratch_dir}/" -T -c "${home_nginx_conf}" 2>/dev/null || true)"
+nginx_dump="$(run_nginx -p "${scratch_dir}/" -T -c "${home_nginx_conf}" 2>/dev/null || true)"
 if [[ "${nginx_dump}" == *"# configuration file "* ]]; then
   listens_known=1
   listen_now="$(hw_fingerprint_listens <<<"${nginx_dump}")"

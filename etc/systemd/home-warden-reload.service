@@ -12,18 +12,18 @@ Requires=home-warden-nginx.socket
 Type=oneshot
 # Needs root for nginx -t against privileged paths / systemctl reload. No User=,
 # so %h isn't the operator's home — HOME must be set explicitly so
-# scripts/lib/host-guard (sourced by scripts/nginx-test-and-reload) can find the
+# lib/host-guard (sourced by the installed nginx-test-and-reload) can find the
 # pin under the operator's ~/.config, not /root/.config.
 Environment=HOME=@@HOME_DIR@@
 Environment=HOME_NGINX_CONF=@@HOME_NGINX_CONF@@
 Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
-# scripts/nginx-test-and-reload runs as root here (no User=); OWNER tells it
-# who to hand SCRATCH_DIR/logs/nginx.pid back to after nginx -t (scripts/lib/nginx-pid).
+# The installed reload script runs as root here (no User=); OWNER tells it
+# to run nginx -t as the operator and who to hand the pid file back to.
 Environment=OWNER=@@OWNER@@
 Environment=SERVICE_GROUP=@@SERVICE_GROUP@@
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WorkingDirectory=@@REPO_DIR@@
-ExecStart=@@REPO_DIR@@/scripts/nginx-test-and-reload
+ExecStart=/usr/local/libexec/home-warden/nginx-test-and-reload
 # Baseline hardening (home-warden#225). Root oneshot: nginx -t resolves upstream
 # hostnames via the system resolver (needs AF_INET/AF_INET6), plus systemctl AF_UNIX.
 # ReadWritePaths covers SCRATCH_DIR when an operator places it under /etc (ProtectSystem=full).

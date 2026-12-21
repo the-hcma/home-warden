@@ -299,8 +299,10 @@ def test_nginx_statement_parser_splits_directives_that_share_a_line(tmp_path: Pa
 
 def test_helper_pins_reload_commands_and_generated_dropins() -> None:
     helper = HELPER_SOURCE.read_text()
-    assert "plan_repo_dir}/scripts/nginx-test-and-reload" in helper
-    assert "plan_repo_dir}/scripts/pdns-test-and-reload" in helper
+    assert "/usr/local/libexec/home-warden/nginx-test-and-reload" in helper
+    assert "/usr/local/libexec/home-warden/pdns-test-and-reload" in helper
+    assert "plan_repo_dir}/scripts/nginx-test-and-reload" not in helper
+    assert "plan_repo_dir}/scripts/pdns-test-and-reload" not in helper
     assert "hw_deploy_dropin_ok" in helper
     assert "hw_deploy_exec_path" in helper
     assert "hw_deploy_nginx_each_statement" in helper
@@ -638,6 +640,17 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     assert (
         bash(
             f'hw_deploy_unit_privilege_ok "{colon_hook}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    escaped_hook = _write(
+        tmp_path / "escaped-hook.service",
+        "[Service]\nUser=example-operator\nExecStartPost=\\x2b/bin/true\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{escaped_hook}" /etc/systemd/system/home-warden-healthcheck.service '
             f'"{secret}" "{scratch}" "{owner_home}"'
         ).returncode
         != 0
@@ -1114,16 +1127,29 @@ def test_nginx_include_must_be_readable_by_the_operator(tmp_path: Path) -> None:
             hidden.chmod(0o644)
 
 
+def test_nginx_glob_matches_keep_a_newline_inside_the_filename(tmp_path: Path) -> None:
+    base = Path(os.path.realpath(tmp_path))
+    weird = base / "site\nname.conf"
+    weird.write_text("server {}\n")
+    matched = bash(f"hw_deploy_nginx_glob_matches '{base}/*.conf'")
+    assert matched.returncode == 0
+    assert weird.name.encode() in matched.stdout.encode()
+
+
 def test_nginx_execution_directives_and_script_modules_are_refused() -> None:
     refused = (
         "perl_require /tmp/operator.pl",
         "js_import main.js",
         "content_by_lua_block {}",
         "access_by_lua_file /tmp/operator.lua",
+        "ssl_engine pkcs11",
+        "ssl_certificate engine:pkcs11:id",
+        "ssl_certificate_key engine:pkcs11:id",
     )
     for statement in refused:
         assert bash(f"hw_deploy_nginx_execution_ok {statement!r}").returncode != 0
     assert bash("hw_deploy_nginx_execution_ok 'worker_processes 1'").returncode == 0
+    assert bash("hw_deploy_nginx_execution_ok 'ssl_certificate /etc/ssl/cert.pem'").returncode == 0
     refused_modules = (
         "ngx_http_perl_module.so",
         "ngx_http_lua_module.so",
@@ -1204,7 +1230,7 @@ def test_root_reload_environment_matches_the_generated_unit(tmp_path: Path) -> N
         "Environment=SERVICE_GROUP=home-warden-nginx\n"
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
         f"WorkingDirectory={repo}\n"
-        f"ExecStart={repo}/scripts/nginx-test-and-reload\n",
+        "ExecStart=/usr/local/libexec/home-warden/nginx-test-and-reload\n",
     )
     assert (
         bash(
@@ -1247,7 +1273,7 @@ def test_root_reload_environment_matches_the_generated_unit(tmp_path: Path) -> N
         f"Environment=PDNS_ZONES_YAML={home}/home/dns/zones.yml\n"
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
         f"WorkingDirectory={repo}\n"
-        f"ExecStart={repo}/scripts/pdns-test-and-reload\n",
+        "ExecStart=/usr/local/libexec/home-warden/pdns-test-and-reload\n",
     )
     assert (
         bash(
@@ -1383,7 +1409,8 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "hw_deploy_unit_assignments" in stage
     assert "hw_deploy_unit_path_tokens" in stage
     assert "fastcgi_cache_path" in stage
-    assert 'compgen -G "${resolved}"' in helper
+    assert "hw_deploy_nginx_glob_matches" in helper
+    assert "compgen -G" not in helper
     assert "freeze_nginx_written_path" in helper
     assert helper.index("stage_frozen=1") < helper.index('chattr +i "${stage_dir}"')
     assert helper.index("thaw_nginx_scan\n  thaw_stage\n  thaw_frozen_ledger") > 0
@@ -1393,6 +1420,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert all(".local/bin" not in line for line in pdns_unit.splitlines() if line.startswith("Environment=PATH="))
     pdns_reload = (ROOT / "scripts" / "pdns-test-and-reload").read_text()
     assert 'env "PATH=${owner_path}"' in pdns_reload
+    assert "PWD}/scripts/dns-zones-yaml-check" in pdns_reload
+    nginx_reload = (ROOT / "scripts" / "nginx-test-and-reload").read_text()
+    assert 'runuser -u "${owner}" -- nginx "$@"' in nginx_reload
+    reload_unit = (ROOT / "etc" / "systemd" / "home-warden-reload.service").read_text()
+    assert "ExecStart=/usr/local/libexec/home-warden/nginx-test-and-reload" in reload_unit
     assert "home-warden-deploy-frozen" in helper
     assert 'install -o root -g root -m 600 "${copy_tmp}" "${dest}"' in helper
     assert 'rm -f -- "${dest}"' in helper
@@ -1402,6 +1434,8 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "if ((ledger_present)) || stage_is_immutable; then" in helper
     assert "plan service account does not match the install marker" in helper
     setup = SETUP_SERVICE.read_text()
+    assert "install_reload_scripts" in setup
+    assert "require_installed_reload_scripts" in setup
     assert "deploy_helper_nopasswd" in setup
     assert 'sudo -n -l "${deploy_helper_dest}"' not in setup
     assert "service_user=${service_user}" in setup
@@ -1441,6 +1475,10 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'rm -f -- "${scratch_dir}/on-deploy-activation-pending"' in setup
     assert "hw_deploy_unit_deps_ok" in helper
     assert "protect_unit_environment_files" in helper
+    assert helper.index('protect_unit_environment_files "${tmp}" "${rewritten}"') < helper.index(
+        'install -o root -g root -m 644 "${tmp}" "${dest}"'
+    )
+    assert 'runuser", "-u", owner' in helper
     assert "client_pki_store" in helper
     assert "thaw_nginx_scan\n  hw_fix_nginx_pid_ownership" in helper
     assert "freeze_nginx_default_write_paths" in helper
