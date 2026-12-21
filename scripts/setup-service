@@ -289,7 +289,7 @@ if [[ "${declared_dns_activate}" != "0" && "${declared_dns_activate}" != "1" ]];
 fi
 # Written verbatim into host-wide DNS= for PDNS_HOST_RESOLVER=1; same rule as
 # scripts/pdns-test-and-reload, which probes the recursor there.
-if ! python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "${recursor_address}" 2>/dev/null; then
+if ! python3 -I -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "${recursor_address}" 2>/dev/null; then
   echo "ERROR: PDNS_RECURSOR_ADDRESS must be a bare IP address, without a port (got '${recursor_address}')" >&2
   exit 2
 fi

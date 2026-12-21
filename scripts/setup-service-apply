@@ -98,12 +98,13 @@ record_frozen_path() {
   local -r path="$1"
 
   install -d -o root -g root -m 755 "$(dirname "${frozen_ledger_file}")"
-  printf '%s\n' "${path}" >>"${frozen_ledger_file}"
+  printf '%s\0' "${path}" >>"${frozen_ledger_file}"
   chown root:root "${frozen_ledger_file}"
   chmod 644 "${frozen_ledger_file}"
 }
 
 thaw_frozen_ledger() {
+  local decoded=""
   local path=""
 
   if [[ -L "${frozen_ledger_file}" ]]; then
@@ -111,10 +112,28 @@ thaw_frozen_ledger() {
     exit 2
   fi
   [[ -f "${frozen_ledger_file}" ]] || return 0
-  while IFS= read -r path || [[ -n "${path}" ]]; do
+  decoded="$(mktemp /tmp/home-warden-frozen.XXXXXX)"
+  # A pathname may contain a newline. New ledgers are NUL-delimited. A ledger
+  # left by the previous helper is still newline-delimited and is read that way.
+  if ! python3 -I - "${frozen_ledger_file}" >"${decoded}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\0") if b"\0" in data else data.split(b"\n")
+for part in parts:
+    if part:
+        sys.stdout.buffer.write(part + b"\0")
+PY
+  then
+    rm -f -- "${decoded}"
+    echo "setup-service-apply: could not read the frozen-path ledger" >&2
+    exit 2
+  fi
+  while IFS= read -r -d '' path || [[ -n "${path}" ]]; do
     [[ -n "${path}" ]] || continue
     chattr -i "${path}" 2>/dev/null || true
-  done <"${frozen_ledger_file}"
+  done <"${decoded}"
+  rm -f -- "${decoded}"
   rm -f -- "${frozen_ledger_file}"
 }
 
@@ -1502,8 +1521,27 @@ try:
 finally:
     os.close(scratch_fd)
 
+owner_gid = pwd.getpwnam(owner).pw_gid
 completed = subprocess.run(
-    ["runuser", "-u", owner, "--", nginx_bin, "-p", f"{scratch_dir}/", "-T", "-c", conf],
+    [
+        "setpriv",
+        "--reuid",
+        owner,
+        "--regid",
+        str(owner_gid),
+        "--init-groups",
+        "--inh-caps",
+        "+net_bind_service",
+        "--ambient-caps",
+        "+net_bind_service",
+        "--",
+        nginx_bin,
+        "-p",
+        f"{scratch_dir}/",
+        "-T",
+        "-c",
+        conf,
+    ],
     check=False,
 )
 raise SystemExit(completed.returncode)
@@ -1516,6 +1554,9 @@ validate_nginx() {
   refuse_nginx_module_load
   refuse_nginx_default_temp_symlink
   freeze_nginx_default_write_paths
+  # nginx -T opens the pid path for writing. After a restart that file belongs
+  # to the service account, so repair it before the operator runs the dump.
+  hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}"
   if ! dump="$(run_nginx_dump)"; then
     echo "setup-service-apply: nginx -t failed — refusing to install" >&2
     exit 1
@@ -1872,6 +1913,31 @@ freeze_grant_paths() {
   # fail with EPERM, including for root.
   freeze_nginx_ancestors "${plan_conf_dir}"
   freeze_nginx_ancestors "${plan_scratch_dir}"
+  # Scratch nested under conf makes that ancestor walk freeze conf itself.
+  # The group grant then cannot chmod an immutable directory.
+  thaw_grant_conf
+}
+
+# thaw_grant_conf — unfreeze conf when this grant froze it as a scratch ancestor.
+thaw_grant_conf() {
+  local frozen=""
+  local -a kept=()
+
+  for frozen in "${nginx_scan_frozen[@]}"; do
+    if [[ "${frozen}" == "${plan_conf_dir}" ]]; then
+      if ! chattr -i "${plan_conf_dir}"; then
+        echo "setup-service-apply: could not thaw the conf directory before the group grant" >&2
+        exit 2
+      fi
+    else
+      kept+=("${frozen}")
+    fi
+  done
+  if ((${#kept[@]})); then
+    nginx_scan_frozen=("${kept[@]}")
+  else
+    nginx_scan_frozen=()
+  fi
 }
 
 # apply_grant_metadata <mode> <path>... — change group and mode on the inode
@@ -1892,8 +1958,12 @@ gid = grp.getgrnam(group).gr_gid
 
 def apply_mode(mode, spec):
     if spec == "g=x":
-        # chmod g=x clears the setgid bit as well as the other group bits.
-        return (mode & ~0o2070) | 0o010
+        # GNU chmod g=x clears group read and write. On a directory it keeps
+        # the setgid bit unless that bit is named in the mode.
+        updated = (mode & ~0o070) | 0o010
+        if stat.S_ISDIR(mode):
+            return updated
+        return updated & ~0o2000
     if spec == "g+rx":
         return mode | 0o050
     if spec == "g+rwxs":

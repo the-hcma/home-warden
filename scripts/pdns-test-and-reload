@@ -99,7 +99,7 @@ readonly recursor_service
 # is_ip_address <value> — a bare IPv4 or IPv6 address, no port; parsed by
 # Python's ipaddress rather than approximated with a regex.
 is_ip_address() {
-  python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "$1" 2>/dev/null
+  python3 -I -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "$1" 2>/dev/null
 }
 
 log() {

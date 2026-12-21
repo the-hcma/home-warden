@@ -31,6 +31,17 @@ hw_deploy_account_ok() {
   [[ "${name}" =~ ^[a-z_][a-z0-9_-]*$ ]]
 }
 
+# hw_deploy_bind_path_ok <token> — a BindPaths or BindReadOnlyPaths token.
+# systemd treats ':' as the source/destination separator, so a home-prefix
+# check alone would accept a remount of an operator directory over /etc.
+hw_deploy_bind_path_ok() {
+  local token="${1:-}"
+
+  [[ "${token}" == -* ]] && token="${token#-}"
+  [[ "${token}" != *:* ]] || return 1
+  hw_deploy_abs_path_ok "${token}"
+}
+
 # hw_deploy_cert_tree_ok <certs-dir> — 0 when the directory itself is not a
 # symlink and every symlink under it resolves to a path inside the same tree.
 # Certbot's live/<name>/fullchain.pem is a symlink into archive/; a dangling
@@ -133,7 +144,7 @@ hw_deploy_dropin_ok() {
       [[ "${lines[1]}" == "[Service]" && "${lines[2]}" == "ProtectHome=tmpfs" ]] || return 1
       [[ "${lines[3]}" == BindReadOnlyPaths=-* ]] || return 1
       path="${lines[3]#BindReadOnlyPaths=-}"
-      hw_deploy_abs_path_ok "${path}" || return 1
+      hw_deploy_bind_path_ok "${path}" || return 1
       [[ "${path}" == "${recorded_home}"/* ]] || return 1
       hw_deploy_path_symlink_free "${path}" || return 1
       ;;
@@ -530,7 +541,7 @@ hw_deploy_nginx_execution_ok() {
   case "${directive}" in
     perl | perl_modules | perl_require | perl_set | ssl_engine) return 1 ;;
     js_* | lua_* | *_by_lua | *_by_lua_block | *_by_lua_file) return 1 ;;
-    proxy_ssl_certificate | proxy_ssl_certificate_key | ssl_certificate | ssl_certificate_key)
+    ssl_certificate | ssl_certificate_key | *_ssl_certificate | *_ssl_certificate_key)
       value="${statement#"${statement%%[![:space:]]*}"}"
       value="${value#"${directive}"}"
       value="$(hw_deploy_nginx_arg "${value}")" || return 1
@@ -1489,6 +1500,7 @@ hw_deploy_unit_sandbox_ok() {
           tokens+=("${token}")
         done <<<"${tokens_text}"
         ((${#tokens[@]} == 1)) || return 1
+        hw_deploy_bind_path_ok "${tokens[0]}" || return 1
         [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" && "${tokens[0]}" == "${scratch}" ]] ||
           return 1
         ;;
@@ -1504,7 +1516,7 @@ hw_deploy_unit_sandbox_ok() {
         for token in "${tokens[@]}"; do
           # A leading '-' lets systemd skip a path that has disappeared.
           [[ "${token}" == -* ]] && token="${token#-}"
-          hw_deploy_abs_path_ok "${token}" || return 1
+          hw_deploy_bind_path_ok "${token}" || return 1
           if [[ "${token}" == "${recorded_home}" || "${token}" == "${recorded_home}/"* ||
             "${token}" == "${scratch}" || "${token}" == "${scratch}/"* ||
             "${token}" == "${conf}" || "${token}" == "${conf}/"* ]]; then

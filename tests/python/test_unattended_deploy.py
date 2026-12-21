@@ -389,6 +389,16 @@ def test_dropin_validator_accepts_generated_formats_and_refuses_an_exec_hook(tmp
         ).returncode
         != 0
     )
+    remount = _write(
+        tmp_path / "pdns-remount.conf",
+        header + f"[Service]\nProtectHome=tmpfs\nBindReadOnlyPaths=-{owner_home}/bind:/etc\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_dropin_ok /etc/systemd/system/pdns.service.d/home-warden.conf "{remount}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
     resolved = _write(
         tmp_path / "resolved.conf",
         header + "[Resolve]\nDNS=127.0.0.1\nDomains=~example.com\n",
@@ -940,6 +950,14 @@ def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> Non
         "CapabilityBoundingSet=\n",
     )
     assert sandbox(spaced_bind, "/etc/systemd/system/home-warden-nginx.service") == 0
+    remount_bind = _write(
+        tmp_path / "nginx-remount-bind.service",
+        "[Service]\nUser=home-warden-nginx\n"
+        f"BindPaths={scratch}\n"
+        f"BindReadOnlyPaths={owner_home}/bind:/etc\n"
+        "CapabilityBoundingSet=\n",
+    )
+    assert sandbox(remount_bind, "/etc/systemd/system/home-warden-nginx.service") != 0
     spaced_rw = _write(
         tmp_path / "reload-spaced-rw.service",
         f'[Service]\nType=oneshot\nReadWritePaths="{scratch}/my dir"\n',
@@ -1166,6 +1184,10 @@ def test_nginx_execution_directives_and_script_modules_are_refused() -> None:
         "ssl_certificate_key engine:pkcs11:id",
         "proxy_ssl_certificate engine:pkcs11:id",
         "proxy_ssl_certificate_key engine:pkcs11:id",
+        "grpc_ssl_certificate engine:pkcs11:id",
+        "grpc_ssl_certificate_key engine:pkcs11:id",
+        "uwsgi_ssl_certificate engine:pkcs11:id",
+        "uwsgi_ssl_certificate_key engine:pkcs11:id",
     )
     for statement in refused:
         assert bash(f"hw_deploy_nginx_execution_ok {statement!r}").returncode != 0
@@ -1441,9 +1463,16 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert all(".local/bin" not in line for line in pdns_unit.splitlines() if line.startswith("Environment=PATH="))
     pdns_reload = (ROOT / "scripts" / "pdns-test-and-reload").read_text()
     assert 'env "PATH=${owner_path}"' in pdns_reload
+    assert "python3 -I -c" in pdns_reload
     assert "PWD}/scripts/dns-zones-yaml-check" in pdns_reload
     nginx_reload = (ROOT / "scripts" / "nginx-test-and-reload").read_text()
-    assert 'runuser -u "${owner}" -- nginx "$@"' in nginx_reload
+    assert "setpriv --reuid" in nginx_reload
+    assert "--ambient-caps +net_bind_service" in nginx_reload
+    assert 'runuser -u "${owner}" -- nginx "$@"' not in nginx_reload
+    assert nginx_reload.index("hw_fix_nginx_pid_ownership") < nginx_reload.index("nginx -t -c")
+    fingerprint = (ROOT / "scripts" / "lib" / "config-fingerprint").read_text()
+    assert 'runuser -u "${HW_STATE_OWNER}" -- tee' in fingerprint
+    assert 'chown "${HW_STATE_OWNER}"' not in fingerprint
     reload_unit = (ROOT / "etc" / "systemd" / "home-warden-reload.service").read_text()
     assert "ExecStart=/usr/local/libexec/home-warden/nginx-test-and-reload" in reload_unit
     assert "home-warden-deploy-frozen" in helper
@@ -1502,7 +1531,12 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert helper.index('protect_unit_environment_files "${tmp}" "${rewritten}"') < helper.index(
         'install -o root -g root -m 644 "${tmp}" "${dest}"'
     )
-    assert 'runuser", "-u", owner' in helper
+    assert '"setpriv"' in helper
+    assert "+net_bind_service" in helper
+    assert 'runuser", "-u", owner' not in helper
+    assert "printf '%s\\0' \"${path}\"" in helper
+    assert "thaw_grant_conf" in helper
+    assert "(mode & ~0o070) | 0o010" in helper
     assert "client_pki_store" in helper
     assert "thaw_nginx_scan\n  hw_fix_nginx_pid_ownership" in helper
     assert "freeze_nginx_default_write_paths" in helper
@@ -1511,9 +1545,10 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert helper.index("refuse_nginx_default_temp_symlink\n  freeze_nginx_default_write_paths") < helper.index(
         'dump="$(run_nginx_dump)"'
     )
-    assert helper.index("freeze_nginx_default_write_paths\n  if ! dump=") < helper.index(
-        "thaw_nginx_scan\n  hw_fix_nginx_pid_ownership"
+    assert helper.index("freeze_nginx_default_write_paths\n  # nginx -T opens the pid path") < helper.index(
+        'dump="$(run_nginx_dump)"'
     )
+    assert helper.index('dump="$(run_nginx_dump)"') < helper.index("thaw_nginx_scan\n  hw_fix_nginx_pid_ownership")
     assert 'freeze_nginx_path "$(dirname -- "${path}")"' in helper
     assert "home-warden-deploy-transaction.lock" in setup
     assert "home-warden-deploy-frozen" in setup

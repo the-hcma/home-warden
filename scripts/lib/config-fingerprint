@@ -84,21 +84,26 @@ hw_fingerprint_changed() {
 # hw_fingerprint_save <state-file> <fingerprint>
 hw_fingerprint_save() {
   local dir
-  local created=0
 
   dir="$(dirname "$1")"
+  # A root reload must not open the state path itself. The operator can replace
+  # that path with a symlink, and a root write or chown would follow it.
+  if [[ "${EUID}" -eq 0 && -n "${HW_STATE_OWNER:-}" ]]; then
+    if [[ "${HW_STATE_OWNER}" == "root" ]]; then
+      echo "config-fingerprint: refusing to save state as root" >&2
+      return 1
+    fi
+    if [[ ! -d "${dir}" ]]; then
+      runuser -u "${HW_STATE_OWNER}" -- mkdir -p -- "${dir}" || return 1
+    fi
+    printf '%s\n' "$2" | runuser -u "${HW_STATE_OWNER}" -- tee -- "$1" >/dev/null || return 1
+    return 0
+  fi
   if [[ ! -d "${dir}" ]]; then
     mkdir -p "${dir}" || return 1
-    created=1
   fi
   # explicit: inside a caller's `||` list errexit is off, and a failed write must not look like success
   printf '%s\n' "$2" >"$1" || return 1
-  # a root-run reload script must not leave a root-owned file, or a root-owned scratch directory it just created,
-  # where the operator's own tools (setup-service) have to write
-  if [[ "${EUID}" -eq 0 && -n "${HW_STATE_OWNER:-}" ]]; then
-    chown "${HW_STATE_OWNER}" "$1" 2>/dev/null || true
-    if ((created)); then chown "${HW_STATE_OWNER}" "${dir}" 2>/dev/null || true; fi
-  fi
 }
 
 # hw_nginx_record_listens <scratch-dir> -- reads `nginx -T` output on stdin (the caller runs it with whatever privilege the

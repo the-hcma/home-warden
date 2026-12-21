@@ -73,19 +73,32 @@ if [[ ! -f "${home_nginx_conf}" ]]; then
 fi
 
 # run_nginx <args> — config-watch validation must not parse operator config as
-# root. When this process is root, nginx runs as OWNER.
+# root. When this process is root, nginx runs as OWNER. nginx -t still binds
+# the configured listeners, so that process keeps only CAP_NET_BIND_SERVICE.
 run_nginx() {
+  local owner_gid=""
+
   if [[ "$(id -u)" -eq 0 ]]; then
     if [[ -z "${owner}" || "${owner}" == "root" ]]; then
       log "ERROR: nginx validation must run as the operator, not root"
       return 1
     fi
-    runuser -u "${owner}" -- nginx "$@"
+    if ! owner_gid="$(id -g "${owner}")"; then
+      log "ERROR: cannot resolve the operator group for nginx validation"
+      return 1
+    fi
+    setpriv --reuid "${owner}" --regid "${owner_gid}" --init-groups \
+      --inh-caps +net_bind_service --ambient-caps +net_bind_service -- nginx "$@"
     return
   fi
   nginx "$@"
 }
 
+# The live service recreates the pid file as its own account, mode 0644.
+# Operator-run nginx -t opens that path for writing, so repair it first.
+if [[ "$(id -u)" -eq 0 && -n "${owner}" ]]; then
+  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}"
+fi
 log "nginx -t -c ${home_nginx_conf} -p ${scratch_dir}/"
 if ! run_nginx -p "${scratch_dir}/" -t -c "${home_nginx_conf}"; then
   log "FAIL: nginx -t failed — refusing reload"
