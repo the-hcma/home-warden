@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -1061,16 +1061,84 @@ def test_an_unreadable_nginx_include_directory_fails(tmp_path: Path, monkeypatch
     _write(home, "nginx/conf/nginx.conf", "include snippets/*.conf;\n")
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "ok", detail
-    real_listdir = os.listdir
+    real_iterdir = Path.iterdir
 
-    def unreadable(path: str | os.PathLike[str]) -> list[str]:
-        if Path(path) == snippets:
+    def unreadable(self: Path) -> Iterator[Path]:
+        if self == snippets:
             raise PermissionError("denied")
-        return real_listdir(path)
+        return real_iterdir(self)
 
-    monkeypatch.setattr(os, "listdir", unreadable)
+    monkeypatch.setattr(Path, "iterdir", unreadable)
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "cannot be listed" in detail and "snippets/*.conf" in detail
+    monkeypatch.undo()
+    vhosts = home / "nginx" / "conf" / "vhosts"
+    _write(home, "nginx/conf/vhosts/one/access.conf", "allow 192.0.2.0/24;\nallow 198.51.100.0/24;\ndeny all;\n")
+    _write(home, "nginx/conf/nginx.conf", "include vhosts/*/access.conf;\n")
+
+    def unreadable_parent(self: Path) -> Iterator[Path]:
+        if self == vhosts:
+            raise PermissionError("denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", unreadable_parent)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "cannot be listed" in detail and "vhosts/*/access.conf" in detail
+
+
+def test_a_parent_wildcard_nginx_include_is_read(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/vhosts/one/access.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n}\n",
+    )
+    _write(home, "nginx/conf/nginx.conf", "include vhosts/*/access.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(
+        home,
+        "nginx/conf/vhosts/one/access.conf",
+        "server {\n    allow 192.0.2.0/24;\n    deny all;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_an_unmatched_nginx_wildcard_include_is_left_alone(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "nginx/conf/nginx.conf", NGINX + "include optional/*.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    (home / "nginx" / "conf" / "optional").mkdir()
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    _write(home, "nginx/conf/vhosts/one/other.conf", "deny all;\n")
+    _write(home, "nginx/conf/nginx.conf", NGINX + "include vhosts/*/access.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_nginx_wildcard_include_outside_the_checkout_is_left_alone(tmp_path: Path) -> None:
+    home = _home(tmp_path / "checkout")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "deny.conf").write_text("deny all;\n")
+    _write(home, "nginx/conf/nginx.conf", NGINX + f"include {outside}/*.conf;\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_an_nginx_braced_variable_is_not_a_configuration_block(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n"
+        "    set $backend http://${host};\n    return 301 https://${host}$request_uri;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
 
 
 def test_a_limit_except_deny_of_the_vpn_network_fails(tmp_path: Path) -> None:

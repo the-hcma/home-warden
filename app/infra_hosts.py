@@ -30,7 +30,9 @@ a host is adding a directory.
   A subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set one,
   wherever that declaration sits. A commented nginx line is not an allow. A relative nginx `include` is resolved from
   `nginx/conf` and read in the block that includes it; an include outside the checkout is left alone. A wildcard
-  include whose directory cannot be listed fails the check.
+  include expands `*`, `?` and `[` in every path component. A pattern that matches nothing, including one whose
+  directory is absent, is left alone. A wildcard include directory that cannot be listed fails the check. `${...}` in
+  a directive is text, not a configuration block.
 - `search-domains-match-dhcp`: every static search list in `hosts/*/network/*.y*ml` equals the one DHCP hands out.
   The comparison uses DHCP's `option domain-search` only (here and in `vpn-pushes-dhcp-settings`): a client that gets no
   such option falls back to `domain-name`, which these checks do not read.
@@ -43,8 +45,8 @@ offline.
 
 from __future__ import annotations
 
+import fnmatch
 import ipaddress
-import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -588,6 +590,37 @@ def _nginx_deny_lists(
     return lists, problems
 
 
+def _nginx_glob_matches(pattern: str) -> list[Path]:
+    """Paths matching an nginx include pattern.
+
+    A missing directory, or a pattern that matches nothing, yields no paths. A directory that exists and cannot be
+    listed raises OSError, because an empty result would hide files nginx may still read.
+    """
+    if not any(char in pattern for char in "*?["):
+        path = Path(pattern)
+        return [path] if path.exists() else []
+    directory, name = pattern.rsplit("/", 1) if "/" in pattern else ("", pattern)
+    found: list[Path] = []
+    if any(char in directory for char in "*?["):
+        for match in _nginx_glob_matches(directory):
+            if match.is_dir():
+                found.extend(_nginx_glob_matches(f"{match}/{name}"))
+        return sorted(found)
+    base = Path(directory) if directory else Path(".")
+    try:
+        entries = list(base.iterdir())
+    except FileNotFoundError:
+        return []
+    for entry in entries:
+        if any(char in name for char in "*?["):
+            if not fnmatch.fnmatchcase(entry.name, name):
+                continue
+        elif entry.name != name:
+            continue
+        found.append(entry)
+    return sorted(found)
+
+
 def _nginx_include(
     home_dir: Path,
     prefix: Path,
@@ -601,36 +634,31 @@ def _nginx_include(
     """Read an include that stays inside the checkout, in the block that included it.
     A relative include is resolved from the main config directory. An absolute include outside the checkout is a
     distro file and is left alone."""
+    pattern = Path(included) if Path(included).is_absolute() else prefix / included
     if any(char in included for char in "*?["):
-        parent = Path(included).parent
-        base = parent if parent.is_absolute() else prefix / parent
-        try:
-            inside = base.resolve().is_relative_to(home_dir.resolve())
-        except OSError:
-            inside = False
-        if not inside:
+        if not _nginx_pattern_inside(pattern, home_dir):
             return
         try:
-            listed = base.is_dir()
-            if listed:
-                os.listdir(base)
+            matches = _nginx_glob_matches(str(pattern))
         except OSError:
-            listed = False
-        if not listed:
             problems.append(f"{_relative(current, home_dir)} includes {included}, whose directory cannot be listed")
             return
-        matches = sorted(base.glob(Path(included).name))
         for match in matches:
-            walk(match, blocks, active)
+            try:
+                inside = match.resolve().is_relative_to(home_dir.resolve())
+            except OSError:
+                problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be resolved")
+                return
+            if inside and match.is_file():
+                walk(match, blocks, active)
         return
-    target = Path(included) if Path(included).is_absolute() else prefix / included
     try:
-        inside = target.resolve().is_relative_to(home_dir.resolve())
+        inside = pattern.resolve().is_relative_to(home_dir.resolve())
     except OSError:
         problems.append(f"{_relative(current, home_dir)} includes {included}, which cannot be resolved")
         return
     if inside:
-        walk(target, blocks, active)
+        walk(pattern, blocks, active)
 
 
 def _nginx_location_covers_all(header: str) -> bool:
@@ -644,18 +672,59 @@ def _nginx_location_covers_all(header: str) -> bool:
     return args == ["/"]
 
 
-def _nginx_statement_end(text: str) -> int | None:
-    """Index just past the first `;`, `{` or `}` that is outside quotes, or None when the statement is unfinished."""
-    quote = ""
+def _nginx_pattern_inside(pattern: Path, home_dir: Path) -> bool:
+    """Whether the literal prefix of an include pattern resolves inside the checkout."""
+    text = str(pattern)
+    cut = len(text)
     for index, char in enumerate(text):
+        if char in "*?[":
+            cut = index
+            break
+    current = Path(text[:cut] or ".")
+    if cut < len(text) and not text[:cut].endswith("/"):
+        current = current.parent
+    try:
+        home = home_dir.resolve()
+    except OSError:
+        return False
+    while True:
+        try:
+            if current.exists():
+                return current.resolve().is_relative_to(home)
+        except OSError:
+            return False
+        if current.parent == current:
+            return False
+        current = current.parent
+
+
+def _nginx_statement_end(text: str) -> int | None:
+    """Index just past the first `;`, `{` or `}` that is outside quotes and outside `${...}`.
+
+    None means the statement is unfinished. The braces of `${host}` are part of the variable, not a block.
+    """
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
         if quote:
             if char == quote:
                 quote = ""
+            index += 1
             continue
         if char in "\"'":
             quote = char
-        elif char in ";{}":
+            index += 1
+            continue
+        if char == "$" and text.startswith("${", index):
+            close = text.find("}", index + 2)
+            if close < 0:
+                return None
+            index = close + 1
+            continue
+        if char in ";{}":
             return index + 1
+        index += 1
     return None
 
 
