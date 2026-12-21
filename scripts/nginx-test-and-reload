@@ -89,19 +89,29 @@ cleanup_reload_snapshot() {
 }
 
 # acquire_reload_lock — wait for an in-flight deploy when the transaction lock
-# exists. A host that has not installed the lock yet still reloads.
+# exists. A host that has not installed the lock yet still reloads. Preview
+# validation fails immediately when the lock is held, because its caller times
+# out after 30 seconds.
 acquire_reload_lock() {
   local -r lock_file="/usr/local/etc/home-warden-deploy-transaction.lock"
+  local timeout=600
 
   [[ -f "${lock_file}" && ! -L "${lock_file}" ]] || return 0
+  if [[ "${HOME_WARDEN_NGINX_VALIDATE_ONLY:-}" == "1" ]]; then
+    timeout=0
+  fi
   # ProtectSystem=full leaves /usr read-only, so open the lock without write.
   # Linux flock still takes an exclusive lock on that descriptor.
   if ! exec {reload_lock_fd}<"${lock_file}"; then
     log "ERROR: could not open the deploy transaction lock"
     return 1
   fi
-  if ! flock --exclusive --timeout 600 "${reload_lock_fd}"; then
-    log "ERROR: could not lock nginx reload against deploy"
+  if ! flock --exclusive --timeout "${timeout}" "${reload_lock_fd}"; then
+    if [[ "${timeout}" == "0" ]]; then
+      log "ERROR: nginx preview cannot run while a deploy is in progress"
+    else
+      log "ERROR: could not lock nginx reload against deploy"
+    fi
     return 1
   fi
 }
@@ -229,28 +239,6 @@ def orig_path(path):
     return orig_root + path
 
 
-def operator_can_read(path):
-    completed = subprocess.run(
-        ["runuser", "--user", owner, "--", "test", "-r", path],
-        check=False,
-        timeout=10,
-    )
-    return completed.returncode == 0
-
-
-def open_nofollow(path):
-    parts = [part for part in path.split("/") if part]
-    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in parts[:-1]:
-            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            os.close(dir_fd)
-            dir_fd = next_fd
-        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
-
-
 def ensure_dir(path):
     os.makedirs(path, mode=0o700, exist_ok=True)
     os.chmod(path, 0o700)
@@ -272,15 +260,55 @@ def copy_bytes(src_fd, dest):
         os.close(out)
 
 
-def copy_regular(src, dest):
-    src_fd = open_nofollow(src)
+def copy_regular_as_operator(src, dest):
+    # Open the source as the operator. A separate readability check can pass
+    # and then root can copy a replacement the operator could not read.
+    reader = (
+        "import os, stat, sys\n"
+        "path = sys.argv[1]\n"
+        "parts = [part for part in path.split('/') if part]\n"
+        "dir_fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)\n"
+        "try:\n"
+        "    for part in parts[:-1]:\n"
+        "        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+        "        os.close(dir_fd)\n"
+        "        dir_fd = next_fd\n"
+        "    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+        "finally:\n"
+        "    os.close(dir_fd)\n"
+        "try:\n"
+        "    info = os.fstat(fd)\n"
+        "    if not stat.S_ISREG(info.st_mode):\n"
+        "        raise SystemExit(1)\n"
+        "    while True:\n"
+        "        chunk = os.read(fd, 1048576)\n"
+        "        if not chunk:\n"
+        "            break\n"
+        "        os.write(1, chunk)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+    )
     try:
-        info = os.fstat(src_fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise SystemExit("nginx-test-and-reload: config path changed")
-        copy_bytes(src_fd, dest)
+        completed = subprocess.run(
+            ["runuser", "--user", owner, "--", "python3", "-I", "-c", reader, src],
+            check=False,
+            timeout=30,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
+    if completed.returncode != 0:
+        raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
+    ensure_dir(os.path.dirname(dest))
+    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(completed.stdout)
+        while view:
+            wrote = os.write(out, view)
+            view = view[wrote:]
     finally:
-        os.close(src_fd)
+        os.close(out)
 
 
 def copy_snapshot_bytes(src, dest):
@@ -371,19 +399,21 @@ def load_modules_pinned(path):
         return False
     index = 0
     length = len(text)
+    at_start = True
     while index < length:
         word, _start, end = next_nginx_token(text, index)
         if word is None:
             break
         index = end
         if word in ";{}":
+            at_start = True
             continue
-        if word != "load_module":
-            continue
-        arg, _tail = decode_arg(text[index:])
-        pinned = pinned_module(arg) if arg else None
-        if pinned is None or arg != pinned:
-            return False
+        if at_start and word == "load_module":
+            arg, _tail = decode_arg(text[index:])
+            pinned = pinned_module(arg) if arg else None
+            if pinned is None or arg != pinned:
+                return False
+        at_start = False
     return True
 
 
@@ -428,14 +458,16 @@ def distro_file_paths_absolute(path):
         return False
     index = 0
     length = len(text)
+    at_start = True
     while index < length:
         word, _start, end = next_nginx_token(text, index)
         if word is None:
             break
         index = end
         if word in ";{}":
+            at_start = True
             continue
-        if word == "include" or keep_path_directive(word):
+        if at_start and (word == "include" or keep_path_directive(word)):
             while True:
                 arg, _arg_start, arg_end = next_nginx_token(text, index)
                 if arg is None or arg in ";{}":
@@ -445,6 +477,7 @@ def distro_file_paths_absolute(path):
                     return False
                 if word == "include":
                     break
+        at_start = False
     return True
 
 
@@ -472,18 +505,20 @@ def include_tokens(text):
     tokens = []
     index = 0
     length = len(text)
+    at_start = True
     while index < length:
         word, _start, end = next_nginx_token(text, index)
         if word is None:
             break
         index = end
         if word in ";{}":
+            at_start = True
             continue
-        if word != "include":
-            continue
-        arg, _tail = decode_arg(text[index:])
-        if arg:
-            tokens.append(arg)
+        if at_start and word == "include":
+            arg, _tail = decode_arg(text[index:])
+            if arg and arg not in ";{}":
+                tokens.append(arg)
+        at_start = False
     return tokens
 
 
@@ -704,9 +739,7 @@ for path in copy_paths:
         continue
     if not os.path.isfile(source) or os.path.islink(source):
         raise SystemExit("nginx-test-and-reload: config path changed")
-    if not operator_can_read(source):
-        raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
-    copy_regular(source, snapshot_path(source))
+    copy_regular_as_operator(source, snapshot_path(source))
     copy_snapshot_bytes(snapshot_path(source), orig_path(source))
     copied.add(source)
 
@@ -714,6 +747,21 @@ manifest = os.path.join(snapshot_root, "manifest")
 with open(manifest, "wb") as handle:
     for source in sorted(copied):
         handle.write(source.encode() + b"\0")
+
+aliases = os.path.join(snapshot_root, "aliases")
+with open(aliases, "wb") as handle:
+    for path in scanned:
+        try:
+            linked = os.path.islink(path)
+        except OSError:
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        if not linked:
+            continue
+        try:
+            target = os.path.realpath(path)
+        except OSError:
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        handle.write(path.encode() + b"\0" + target.encode() + b"\0")
 
 # Rewrite include, load_module, and relative read paths so nginx -t, whose
 # -c now names the snapshot, opens the snapshot copies, the verified module
@@ -782,6 +830,7 @@ def rewrite_includes(text):
     out = []
     index = 0
     length = len(text)
+    at_start = True
     while index < length:
         word, start, end = next_nginx_token(text, index)
         if word is None:
@@ -791,7 +840,11 @@ def rewrite_includes(text):
         out.append(text[start:end])
         index = end
         if word in ";{}":
+            at_start = True
             continue
+        if not at_start:
+            continue
+        at_start = False
         if word in ("include", "load_module"):
             arg, arg_start, arg_end = next_nginx_token(text, index)
             if arg is None or arg in ";{}":
@@ -875,7 +928,7 @@ for root, dirs, files in os.walk(snapshot_root):
             continue
         os.chown(path, 0, 0)
         os.chmod(path, 0o600)
-        if path == manifest or path.startswith(orig_root + os.sep):
+        if path == manifest or path == aliases or path.startswith(orig_root + os.sep):
             continue
         grant_operator_snapshot_access(path, owner_uid, False)
 PY
@@ -884,6 +937,26 @@ PY
     return 1
   fi
   rm -f -- "${paths_file}"
+}
+
+# snapshot_alias_target <path> — print the symlink target recorded when the
+# snapshot was taken. A missing record means the live symlink was not scanned.
+snapshot_alias_target() {
+  local -r want="$1"
+  local alias_path=""
+  local alias_target=""
+  local aliases=""
+
+  aliases="${reload_snapshot}/aliases"
+  [[ -f "${aliases}" && ! -L "${aliases}" ]] || return 1
+  while IFS= read -r -d '' alias_path; do
+    IFS= read -r -d '' alias_target || return 1
+    if [[ "${alias_path}" == "${want}" ]]; then
+      printf '%s\n' "${alias_target}"
+      return 0
+    fi
+  done <"${aliases}"
+  return 1
 }
 
 # reload_snapshot_matches_live — 0 when every copied operator file still matches
@@ -895,6 +968,7 @@ reload_snapshot_matches_live() {
   local path=""
   local manifest=""
   local paths_file=""
+  local recorded_target=""
   local snap_link=""
   local snap_target=""
   local source=""
@@ -922,6 +996,12 @@ reload_snapshot_matches_live() {
     source="${path}"
     if [[ -L "${path}" ]]; then
       if ! source="$(realpath --canonicalize-existing -- "${path}")"; then
+        match_failed=1
+        break
+      fi
+      # A regular snapshot alias only proves the old target was copied. The
+      # live symlink must still name that same target.
+      if ! recorded_target="$(snapshot_alias_target "${path}")" || [[ "${source}" != "${recorded_target}" ]]; then
         match_failed=1
         break
       fi

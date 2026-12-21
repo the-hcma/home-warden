@@ -1222,6 +1222,18 @@ freeze_nginx_ancestors() {
   done
 }
 
+# nginx_live_path_ok <path> — 0 when freeze or the scratch overlay pins the
+# path, or root controls the path and its ancestry. A path outside those trees
+# can be replaced after the scan, even when it currently names a distro file.
+nginx_live_path_ok() {
+  local -r path="$1"
+
+  if path_in_recorded_tree "${path}"; then
+    return 0
+  fi
+  hw_deploy_root_controlled_alias_ok "${path}"
+}
+
 # resolve_nginx_include <path> — print the regular file to scan. A symlink is
 # accepted only when it resolves to a root-owned file under a distro nginx tree.
 resolve_nginx_include() {
@@ -1231,6 +1243,10 @@ resolve_nginx_include() {
   if [[ -L "${path}" ]]; then
     if ! hw_deploy_protected_file_ok "${path}" /etc/nginx /usr/share/nginx; then
       echo "setup-service-apply: refusing nginx include symlink ${path}" >&2
+      exit 2
+    fi
+    if ! nginx_live_path_ok "${path}"; then
+      echo "setup-service-apply: refusing nginx include that can change after the scan: ${path}" >&2
       exit 2
     fi
     resolved="$(realpath --canonicalize-existing -- "${path}")" || exit 2
@@ -1246,6 +1262,10 @@ resolve_nginx_include() {
       echo "setup-service-apply: refusing nginx include outside the recorded trees: ${path}" >&2
       exit 2
     fi
+  fi
+  if ! nginx_live_path_ok "${path}"; then
+    echo "setup-service-apply: refusing nginx include that can change after the scan: ${path}" >&2
+    exit 2
   fi
   printf '%s\n' "${path}"
 }
@@ -1446,6 +1466,10 @@ refuse_nginx_module_load() {
           module_path="${plan_scratch_dir}/${module_path}"
         fi
         freeze_nginx_written_path "${module_path}"
+        if ! nginx_live_path_ok "${module_path}"; then
+          echo "setup-service-apply: refusing nginx load_module that can change after the scan: ${module_path}" >&2
+          exit 2
+        fi
       fi
       require_nginx_write_path "${line}" "${file}"
       record_nginx_keep_path "${line}"
@@ -1674,23 +1698,60 @@ os.makedirs(scratch_overlay, mode=0o755)
 owner_gid = pwd.getpwnam(owner).pw_gid
 
 
-def operator_can_read(path):
-    readable = subprocess.run(
-        [
-            "setpriv",
-            "--reuid",
-            owner,
-            "--regid",
-            str(owner_gid),
-            "--init-groups",
-            "--",
-            "test",
-            "-r",
-            path,
-        ],
-        check=False,
+def read_as_operator(path):
+    # Open the source as the operator. A separate readability check can pass
+    # and then root can copy a replacement the operator could not read.
+    reader = (
+        "import os, stat, sys\n"
+        "path = sys.argv[1]\n"
+        "parts = [part for part in path.split('/') if part]\n"
+        "dir_fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)\n"
+        "try:\n"
+        "    for part in parts[:-1]:\n"
+        "        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+        "        os.close(dir_fd)\n"
+        "        dir_fd = next_fd\n"
+        "    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+        "finally:\n"
+        "    os.close(dir_fd)\n"
+        "try:\n"
+        "    info = os.fstat(fd)\n"
+        "    if not stat.S_ISREG(info.st_mode):\n"
+        "        raise SystemExit(1)\n"
+        "    while True:\n"
+        "        chunk = os.read(fd, 1048576)\n"
+        "        if not chunk:\n"
+        "            break\n"
+        "        os.write(1, chunk)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
     )
-    return readable.returncode == 0
+    try:
+        completed = subprocess.run(
+            [
+                "setpriv",
+                "--reuid",
+                owner,
+                "--regid",
+                str(owner_gid),
+                "--init-groups",
+                "--",
+                "python3",
+                "-I",
+                "-c",
+                reader,
+                path,
+            ],
+            check=False,
+            timeout=30,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
+    if completed.returncode != 0:
+        raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
+    return completed.stdout
 
 
 def rel(path):
@@ -1768,24 +1829,12 @@ def copy_keep(path):
             source_info = os.stat(source)
             if source_info.st_mode & 0o022:
                 raise SystemExit("setup-service-apply: nginx config path changed")
-            if not operator_can_read(source):
-                raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
-            src = open_nofollow(source, False)
+            payload = read_as_operator(source)
+            out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
             try:
-                info = os.fstat(src)
-                if not stat.S_ISREG(info.st_mode):
-                    raise SystemExit("setup-service-apply: nginx config path changed")
-                out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-                try:
-                    while True:
-                        chunk = os.read(src, 1048576)
-                        if not chunk:
-                            break
-                        write_all(out, chunk)
-                finally:
-                    os.close(out)
+                write_all(out, payload)
             finally:
-                os.close(src)
+                os.close(out)
             return
         if not protected or not os.path.isfile(source) or os.path.islink(source):
             raise SystemExit("setup-service-apply: nginx config path changed")
@@ -1794,24 +1843,12 @@ def copy_keep(path):
             raise SystemExit("setup-service-apply: nginx config path changed")
         os.symlink(target, dest)
         return
-    if not operator_can_read(source):
-        raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
-    src = open_nofollow(source, False)
+    payload = read_as_operator(source)
+    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     try:
-        info = os.fstat(src)
-        if not stat.S_ISREG(info.st_mode):
-            raise SystemExit("setup-service-apply: nginx config path changed")
-        out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        try:
-            while True:
-                chunk = os.read(src, 1048576)
-                if not chunk:
-                    break
-                write_all(out, chunk)
-        finally:
-            os.close(out)
+        write_all(out, payload)
     finally:
-        os.close(src)
+        os.close(out)
 
 
 modules = os.path.join(scratch_dir, "modules")

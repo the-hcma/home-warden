@@ -1139,6 +1139,14 @@ def test_quoted_nginx_directive_names_keep_the_following_argument() -> None:
     assert bash("hw_deploy_nginx_execution_ok '\"ssl_certificate\" /etc/ssl/cert.pem'").returncode == 0
 
 
+def test_root_controlled_alias_refuses_a_user_owned_symlink(tmp_path: Path) -> None:
+    target = Path(os.path.realpath(tmp_path)) / "mime.types"
+    target.write_text("types {}\n")
+    alias = Path(os.path.realpath(tmp_path)) / "warden-include.conf"
+    alias.symlink_to(target)
+    assert bash(f'hw_deploy_root_controlled_alias_ok "{alias}"').returncode != 0
+
+
 def test_root_ancestry_refuses_a_user_owned_path(tmp_path: Path) -> None:
     secret = Path(os.path.realpath(tmp_path)) / "client-pki-key-secret"
     secret.write_text("sentinel\n")
@@ -1694,7 +1702,9 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "orig_path(source)" in nginx_reload
     assert "copy_snapshot_bytes(snapshot_path(source), orig_path(source))" in nginx_reload
     assert "copy_regular(source, orig_path(source))" not in nginx_reload
-    assert '["runuser", "--user", owner, "--", "test", "-r", path]' in nginx_reload
+    assert '["runuser", "--user", owner, "--", "python3", "-I", "-c", reader, src]' in nginx_reload
+    assert "copy_regular_as_operator(source, snapshot_path(source))" in nginx_reload
+    assert "test -r" not in nginx_reload
     assert "A quote or # starts a quoted token or a comment only at a token boundary." in nginx_reload
     assert "next_nginx_token" in nginx_reload
     assert "skip_ws_and_comments" not in nginx_reload
@@ -1732,6 +1742,10 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "Requires=home-warden-nginx.socket" not in reload_unit_text
     assert "TimeoutStartSec=12min" in reload_unit_text
     assert 'exec {reload_lock_fd}<"${lock_file}"' in nginx_reload
+    assert 'flock --exclusive --timeout "${timeout}"' in nginx_reload
+    assert "nginx preview cannot run while a deploy is in progress" in nginx_reload
+    assert 'handle.write(path.encode() + b"\\0" + target.encode() + b"\\0")' in nginx_reload
+    assert "snapshot_alias_target" in nginx_reload
     assert 'runuser -u "${owner}" -- nginx "$@"' not in nginx_reload
     assert nginx_reload.index("hw_fix_nginx_pid_ownership") < nginx_reload.index("nginx -t -c")
     fingerprint = (ROOT / "scripts" / "lib" / "config-fingerprint").read_text()
@@ -1748,7 +1762,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "find -P" not in helper
     assert "os.walk(scratch_dir" not in helper
     assert helper.count("refusing nginx input the operator cannot read") >= 2
-    assert "if not operator_can_read(source):" in helper
+    assert "payload = read_as_operator(source)" in helper
+    assert "operator_can_read" not in helper
+    assert "hw_deploy_root_controlled_alias_ok" in helper
+    assert "refusing nginx include that can change after the scan" in helper
+    assert "refusing nginx load_module that can change after the scan" in helper
     assert "\"${path}\" != *'$'*" in helper
     assert '"${path}" != data:*' in helper
     assert "journalctl --unit=home-warden-nginx.service --lines 20" in helper
@@ -1889,6 +1907,40 @@ def test_reload_tokenizer_keeps_a_mid_token_brace_and_scans_past_delimiters() ->
     assert _snapshot_call(namespace, "include_tokens", comments) == ["later.conf"]
     braced = "# before\n}\ninclude after.conf;\n"
     assert _snapshot_call(namespace, "include_tokens", braced) == ["after.conf"]
+    argument = "log_format include '$remote_addr';\n"
+    assert _snapshot_call(namespace, "include_tokens", argument) == []
+
+
+def test_reload_rewrite_leaves_include_used_as_an_argument() -> None:
+    text = (ROOT / "scripts" / "nginx-test-and-reload").read_text()
+    base = _reload_snapshot_namespace()
+    start = text.index("\ndef quote_path(")
+    end = text.index("\nfor source in sorted(copied):")
+
+    def unexpected(_token: str) -> str:
+        raise AssertionError("a directive argument was rewritten")
+
+    namespace: dict[str, Any] = {
+        "keep_path_directive": base["keep_path_directive"],
+        "next_nginx_token": base["next_nginx_token"],
+        "snapshot_include": unexpected,
+        "snapshot_module": unexpected,
+        "snapshot_read_path": lambda _token: None,
+    }
+    exec(text[start:end], namespace)
+    rewrite = cast(Callable[[str], str], namespace["rewrite_includes"])
+    original = "log_format include '$remote_addr';\n"
+    assert rewrite(original) == original
+    namespace["snapshot_include"] = lambda token: "/snap" + token
+    rewritten = rewrite("include /etc/nginx/mime.types;\n")
+    assert rewritten == 'include "/snap/etc/nginx/mime.types";\n'
+
+
+def test_reload_module_scan_ignores_load_module_used_as_an_argument(tmp_path: Path) -> None:
+    namespace = _reload_snapshot_namespace()
+    snippet = tmp_path / "site.conf"
+    snippet.write_text("log_format load_module 'relative.so';\n")
+    assert _snapshot_call(namespace, "load_modules_pinned", str(snippet)) is True
 
 
 def test_reload_distro_file_with_a_relative_read_path_is_not_left_live(tmp_path: Path) -> None:
@@ -1899,6 +1951,8 @@ def test_reload_distro_file_with_a_relative_read_path_is_not_left_live(tmp_path:
     snippet.write_text("ssl_certificate /etc/nginx/certs/site.pem;\ninclude extra.conf;\n")
     assert _snapshot_call(namespace, "distro_file_paths_absolute", str(snippet)) is False
     snippet.write_text("ssl_certificate /etc/nginx/certs/site.pem;\ninclude /etc/nginx/extra.conf;\n")
+    assert _snapshot_call(namespace, "distro_file_paths_absolute", str(snippet)) is True
+    snippet.write_text("log_format include 'relative.conf';\n")
     assert _snapshot_call(namespace, "distro_file_paths_absolute", str(snippet)) is True
 
 
