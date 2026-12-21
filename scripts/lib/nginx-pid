@@ -26,17 +26,30 @@ hw_fix_nginx_pid_ownership() {
   local -r group="${3:-$2}"
   local -r logs_dir="${scratch_dir}/logs"
   local -r pid_file="${logs_dir}/nginx.pid"
+  local prefix=""
+  local segment=""
+  local -a segments=()
 
   if [[ -L "${scratch_dir}" || -L "${logs_dir}" || -L "${pid_file}" ]]; then
     echo "nginx-pid: refusing symlink pid path ${pid_file}" >&2
     return 1
   fi
   [[ -f "${pid_file}" ]] || return 0
+  # Recheck every parent immediately before the ownership change. A replaced
+  # parent would otherwise make chown follow a path the earlier check missed.
+  IFS=/ read -r -a segments <<<"${pid_file#/}"
+  for segment in "${segments[@]}"; do
+    prefix="${prefix}/${segment}"
+    if [[ -L "${prefix}" ]]; then
+      echo "nginx-pid: refusing symlink pid path ${pid_file}" >&2
+      return 1
+    fi
+  done
   if [[ "$(id -u)" -eq 0 ]]; then
-    chown "${owner}:${group}" "${pid_file}"
-    chmod 664 "${pid_file}"
+    chown --no-dereference "${owner}:${group}" "${pid_file}"
+    chmod --no-dereference 664 "${pid_file}"
   else
-    sudo chown "${owner}:${group}" "${pid_file}"
-    sudo chmod 664 "${pid_file}"
+    sudo chown --no-dereference "${owner}:${group}" "${pid_file}"
+    sudo chmod --no-dereference 664 "${pid_file}"
   fi
 }

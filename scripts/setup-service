@@ -725,9 +725,8 @@ require_unattended_deploy() {
   if [[ ! -x "${deploy_helper_dest}" ]]; then
     fail_missing_unattended_deploy "deploy helper is not installed: ${deploy_helper_dest}"
   fi
-  if [[ ! -f "${deploy_sudoers_dest}" ]]; then
-    fail_missing_unattended_deploy "sudoers rule is not installed: ${deploy_sudoers_dest}"
-  fi
+  # /etc/sudoers.d may be mode 0750, so the operator cannot test the fragment
+  # with -f. sudo -n -l is the authority for whether the rule is installed.
   if ! sudo -n -l "${deploy_helper_dest}" >/dev/null 2>&1; then
     fail_missing_unattended_deploy "sudoers does not allow ${deploy_helper_dest} without a password"
   fi
@@ -736,6 +735,8 @@ require_unattended_deploy() {
   require_marker_value conf_dir "${conf_dir}"
   require_marker_value client_pki_key_secret "${client_pki_key_secret}"
   require_marker_value repo_dir "${repo_dir}"
+  require_marker_value service_user "${service_user}"
+  require_marker_value service_group "${service_group}"
 }
 
 require_service_account() {
@@ -769,7 +770,18 @@ init_deploy_stage() {
     echo "DRY-RUN: would stage the deploy under ${stage_dir}"
     return 0
   fi
-  rm -rf "${stage_dir}"
+  if [[ -e "${stage_dir}" || -L "${stage_dir}" ]] && ! rm -rf "${stage_dir}"; then
+    # A killed helper can leave chattr +i on the stage. Only the helper can
+    # clear that flag. It thaws and exits without applying the leftover stage.
+    if [[ ! -x "${deploy_helper_dest}" ]] || ! sudo -n "${deploy_helper_dest}"; then
+      echo "ERROR: could not clear a leftover immutable deploy stage" >&2
+      exit 1
+    fi
+    rm -rf "${stage_dir}" || {
+      echo "ERROR: could not remove ${stage_dir}" >&2
+      exit 1
+    }
+  fi
   mkdir -p "${stage_dir}/files"
   : >"${stage_dir}/install.list"
 }
@@ -817,6 +829,7 @@ conf_dir=${conf_dir}
 home_nginx_conf=${home_nginx_conf}
 client_pki_key_secret=${client_pki_key_secret}
 repo_dir=${repo_dir}
+pdns_zones_yaml=${pdns_zones_yaml}
 ipv6_socket_dropins_changed=${ipv6_socket_dropins_changed}
 reload_watch_dropin_changed=${reload_watch_dropin_changed}
 pdns_enabled=${pdns_enabled}
@@ -1632,6 +1645,8 @@ scratch_dir=${scratch_dir}
 conf_dir=${conf_dir}
 client_pki_key_secret=${client_pki_key_secret}
 repo_dir=${repo_dir}
+service_user=${service_user}
+service_group=${service_group}
 EOF
   run sudo install -o root -g root -m 644 "${tmp}" "${deploy_stage_path_dest}"
   rm -f "${tmp}"
@@ -1751,7 +1766,7 @@ print_status() {
   echo "  config.toml:     ${home_warden_config_path}"
   echo "  nginx error log: ${scratch_dir}/logs/error.log"
   echo "  nginx access log:${scratch_dir}/logs/access.log"
-  if [[ -x "${deploy_helper_dest}" && -f "${deploy_sudoers_dest}" ]]; then
+  if [[ -x "${deploy_helper_dest}" ]] && sudo -n -l "${deploy_helper_dest}" >/dev/null 2>&1; then
     echo "  deploy helper:   ${deploy_helper_dest}"
   else
     echo "  deploy helper:   <not installed, run --install-sudoers>"
