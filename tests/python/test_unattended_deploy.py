@@ -1478,8 +1478,15 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "home-warden-deploy-frozen" in helper
     assert 'install -o root -g root -m 600 "${copy_tmp}" "${dest}"' in helper
     assert 'rm -f -- "${dest}"' in helper
-    assert "glob_dir=" in helper
-    assert "freeze_nginx_glob_tree" in helper
+    assert "freeze_nginx_glob" in helper
+    assert "freeze_nginx_glob_tree" not in helper
+    assert "find -P" not in helper
+    assert "os.walk(scratch_dir" not in helper
+    assert "refusing nginx input the operator cannot read" in helper
+    assert "\"${path}\" != *'$'*" in helper
+    assert '"${path}" != data:*' in helper
+    assert "journalctl --unit=home-warden-nginx.service --lines 20" in helper
+    assert "systemctl --no-pager --full status home-warden-nginx.socket" in helper
     assert "ledger_present=1" in helper
     assert helper.index("ledger_present=1") < helper.index("\nthaw_frozen_ledger\n")
     assert "if ((ledger_present)) || stage_is_immutable; then" in helper

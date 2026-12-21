@@ -1015,19 +1015,60 @@ resolve_nginx_include() {
   printf '%s\n' "${path}"
 }
 
-# freeze_nginx_glob_tree <directory> — freeze every directory a nested include
-# glob can enter, including a child directory that currently has no matching file.
-freeze_nginx_glob_tree() {
-  local -r glob_dir="$1"
-  local found=""
+# freeze_nginx_glob <pattern> — freeze only the directories an include glob
+# lists or enters. /home/example/*.conf lists that directory and does not
+# enter its subdirectories, so a concurrent job can still write there.
+freeze_nginx_glob() {
+  local -r pattern="${1:-}"
 
-  [[ -d "${glob_dir}" && ! -L "${glob_dir}" ]] || return 0
-  freeze_nginx_ancestors "${glob_dir}"
-  freeze_nginx_path "${glob_dir}"
-  while IFS= read -r -d '' found; do
-    [[ -n "${found}" ]] || continue
-    freeze_nginx_path "${found}"
-  done < <(find -P "${glob_dir}" -mindepth 1 -type d -print0)
+  [[ "${pattern}" == /* ]] || return 0
+  freeze_nginx_glob_at "/" "${pattern#/}"
+}
+
+# freeze_nginx_glob_at <directory> <remaining-pattern>
+freeze_nginx_glob_at() {
+  local -r directory="$1"
+  local -r rest="$2"
+  local child=""
+  local component=""
+  local match=""
+  local nullglob_was_set=0
+  local remainder=""
+  local -a matches=()
+
+  [[ -n "${rest}" ]] || return 0
+  [[ -d "${directory}" && ! -L "${directory}" ]] || return 0
+  component="${rest%%/*}"
+  if [[ "${rest}" == */* ]]; then
+    remainder="${rest#*/}"
+  fi
+  if [[ "${component}" != *[\*\?\[]* ]]; then
+    if [[ "${directory}" == "/" ]]; then
+      child="/${component}"
+    else
+      child="${directory}/${component}"
+    fi
+    if [[ -n "${remainder}" ]]; then
+      freeze_nginx_glob_at "${child}" "${remainder}"
+    fi
+    return 0
+  fi
+  freeze_nginx_ancestors "${directory}"
+  freeze_nginx_path "${directory}"
+  [[ -n "${remainder}" ]] || return 0
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+  # The directory stays quoted. The component is the glob nginx expands, and
+  # it cannot contain a slash, so the expansion stays inside this directory.
+  # shellcheck disable=SC2206
+  matches=("${directory%/}"/${component})
+  if ((nullglob_was_set == 0)); then
+    shopt -u nullglob
+  fi
+  for match in "${matches[@]}"; do
+    [[ -d "${match}" && ! -L "${match}" ]] || continue
+    freeze_nginx_glob_at "${match}" "${remainder}"
+  done
 }
 
 # refuse_nginx_module_load — nginx loads load_module while parsing, including
@@ -1039,7 +1080,6 @@ refuse_nginx_module_load() {
   local already_seen=0
   local directive=""
   local file=""
-  local glob_dir=""
   local include=""
   local line=""
   local match=""
@@ -1120,16 +1160,10 @@ refuse_nginx_module_load() {
           exit 2
         fi
         if [[ "${resolved}" == *[\*\?\[]* ]]; then
-          # Expand first, then validate and freeze each concrete path. Taking
-          # dirname of the unresolved glob would freeze the wrong directory
-          # when the pattern itself contains a path separator. An empty match
-          # still freezes every directory the glob can enter, so a new file
-          # cannot appear between this expansion and nginx -T.
-          glob_dir="${resolved}"
-          while [[ "${glob_dir}" == *[\*\?\[]* ]]; do
-            glob_dir="$(dirname -- "${glob_dir}")"
-          done
-          freeze_nginx_glob_tree "${glob_dir}"
+          # Expand first, then validate and freeze each concrete path. An empty
+          # match still freezes every directory the glob can enter, so a new
+          # file cannot appear between this expansion and nginx -T.
+          freeze_nginx_glob "${resolved}"
           while IFS= read -r -d '' match; do
             [[ -n "${match}" ]] || continue
             [[ -e "${match}" || -L "${match}" ]] || continue
@@ -1173,15 +1207,17 @@ record_nginx_keep_path() {
 
   directive="$(hw_deploy_nginx_arg "${statement}")" || return 0
   case "${directive}" in
-    auth_basic_user_file | proxy_ssl_certificate | proxy_ssl_certificate_key | proxy_ssl_crl | \
-      proxy_ssl_trusted_certificate | ssl_certificate | ssl_certificate_key | ssl_client_certificate | \
-      ssl_crl | ssl_dhparam | ssl_password_file | ssl_trusted_certificate) ;;
+    auth_basic_user_file | ssl_certificate | ssl_certificate_key | ssl_client_certificate | ssl_crl | \
+      ssl_dhparam | ssl_password_file | ssl_session_ticket_key | ssl_stapling_file | \
+      ssl_trusted_certificate | *_ssl_certificate | *_ssl_certificate_key | *_ssl_crl | \
+      *_ssl_password_file | *_ssl_trusted_certificate) ;;
     *) return 0 ;;
   esac
   rest="${statement#"${statement%%[![:space:]]*}"}"
   rest="${rest#"${directive}"}"
   path="$(hw_deploy_nginx_arg "${rest}")" || return 0
-  [[ "${path}" != engine:* ]] || return 0
+  # A runtime value is not a pathname yet. nginx expands it during the dump.
+  [[ "${path}" != *'$'* && "${path}" != data:* && "${path}" != engine:* ]] || return 0
   if [[ "${path}" != /* ]]; then
     path="${plan_scratch_dir}/${path}"
   fi
@@ -1339,6 +1375,7 @@ while index < len(specs):
     index += 2
 scratch_overlay = os.path.join(overlay_root, "scratch")
 os.makedirs(scratch_overlay, mode=0o755)
+owner_gid = pwd.getpwnam(owner).pw_gid
 
 
 def rel(path):
@@ -1406,6 +1443,23 @@ def copy_keep(path):
         source = os.path.realpath(path)
         if source != scratch_dir and not source.startswith(scratch_dir.rstrip("/") + "/"):
             raise SystemExit("setup-service-apply: nginx config path changed")
+    readable = subprocess.run(
+        [
+            "setpriv",
+            "--reuid",
+            owner,
+            "--regid",
+            str(owner_gid),
+            "--init-groups",
+            "--",
+            "test",
+            "-r",
+            source,
+        ],
+        check=False,
+    )
+    if readable.returncode != 0:
+        raise SystemExit("setup-service-apply: refusing nginx input the operator cannot read")
     src = open_nofollow(source, False)
     try:
         info = os.fstat(src)
@@ -1454,33 +1508,6 @@ for path in sorted(write_files):
 for path in sorted(keep_files):
     copy_keep(path)
 
-# nginx -T also reads certificates and other files that live under scratch.
-# Copy each remaining regular file from the opened inode, and copy a symlink
-# only when its target stays inside scratch. Write paths stay empty.
-for dirpath, dirnames, filenames in os.walk(scratch_dir, followlinks=False):
-    dirnames[:] = [name for name in dirnames if name != "deploy-stage"]
-    for filename in filenames:
-        live = os.path.join(dirpath, filename)
-        if covered_by_write_dir(live) or live in write_files:
-            continue
-        relative = rel(live)
-        dest = os.path.join(scratch_overlay, relative)
-        if os.path.lexists(dest):
-            continue
-        try:
-            info = os.lstat(live)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode):
-            target = os.path.realpath(live)
-            if target != scratch_dir and not target.startswith(scratch_dir.rstrip("/") + "/"):
-                continue
-            if not os.path.isfile(target):
-                continue
-        elif not stat.S_ISREG(info.st_mode):
-            continue
-        copy_keep(live)
-
 # nginx -T runs as the operator. Write paths in the overlay must be writable
 # by that account; config copies stay root-owned and world-readable.
 owner_pw = pwd.getpwnam(owner)
@@ -1521,7 +1548,6 @@ try:
 finally:
     os.close(scratch_fd)
 
-owner_gid = pwd.getpwnam(owner).pw_gid
 completed = subprocess.run(
     [
         "setpriv",
@@ -2378,7 +2404,10 @@ confirm_running() {
     state="$(systemctl is-active home-warden-nginx.service 2>/dev/null || true)"
     restarts="$(systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0)"
     if [[ "${state}" != "active" || "${restarts}" != "${initial_restarts}" ]]; then
-      echo "setup-service-apply: home-warden-nginx.service is not staying up" >&2
+      systemctl --no-pager --full status home-warden-nginx.socket home-warden-nginx.service || true
+      echo "setup-service-apply: home-warden-nginx.service is not staying up" \
+        "(state=${state}, restarts ${initial_restarts}->${restarts})" >&2
+      journalctl --unit=home-warden-nginx.service --lines 20 --no-pager >&2 || true
       exit 1
     fi
   done
