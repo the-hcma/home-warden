@@ -940,6 +940,14 @@ def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> Non
         "CapabilityBoundingSet=\n",
     )
     assert sandbox(nginx, "/etc/systemd/system/home-warden-nginx.service") == 0
+    other_home = _write(
+        tmp_path / "nginx-other-home.service",
+        "[Service]\nUser=home-warden-nginx\n"
+        f"BindPaths={scratch}\n"
+        "BindReadOnlyPaths=/home/www/site\n"
+        "CapabilityBoundingSet=\n",
+    )
+    assert sandbox(other_home, "/etc/systemd/system/home-warden-nginx.service") == 0
     assert (
         bash(
             "hw_deploy_unit_sandbox_ok "
@@ -1205,9 +1213,14 @@ def test_nginx_include_resolves_from_the_main_config_directory() -> None:
     relative = bash(f'hw_deploy_nginx_include_path rel.conf "{main}"')
     assert relative.returncode == 0
     assert relative.stdout.strip() == "/home/example-operator/home/nginx/conf/rel.conf"
-    quoted = bash(f'hw_deploy_nginx_include_path "\'quoted.conf\'" "{main}"')
+    decoded = bash("hw_deploy_nginx_arg \"'quoted.conf'\"")
+    assert decoded.returncode == 0
+    quoted = bash(f'hw_deploy_nginx_include_path "{decoded.stdout.strip()}" "{main}"')
     assert quoted.returncode == 0
     assert quoted.stdout.strip() == "/home/example-operator/home/nginx/conf/quoted.conf"
+    nested = bash(f'hw_deploy_nginx_include_path "\'quoted.conf\'" "{main}"')
+    assert nested.returncode == 0
+    assert nested.stdout.strip() == "/home/example-operator/home/nginx/conf/'quoted.conf'"
     absolute = bash(f'hw_deploy_nginx_include_path /etc/nginx/mime.types "{main}"')
     assert absolute.returncode == 0
     assert absolute.stdout.strip() == "/etc/nginx/mime.types"
@@ -1306,6 +1319,29 @@ def test_nginx_reload_scan_accepts_a_plain_server_and_refuses_lua(tmp_path: Path
     assert str(conf) in paths
     assert str(included) in paths
     assert str(included / "site.conf") in paths
+    nested = base / "sites" / "empty"
+    nested.mkdir(parents=True)
+    conf.write_text(f"include {base}/sites/*/*.conf;\n")
+    nested_listed = bash(f'hw_deploy_nginx_reload_paths "{conf}" "{base}"')
+    assert nested_listed.returncode == 0
+    nested_paths = [part for part in nested_listed.stdout.split("\0") if part]
+    assert str(base / "sites") in nested_paths
+    assert str(nested) in nested_paths
+
+
+def test_nginx_pid_path_uses_the_configured_file_under_scratch(tmp_path: Path) -> None:
+    base = Path(os.path.realpath(tmp_path))
+    conf = base / "nginx.conf"
+    conf.write_text("worker_processes 1;\n")
+    default = bash(f'hw_deploy_nginx_pid_path "{conf}" "{base}"')
+    assert default.returncode == 0
+    assert default.stdout.strip() == f"{base}/logs/nginx.pid"
+    conf.write_text("pid logs/custom.pid;\n")
+    custom = bash(f'hw_deploy_nginx_pid_path "{conf}" "{base}"')
+    assert custom.returncode == 0
+    assert custom.stdout.strip() == f"{base}/logs/custom.pid"
+    conf.write_text("pid /tmp/outside.pid;\n")
+    assert bash(f'hw_deploy_nginx_pid_path "{conf}" "{base}"').returncode != 0
 
 
 def test_protected_nginx_files_refuse_a_user_owned_or_foreign_path(tmp_path: Path) -> None:
@@ -1501,6 +1537,20 @@ def test_unit_deps_pin_generated_requires_wants_and_after(tmp_path: Path) -> Non
         "After=network.target home-warden-nginx.socket\n",
     )
     assert bash(f'hw_deploy_unit_deps_ok "{earlier}" /etc/systemd/system/home-warden-nginx.service').returncode != 0
+    reload_deps = _write(
+        tmp_path / "reload-deps.service",
+        "[Unit]\nAfter=home-warden-nginx.service\n",
+    )
+    reload_deps_ok = bash(f'hw_deploy_unit_deps_ok "{reload_deps}" /etc/systemd/system/home-warden-reload.service')
+    assert reload_deps_ok.returncode == 0
+    reload_requires = _write(
+        tmp_path / "reload-requires.service",
+        "[Unit]\nRequires=home-warden-nginx.socket\nAfter=home-warden-nginx.service\n",
+    )
+    assert (
+        bash(f'hw_deploy_unit_deps_ok "{reload_requires}" /etc/systemd/system/home-warden-reload.service').returncode
+        != 0
+    )
 
 
 def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
@@ -1574,12 +1624,18 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     nginx_reload = (ROOT / "scripts" / "nginx-test-and-reload").read_text()
     assert "setpriv --reuid" in nginx_reload
     assert "--ambient-caps +net_bind_service" in nginx_reload
-    assert nginx_reload.index("if ! freeze_reload_scan; then") < nginx_reload.index(
-        'if ! hw_deploy_nginx_reload_config_ok "${home_nginx_conf}" "${scratch_dir}"; then'
+    assert "freeze_reload_scan" not in nginx_reload
+    assert "chattr" not in nginx_reload
+    assert nginx_reload.index("snapshot_reload_config") < nginx_reload.index(
+        'if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then'
     )
     assert nginx_reload.index(
-        'if ! hw_deploy_nginx_reload_config_ok "${home_nginx_conf}" "${scratch_dir}"; then'
+        'if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then'
     ) < nginx_reload.index("--ambient-caps +net_bind_service")
+    reload_unit_text = (ROOT / "etc" / "systemd" / "home-warden-reload.service").read_text()
+    assert "Requires=home-warden-nginx.socket" not in reload_unit_text
+    assert "TimeoutStartSec=12min" in reload_unit_text
+    assert 'exec {reload_lock_fd}<"${lock_file}"' in nginx_reload
     assert 'runuser -u "${owner}" -- nginx "$@"' not in nginx_reload
     assert nginx_reload.index("hw_fix_nginx_pid_ownership") < nginx_reload.index("nginx -t -c")
     fingerprint = (ROOT / "scripts" / "lib" / "config-fingerprint").read_text()
@@ -1663,7 +1719,11 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "thaw_grant_conf" in helper
     assert "(mode & ~0o070) | 0o010" in helper
     assert "client_pki_store" in helper
-    assert "thaw_nginx_scan\n  hw_fix_nginx_pid_ownership" in helper
+    assert "nginx pid path is missing or outside scratch" in helper
+    pid_repair = (
+        'hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}" "${pid_file}"'
+    )
+    assert pid_repair in helper
     assert "freeze_nginx_default_write_paths" in helper
     assert "freeze_nginx_write_destination" in helper
     assert "record_nginx_write_path" in helper
@@ -1673,7 +1733,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert helper.index("freeze_nginx_default_write_paths\n  # nginx -T opens the pid path") < helper.index(
         'dump="$(run_nginx_dump)"'
     )
-    assert helper.index('dump="$(run_nginx_dump)"') < helper.index("thaw_nginx_scan\n  hw_fix_nginx_pid_ownership")
+    assert helper.index('dump="$(run_nginx_dump)"') < helper.index(f"thaw_nginx_scan\n  {pid_repair}")
     assert 'freeze_nginx_path "$(dirname -- "${path}")"' in helper
     assert "home-warden-deploy-transaction.lock" in setup
     assert "home-warden-deploy-frozen" in setup

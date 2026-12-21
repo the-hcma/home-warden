@@ -66,51 +66,318 @@ log() {
   printf '%s %s\n' "${ts}" "${msg}"
 }
 
-reload_frozen=()
+reload_snapshot=""
+reload_lock_fd=""
+validate_conf=""
 
-# freeze_reload_path <path> — pin a scanned config file while nginx reads it.
-# Distro files stay untouched. A symlink is protected by freezing its parent.
-freeze_reload_path() {
-  local -r path="$1"
-  local frozen=""
-  local parent=""
-
-  case "${path}" in
-    /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*) return 0 ;;
-  esac
-  for frozen in "${reload_frozen[@]}"; do
-    if [[ "${frozen}" == "${path}" ]]; then
-      return 0
-    fi
-  done
-  if [[ -L "${path}" ]]; then
-    parent="$(dirname -- "${path}")"
-    freeze_reload_path "${parent}"
-    return 0
+release_reload_lock() {
+  if [[ -n "${reload_lock_fd}" ]]; then
+    flock --unlock "${reload_lock_fd}" || true
+    reload_lock_fd=""
   fi
-  [[ -e "${path}" ]] || return 0
-  if ! chattr +i "${path}"; then
-    log "ERROR: could not freeze nginx config ${path}"
+}
+
+cleanup_reload_snapshot() {
+  if [[ -n "${reload_snapshot}" && -d "${reload_snapshot}" && ! -L "${reload_snapshot}" ]]; then
+    rm -rf -- "${reload_snapshot}"
+  fi
+  reload_snapshot=""
+  release_reload_lock
+}
+
+# acquire_reload_lock — wait for an in-flight deploy when the transaction lock
+# exists. A host that has not installed the lock yet still reloads.
+acquire_reload_lock() {
+  local -r lock_file="/usr/local/etc/home-warden-deploy-transaction.lock"
+
+  [[ -f "${lock_file}" && ! -L "${lock_file}" ]] || return 0
+  # ProtectSystem=full leaves /usr read-only, so open the lock without write.
+  # Linux flock still takes an exclusive lock on that descriptor.
+  if ! exec {reload_lock_fd}<"${lock_file}"; then
+    log "ERROR: could not open the deploy transaction lock"
     return 1
   fi
-  reload_frozen+=("${path}")
+  if ! flock --exclusive --timeout 600 "${reload_lock_fd}"; then
+    log "ERROR: could not lock nginx reload against deploy"
+    return 1
+  fi
 }
 
-thaw_reload_scan() {
-  local path=""
-
-  for path in "${reload_frozen[@]}"; do
-    [[ -n "${path}" ]] || continue
-    chattr -i "${path}" || true
-  done
-  reload_frozen=()
-}
-
-freeze_reload_scan() {
-  local freeze_failed=0
-  local path=""
+# snapshot_reload_config — copy scanned operator config into a root-owned tree
+# and rewrite includes so validation reads only those copies. Distro files stay
+# on their live paths. Prints the snapshot main config.
+snapshot_reload_config() {
   local paths_file=""
+  local snapshot_conf=""
 
+  reload_snapshot="$(mktemp -d /tmp/home-warden-reload.XXXXXX)"
+  chmod 755 "${reload_snapshot}"
+  paths_file="$(mktemp)"
+  if ! hw_deploy_nginx_reload_paths "${home_nginx_conf}" "${scratch_dir}" >"${paths_file}"; then
+    rm -f -- "${paths_file}"
+    return 1
+  fi
+  if ! snapshot_conf="$(
+    python3 -I - "${home_nginx_conf}" "${reload_snapshot}" "${paths_file}" <<'PY'
+import os
+import stat
+import sys
+
+live_conf, snapshot_root, paths_file = sys.argv[1:]
+distro = ("/etc/nginx", "/usr/share/nginx")
+
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def distro_path(path):
+    return any(under(path, root) for root in distro)
+
+
+def snapshot_path(path):
+    return snapshot_root + path
+
+
+def open_nofollow(path):
+    parts = [part for part in path.split("/") if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def ensure_dir(path):
+    os.makedirs(path, mode=0o755, exist_ok=True)
+    os.chmod(path, 0o755)
+
+
+def copy_regular(src, dest):
+    ensure_dir(os.path.dirname(dest))
+    src_fd = open_nofollow(src)
+    try:
+        info = os.fstat(src_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            while True:
+                chunk = os.read(src_fd, 1048576)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    wrote = os.write(out, view)
+                    view = view[wrote:]
+        finally:
+            os.close(out)
+    finally:
+        os.close(src_fd)
+
+
+copied = set()
+with open(paths_file, "rb") as handle:
+    raw = handle.read().split(b"\0")
+for item in raw:
+    if not item:
+        continue
+    path = item.decode()
+    if distro_path(path):
+        continue
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        ensure_dir(snapshot_path(path))
+        continue
+    source = path
+    if stat.S_ISLNK(info.st_mode):
+        source = os.path.realpath(path)
+        if distro_path(source):
+            continue
+    if source in copied:
+        continue
+    if not os.path.isfile(source) or os.path.islink(source):
+        raise SystemExit("nginx-test-and-reload: config path changed")
+    copy_regular(source, snapshot_path(source))
+    copy_regular(source, snapshot_path(source) + ".orig")
+    copied.add(source)
+
+manifest = os.path.join(snapshot_root, "manifest")
+with open(manifest, "w", encoding="utf-8") as handle:
+    for source in sorted(copied):
+        handle.write(source + "\n")
+
+# Rewrite include arguments so nginx -t opens the snapshot copies. Relative
+# includes become absolute snapshot paths, matching the scanner's resolution
+# from the main configuration directory.
+main_dir = os.path.dirname(live_conf)
+
+
+def decode_arg(text):
+    text = text.lstrip()
+    if not text:
+        return None, text
+    if text[0] in "\"'":
+        quote = text[0]
+        index = 1
+        token = []
+        while index < len(text):
+            if text[index] == "\\" and index + 1 < len(text):
+                token.append(text[index + 1])
+                index += 2
+                continue
+            if text[index] == quote:
+                return "".join(token), text[index + 1 :]
+            token.append(text[index])
+            index += 1
+        return None, text
+    index = 0
+    while index < len(text) and not text[index].isspace() and text[index] not in ";{}":
+        index += 1
+    if index == 0:
+        return None, text
+    return text[:index], text[index:]
+
+
+def snapshot_include(token):
+    if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
+        return None
+    resolved = token if token.startswith("/") else os.path.join(main_dir, token)
+    if distro_path(resolved):
+        return None
+    if any(char in resolved for char in "*?["):
+        return snapshot_path(resolved)
+    source = resolved
+    if os.path.islink(resolved):
+        source = os.path.realpath(resolved)
+        if distro_path(source):
+            return None
+    if source in copied:
+        return snapshot_path(source)
+    return None
+
+
+def quote_path(path):
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def rewrite_includes(text):
+    out = []
+    index = 0
+    length = len(text)
+    at_token_start = True
+    while index < length:
+        char = text[index]
+        if char == "#" and at_token_start:
+            end = text.find("\n", index)
+            if end < 0:
+                out.append(text[index:])
+                break
+            out.append(text[index : end + 1])
+            index = end + 1
+            at_token_start = True
+            continue
+        if char in "\"'":
+            quote = char
+            start = index
+            index += 1
+            while index < length:
+                if text[index] == "\\" and index + 1 < length:
+                    index += 2
+                    continue
+                if text[index] == quote:
+                    index += 1
+                    break
+                index += 1
+            token = text[start:index]
+            decoded, _rest = decode_arg(token)
+            if decoded in ("include",):
+                out.append(token)
+                cursor = index
+                while cursor < length and text[cursor].isspace():
+                    cursor += 1
+                arg, _tail = decode_arg(text[cursor:])
+                replacement = snapshot_include(arg) if arg else None
+                if replacement is not None:
+                    out.append(text[index:cursor])
+                    out.append(quote_path(replacement))
+                    index = cursor + (len(text[cursor:]) - len(_tail))
+                    at_token_start = False
+                    continue
+            else:
+                out.append(token)
+            at_token_start = False
+            continue
+        if char.isspace() or char in ";{}":
+            out.append(char)
+            index += 1
+            at_token_start = True
+            continue
+        start = index
+        while index < length and not text[index].isspace() and text[index] not in ";{}#\"'":
+            index += 1
+        word = text[start:index]
+        out.append(word)
+        if word == "include":
+            cursor = index
+            while cursor < length and text[cursor].isspace():
+                cursor += 1
+            arg, tail = decode_arg(text[cursor:])
+            replacement = snapshot_include(arg) if arg else None
+            if replacement is not None:
+                out.append(text[index:cursor])
+                out.append(quote_path(replacement))
+                index = len(text) - len(tail)
+        at_token_start = False
+    return "".join(out)
+
+
+for source in sorted(copied):
+    dest = snapshot_path(source)
+    with open(dest, "r", encoding="utf-8", errors="surrogateescape") as handle:
+        original = handle.read()
+    rewritten = rewrite_includes(original)
+    if rewritten != original:
+        with open(dest, "w", encoding="utf-8", errors="surrogateescape") as handle:
+            handle.write(rewritten)
+        os.chmod(dest, 0o644)
+
+print(snapshot_path(live_conf))
+PY
+  )"; then
+    rm -f -- "${paths_file}"
+    return 1
+  fi
+  rm -f -- "${paths_file}"
+  printf '%s\n' "${snapshot_conf}"
+}
+
+# reload_snapshot_matches_live — 0 when every copied operator file still matches
+# the live tree. A checkout that changed during validation is refused so the
+# path unit can retry.
+reload_snapshot_matches_live() {
+  local match_failed=0
+  local path=""
+  local manifest=""
+  local paths_file=""
+  local source=""
+
+  manifest="${reload_snapshot}/manifest"
+  [[ -f "${manifest}" && ! -L "${manifest}" ]] || return 1
+  while IFS= read -r path || [[ -n "${path}" ]]; do
+    [[ -n "${path}" ]] || continue
+    [[ -f "${path}" && ! -L "${path}" ]] || return 1
+    if ! cmp -s -- "${path}" "${reload_snapshot}${path}.orig"; then
+      return 1
+    fi
+  done <"${manifest}"
   paths_file="$(mktemp)"
   if ! hw_deploy_nginx_reload_paths "${home_nginx_conf}" "${scratch_dir}" >"${paths_file}"; then
     rm -f -- "${paths_file}"
@@ -118,16 +385,35 @@ freeze_reload_scan() {
   fi
   while IFS= read -r -d '' path; do
     [[ -n "${path}" ]] || continue
-    if ! freeze_reload_path "${path}" || ! freeze_reload_path "$(dirname -- "${path}")"; then
-      freeze_failed=1
+    case "${path}" in
+      /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*) continue ;;
+    esac
+    if [[ -d "${path}" && ! -L "${path}" ]]; then
+      continue
+    fi
+    source="${path}"
+    if [[ -L "${path}" ]]; then
+      if ! source="$(realpath --canonicalize-existing -- "${path}")"; then
+        match_failed=1
+        break
+      fi
+    fi
+    case "${source}" in
+      /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*) continue ;;
+    esac
+    [[ -f "${source}" && ! -L "${source}" ]] || continue
+    if ! grep -Fxq -- "${source}" "${manifest}"; then
+      match_failed=1
       break
     fi
   done <"${paths_file}"
   rm -f -- "${paths_file}"
-  if ((freeze_failed)); then
+  if ((match_failed)); then
     return 1
   fi
 }
+
+trap cleanup_reload_snapshot EXIT
 
 if [[ -z "${home_nginx_conf}" ]]; then
   if [[ -f "${HOME}/home/nginx/conf/nginx.conf" ]]; then
@@ -146,15 +432,18 @@ if [[ ! -f "${home_nginx_conf}" ]]; then
   exit 2
 fi
 
+validate_conf="${home_nginx_conf}"
 if [[ "$(id -u)" -eq 0 ]]; then
-  trap thaw_reload_scan EXIT
-  if ! freeze_reload_scan; then
-    log "ERROR: could not freeze the nginx config for validation"
+  if ! acquire_reload_lock; then
+    exit 1
+  fi
+  if ! validate_conf="$(snapshot_reload_config)"; then
+    log "ERROR: could not snapshot the nginx config for validation"
     exit 1
   fi
 fi
-# Scan after the freeze so nginx -t reads the same files the scan accepted.
-if ! hw_deploy_nginx_reload_config_ok "${home_nginx_conf}" "${scratch_dir}"; then
+# Scan the snapshot when root so nginx -t reads the same files the scan accepted.
+if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then
   log "ERROR: nginx config executes operator code or loads a refused module"
   exit 1
 fi
@@ -185,17 +474,22 @@ run_nginx() {
 
 # The live service recreates the pid file as its own account, mode 0644.
 # Operator-run nginx -t opens that path for writing, so repair it first.
-if [[ "$(id -u)" -eq 0 && -n "${owner}" ]]; then
-  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}"
+pid_file=""
+if ! pid_file="$(hw_deploy_nginx_pid_path "${validate_conf}" "${scratch_dir}")"; then
+  log "ERROR: nginx pid path is missing or outside scratch"
+  exit 1
 fi
-log "nginx -t -c ${home_nginx_conf} -p ${scratch_dir}/"
-if ! run_nginx -p "${scratch_dir}/" -t -c "${home_nginx_conf}"; then
+if [[ "$(id -u)" -eq 0 && -n "${owner}" ]]; then
+  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}" "${pid_file}"
+fi
+log "nginx -t -c ${validate_conf} -p ${scratch_dir}/"
+if ! run_nginx -p "${scratch_dir}/" -t -c "${validate_conf}"; then
   log "FAIL: nginx -t failed — refusing reload"
   exit 1
 fi
 log "nginx -t OK"
 if [[ -n "${owner}" ]]; then
-  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}"
+  hw_fix_nginx_pid_ownership "${scratch_dir}" "${owner}" "${service_group}" "${pid_file}"
 fi
 
 listen_state="${scratch_dir}/nginx-listens.sha256"
@@ -205,7 +499,7 @@ listen_state="${scratch_dir}/nginx-listens.sha256"
 listens_known=0
 listens_changed=0
 listen_now=""
-nginx_dump="$(run_nginx -p "${scratch_dir}/" -T -c "${home_nginx_conf}" 2>/dev/null || true)"
+nginx_dump="$(run_nginx -p "${scratch_dir}/" -T -c "${validate_conf}" 2>/dev/null || true)"
 if [[ "${nginx_dump}" == *"# configuration file "* ]]; then
   listens_known=1
   listen_now="$(hw_fingerprint_listens <<<"${nginx_dump}")"
@@ -216,8 +510,10 @@ else
   log "WARN: nginx -T printed no configuration; the listen fingerprint is neither compared nor recorded this run"
 fi
 if [[ "$(id -u)" -eq 0 ]]; then
-  thaw_reload_scan
-  trap - EXIT
+  if ! reload_snapshot_matches_live; then
+    log "ERROR: nginx config changed during validation — refusing reload"
+    exit 1
+  fi
 fi
 # this script runs as root: keep the state file (and a scratch directory it creates) the operator's
 HW_STATE_OWNER="${owner}"
@@ -271,8 +567,9 @@ if [[ -n "${nginx_unit}" ]]; then
       exit 1
     fi
   fi
-else
-  log "home-warden-nginx.service not active — skip reload"
-fi
+  else
+    log "home-warden-nginx.service not active — skip reload"
+  fi
 
+cleanup_reload_snapshot
 exit 0

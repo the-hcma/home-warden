@@ -6,7 +6,6 @@
 Description=home-warden nginx -t and reload (oneshot)
 Documentation=https://github.com/the-hcma/home-warden/blob/main/docs/host-prerequisites.md
 After=home-warden-nginx.service
-Requires=home-warden-nginx.socket
 
 [Service]
 Type=oneshot
@@ -32,6 +31,8 @@ PrivateTmp=true
 ProtectSystem=full
 ReadWritePaths="@@SCRATCH_DIR@@"
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-TimeoutStartSec=2min
+# A reload waits for an in-flight deploy transaction lock, which itself waits
+# up to 600 seconds, and then validates nginx.
+TimeoutStartSec=12min
 StandardOutput=journal
 StandardError=journal

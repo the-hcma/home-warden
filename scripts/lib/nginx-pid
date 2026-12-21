@@ -17,21 +17,33 @@
 # the file goes back to OWNER:<group> with group write, <group> being the
 # service's Group= (defaults to OWNER when the service still runs as OWNER).
 
-# hw_fix_nginx_pid_ownership <scratch_dir> <owner> [group]
+# hw_fix_nginx_pid_ownership <scratch_dir> <owner> [group] [pid_file]
 # Refuses a symlink scratch directory, logs directory, or pid file: chown and
-# chmod follow a symlink and would change whatever it points at.
+# chmod follow a symlink and would change whatever it points at. The pid file
+# defaults to logs/nginx.pid and must stay under the scratch directory.
 hw_fix_nginx_pid_ownership() {
   local -r scratch_dir="$1"
   local -r owner="$2"
   local -r group="${3:-$2}"
   local -r logs_dir="${scratch_dir}/logs"
-  local -r pid_file="${logs_dir}/nginx.pid"
+  local pid_file="${4:-${logs_dir}/nginx.pid}"
   local prefix=""
   local segment=""
   local -a repair=(python3 -I)
   local -a segments=()
 
-  if [[ -L "${scratch_dir}" || -L "${logs_dir}" || -L "${pid_file}" ]]; then
+  if [[ "${pid_file}" != /* ]]; then
+    pid_file="${scratch_dir}/${pid_file}"
+  fi
+  if [[ "${pid_file}" != "${scratch_dir}"/* ]]; then
+    echo "nginx-pid: refusing pid path outside scratch ${pid_file}" >&2
+    return 1
+  fi
+  if [[ -L "${scratch_dir}" || -L "${pid_file}" ]]; then
+    echo "nginx-pid: refusing symlink pid path ${pid_file}" >&2
+    return 1
+  fi
+  if [[ "${pid_file}" == "${logs_dir}/nginx.pid" && -L "${logs_dir}" ]]; then
     echo "nginx-pid: refusing symlink pid path ${pid_file}" >&2
     return 1
   fi

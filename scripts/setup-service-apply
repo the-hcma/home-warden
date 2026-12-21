@@ -264,6 +264,7 @@ drop_frozen_ledger_paths() {
   local path=""
   local drop=""
   local keep=1
+  local ledger_tmp=""
 
   [[ -f "${frozen_ledger_file}" && ! -L "${frozen_ledger_file}" ]] || return 0
   decoded="$(mktemp /tmp/home-warden-frozen.XXXXXX)"
@@ -289,7 +290,7 @@ PY
     echo "setup-service-apply: could not read the frozen-path ledger" >&2
     exit 2
   fi
-  : >"${frozen_ledger_file}"
+  ledger_tmp="$(mktemp "${frozen_ledger_file}.XXXXXX")"
   while IFS= read -r -d '' expect_dev || [[ -n "${expect_dev}" ]]; do
     IFS= read -r -d '' expect_ino || true
     IFS= read -r -d '' path || true
@@ -303,15 +304,16 @@ PY
     done
     if ((keep)); then
       if [[ -n "${expect_dev}" && -n "${expect_ino}" ]]; then
-        printf '\x01%s\0%s\0%s\0' "${expect_dev}" "${expect_ino}" "${path}" >>"${frozen_ledger_file}"
+        printf '\x01%s\0%s\0%s\0' "${expect_dev}" "${expect_ino}" "${path}" >>"${ledger_tmp}"
       else
-        printf '%s\0' "${path}" >>"${frozen_ledger_file}"
+        printf '%s\0' "${path}" >>"${ledger_tmp}"
       fi
     fi
   done <"${decoded}"
   rm -f -- "${decoded}"
-  chown root:root "${frozen_ledger_file}"
-  chmod 644 "${frozen_ledger_file}"
+  chown root:root "${ledger_tmp}"
+  chmod 644 "${ledger_tmp}"
+  mv -f -- "${ledger_tmp}" "${frozen_ledger_file}"
 }
 
 path_is_immutable() {
@@ -1570,14 +1572,14 @@ run_nginx_dump() {
     "${plan_scratch_dir}"/*) specs+=("keep" "${plan_home_nginx_conf}") ;;
   esac
   python3 -I - "${nginx_bin}" "${plan_scratch_dir}" "${plan_home_nginx_conf}" \
-    "${validate_root}" "${plan_owner}" "${specs[@]}" <<'PY'
+    "${validate_root}" "${plan_owner}" "${plan_conf_dir}" "${specs[@]}" <<'PY'
 import os
 import pwd
 import stat
 import subprocess
 import sys
 
-nginx_bin, scratch_dir, conf, overlay_root, owner, *specs = sys.argv[1:]
+nginx_bin, scratch_dir, conf, overlay_root, owner, conf_dir, *specs = sys.argv[1:]
 if len(specs) % 2 != 0:
     raise SystemExit("setup-service-apply: nginx overlay spec is invalid")
 write_dirs = set()
@@ -1670,6 +1672,29 @@ def copy_keep(path):
             if source == tree or source.startswith(tree.rstrip("/") + "/"):
                 protected = True
                 break
+        cert_root = os.path.join(conf_dir, "certs")
+        in_certs = source == cert_root or source.startswith(cert_root.rstrip("/") + "/")
+        if in_certs and os.path.isfile(source) and not os.path.islink(source):
+            source_info = os.stat(source)
+            if source_info.st_mode & 0o022:
+                raise SystemExit("setup-service-apply: nginx config path changed")
+            src = open_nofollow(source, False)
+            try:
+                info = os.fstat(src)
+                if not stat.S_ISREG(info.st_mode):
+                    raise SystemExit("setup-service-apply: nginx config path changed")
+                out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                try:
+                    while True:
+                        chunk = os.read(src, 1048576)
+                        if not chunk:
+                            break
+                        write_all(out, chunk)
+                finally:
+                    os.close(out)
+            finally:
+                os.close(src)
+            return
         if not protected or not os.path.isfile(source) or os.path.islink(source):
             raise SystemExit("setup-service-apply: nginx config path changed")
         source_info = os.stat(source)
@@ -1809,14 +1834,19 @@ PY
 }
 
 validate_nginx() {
-  local dump
+  local dump=""
+  local pid_file=""
 
   refuse_nginx_module_load
   refuse_nginx_default_temp_symlink
   freeze_nginx_default_write_paths
   # nginx -T opens the pid path for writing. After a restart that file belongs
   # to the service account, so repair it before the operator runs the dump.
-  hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}"
+  if ! pid_file="$(hw_deploy_nginx_pid_path "${plan_home_nginx_conf}" "${plan_scratch_dir}")"; then
+    echo "setup-service-apply: nginx pid path is missing or outside scratch" >&2
+    exit 2
+  fi
+  hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}" "${pid_file}"
   if ! dump="$(run_nginx_dump)"; then
     echo "setup-service-apply: nginx -t failed — refusing to install" >&2
     exit 1
@@ -1825,7 +1855,7 @@ validate_nginx() {
   # results or changing permissions so a later grant cannot race a still-frozen
   # operator path, and so a failed publish does not leave the scan frozen.
   thaw_nginx_scan
-  hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}"
+  hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}" "${pid_file}"
   printf '%s\n' "${dump}" >"${snapshot_dir}/nginx.dump"
   chmod 600 "${snapshot_dir}/nginx.dump"
   write_stage_result "${stage_dir}/nginx.dump" "${dump}"$'\n'

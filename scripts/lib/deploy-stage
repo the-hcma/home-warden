@@ -234,6 +234,17 @@ hw_deploy_flag_ok() {
   [[ "${1:-}" == "0" || "${1:-}" == "1" ]]
 }
 
+# hw_deploy_home_sandbox_bind_ok <path> — 0 for a plain path below
+# /home/<user>/, matching the binds prepare already emits. A bare home,
+# /root, a hidden segment, or a character that could escape unit rendering
+# is refused.
+hw_deploy_home_sandbox_bind_ok() {
+  local -r target="${1:-}"
+  local -r segment='[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*'
+
+  [[ "${target}" =~ ^/home/${segment}(/${segment})+$ ]]
+}
+
 # hw_deploy_ip_literal_ok <value> — 0 when value is one IPv4 or IPv6 address.
 hw_deploy_ip_literal_ok() {
   local -r value="${1:-}"
@@ -605,29 +616,59 @@ hw_deploy_nginx_execution_ok() {
   return 0
 }
 
-# hw_deploy_nginx_include_path <include> <main-conf> — print the absolute path
-# nginx opens for an include. A relative include, including one written inside
-# an included file, resolves from the directory of the main configuration file.
-# A parent segment is refused.
-hw_deploy_nginx_include_path() {
-  local include="${1:-}"
-  local -r main_conf="${2:-}"
-  local conf_dir=""
+# hw_deploy_nginx_glob_dirs <pattern> — print every directory an include glob
+# lists or enters, NUL delimited, including a matching subdirectory that has
+# no final file yet.
+hw_deploy_nginx_glob_dirs() {
+  local -r pattern="${1:-}"
 
-  include="$(hw_deploy_nginx_unquote "${include}")"
-  [[ -n "${include}" ]] || return 1
-  # nginx decodes only a few backslash escapes. A remaining backslash can name
-  # a different file than the path this helper validates.
-  [[ "${include}" != *\\* ]] || return 1
-  if [[ "${include}" == *"/../"* || "${include}" == "../"* || "${include}" == *"/.." || "${include}" == ".." ]]; then
-    return 1
+  [[ "${pattern}" == /* ]] || return 1
+  hw_deploy_nginx_glob_dirs_at "/" "${pattern#/}"
+}
+
+# hw_deploy_nginx_glob_dirs_at <directory> <remaining-pattern>
+hw_deploy_nginx_glob_dirs_at() {
+  local -r directory="$1"
+  local -r rest="$2"
+  local child=""
+  local component=""
+  local match=""
+  local nullglob_was_set=0
+  local remainder=""
+  local -a matches=()
+
+  [[ -n "${rest}" ]] || return 0
+  [[ -d "${directory}" && ! -L "${directory}" ]] || return 0
+  component="${rest%%/*}"
+  if [[ "${rest}" == */* ]]; then
+    remainder="${rest#*/}"
   fi
-  if [[ "${include}" == /* ]]; then
-    printf '%s\n' "${include}"
+  if [[ "${component}" != *[\*\?\[]* ]]; then
+    if [[ "${directory}" == "/" ]]; then
+      child="/${component}"
+    else
+      child="${directory}/${component}"
+    fi
+    if [[ -n "${remainder}" ]]; then
+      hw_deploy_nginx_glob_dirs_at "${child}" "${remainder}"
+    fi
     return 0
   fi
-  conf_dir="$(dirname -- "${main_conf}")"
-  printf '%s\n' "${conf_dir}/${include}"
+  printf '%s\0' "${directory}"
+  [[ -n "${remainder}" ]] || return 0
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+  # The directory stays quoted. The component is the glob nginx expands, and
+  # it cannot contain a slash, so the expansion stays inside this directory.
+  # shellcheck disable=SC2206
+  matches=("${directory%/}"/${component})
+  if ((nullglob_was_set == 0)); then
+    shopt -u nullglob
+  fi
+  for match in "${matches[@]}"; do
+    [[ -d "${match}" && ! -L "${match}" ]] || continue
+    hw_deploy_nginx_glob_dirs_at "${match}" "${remainder}"
+  done
 }
 
 # hw_deploy_nginx_glob_matches <pattern> — print each pathname match, NUL
@@ -653,6 +694,31 @@ hw_deploy_nginx_glob_matches() {
   for match in "${matches[@]}"; do
     printf '%s\0' "${match}"
   done
+}
+
+# hw_deploy_nginx_include_path <include> <main-conf> — print the absolute path
+# nginx opens for an include. The include token is already decoded by
+# hw_deploy_nginx_arg, so a remaining quote is part of the pathname. A relative
+# include, including one written inside an included file, resolves from the
+# directory of the main configuration file. A parent segment is refused.
+hw_deploy_nginx_include_path() {
+  local -r include="${1:-}"
+  local -r main_conf="${2:-}"
+  local conf_dir=""
+
+  [[ -n "${include}" ]] || return 1
+  # nginx decodes only a few backslash escapes. A remaining backslash can name
+  # a different file than the path this helper validates.
+  [[ "${include}" != *\\* ]] || return 1
+  if [[ "${include}" == *"/../"* || "${include}" == "../"* || "${include}" == *"/.." || "${include}" == ".." ]]; then
+    return 1
+  fi
+  if [[ "${include}" == /* ]]; then
+    printf '%s\n' "${include}"
+    return 0
+  fi
+  conf_dir="$(dirname -- "${main_conf}")"
+  printf '%s\n' "${conf_dir}/${include}"
 }
 
 # hw_deploy_nginx_include_readable <path> <owner> — 0 when the operator can
@@ -684,16 +750,16 @@ hw_deploy_nginx_module_name_ok() {
 }
 
 # hw_deploy_nginx_module_ok <path> <scratch-dir> — 0 when a load_module path
-# resolves to a root-owned module under /usr/lib/nginx/modules. A relative path
-# resolves against the nginx prefix, which is the scratch directory. Perl, Lua,
-# and JavaScript modules are refused even when that file check passes.
+# resolves to a root-owned module under /usr/lib/nginx/modules. The path token
+# is already decoded by hw_deploy_nginx_arg. A relative path resolves against
+# the nginx prefix, which is the scratch directory. Perl, Lua, and JavaScript
+# modules are refused even when that file check passes.
 hw_deploy_nginx_module_ok() {
   local path="${1:-}"
   local -r scratch_dir="${2:-}"
   local base=""
   local resolved=""
 
-  path="$(hw_deploy_nginx_unquote "${path}")"
   [[ -n "${path}" ]] || return 1
   [[ "${path}" != *\\* ]] || return 1
   if [[ "${path}" != /* ]]; then
@@ -704,6 +770,78 @@ hw_deploy_nginx_module_ok() {
   resolved="$(realpath --canonicalize-existing -- "${path}")" || return 1
   hw_deploy_nginx_module_name_ok "${resolved##*/}" || return 1
   hw_deploy_protected_file_ok "${path}" /usr/lib/nginx/modules
+}
+
+# hw_deploy_nginx_pid_path <conf> <scratch-dir> — print the pid file nginx
+# opens. A missing pid directive uses logs/nginx.pid under the scratch prefix.
+# The path must stay under that prefix.
+hw_deploy_nginx_pid_path() {
+  local -r conf="${1:-}"
+  local -r scratch_dir="${2:-}"
+  local directive=""
+  local file=""
+  local line=""
+  local path=""
+  local rest=""
+  local statements=""
+  local -a pending=()
+  local -a seen=()
+  local already_seen=0
+  local match=""
+  local seen_file=""
+
+  [[ -f "${conf}" && ! -L "${conf}" ]] || return 1
+  pending=("${conf}")
+  while ((${#pending[@]})); do
+    file="${pending[0]}"
+    pending=("${pending[@]:1}")
+    if [[ -L "${file}" ]]; then
+      file="$(realpath --canonicalize-existing -- "${file}")" || return 1
+    fi
+    [[ -f "${file}" && ! -L "${file}" ]] || return 1
+    already_seen=0
+    for seen_file in "${seen[@]}"; do
+      if [[ "${seen_file}" == "${file}" ]]; then
+        already_seen=1
+        break
+      fi
+    done
+    if ((already_seen)); then
+      continue
+    fi
+    seen+=("${file}")
+    statements="$(hw_deploy_nginx_each_statement "${file}")" || return 1
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      [[ -z "${line}" ]] && continue
+      directive="$(hw_deploy_nginx_arg "${line}")" || return 1
+      if [[ "${directive}" == "pid" ]]; then
+        rest="$(hw_deploy_nginx_rest "${line}")" || return 1
+        path="$(hw_deploy_nginx_arg "${rest}")" || return 1
+        if [[ "${path}" != /* ]]; then
+          path="${scratch_dir}/${path}"
+        fi
+        hw_deploy_abs_path_ok "${path}" || return 1
+        [[ "${path}" == "${scratch_dir}"/* ]] || return 1
+        printf '%s\n' "${path}"
+        return 0
+      fi
+      if [[ "${directive}" == "include" ]]; then
+        rest="$(hw_deploy_nginx_rest "${line}")" || return 1
+        path="$(hw_deploy_nginx_arg "${rest}")" || return 1
+        path="$(hw_deploy_nginx_include_path "${path}" "${conf}")" || return 1
+        if [[ "${path}" == *[\*\?\[]* ]]; then
+          while IFS= read -r -d '' match; do
+            [[ -n "${match}" ]] || continue
+            [[ -e "${match}" || -L "${match}" ]] || continue
+            pending+=("${match}")
+          done < <(hw_deploy_nginx_glob_matches "${path}")
+        else
+          pending+=("${path}")
+        fi
+      fi
+    done <<<"${statements}"
+  done
+  printf '%s\n' "${scratch_dir}/logs/nginx.pid"
 }
 
 # hw_deploy_nginx_reload_config_ok <conf> <scratch-dir> — 0 when the config and
@@ -780,7 +918,7 @@ hw_deploy_nginx_reload_config_ok() {
 }
 
 # hw_deploy_nginx_reload_paths <conf> <scratch-dir> — print each scanned config
-# file, NUL delimited. The caller freezes those files before nginx -t.
+# file and every directory an include glob traverses, NUL delimited.
 hw_deploy_nginx_reload_paths() {
   local -r conf="${1:-}"
   local -r scratch_dir="${2:-}"
@@ -834,8 +972,12 @@ hw_deploy_nginx_reload_paths() {
         include="$(hw_deploy_nginx_arg "${rest}")" || return 1
         resolved="$(hw_deploy_nginx_include_path "${include}" "${conf}")" || return 1
         if [[ "${resolved}" == *[\*\?\[]* ]]; then
-          # Freeze the glob directory so a new match cannot appear after the scan.
-          printf '%s\0' "$(dirname -- "${resolved}")"
+          # Print every directory the glob lists or enters, including an empty
+          # matching subdirectory, so a caller can pin those directories.
+          while IFS= read -r -d '' match; do
+            [[ -n "${match}" ]] || continue
+            printf '%s\0' "${match}"
+          done < <(hw_deploy_nginx_glob_dirs "${resolved}")
           while IFS= read -r -d '' match; do
             [[ -n "${match}" ]] || continue
             [[ -e "${match}" || -L "${match}" ]] || continue
@@ -1494,7 +1636,6 @@ hw_deploy_unit_deps_ok() {
       expected_after="network.target home-warden-nginx.socket"
       ;;
     /etc/systemd/system/home-warden-reload.service)
-      expected_requires="home-warden-nginx.socket"
       expected_after="home-warden-nginx.service"
       ;;
     /etc/systemd/system/home-warden-catalog-heal.service | \
@@ -1797,6 +1938,9 @@ hw_deploy_unit_sandbox_ok() {
             "${token}" == "${conf}" || "${token}" == "${conf}/"* ]]; then
             continue
           fi
+          # Prepare still emits a bind for a plain /home/<user>/ path such as
+          # another account's site root. Accept that same shape here.
+          hw_deploy_home_sandbox_bind_ok "${token}" && continue
           return 1
         done
         ;;
