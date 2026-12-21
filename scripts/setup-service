@@ -731,6 +731,7 @@ require_unattended_deploy() {
   require_marker_value scratch_dir "${scratch_dir}"
   require_marker_value conf_dir "${conf_dir}"
   require_marker_value client_pki_key_secret "${client_pki_key_secret}"
+  require_marker_value repo_dir "${repo_dir}"
 }
 
 require_service_account() {
@@ -811,6 +812,7 @@ scratch_dir=${scratch_dir}
 conf_dir=${conf_dir}
 home_nginx_conf=${home_nginx_conf}
 client_pki_key_secret=${client_pki_key_secret}
+repo_dir=${repo_dir}
 ipv6_socket_dropins_changed=${ipv6_socket_dropins_changed}
 reload_watch_dropin_changed=${reload_watch_dropin_changed}
 pdns_enabled=${pdns_enabled}
@@ -1625,6 +1627,7 @@ stage_dir=${stage_dir}
 scratch_dir=${scratch_dir}
 conf_dir=${conf_dir}
 client_pki_key_secret=${client_pki_key_secret}
+repo_dir=${repo_dir}
 EOF
   run sudo install -o root -g root -m 644 "${tmp}" "${deploy_stage_path_dest}"
   rm -f "${tmp}"

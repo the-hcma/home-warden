@@ -83,6 +83,7 @@ hw_deploy_dest_allowed() {
   local -r dest="${1:-}"
 
   case "${dest}" in
+    /etc/systemd/system/home-warden.service) return 0 ;;
     /etc/systemd/system/home-warden-nginx.service.d/home-warden-ipv6.conf) return 0 ;;
     /etc/systemd/system/home-warden-nginx.socket.d/home-warden-ipv6.conf) return 0 ;;
     /etc/systemd/system/home-warden-reload.path.d/home-warden-client-pki.conf) return 0 ;;
@@ -99,6 +100,78 @@ hw_deploy_dest_allowed() {
 # hw_deploy_flag_ok <value> — plan flags are 0 or 1.
 hw_deploy_flag_ok() {
   [[ "${1:-}" == "0" || "${1:-}" == "1" ]]
+}
+
+# hw_deploy_nginx_each_statement <file> — print each nginx statement as one
+# line. Directives end at a semicolon, including when two directives share a
+# line. Quotes and comments are honored. An unclosed quote fails. Block braces
+# end the current statement and are not printed.
+hw_deploy_nginx_each_statement() {
+  local -r file="${1:-}"
+  local char=""
+  local content=""
+  local i=0
+  local length=0
+  local quote=""
+  local statement=""
+  local trimmed=""
+
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  content="$(cat -- "${file}")" || return 1
+  length=${#content}
+  while ((i < length)); do
+    char="${content:i:1}"
+    if [[ -n "${quote}" ]]; then
+      statement+="${char}"
+      if [[ "${char}" == "\\" && "${quote}" == '"' && $((i + 1)) -lt ${length} ]]; then
+        i=$((i + 1))
+        statement+="${content:i:1}"
+      elif [[ "${char}" == "${quote}" ]]; then
+        quote=""
+      fi
+      i=$((i + 1))
+      continue
+    fi
+    case "${char}" in
+      '"' | "'")
+        quote="${char}"
+        statement+="${char}"
+        ;;
+      '#')
+        while ((i < length)) && [[ "${content:i:1}" != $'\n' ]]; do
+          i=$((i + 1))
+        done
+        continue
+        ;;
+      ';')
+        trimmed="${statement#"${statement%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        if [[ -n "${trimmed}" ]]; then
+          printf '%s\n' "${trimmed}"
+        fi
+        statement=""
+        ;;
+      '{' | '}')
+        trimmed="${statement#"${statement%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        if [[ -n "${trimmed}" ]]; then
+          printf '%s\n' "${trimmed}"
+        fi
+        statement=""
+        ;;
+      $'\n' | $'\r' | $'\t')
+        statement+=" "
+        ;;
+      *)
+        statement+="${char}"
+        ;;
+    esac
+    i=$((i + 1))
+  done
+  [[ -z "${quote}" ]] || return 1
+  trimmed="${statement#"${statement%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  [[ -z "${trimmed}" ]] || return 1
 }
 
 # hw_deploy_parse_list_line <line> — print action, mode, dest and name.

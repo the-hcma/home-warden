@@ -5,10 +5,21 @@
 # generic setup-service (the-hcma/repository-helpers#1026). It runs the same
 # scripts/setup-service path an operator uses after the one-time
 # --install-sudoers step: no prompt, and a missing sudoers rule fails fast.
+# Exit codes follow the on-deploy convention that --refresh maps: 0 changed,
+# 1 no change, 2+ error. setup-service uses POSIX status, so a failure of 1
+# is returned as 2; otherwise --refresh would treat it as no change.
 
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
-exec "${script_dir}/setup-service" "$@"
+setup_exit=0
+"${script_dir}/setup-service" "$@" || setup_exit=$?
+if (( setup_exit == 0 )); then
+  exit 0
+fi
+if (( setup_exit == 1 )); then
+  exit 2
+fi
+exit "$setup_exit"

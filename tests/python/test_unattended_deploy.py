@@ -36,8 +36,38 @@ def rendered_sudoers() -> str:
 
 def test_deploy_entry_runs_setup_service() -> None:
     text = DEPLOY_ENTRY.read_text()
-    assert 'exec "${script_dir}/setup-service" "$@"' in text
+    assert '"${script_dir}/setup-service" "$@"' in text
     assert DEPLOY_ENTRY.stat().st_mode & stat.S_IXUSR
+
+
+def _run_deploy_with_setup_stub(tmp_path: Path, setup_exit: int) -> subprocess.CompletedProcess[str]:
+    deploy = tmp_path / "deploy"
+    deploy.write_text(DEPLOY_ENTRY.read_text())
+    deploy.chmod(0o755)
+    stub = tmp_path / "setup-service"
+    stub.write_text(f"#!/usr/bin/env bash\nexit {setup_exit}\n")
+    stub.chmod(0o755)
+    return subprocess.run(
+        ["bash", str(deploy)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_deploy_maps_setup_service_success_to_on_deploy_changed(tmp_path: Path) -> None:
+    result = _run_deploy_with_setup_stub(tmp_path, 0)
+    assert result.returncode == 0
+
+
+def test_deploy_maps_setup_service_posix_failure_to_on_deploy_error(tmp_path: Path) -> None:
+    result = _run_deploy_with_setup_stub(tmp_path, 1)
+    assert result.returncode == 2
+
+
+def test_deploy_keeps_setup_service_error_status_above_one(tmp_path: Path) -> None:
+    result = _run_deploy_with_setup_stub(tmp_path, 2)
+    assert result.returncode == 2
 
 
 def _helper_command(*args: str) -> list[str]:
@@ -87,6 +117,7 @@ def test_setup_service_fails_fast_without_the_sudoers_rule() -> None:
     assert "require_marker_value scratch_dir" in text
     assert "require_marker_value conf_dir" in text
     assert "require_marker_value client_pki_key_secret" in text
+    assert "require_marker_value repo_dir" in text
     assert "/nonexistent" in text
     assert "nologin" in text
     assert "printf 'remove\\t-\\t%s\\t-\\n'" in text
@@ -115,6 +146,8 @@ def test_stage_list_parser_accepts_install_and_remove_records() -> None:
 def test_stage_validators_accept_only_home_warden_destinations() -> None:
     allowed = bash("hw_deploy_dest_allowed /etc/systemd/system/home-warden-nginx.service")
     assert allowed.returncode == 0
+    web = bash("hw_deploy_dest_allowed /etc/systemd/system/home-warden.service")
+    assert web.returncode == 0
     dropin = bash("hw_deploy_dest_allowed /etc/systemd/system/home-warden-nginx.socket.d/home-warden-ipv6.conf")
     assert dropin.returncode == 0
     refused = bash("hw_deploy_dest_allowed /etc/systemd/system/nginx.service")
@@ -213,6 +246,30 @@ def test_nginx_pid_repair_refuses_a_symlink_pid_file(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "refusing symlink" in result.stderr
     assert target.read_text() == "keep\n"
+
+
+def test_nginx_statement_parser_splits_directives_that_share_a_line(tmp_path: Path) -> None:
+    conf = tmp_path / "nginx.conf"
+    conf.write_text('worker_processes 1; load_module /home/example-operator/module.so;\ninclude "/tmp/other.conf";\n')
+    result = bash(f'hw_deploy_nginx_each_statement "{conf}"')
+    assert result.returncode == 0
+    assert result.stdout.splitlines() == [
+        "worker_processes 1",
+        "load_module /home/example-operator/module.so",
+        'include "/tmp/other.conf"',
+    ]
+
+
+def test_helper_pins_reload_commands_and_generated_dropins() -> None:
+    helper = HELPER_SOURCE.read_text()
+    assert "plan_repo_dir}/scripts/nginx-test-and-reload" in helper
+    assert "plan_repo_dir}/scripts/pdns-test-and-reload" in helper
+    assert "home-warden-catalog-heal.service" in helper
+    assert "ExecStopPost" in helper
+    assert "require_dropin_format" in helper
+    assert "tiny-pki-key:${marker_client_pki_key_secret}" in helper
+    assert "hw_deploy_nginx_each_statement" in helper
+    assert "must stay under" in helper
 
 
 def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
