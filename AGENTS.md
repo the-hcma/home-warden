@@ -27,7 +27,7 @@ Systemd-managed **nginx** reverse proxy + certbot runner for home services.
 ~/work/ai/repository-helpers/scripts/dev/start-development --worktree <stack-name> --no-interactive
 ```
 
-- **`--refresh`** (first): syncs `main` (marker-aware; this repo is `gh-stack`), prunes merged worktrees and branches, pulls latest `main`, then exits. Calling this repository's `scripts/deploy` from that refresh is [repository-helpers#1026](https://github.com/the-hcma/repository-helpers/issues/1026); until that lands, `--refresh` pulls and does not deploy.
+- **`--refresh`** (first): syncs `main` (marker-aware; this repo is `gh-stack`), prunes merged worktrees and branches, pulls latest `main`, then runs this repository's `scripts/deploy` ([repository-helpers#1026](https://github.com/the-hcma/repository-helpers/issues/1026)). A missing helper or sudoers rule fails that deploy and names `./scripts/setup-service --install-sudoers`.
 - **plain / `--worktree`** (second): repeats sync/cleanup, then creates or resumes a worktree under `.worktrees/<stack-name>-wt`.
 - AI agents must always pass **`--no-interactive`** and an explicit **`--worktree`** name.
 - Do not manually create worktrees — `start-development` is the single entry point for new work.

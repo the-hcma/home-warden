@@ -129,7 +129,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
-      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8
+      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd
       - name: Python lint & format checks
         run: bash .github/ci/python-static
 
@@ -144,7 +144,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
-      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8
+      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd
       - name: Pytest
         run: bash .github/ci/pytest
 
@@ -159,7 +159,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
-      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8
+      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd
       - name: Gixy-Next nginx security lint
         run: bash .github/ci/nginx-security-lint
 
@@ -176,7 +176,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
-      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8
+      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd
       - name: Install nginx
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -211,7 +211,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
-      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8
+      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd
       - name: Install PowerDNS + GeoIP backend + dig
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -234,7 +234,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
-      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8
+      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd
       - name: scripts/pdns-test-and-reload fail-closed ordering
         run: bash .github/ci/pdns-reload-gate-test
 
@@ -258,7 +258,7 @@ jobs:
         with:
           working-directory: web
 
-      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8
+      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd
 
       - name: Web (typecheck + build)
         run: bash .github/ci/web-build

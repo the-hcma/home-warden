@@ -16,7 +16,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 CI_DIR = REPO / ".github" / "ci"
 WORKFLOWS = REPO / ".github" / "workflows"
-ACTION = "the-hcma/repository-helpers/actions/setup-tmp-layout@bfee0e1f2d682e83c6207a0d6a0f7feefa576fd8"
+ACTION = "the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd"
 
 # wrapper -> tools whose temp layout it must request, outermost first
 WRAPPERS = {
@@ -45,6 +45,58 @@ def test_ci_without_the_layout_helper_fails_with_a_pointer_to_the_action(tmp_pat
     )
     assert result.returncode == 1
     assert "setup-tmp-layout" in result.stderr
+
+
+def test_dns_catalog_validate_uses_a_relative_control_socket(tmp_path: Path) -> None:
+    """A merge-queue work_dir exceeds sun_path; the control socket must stay relative."""
+    long_tmp = tmp_path / "home-warden" / ("gh-readonly-queue/main/pr-408-" + "a" * 40)
+    long_tmp.mkdir(parents=True)
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "bash").write_text("#!/bin/sh\nexit 0\n")
+    (stubs / "uv").write_text(
+        "#!/bin/sh\n"
+        "dir=\n"
+        "prev=\n"
+        'for a in "$@"; do\n'
+        '  if [ "$prev" = --outdir ]; then dir=$a; fi\n'
+        "  prev=$a\n"
+        "done\n"
+        "printf 'launch=geoip\\n' > \"$dir/pdns.conf\"\n"
+        "printf 'domains: []\\n' > \"$dir/zones.yml\"\n"
+        "exit 0\n"
+    )
+    (stubs / "python3").write_text("#!/bin/sh\nprintf '9\\n'\n")
+    (stubs / "dig").write_text("#!/bin/sh\nprintf 'ns1.example.com\\n'\n")
+    (stubs / "pdns_server").write_text(
+        '#!/bin/sh\nprintf \'pdns_server pwd=%s %s\\n\' "$(pwd)" "$*" >> "$TMPDIR/privileged-calls"\nexit 0\n'
+    )
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    env = _env(
+        tmp_path,
+        _fake_helpers(tmp_path),
+        CI_TMP_LAYOUT="1",
+        PATH=f"{stubs}:{os.environ['PATH']}",
+        TMPDIR=str(long_tmp),
+    )
+    result = subprocess.run(
+        [shutil.which("bash") or "/bin/bash", str(CI_DIR / "dns-catalog-validate")],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    calls = (long_tmp / "privileged-calls").read_text().splitlines()
+    pdns = next(line for line in calls if line.startswith("pdns_server "))
+    pwd = pdns.split(" ", 2)[1].removeprefix("pwd=")
+    socket_path = f"{pwd}/pdns.controlsocket"
+    assert len(socket_path.encode()) > 107, socket_path
+    assert "--socket-dir=." in pdns, pdns
+    assert "--socket-dir=/" not in pdns, pdns
+    assert result.returncode in {0, 1}, result.stderr
 
 
 @pytest.mark.parametrize("wrapper", sorted(WRAPPERS))

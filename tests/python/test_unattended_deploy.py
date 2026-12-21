@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import os
 import pwd
+import shutil
 import stat
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_ENTRY = ROOT / "scripts" / "deploy"
@@ -1238,6 +1241,47 @@ def test_deployed_commit_defaults_to_the_checkout_head(tmp_path: Path) -> None:
     assert 'hw_deploy_resolve_commit "${DEPLOYED_COMMIT:-}" "${repo_dir}"' in setup
     assert "readonly deployed_commit" in setup
     assert 'deployed_commit="$(git -C "${repo_dir}" rev-parse HEAD' not in setup
+    # setup-service declares `readonly repo_dir` before it sources this library.
+    # A `local repo_dir` then fails, and git would read the caller's checkout
+    # instead of the path the function was given.
+    other = Path(os.path.realpath(tmp_path)) / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(other)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(other),
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=ops@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "other",
+        ],
+        check=True,
+    )
+    other_head = subprocess.run(
+        ["git", "-C", str(other), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert other_head != head
+    readonly_call = bash(
+        f'readonly repo_dir="{other}"\n'
+        f'resolved="$(hw_deploy_resolve_commit "" "{repo}")"\n'
+        'printf "%s\\n" "${resolved}"\n'
+    )
+    assert "readonly variable" not in readonly_call.stderr, readonly_call.stderr
+    assert readonly_call.returncode == 0, readonly_call.stderr
+    assert readonly_call.stdout.strip() == head
+    assert "local -r repo_dir" not in STAGE_LIB.read_text()
 
 
 def test_deployed_commit_is_read_from_the_unit_and_the_process_environment(tmp_path: Path) -> None:
@@ -1557,6 +1601,95 @@ def test_socket_units_must_activate_the_matching_service() -> None:
     assert bash(f'hw_deploy_socket_service_ok "{socket}" ""').returncode == 0
     assert bash(f'hw_deploy_socket_service_ok "{socket}" home-warden-nginx.service').returncode == 0
     assert bash(f'hw_deploy_socket_service_ok "{socket}" ssh.service').returncode != 0
+
+
+def test_start_development_refresh_runs_the_real_deploy_hook(tmp_path: Path) -> None:
+    # Helpers stub scripts/deploy, and the other tests here stub setup-service.
+    # This run is the pair: start-development --refresh must exec this checkout's
+    # scripts/deploy, which must exec the real setup-service. An isolated HOME
+    # has no host pin, so setup-service stops after resolving HEAD against the
+    # readonly repo_dir and never touches the live host.
+    start_development = _start_development()
+    if start_development is None:
+        pytest.skip("start-development that runs scripts/deploy is not available")
+
+    consumer = Path(os.path.realpath(tmp_path)) / "consumer"
+    home = Path(os.path.realpath(tmp_path)) / "home"
+    stub_bin = Path(os.path.realpath(tmp_path)) / "bin"
+    consumer.mkdir()
+    home.mkdir()
+    stub_bin.mkdir()
+    (consumer / ".github").mkdir()
+    (consumer / ".github" / "stacking-tool").write_text((ROOT / ".github" / "stacking-tool").read_text())
+    shutil.copytree(ROOT / "scripts", consumer / "scripts")
+    gh = stub_bin / "gh"
+    gh.write_text("#!/usr/bin/env bash\ncase \" $* \" in\n  *' pr list '*) printf 'NOT_FOUND\\n' ;;\nesac\nexit 0\n")
+    gh.chmod(0o755)
+
+    git_id = [
+        "-c",
+        "user.name=Example",
+        "-c",
+        "user.email=ops@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ]
+    subprocess.run(["git", "-C", str(consumer), "init", "--quiet", "--initial-branch=main"], check=True)
+    subprocess.run(
+        ["git", "-C", str(consumer), "remote", "add", "origin", "https://github.com/example/consumer.git"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(consumer), "add", ".github", "scripts"], check=True)
+    subprocess.run(
+        ["git", "-C", str(consumer), *git_id, "commit", "--quiet", "-m", "deploy hook"],
+        check=True,
+    )
+    origin = Path(str(consumer) + ".origin.git")
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(consumer), str(origin)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(consumer),
+            "config",
+            f"url.{origin}.insteadOf",
+            "https://github.com/example/consumer.git",
+        ],
+        check=True,
+    )
+    deploy_mode = subprocess.run(
+        ["git", "-C", str(consumer), "ls-tree", "HEAD", "scripts/deploy"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert deploy_mode.startswith("100755 blob ")
+
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "XDG_CONFIG_HOME": str(home / ".config"),
+    }
+    env.pop("GIT_DIR", None)
+    env.pop("GIT_WORK_TREE", None)
+    result = subprocess.run(
+        ["bash", str(start_development), "--refresh"],
+        cwd=consumer,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env=env,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert "Running scripts/deploy to apply any updates..." in output, output
+    assert "Running setup-service to apply any updates..." not in output, output
+    assert "readonly variable" not in output, output
+    assert "ERROR: home-warden has no designated host yet." in output, output
+    assert "ERROR: REFRESH_DEPLOY_FAILED" in output, output
+    assert "entry=scripts/deploy exit=2" in output, output
+    assert result.returncode == 1, output
 
 
 def test_stdio_paths_accept_journal_destinations_only() -> None:
@@ -2212,3 +2345,22 @@ def test_pdns_missing_checker_diagnostic_goes_to_stderr(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "dns-zones-yaml-check is missing" in result.stderr
     assert "dns-zones-yaml-check is missing" not in result.stdout
+
+
+def _start_development() -> Path | None:
+    roots: list[Path] = []
+    configured = os.environ.get("REPOSITORY_HELPERS_DIR")
+    if configured:
+        roots.append(Path(configured))
+    local = Path.home() / "work" / "ai" / "repository-helpers"
+    if local not in roots:
+        roots.append(local)
+    for root in roots:
+        script = root / "scripts" / "dev" / "start-development"
+        if not script.is_file() or not os.access(script, os.X_OK):
+            continue
+        # CI's setup-tmp-layout pin can lag the helpers main that landed #1026.
+        # An older start-development still refreshes, but it never execs scripts/deploy.
+        if "sd_refresh_run_repo_deploy" in script.read_text():
+            return script
+    return None
