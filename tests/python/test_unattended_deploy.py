@@ -656,6 +656,17 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
         ).returncode
         != 0
     )
+    multi_env = _write(
+        tmp_path / "multi-env.service",
+        '[Service]\nUser=example-operator\nEnvironment="SAFE=1" "LD_PRELOAD=/tmp/hook.so"\nExecStart=/bin/true\n',
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{multi_env}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
 
 
 def test_unit_keys_accept_a_generated_subset_and_refuse_unlisted_directives(tmp_path: Path) -> None:
@@ -686,6 +697,36 @@ def test_unit_keys_accept_a_generated_subset_and_refuse_unlisted_directives(tmp_
         "[Timer]\nOnCalendar=daily\nPersistent=true\nUnit=home-warden-healthcheck.service\n",
     )
     assert bash(f'hw_deploy_unit_keys_ok "{timer}" /etc/systemd/system/home-warden-healthcheck.timer').returncode == 0
+    stdin = _write(
+        tmp_path / "stdin.service",
+        "[Service]\nUser=example-operator\nExecStart=/bin/true\nStandardInput=file:/etc/shadow\n",
+    )
+    assert bash(f'hw_deploy_unit_keys_ok "{stdin}" /etc/systemd/system/home-warden-healthcheck.service').returncode != 0
+    opened = _write(
+        tmp_path / "open.service",
+        "[Service]\nUser=example-operator\nExecStart=/bin/true\nOpenFile=/etc/shadow:shadow:read-only\n",
+    )
+    assert (
+        bash(f'hw_deploy_unit_keys_ok "{opened}" /etc/systemd/system/home-warden-healthcheck.service').returncode != 0
+    )
+    start_only = _write(
+        tmp_path / "start-only.service",
+        "[Service]\nUser=example-operator\nExecStart=/bin/true\nPermissionsStartOnly=true\n",
+    )
+    assert (
+        bash(f'hw_deploy_unit_keys_ok "{start_only}" /etc/systemd/system/home-warden-healthcheck.service').returncode
+        != 0
+    )
+    fifo = _write(
+        tmp_path / "fifo.socket",
+        "[Socket]\nListenStream=0.0.0.0:80\nListenFIFO=/run/home-warden.fifo\n",
+    )
+    assert bash(f'hw_deploy_unit_keys_ok "{fifo}" /etc/systemd/system/home-warden-nginx.socket').returncode != 0
+    special = _write(
+        tmp_path / "special.socket",
+        "[Socket]\nListenStream=0.0.0.0:80\nListenSpecial=/dev/log\n",
+    )
+    assert bash(f'hw_deploy_unit_keys_ok "{special}" /etc/systemd/system/home-warden-nginx.socket').returncode != 0
 
 
 def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> None:
@@ -795,6 +836,24 @@ def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Pa
             f'hw_deploy_nginx_write_path_ok "proxy_cache_path {scratch}/cache keys_zone=one:1m" "{scratch}"'
         ).returncode
         == 0
+    )
+    assert (
+        bash(
+            f'hw_deploy_nginx_write_path_ok "fastcgi_cache_path {scratch}/fastcgi keys_zone=two:1m" "{scratch}"'
+        ).returncode
+        == 0
+    )
+    assert (
+        bash(
+            f'hw_deploy_nginx_write_path_ok "scgi_cache_path /var/cache/nginx/scgi keys_zone=three:1m" "{scratch}"'
+        ).returncode
+        != 0
+    )
+    assert (
+        bash(
+            f'hw_deploy_nginx_write_path_ok "uwsgi_cache_path /var/cache/nginx/uwsgi keys_zone=four:1m" "{scratch}"'
+        ).returncode
+        != 0
     )
     assert bash('hw_deploy_nginx_user_ok "user home-warden-nginx" home-warden-nginx').returncode == 0
     assert bash('hw_deploy_nginx_user_ok "user root" home-warden-nginx').returncode != 0
@@ -958,6 +1017,44 @@ def test_protected_nginx_files_refuse_a_user_owned_or_foreign_path(tmp_path: Pat
         assert bash("hw_deploy_protected_file_ok /etc/hosts /usr/lib/nginx/modules").returncode != 0
 
 
+def test_environment_single_refuses_a_second_assignment() -> None:
+    accepted = bash('hw_deploy_environment_single "SAFE=1"')
+    assert accepted.returncode == 0
+    assert accepted.stdout.strip() == "SAFE=1"
+    quoted = bash("hw_deploy_environment_single '\"SAFE=1\"'")
+    assert quoted.returncode == 0
+    assert quoted.stdout.strip() == "SAFE=1"
+    assert bash('hw_deploy_environment_single \'"SAFE=1" "LD_PRELOAD=/tmp/hook.so"\'').returncode != 0
+    assert bash('hw_deploy_environment_single "SAFE=1 LD_PRELOAD=/tmp/hook.so"').returncode != 0
+
+
+def _sudoers_listing_ok(listing: str, helper: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail\nsource "$1"\nhw_deploy_sudoers_nopasswd_ok "$2" "$3"',
+            "bash",
+            str(STAGE_LIB),
+            listing,
+            helper,
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ},
+    )
+
+
+def test_sudoers_nopasswd_listing_requires_the_exact_no_argument_grant() -> None:
+    helper = DEPLOY_HELPER
+    granted = f'    (root) NOPASSWD: {helper} ""\n'
+    assert _sudoers_listing_ok(granted, helper).returncode == 0
+    password = f'    (root) {helper} ""\n'
+    assert _sudoers_listing_ok(password, helper).returncode != 0
+    preview = "    (root) NOPASSWD: /usr/local/libexec/home-warden/nginx-test\n"
+    assert _sudoers_listing_ok(preview, helper).returncode != 0
+
+
 def test_root_reload_environment_matches_the_generated_unit(tmp_path: Path) -> None:
     home = "/home/example-operator"
     scratch = f"{home}/scratch/home-warden"
@@ -1004,6 +1101,52 @@ def test_root_reload_environment_matches_the_generated_unit(tmp_path: Path) -> N
             "hw_deploy_root_unit_env_ok "
             f'"{env_file}" /etc/systemd/system/home-warden-reload.service "{home}" "{scratch}" '
             f'"{nginx_conf}" example-operator home-warden-nginx "" "{repo}"'
+        ).returncode
+        != 0
+    )
+    pdns = _write(
+        tmp_path / "pdns-reload.service",
+        "[Service]\n"
+        f"Environment=HOME={home}\n"
+        "Environment=OWNER=example-operator\n"
+        f"Environment=SCRATCH_DIR={scratch}\n"
+        f"Environment=PDNS_ZONES_YAML={home}/home/dns/zones.yml\n"
+        "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+        f"WorkingDirectory={repo}\n"
+        f"ExecStart={repo}/scripts/pdns-test-and-reload\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_root_unit_env_ok "
+            f'"{pdns}" /etc/systemd/system/home-warden-pdns-reload.service "{home}" "{scratch}" '
+            f'"{nginx_conf}" example-operator home-warden-nginx "{home}/home/dns/zones.yml" "{repo}"'
+        ).returncode
+        == 0
+    )
+    local_bin = _write(
+        tmp_path / "pdns-local-bin.service",
+        pdns.read_text().replace(
+            "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+            f"Environment=PATH={home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+        ),
+    )
+    assert (
+        bash(
+            "hw_deploy_root_unit_env_ok "
+            f'"{local_bin}" /etc/systemd/system/home-warden-pdns-reload.service "{home}" "{scratch}" '
+            f'"{nginx_conf}" example-operator home-warden-nginx "{home}/home/dns/zones.yml" "{repo}"'
+        ).returncode
+        != 0
+    )
+    multi = _write(
+        tmp_path / "pdns-multi-env.service",
+        pdns.read_text() + 'Environment="SAFE=1" "LD_PRELOAD=/tmp/hook.so"\n',
+    )
+    assert (
+        bash(
+            "hw_deploy_root_unit_env_ok "
+            f'"{multi}" /etc/systemd/system/home-warden-pdns-reload.service "{home}" "{scratch}" '
+            f'"{nginx_conf}" example-operator home-warden-nginx "{home}/home/dns/zones.yml" "{repo}"'
         ).returncode
         != 0
     )
@@ -1067,12 +1210,27 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "hw_deploy_nginx_module_ok" in helper
     assert "hw_deploy_root_unit_env_ok" in helper
     assert "hw_deploy_socket_service_ok" in helper
+    assert "hw_deploy_environment_single" in stage
+    assert "hw_deploy_sudoers_nopasswd_ok" in stage
+    assert "fastcgi_cache_path" in stage
+    assert 'compgen -G "${resolved}"' in helper
+    assert "freeze_nginx_written_path" in helper
+    assert helper.index("stage_frozen=1") < helper.index('chattr +i "${stage_dir}"')
+    assert helper.index("thaw_nginx_scan\n  thaw_stage\n  thaw_frozen_ledger") > 0
+    pdns_unit = (ROOT / "etc" / "systemd" / "home-warden-pdns-reload.service").read_text()
+    assert "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" in pdns_unit
+    assert "Environment=PATH=" in pdns_unit
+    assert all(".local/bin" not in line for line in pdns_unit.splitlines() if line.startswith("Environment=PATH="))
+    pdns_reload = (ROOT / "scripts" / "pdns-test-and-reload").read_text()
+    assert 'env "PATH=${owner_path}"' in pdns_reload
     assert "home-warden-deploy-frozen" in helper
     assert "ledger_present=1" in helper
     assert helper.index("ledger_present=1") < helper.index("\nthaw_frozen_ledger\n")
     assert "if ((ledger_present)) || stage_is_immutable; then" in helper
     assert "plan service account does not match the install marker" in helper
     setup = SETUP_SERVICE.read_text()
+    assert "deploy_helper_nopasswd" in setup
+    assert 'sudo -n -l "${deploy_helper_dest}"' not in setup
     assert "service_user=${service_user}" in setup
     assert "pdns_zones_yaml=${pdns_zones_yaml}" in setup
     assert "could not clear a leftover immutable deploy stage" in setup

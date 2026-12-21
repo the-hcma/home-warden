@@ -157,6 +157,27 @@ hw_deploy_dropin_ok() {
   return 0
 }
 
+# hw_deploy_environment_single <value> — print NAME=value when an Environment
+# assignment names exactly one variable. A second assignment on the same line
+# is refused, including the quoted form systemd accepts.
+hw_deploy_environment_single() {
+  local value="${1:-}"
+  local inner=""
+
+  value="$(hw_deploy_trim "${value}")"
+  [[ -n "${value}" ]] || return 1
+  if [[ "${value}" == \"* ]]; then
+    [[ "${value}" == \"*\" && "${#value}" -ge 2 ]] || return 1
+    inner="${value:1:${#value}-2}"
+    [[ "${inner}" != *\"* ]] || return 1
+    value="${inner}"
+  elif [[ "${value}" == *[[:space:]]* ]]; then
+    return 1
+  fi
+  [[ "${value}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || return 1
+  printf '%s\n' "${value}"
+}
+
 # hw_deploy_environment_value <file> <name> — last Environment=NAME= value.
 # systemd accepts whitespace around =, and a unit may set Environment more than once.
 hw_deploy_environment_value() {
@@ -468,7 +489,8 @@ hw_deploy_nginx_write_path_ok() {
   directive="$(hw_deploy_nginx_unquote "${statement%%[[:space:]]*}")"
   case "${directive}" in
     pid | error_log | access_log | lock_file | client_body_temp_path | proxy_temp_path | \
-      fastcgi_temp_path | scgi_temp_path | uwsgi_temp_path | proxy_cache_path) ;;
+      fastcgi_temp_path | scgi_temp_path | uwsgi_temp_path | proxy_cache_path | \
+      fastcgi_cache_path | scgi_cache_path | uwsgi_cache_path) ;;
     *) return 0 ;;
   esac
   rest="${statement#"${statement%%[[:space:]]*}"}"
@@ -691,6 +713,7 @@ hw_deploy_root_unit_env_ok() {
   local key=""
   local line=""
   local name=""
+  local raw=""
   local value=""
   local workdir=""
 
@@ -699,7 +722,8 @@ hw_deploy_root_unit_env_ok() {
     line="$(hw_deploy_trim "${line}")"
     [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
     key="$(hw_deploy_trim "${line%%=*}")"
-    value="$(hw_deploy_trim "${line#*=}")"
+    raw="$(hw_deploy_trim "${line#*=}")"
+    value="${raw}"
     if [[ "${value}" == \"*\" && "${#value}" -ge 2 ]]; then
       value="${value:1:${#value}-2}"
     fi
@@ -711,7 +735,9 @@ hw_deploy_root_unit_env_ok() {
         workdir="${value}"
         ;;
       Environment)
-        assignment="${value}"
+        if ! assignment="$(hw_deploy_environment_single "${raw}")"; then
+          return 1
+        fi
         name="${assignment%%=*}"
         value="${assignment#"${name}="}"
         case "${dest}" in
@@ -735,8 +761,7 @@ hw_deploy_root_unit_env_ok() {
               SCRATCH_DIR) [[ "${value}" == "${scratch}" ]] || return 1 ;;
               PDNS_ZONES_YAML) [[ "${value}" == "${pdns_yaml}" ]] || return 1 ;;
               PATH)
-                [[ "${value}" == "${home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ]] ||
-                  return 1
+                [[ "${value}" == "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ]] || return 1
                 ;;
               *) return 1 ;;
             esac
@@ -796,6 +821,24 @@ hw_deploy_stdio_path_ok() {
   hw_deploy_abs_path_ok "${path}" || return 1
   [[ "${path}" == "${scratch_dir}"/* ]] || return 1
   hw_deploy_path_symlink_free "${path}"
+}
+
+# hw_deploy_sudoers_nopasswd_ok <listing> <helper> — 0 when a sudo -l listing
+# grants that helper with no arguments and NOPASSWD. A password-required grant
+# does not count, even when cached credentials would let sudo -n succeed.
+hw_deploy_sudoers_nopasswd_ok() {
+  local -r listing="${1:-}"
+  local -r helper="${2:-}"
+  local line=""
+
+  [[ -n "${helper}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="$(hw_deploy_trim "${line}")"
+    if [[ "${line}" == *NOPASSWD:* && "${line}" == *"${helper} \"\""* ]]; then
+      return 0
+    fi
+  done <<<"${listing}"
+  return 1
 }
 
 # hw_deploy_timer_path_unit_ok <dest> <unit-value> — 0 when a timer or path
@@ -975,9 +1018,8 @@ hw_deploy_unit_privilege_ok() {
         fi
         ;;
       Environment)
-        assignment="${value}"
-        if [[ "${assignment}" == \"*\" && "${#assignment}" -ge 2 ]]; then
-          assignment="${assignment:1:${#assignment}-2}"
+        if ! assignment="$(hw_deploy_environment_single "${value}")"; then
+          return 1
         fi
         env_name="${assignment%%=*}"
         case "${env_name}" in

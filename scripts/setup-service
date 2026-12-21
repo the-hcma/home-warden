@@ -707,6 +707,16 @@ fail_missing_unattended_deploy() {
   exit 1
 }
 
+# deploy_helper_nopasswd — 0 when sudo -l lists the exact no-argument helper
+# with NOPASSWD. sudo -n -l <command> can succeed from a password-required
+# grant when credentials are cached, so the listing itself is the check.
+deploy_helper_nopasswd() {
+  local listing=""
+
+  listing="$(sudo -n -l 2>/dev/null || true)"
+  hw_deploy_sudoers_nopasswd_ok "${listing}" "${deploy_helper_dest}"
+}
+
 require_marker_value() {
   local -r key="$1"
   local -r expected="$2"
@@ -729,8 +739,8 @@ require_unattended_deploy() {
     fail_missing_unattended_deploy "deploy helper is not installed: ${deploy_helper_dest}"
   fi
   # /etc/sudoers.d may be mode 0750, so the operator cannot test the fragment
-  # with -f. sudo -n -l is the authority for whether the rule is installed.
-  if ! sudo -n -l "${deploy_helper_dest}" >/dev/null 2>&1; then
+  # with -f. The sudo -l listing must show the exact NOPASSWD no-argument grant.
+  if ! deploy_helper_nopasswd; then
     fail_missing_unattended_deploy "sudoers does not allow ${deploy_helper_dest} without a password"
   fi
   require_marker_value stage_dir "${stage_dir}"
@@ -1835,7 +1845,7 @@ print_status() {
   echo "  config.toml:     ${home_warden_config_path}"
   echo "  nginx error log: ${scratch_dir}/logs/error.log"
   echo "  nginx access log:${scratch_dir}/logs/access.log"
-  if [[ -x "${deploy_helper_dest}" ]] && sudo -n -l "${deploy_helper_dest}" >/dev/null 2>&1; then
+  if [[ -x "${deploy_helper_dest}" ]] && deploy_helper_nopasswd; then
     echo "  deploy helper:   ${deploy_helper_dest}"
   else
     echo "  deploy helper:   <not installed, run --install-sudoers>"

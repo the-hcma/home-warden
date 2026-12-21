@@ -21,12 +21,13 @@ Type=oneshot
 Environment=HOME=@@HOME_DIR@@
 # scripts/pdns-test-and-reload runs its uv-backed syntax gate as OWNER (via
 # runuser, so nothing root-owned lands in OWNER's uv cache or .venv), then
-# pdns_control as root. @@HOME_DIR@@/.local/bin first: the astral.sh uv
-# installer's default per-user location, as in home-warden-catalog-heal.service.
+# pdns_control as root. The root process keeps a system-only PATH so an
+# operator-writable ~/.local/bin cannot replace bash or another command.
+# The syntax gate adds OWNER's ~/.local/bin only after dropping privileges.
 Environment=OWNER=@@OWNER@@
 Environment=SCRATCH_DIR=@@SCRATCH_DIR@@
 Environment=PDNS_ZONES_YAML=@@PDNS_ZONES_YAML@@
-Environment=PATH=@@HOME_DIR@@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WorkingDirectory=@@REPO_DIR@@
 ExecStart=@@REPO_DIR@@/scripts/pdns-test-and-reload
 # Baseline hardening (home-warden#225). Root oneshot: pdns_control / dig / runuser.

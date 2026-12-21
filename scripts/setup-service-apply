@@ -117,12 +117,17 @@ thaw_frozen_ledger() {
   rm -f -- "${frozen_ledger_file}"
 }
 
-stage_is_immutable() {
+path_is_immutable() {
   local flags=""
+  local -r path="$1"
 
-  [[ -e "${stage_dir}" ]] || return 1
-  flags="$(lsattr -d -- "${stage_dir}" 2>/dev/null | awk '{ print $1 }')"
+  [[ -e "${path}" || -L "${path}" ]] || return 1
+  flags="$(lsattr -d -- "${path}" 2>/dev/null | awk '{ print $1 }')"
   [[ "${flags}" == *i* ]]
+}
+
+stage_is_immutable() {
+  path_is_immutable "${stage_dir}"
 }
 
 require_symlink_free() {
@@ -221,23 +226,26 @@ freeze_stage() {
   record_frozen_path "${stage_dir}/phase"
   record_frozen_path "${stage_dir}/plan"
   record_frozen_path "${stage_dir}/install.list"
-  if ! chattr +i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
-    "${stage_dir}/plan" "${stage_dir}/install.list"; then
-    echo "setup-service-apply: could not freeze the deploy stage" >&2
-    exit 2
-  fi
   if [[ -e "${stage_dir}/nginx.dump" || -L "${stage_dir}/nginx.dump" ]]; then
     if [[ -L "${stage_dir}/nginx.dump" || ! -f "${stage_dir}/nginx.dump" ]]; then
       echo "setup-service-apply: stage nginx dump is not a regular file" >&2
       exit 2
     fi
     record_frozen_path "${stage_dir}/nginx.dump"
+  fi
+  # Mark the stage frozen before chattr so a failed freeze still thaws on exit.
+  stage_frozen=1
+  if ! chattr +i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
+    "${stage_dir}/plan" "${stage_dir}/install.list"; then
+    echo "setup-service-apply: could not freeze the deploy stage" >&2
+    exit 2
+  fi
+  if [[ -e "${stage_dir}/nginx.dump" || -L "${stage_dir}/nginx.dump" ]]; then
     if ! chattr +i "${stage_dir}/nginx.dump"; then
       echo "setup-service-apply: could not freeze the stage nginx dump" >&2
       exit 2
     fi
   fi
-  stage_frozen=1
   for entry in "${stage_dir}/files/"*; do
     [[ -e "${entry}" || -L "${entry}" ]] || continue
     if [[ -L "${entry}" || ! -f "${entry}" ]]; then
@@ -265,7 +273,6 @@ thaw_stage() {
     chattr -i "${entry}" 2>/dev/null || true
   done
   stage_frozen=0
-  rm -f -- "${frozen_ledger_file}"
 }
 
 # snapshot_stage — copy the operator-writable stage into a root-owned directory
@@ -312,8 +319,11 @@ thaw_nginx_scan() {
 }
 
 cleanup_snapshot() {
-  thaw_stage
+  # Thaw nginx paths before the stage so the recovery ledger stays until both
+  # sets of flags this run added have been cleared.
   thaw_nginx_scan
+  thaw_stage
+  thaw_frozen_ledger
   if [[ -n "${snapshot_dir}" && -d "${snapshot_dir}" && ! -L "${snapshot_dir}" ]]; then
     rm -rf -- "${snapshot_dir}"
   fi
@@ -707,11 +717,24 @@ if [[ ! -x "${nginx_bin}" ]]; then
 fi
 readonly nginx_bin
 
-# freeze_nginx_path <path> — record the path, then set the immutable flag.
+# freeze_nginx_path <path> — freeze an operator-home path this run can replace.
+# Distro files stay untouched, and a flag that was already set is left alone.
 freeze_nginx_path() {
   local -r path="$1"
 
+  case "${path}" in
+    "${owner_home}" | "${owner_home}/"*) ;;
+    *) return 0 ;;
+  esac
   if [[ " ${nginx_scan_frozen[*]} " == *" ${path} "* ]]; then
+    return 0
+  fi
+  if path_is_immutable "${path}"; then
+    return 0
+  fi
+  # A symlink entry is protected by freezing its parent directory. chattr on
+  # the link itself is not reliable, so the parent freeze is the guard.
+  if [[ -L "${path}" ]]; then
     return 0
   fi
   record_frozen_path "${path}"
@@ -720,6 +743,21 @@ freeze_nginx_path() {
     exit 2
   fi
   nginx_scan_frozen+=("${path}")
+}
+
+# freeze_nginx_written_path <path> — freeze the include or module path as
+# written, then the resolved file when that file is also under the operator home.
+freeze_nginx_written_path() {
+  local -r path="$1"
+  local resolved=""
+
+  freeze_nginx_ancestors "${path}"
+  freeze_nginx_path "${path}"
+  if [[ -L "${path}" ]]; then
+    resolved="$(realpath --canonicalize-existing -- "${path}")" || return 0
+    freeze_nginx_ancestors "${resolved}"
+    freeze_nginx_path "${resolved}"
+  fi
 }
 
 # freeze_nginx_ancestors <path> — freeze each operator-home directory above an
@@ -774,15 +812,18 @@ refuse_nginx_module_load() {
   local include=""
   local line=""
   local match=""
+  local matches=""
   local module_path=""
   local resolved=""
   local scan_copy=""
   local statements=""
+  local written=""
 
   while ((${#pending[@]})); do
-    file="${pending[0]}"
+    written="${pending[0]}"
     pending=("${pending[@]:1}")
-    file="$(resolve_nginx_include "${file}")"
+    freeze_nginx_written_path "${written}"
+    file="$(resolve_nginx_include "${written}")"
     if [[ " ${seen[*]} " == *" ${file} "* ]]; then
       continue
     fi
@@ -816,6 +857,11 @@ refuse_nginx_module_load() {
           echo "setup-service-apply: refusing nginx load_module in ${file}" >&2
           exit 2
         fi
+        module_path="$(hw_deploy_nginx_unquote "${module_path}")"
+        if [[ "${module_path}" != /* ]]; then
+          module_path="${plan_scratch_dir}/${module_path}"
+        fi
+        freeze_nginx_written_path "${module_path}"
       fi
       require_nginx_write_path "${line}" "${file}"
       if [[ "${directive}" == "include" ]]; then
@@ -833,14 +879,15 @@ refuse_nginx_module_load() {
           fi
           freeze_nginx_ancestors "${glob_dir}"
           freeze_nginx_path "${glob_dir}"
-          # Word splitting is the glob expansion. A pattern with no match stays literal and is skipped.
-          # shellcheck disable=SC2086 # nginx include masks are expanded here, not passed as one path.
-          for match in ${resolved}; do
+          # compgen -G keeps a match that contains spaces as one pathname.
+          matches="$(compgen -G "${resolved}" || true)"
+          while IFS= read -r match || [[ -n "${match}" ]]; do
+            [[ -n "${match}" ]] || continue
             [[ -e "${match}" || -L "${match}" ]] || continue
             pending+=("${match}")
-          done
+          done <<<"${matches}"
         else
-          pending+=("$(resolve_nginx_include "${resolved}")")
+          pending+=("${resolved}")
         fi
       fi
     done <<<"${statements}"
