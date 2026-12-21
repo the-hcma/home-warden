@@ -229,6 +229,24 @@ hw_deploy_logrotate_stanza_ok() {
   return 0
 }
 
+# hw_deploy_nginx_activation_matches <stamp> <commit> <invocation> — 0 when the
+# root-owned activation stamp names this commit and the running InvocationID.
+# nginx overwrites /proc/<pid>/environ when it sets the process title, so the
+# stamp is the record of the process this helper last confirmed.
+hw_deploy_nginx_activation_matches() {
+  local -r stamp="${1:-}"
+  local -r commit="${2:-}"
+  local -r invocation="${3:-}"
+  local stamp_commit=""
+  local stamp_invocation=""
+
+  [[ -n "${commit}" && -n "${invocation}" ]] || return 1
+  [[ -f "${stamp}" && ! -L "${stamp}" ]] || return 1
+  stamp_commit="$(hw_deploy_plan_get "${stamp}" commit || true)"
+  stamp_invocation="$(hw_deploy_plan_get "${stamp}" invocation || true)"
+  [[ "${stamp_commit}" == "${commit}" && "${stamp_invocation}" == "${invocation}" ]]
+}
+
 # hw_deploy_nginx_each_statement <file> — print each nginx statement as one
 # line. Directives end at a semicolon, including when two directives share a
 # line. A quote or # starts a quoted token or a comment only at a token
@@ -359,6 +377,21 @@ hw_deploy_nginx_include_path() {
   printf '%s\n' "${conf_dir}/${include}"
 }
 
+# hw_deploy_nginx_include_readable <path> <owner> — 0 when the operator can
+# read the include. Root validation must not publish a file the operator could
+# not already read. When this process is root, the check runs as the operator.
+hw_deploy_nginx_include_readable() {
+  local -r path="${1:-}"
+  local -r owner="${2:-}"
+
+  [[ -n "${path}" && -n "${owner}" ]] || return 1
+  if ((EUID == 0)); then
+    runuser --user "${owner}" -- test -r "${path}"
+    return
+  fi
+  [[ -r "${path}" ]]
+}
+
 # hw_deploy_nginx_module_ok <path> <scratch-dir> — 0 when a load_module path
 # resolves to a root-owned module under /usr/lib/nginx/modules. A relative path
 # resolves against the nginx prefix, which is the scratch directory.
@@ -377,7 +410,7 @@ hw_deploy_nginx_module_ok() {
 # hw_deploy_nginx_restart_needed — 0 when active nginx must restart.
 # Arguments: on-deploy-changed, conf-changed, account-changed, installed commit,
 # running commit. A same-commit retry can report no on-deploy change while the
-# running process still carries the previous DEPLOYED_COMMIT.
+# activation stamp still names a previous commit or InvocationID.
 hw_deploy_nginx_restart_needed() {
   local -r on_deploy_changed="${1:-}"
   local -r conf_changed="${2:-}"
@@ -829,6 +862,49 @@ hw_deploy_unit_assignment() {
   printf '%s\n' "${value}"
 }
 
+# hw_deploy_unit_keys_ok <file> <dest> — 0 when every assignment key is one the
+# generated unit of that destination may carry. An unlisted key such as
+# StateDirectory or MakeDirectory is refused.
+hw_deploy_unit_keys_ok() {
+  local -r file="${1:-}"
+  local -r dest="${2:-}"
+  local allowed=""
+  local key=""
+  local line=""
+
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  case "${dest}" in
+    *.service)
+      allowed=" After BindPaths BindReadOnlyPaths CapabilityBoundingSet ConditionHost"
+      allowed+=" Description Documentation Environment EnvironmentFile ExecReload ExecStart"
+      allowed+=" ExecStartPost ExecStopPost Group LoadCredential NoNewPrivileges PrivateTmp"
+      allowed+=" ProtectHome ProtectSystem ReadWritePaths Requires Restart RestartSec"
+      allowed+=" RestrictAddressFamilies StandardError StandardOutput StartLimitBurst"
+      allowed+=" StartLimitIntervalSec SupplementaryGroups TimeoutStartSec TimeoutStopSec"
+      allowed+=" Type User WantedBy Wants WorkingDirectory "
+      ;;
+    *.socket)
+      allowed=" Accept ConditionHost Description Documentation FreeBind ListenStream Service WantedBy "
+      ;;
+    *.timer)
+      allowed=" AccuracySec ConditionHost Description Documentation OnCalendar Persistent Unit WantedBy "
+      ;;
+    *.path)
+      allowed=" ConditionHost Description Documentation PathModified Unit WantedBy "
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="$(hw_deploy_trim "${line}")"
+    [[ -z "${line}" || "${line}" == \#* || "${line}" == \[*] ]] && continue
+    [[ "${line}" == *=* ]] || return 1
+    key="$(hw_deploy_trim "${line%%=*}")"
+    [[ "${allowed}" == *" ${key} "* ]] || return 1
+  done <"${file}"
+}
+
 # hw_deploy_unit_privilege_ok <file> <dest> <client-pki-secret> <scratch-dir>
 # <owner-home> — 0 when the unit's privileged directives are the ones that
 # destination is allowed to use. File-backed standard output must stay under
@@ -860,6 +936,14 @@ hw_deploy_unit_privilege_ok() {
     case "${key}" in
       ExecStart | ExecStartPre | ExecStartPost | ExecReload | ExecStop | ExecStopPost | ExecCondition)
         command="${value}"
+        # A quoted executable hides the privilege prefix from a raw scan.
+        if [[ "${command}" == \"* ]]; then
+          command="${command#\"}"
+          command="${command%%\"*}"
+        elif [[ "${command}" == \'* ]]; then
+          command="${command#\'}"
+          command="${command%%\'*}"
+        fi
         privileged=0
         # systemd prefixes combine. : disables expansion, + and ! keep privileges.
         while [[ "${command}" == [-@:+!]* ]]; do
@@ -923,3 +1007,68 @@ hw_deploy_unit_privilege_ok() {
   done <"${file}"
   return 0
 }
+
+# hw_deploy_unit_sandbox_ok <file> <dest> <scratch> <conf> <repo> <owner-home>
+# — 0 when ReadWritePaths, BindPaths, BindReadOnlyPaths, and
+# CapabilityBoundingSet stay on the paths that destination may open.
+hw_deploy_unit_sandbox_ok() {
+  local -r file="${1:-}"
+  local -r dest="${2:-}"
+  local -r scratch="${3:-}"
+  local -r conf="${4:-}"
+  local -r repo="${5:-}"
+  local -r owner_home="${6:-}"
+  local key=""
+  local line=""
+  local token=""
+  local value=""
+  local -a tokens=()
+
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  [[ -n "${scratch}" && -n "${conf}" && -n "${repo}" && -n "${owner_home}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="$(hw_deploy_trim "${line}")"
+    [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
+    key="$(hw_deploy_trim "${line%%=*}")"
+    value="$(hw_deploy_trim "${line#*=}")"
+    value="${value//\"/}"
+    case "${key}" in
+      CapabilityBoundingSet)
+        [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" && -z "${value}" ]] || return 1
+        ;;
+      BindPaths)
+        [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" && "${value}" == "${scratch}" ]] || return 1
+        ;;
+      BindReadOnlyPaths)
+        [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.service" ]] || return 1
+        read -r -a tokens <<<"${value}"
+        ((${#tokens[@]} > 0)) || return 1
+        for token in "${tokens[@]}"; do
+          # A leading '-' lets systemd skip a path that has disappeared.
+          [[ "${token}" == -* ]] && token="${token#-}"
+          hw_deploy_abs_path_ok "${token}" || return 1
+          [[ "${token}" == "${owner_home}" || "${token}" == "${owner_home}/"* ]] || return 1
+        done
+        ;;
+      ReadWritePaths)
+        read -r -a tokens <<<"${value}"
+        ((${#tokens[@]} > 0)) || return 1
+        for token in "${tokens[@]}"; do
+          hw_deploy_abs_path_ok "${token}" || return 1
+          if [[ "${token}" == "${scratch}" || "${token}" == "${scratch}/"* ]]; then
+            continue
+          fi
+          if [[ "${dest}" == "/etc/systemd/system/home-warden-certbot.service" ||
+            "${dest}" == "/etc/systemd/system/home-warden-catalog-heal.service" ]]; then
+            [[ "${token}" == "${conf}" || "${token}" == "${conf}/"* ]] && continue
+          fi
+          if [[ "${dest}" == "/etc/systemd/system/home-warden-client-pki-crl.service" ]]; then
+            [[ "${token}" == "${repo}" || "${token}" == "${repo}/"* || "${token}" == "${owner_home}/"* ]] && continue
+          fi
+          return 1
+        done
+        ;;
+    esac
+  done <"${file}"
+}
+

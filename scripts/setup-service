@@ -94,6 +94,7 @@ readonly installed_deploy_stage_lib="${installed_host_guard_dir}/deploy-stage"
 readonly installed_nginx_pid_lib="${installed_host_guard_dir}/nginx-pid"
 readonly deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"
 readonly deploy_helper_source="${repo_dir}/scripts/setup-service-apply"
+readonly deploy_lock_file="/usr/local/etc/home-warden-deploy.lock"
 readonly deploy_stage_path_dest="/usr/local/etc/home-warden-deploy-stage"
 readonly deploy_sudoers_template="${repo_dir}/etc/sudoers/home-warden-deploy"
 readonly deploy_sudoers_dest="/etc/sudoers.d/home-warden-deploy"
@@ -103,6 +104,8 @@ readonly preview_conf_path_dest="${preview_conf_path_dir}/home-warden-preview-co
 readonly home_warden_config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/home-warden"
 readonly home_warden_config_path="${home_warden_config_dir}/config.toml"
 readonly legacy_service_account="home-warden"
+deploy_lock_fd=""
+deploy_lock_held=0
 
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/host-guard
@@ -737,6 +740,47 @@ require_unattended_deploy() {
   require_marker_value repo_dir "${repo_dir}"
   require_marker_value service_user "${service_user}"
   require_marker_value service_group "${service_group}"
+  require_deploy_lock_file
+}
+
+# require_deploy_lock_file — unattended deploys need the root-owned lock that
+# --install-sudoers creates. A missing lock fails before the stage is touched.
+require_deploy_lock_file() {
+  if ((dry_run)); then
+    return 0
+  fi
+  if ! command -v flock >/dev/null; then
+    echo "ERROR: flock is required to serialize deploys" >&2
+    exit 1
+  fi
+  if [[ -L "${deploy_lock_file}" || ! -f "${deploy_lock_file}" ]]; then
+    fail_missing_unattended_deploy "deploy lock is missing: ${deploy_lock_file}"
+  fi
+}
+
+# acquire_deploy_lock — exclusive lock held while this process writes the stage.
+# The helper takes the same lock, so this process releases it around every
+# helper call and takes it again when the helper returns.
+acquire_deploy_lock() {
+  if ((dry_run)) || ((deploy_lock_held)); then
+    return 0
+  fi
+  if [[ -z "${deploy_lock_fd}" ]]; then
+    exec {deploy_lock_fd}<>"${deploy_lock_file}"
+  fi
+  if ! flock --exclusive --timeout 60 "${deploy_lock_fd}"; then
+    echo "ERROR: could not lock the deploy" >&2
+    exit 1
+  fi
+  deploy_lock_held=1
+}
+
+release_deploy_lock() {
+  if ((dry_run)) || ((!deploy_lock_held)); then
+    return 0
+  fi
+  flock --unlock "${deploy_lock_fd}"
+  deploy_lock_held=0
 }
 
 require_service_account() {
@@ -773,10 +817,12 @@ init_deploy_stage() {
   if [[ -e "${stage_dir}" || -L "${stage_dir}" ]] && ! rm -rf "${stage_dir}"; then
     # A killed helper can leave chattr +i on the stage. Only the helper can
     # clear that flag. It thaws and exits without applying the leftover stage.
+    release_deploy_lock
     if [[ ! -x "${deploy_helper_dest}" ]] || ! sudo -n "${deploy_helper_dest}"; then
       echo "ERROR: could not clear a leftover immutable deploy stage" >&2
       exit 1
     fi
+    acquire_deploy_lock
     rm -rf "${stage_dir}" || {
       echo "ERROR: could not remove ${stage_dir}" >&2
       exit 1
@@ -855,10 +901,14 @@ run_deploy_helper() {
     return 0
   fi
   printf '%s\n' "${phase}" >"${stage_dir}/phase"
+  # The helper locks the same file. Holding this lock across sudo would
+  # deadlock, because sudo does not inherit the locked descriptor.
+  release_deploy_lock
   if ! sudo -n "${deploy_helper_dest}"; then
     echo "ERROR: ${deploy_helper_dest} failed during ${phase}" >&2
     exit 1
   fi
+  acquire_deploy_lock
 }
 
 package_installed() {
@@ -1602,6 +1652,24 @@ install_deploy_libraries() {
   run sudo install -o root -g root -m 644 "${script_dir}/lib/nginx-pid" "${installed_nginx_pid_lib}"
 }
 
+install_deploy_lock() {
+  if ((dry_run)); then
+    echo "DRY-RUN: would write ${deploy_lock_file}"
+    return 0
+  fi
+  run sudo install -d -o root -g root -m 755 "$(dirname "${deploy_lock_file}")"
+  if [[ -L "${deploy_lock_file}" || ( -e "${deploy_lock_file}" && ! -f "${deploy_lock_file}" ) ]]; then
+    echo "ERROR: deploy lock is not a regular file: ${deploy_lock_file}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${deploy_lock_file}" ]]; then
+    run sudo install -o root -g root -m 666 /dev/null "${deploy_lock_file}"
+  else
+    run sudo chown root:root "${deploy_lock_file}"
+    run sudo chmod 666 "${deploy_lock_file}"
+  fi
+}
+
 install_deploy_helper() {
   local rendered
   local tmp
@@ -1685,6 +1753,7 @@ install_privileged_slice() {
   install_preview_helper
   install_sudoers
   install_deploy_helper
+  install_deploy_lock
   install_deploy_stage_path
   install_deploy_sudoers
 }
@@ -1951,6 +2020,8 @@ main() {
     require_service_account
     check_prerequisites
   fi
+  require_deploy_lock_file
+  acquire_deploy_lock
   prepare_scratch
   init_deploy_stage
   # Validate after on-deploy so the dump used to render sockets, watches, and

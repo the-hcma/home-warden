@@ -19,6 +19,8 @@ readonly nginx_pid_lib="@@NGINX_PID_LIB@@"
 readonly stage_path_file="@@STAGE_PATH_FILE@@"
 readonly pending_activation_file="/usr/local/etc/home-warden-deploy-pending"
 readonly frozen_ledger_file="/usr/local/etc/home-warden-deploy-frozen"
+readonly deploy_lock_file="/usr/local/etc/home-warden-deploy.lock"
+readonly nginx_activation_file="/usr/local/etc/home-warden-nginx-activation"
 
 usage() {
   echo "Usage: setup-service-apply" >&2
@@ -50,6 +52,17 @@ source "${nginx_pid_lib}"
 
 if ! hw_host_guard_enforce "setup-service-apply"; then
   exit 1
+fi
+
+if [[ -L "${deploy_lock_file}" || ! -f "${deploy_lock_file}" ]]; then
+  echo "setup-service-apply: deploy lock is missing; re-run --install-sudoers" >&2
+  exit 2
+fi
+deploy_lock_fd=""
+exec {deploy_lock_fd}<>"${deploy_lock_file}"
+if ! flock --exclusive --timeout 60 "${deploy_lock_fd}"; then
+  echo "setup-service-apply: could not lock the deploy" >&2
+  exit 2
 fi
 
 marker_value() {
@@ -172,7 +185,7 @@ if ((ledger_present)) || stage_is_immutable; then
   # Only root can set the immutable flag. Clear any flag the ledger missed
   # and stop: setup-service rewrites the stage.
   chattr -i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
-    "${stage_dir}/plan" "${stage_dir}/install.list" 2>/dev/null || true
+    "${stage_dir}/plan" "${stage_dir}/install.list" "${stage_dir}/nginx.dump" 2>/dev/null || true
   if [[ -d "${stage_dir}/files" && ! -L "${stage_dir}/files" ]]; then
     for entry in "${stage_dir}/files/"*; do
       [[ -e "${entry}" || -L "${entry}" ]] || continue
@@ -213,6 +226,17 @@ freeze_stage() {
     echo "setup-service-apply: could not freeze the deploy stage" >&2
     exit 2
   fi
+  if [[ -e "${stage_dir}/nginx.dump" || -L "${stage_dir}/nginx.dump" ]]; then
+    if [[ -L "${stage_dir}/nginx.dump" || ! -f "${stage_dir}/nginx.dump" ]]; then
+      echo "setup-service-apply: stage nginx dump is not a regular file" >&2
+      exit 2
+    fi
+    record_frozen_path "${stage_dir}/nginx.dump"
+    if ! chattr +i "${stage_dir}/nginx.dump"; then
+      echo "setup-service-apply: could not freeze the stage nginx dump" >&2
+      exit 2
+    fi
+  fi
   stage_frozen=1
   for entry in "${stage_dir}/files/"*; do
     [[ -e "${entry}" || -L "${entry}" ]] || continue
@@ -235,7 +259,7 @@ thaw_stage() {
     return 0
   fi
   chattr -i "${stage_dir}" "${stage_dir}/files" "${stage_dir}/phase" \
-    "${stage_dir}/plan" "${stage_dir}/install.list" 2>/dev/null || true
+    "${stage_dir}/plan" "${stage_dir}/install.list" "${stage_dir}/nginx.dump" 2>/dev/null || true
   for entry in "${stage_dir}/files/"*; do
     [[ -e "${entry}" || -L "${entry}" ]] || continue
     chattr -i "${entry}" 2>/dev/null || true
@@ -269,6 +293,12 @@ snapshot_stage() {
       exit 2
     fi
   done
+  if [[ -f "${stage_dir}/nginx.dump" && ! -L "${stage_dir}/nginx.dump" ]]; then
+    if ! hw_deploy_copy_regular "${stage_dir}/nginx.dump" "${snapshot_dir}/nginx.dump"; then
+      echo "setup-service-apply: could not snapshot the stage nginx dump" >&2
+      exit 2
+    fi
+  fi
 }
 
 thaw_nginx_scan() {
@@ -334,6 +364,15 @@ refuse_unit_privilege_escape() {
   local -r file="$1"
   local -r dest="$2"
 
+  if ! hw_deploy_unit_keys_ok "${file}" "${dest}"; then
+    echo "setup-service-apply: refusing an unlisted directive in ${dest}" >&2
+    exit 2
+  fi
+  if ! hw_deploy_unit_sandbox_ok "${file}" "${dest}" "${plan_scratch_dir}" "${plan_conf_dir}" \
+    "${plan_repo_dir}" "${owner_home}"; then
+    echo "setup-service-apply: refusing a sandbox path in ${dest}" >&2
+    exit 2
+  fi
   # systemd's + prefix runs the command as root even when User= is set.
   # The certbot and catalog-heal reload hooks are the only allowed privileged commands.
   if ! hw_deploy_unit_privilege_ok "${file}" "${dest}" "${marker_client_pki_key_secret}" \
@@ -538,6 +577,7 @@ require_staged_identity() {
           exit 2
         fi
       fi
+      refuse_unit_privilege_escape "${src}" "${dest}"
       ;;
     *)
       echo "setup-service-apply: refusing unrecognized staged destination ${dest}" >&2
@@ -671,12 +711,33 @@ readonly nginx_bin
 freeze_nginx_path() {
   local -r path="$1"
 
+  if [[ " ${nginx_scan_frozen[*]} " == *" ${path} "* ]]; then
+    return 0
+  fi
   record_frozen_path "${path}"
   if ! chattr +i "${path}"; then
     echo "setup-service-apply: could not freeze nginx config ${path}" >&2
     exit 2
   fi
   nginx_scan_frozen+=("${path}")
+}
+
+# freeze_nginx_ancestors <path> — freeze each operator-home directory above an
+# include so a parent rename cannot swap the file the scan already accepted.
+freeze_nginx_ancestors() {
+  local parent=""
+  local -r path="$1"
+
+  parent="$(dirname -- "${path}")"
+  while [[ "${parent}" == "${owner_home}" || "${parent}" == "${owner_home}/"* ]]; do
+    if [[ -L "${parent}" || ! -d "${parent}" ]]; then
+      echo "setup-service-apply: nginx include ancestor missing or a symlink: ${parent}" >&2
+      exit 2
+    fi
+    freeze_nginx_path "${parent}"
+    [[ "${parent}" == "${owner_home}" ]] && break
+    parent="$(dirname -- "${parent}")"
+  done
 }
 
 # resolve_nginx_include <path> — print the regular file to scan. A symlink is
@@ -730,6 +791,11 @@ refuse_nginx_module_load() {
       echo "setup-service-apply: nginx include tree is too large to scan" >&2
       exit 2
     fi
+    if ! hw_deploy_nginx_include_readable "${file}" "${plan_owner}"; then
+      echo "setup-service-apply: refusing nginx include the operator cannot read: ${file}" >&2
+      exit 2
+    fi
+    freeze_nginx_ancestors "${file}"
     freeze_nginx_path "${file}"
     scan_copy="${snapshot_dir}/nginx-scan-${#seen[@]}"
     if ! hw_deploy_copy_regular "${file}" "${scan_copy}"; then
@@ -765,6 +831,7 @@ refuse_nginx_module_load() {
             echo "setup-service-apply: nginx include directory missing or a symlink: ${glob_dir}" >&2
             exit 2
           fi
+          freeze_nginx_ancestors "${glob_dir}"
           freeze_nginx_path "${glob_dir}"
           # Word splitting is the glob expansion. A pattern with no match stays literal and is skipped.
           # shellcheck disable=SC2086 # nginx include masks are expanded here, not passed as one path.
@@ -789,7 +856,11 @@ require_apply_dump_matches_plan() {
     echo "setup-service-apply: plan nginx dump hash is missing or unsafe" >&2
     exit 2
   fi
-  actual="$(sha256sum "${stage_dir}/nginx.dump" | awk '{ print $1 }')"
+  if [[ ! -f "${snapshot_dir}/nginx.dump" || -L "${snapshot_dir}/nginx.dump" ]]; then
+    echo "setup-service-apply: validated nginx dump is missing from the snapshot" >&2
+    exit 2
+  fi
+  actual="$(sha256sum "${snapshot_dir}/nginx.dump" | awk '{ print $1 }')"
   if [[ "${actual}" != "${expected}" ]]; then
     echo "setup-service-apply: nginx config changed after the staged drop-ins were rendered" >&2
     exit 2
@@ -823,6 +894,8 @@ validate_nginx() {
     exit 1
   fi
   hw_fix_nginx_pid_ownership "${plan_scratch_dir}" "${plan_owner}" "${plan_service_group}"
+  printf '%s\n' "${dump}" >"${snapshot_dir}/nginx.dump"
+  chmod 600 "${snapshot_dir}/nginx.dump"
   write_stage_result "${stage_dir}/nginx.dump" "${dump}"$'\n'
   write_client_pki_secret_presence
   echo "setup-service-apply: nginx -t OK"
@@ -848,9 +921,9 @@ write_client_pki_secret_presence() {
 }
 
 # write_stage_result <dest> <content> — write through a root-owned temp and
-# rename over the destination. The temp is already mode 644. A pathname chmod
-# after the rename would follow a symlink swapped in by the operator. mv -T
-# refuses to treat the destination as a directory to move into.
+# rename over the destination. The temp is mode 600 and owned by the operator
+# before the rename, so the published dump is not world-readable. mv -T refuses
+# to treat the destination as a directory to move into.
 write_stage_result() {
   local -r dest="$1"
   local -r content="$2"
@@ -859,13 +932,15 @@ write_stage_result() {
   # The stage directory stays immutable while the snapshot is copied. Root
   # clears that flag only to publish the result files setup-service reads.
   chattr -i "${stage_dir}" 2>/dev/null || true
+  chattr -i "${stage_dir}/nginx.dump" 2>/dev/null || true
   if [[ -L "${stage_dir}" || ! -d "${stage_dir}" ]]; then
     echo "setup-service-apply: stage directory missing or a symlink" >&2
     exit 2
   fi
   tmp="$(mktemp "${snapshot_dir}/result.XXXXXX")"
   printf '%s' "${content}" >"${tmp}"
-  chmod 644 "${tmp}"
+  chmod 600 "${tmp}"
+  chown "${plan_owner}" "${tmp}"
   mv -fT -- "${tmp}" "${dest}"
   if [[ -L "${dest}" || ! -f "${dest}" ]]; then
     echo "setup-service-apply: stage result is not a regular file: ${dest}" >&2
@@ -1041,7 +1116,7 @@ apply_units() {
   local account_changed=0
   local conf_changed=0
   local installed_commit=""
-  local main_pid=""
+  local invocation_id=""
   local on_deploy_changed=0
   local running_commit=""
 
@@ -1110,12 +1185,14 @@ apply_units() {
   fi
   if systemctl is-active --quiet home-warden-nginx.service 2>/dev/null; then
     # on-deploy records the commit before nginx validation. A retry at that
-    # commit reports no change, so the running process can still carry the
-    # previous DEPLOYED_COMMIT until this comparison restarts it.
-    installed_commit="$(hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true)"
-    main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
-    if [[ -n "${main_pid}" && "${main_pid}" != 0 && -r "/proc/${main_pid}/environ" ]]; then
-      running_commit="$(hw_deploy_proc_environ_value "/proc/${main_pid}/environ" DEPLOYED_COMMIT || true)"
+    # commit reports no change, so a missing or stale activation stamp still
+    # restarts nginx. The stamp names the InvocationID this helper confirmed.
+    installed_commit="$(
+      hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true
+    )"
+    invocation_id="$(systemctl show --property=InvocationID --value home-warden-nginx.service 2>/dev/null || true)"
+    if hw_deploy_nginx_activation_matches "${nginx_activation_file}" "${installed_commit}" "${invocation_id}"; then
+      running_commit="${installed_commit}"
     fi
     conf_changed=0
     account_changed=0
@@ -1160,7 +1237,29 @@ confirm_running() {
     echo "setup-service-apply: nginx master runs as ${running_ids:-?}, expected ${expected_ids}" >&2
     exit 1
   fi
+  write_nginx_activation_stamp
   echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
+}
+
+# write_nginx_activation_stamp — record the commit and InvocationID of the
+# nginx process this apply just confirmed. The next unchanged deploy skips the
+# restart only when that stamp still matches the running invocation.
+write_nginx_activation_stamp() {
+  local commit=""
+  local invocation=""
+  local tmp=""
+
+  commit="$(hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true)"
+  invocation="$(systemctl show --property=InvocationID --value home-warden-nginx.service 2>/dev/null || true)"
+  if [[ -z "${commit}" || -z "${invocation}" || "${invocation}" == "0" ]]; then
+    echo "setup-service-apply: could not record the nginx activation stamp" >&2
+    exit 1
+  fi
+  install -d -o root -g root -m 755 "$(dirname "${nginx_activation_file}")"
+  tmp="$(mktemp)"
+  printf 'commit=%s\ninvocation=%s\n' "${commit}" "${invocation}" >"${tmp}"
+  install -o root -g root -m 644 "${tmp}" "${nginx_activation_file}"
+  rm -f -- "${tmp}"
 }
 
 load_plan

@@ -619,6 +619,138 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
         ).returncode
         == 0
     )
+    quoted = _write(
+        tmp_path / "quoted-hook.service",
+        '[Service]\nUser=example-operator\nExecStart="+/bin/true"\n',
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{quoted}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    quoted_colon = _write(
+        tmp_path / "quoted-colon-hook.service",
+        "[Service]\nUser=example-operator\nExecStart=':+/bin/true'\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{quoted_colon}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+
+
+def test_unit_keys_accept_a_generated_subset_and_refuse_unlisted_directives(tmp_path: Path) -> None:
+    subset = _write(
+        tmp_path / "subset.service",
+        "[Service]\nType=oneshot\nUser=example-operator\nExecStart=/bin/true\n",
+    )
+    assert (
+        bash(f'hw_deploy_unit_keys_ok "{subset}" /etc/systemd/system/home-warden-healthcheck.service').returncode == 0
+    )
+    state = _write(
+        tmp_path / "state.service",
+        "[Service]\nUser=example-operator\nExecStart=/bin/true\nStateDirectory=dpkg\n",
+    )
+    assert bash(f'hw_deploy_unit_keys_ok "{state}" /etc/systemd/system/home-warden-healthcheck.service').returncode != 0
+    socket = _write(
+        tmp_path / "make.socket",
+        "[Socket]\nListenStream=0.0.0.0:80\nMakeDirectory=yes\n",
+    )
+    assert bash(f'hw_deploy_unit_keys_ok "{socket}" /etc/systemd/system/home-warden-nginx.socket').returncode != 0
+    path_unit = _write(
+        tmp_path / "make.path",
+        "[Path]\nPathModified=/home/example-operator/home/nginx/conf\nMakeDirectory=yes\n",
+    )
+    assert bash(f'hw_deploy_unit_keys_ok "{path_unit}" /etc/systemd/system/home-warden-reload.path').returncode != 0
+    timer = _write(
+        tmp_path / "timer.timer",
+        "[Timer]\nOnCalendar=daily\nPersistent=true\nUnit=home-warden-healthcheck.service\n",
+    )
+    assert bash(f'hw_deploy_unit_keys_ok "{timer}" /etc/systemd/system/home-warden-healthcheck.timer').returncode == 0
+
+
+def test_unit_sandbox_pins_nginx_binds_and_writable_paths(tmp_path: Path) -> None:
+    owner_home = str(Path(os.path.realpath(tmp_path)) / "example-operator")
+    scratch = f"{owner_home}/scratch/home-warden"
+    conf = f"{owner_home}/conf/home-warden"
+    repo = f"{owner_home}/home-warden"
+    Path(scratch).mkdir(parents=True)
+    nginx = _write(
+        tmp_path / "nginx-sandbox.service",
+        "[Service]\nUser=home-warden-nginx\n"
+        f"BindPaths={scratch}\n"
+        f"BindReadOnlyPaths={owner_home}/home/nginx/conf -{owner_home}/home/nginx/certs\n"
+        "CapabilityBoundingSet=\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_sandbox_ok "
+            f'"{nginx}" /etc/systemd/system/home-warden-nginx.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
+        ).returncode
+        == 0
+    )
+    capable = _write(
+        tmp_path / "nginx-capable.service",
+        nginx.read_text().replace("CapabilityBoundingSet=\n", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"),
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_sandbox_ok "
+            f'"{capable}" /etc/systemd/system/home-warden-nginx.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    outside = _write(
+        tmp_path / "nginx-outside.service",
+        "[Service]\nUser=home-warden-nginx\n"
+        f"BindPaths={scratch}\n"
+        "BindReadOnlyPaths=/etc/nginx\n"
+        "CapabilityBoundingSet=\n",
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_sandbox_ok "
+            f'"{outside}" /etc/systemd/system/home-warden-nginx.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    writable = _write(
+        tmp_path / "reload-sandbox.service",
+        f'[Service]\nType=oneshot\nReadWritePaths="{scratch}"\n',
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_sandbox_ok "
+            f'"{writable}" /etc/systemd/system/home-warden-reload.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
+        ).returncode
+        == 0
+    )
+    certbot = _write(
+        tmp_path / "certbot-sandbox.service",
+        f'[Service]\nType=oneshot\nReadWritePaths="{conf}" "{scratch}"\n',
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_sandbox_ok "
+            f'"{certbot}" /etc/systemd/system/home-warden-certbot.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
+        ).returncode
+        == 0
+    )
+    escaped = _write(
+        tmp_path / "reload-escaped.service",
+        '[Service]\nType=oneshot\nReadWritePaths="/etc"\n',
+    )
+    assert (
+        bash(
+            "hw_deploy_unit_sandbox_ok "
+            f'"{escaped}" /etc/systemd/system/home-warden-reload.service "{scratch}" "{conf}" "{repo}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
 
 
 def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Path) -> None:
@@ -677,6 +809,19 @@ def test_nginx_restart_follows_deploy_flags_and_the_running_commit() -> None:
     assert bash("hw_deploy_nginx_restart_needed 0 0 0 def456 abc123").returncode == 0
     assert bash('hw_deploy_nginx_restart_needed 0 0 0 def456 ""').returncode == 0
     assert bash('hw_deploy_nginx_restart_needed 0 0 0 "" abc123').returncode != 0
+
+
+def test_nginx_activation_stamp_matches_the_commit_and_invocation(tmp_path: Path) -> None:
+    stamp = Path(os.path.realpath(tmp_path)) / "nginx-activation"
+    stamp.write_text("commit=abc123\ninvocation=inv-1\n")
+    assert bash(f'hw_deploy_nginx_activation_matches "{stamp}" abc123 inv-1').returncode == 0
+    assert bash(f'hw_deploy_nginx_activation_matches "{stamp}" abc123 inv-2').returncode != 0
+    assert bash(f'hw_deploy_nginx_activation_matches "{stamp}" def456 inv-1').returncode != 0
+    missing = Path(os.path.realpath(tmp_path)) / "missing-activation"
+    assert bash(f'hw_deploy_nginx_activation_matches "{missing}" abc123 inv-1').returncode != 0
+    link = Path(os.path.realpath(tmp_path)) / "activation-link"
+    link.symlink_to(stamp)
+    assert bash(f'hw_deploy_nginx_activation_matches "{link}" abc123 inv-1').returncode != 0
 
 
 def test_on_deploy_activation_stays_pending_until_apply_succeeds(tmp_path: Path) -> None:
@@ -762,6 +907,22 @@ def test_nginx_include_resolves_from_the_main_config_directory() -> None:
     unquoted = bash("hw_deploy_nginx_unquote \"'quoted.conf'\"")
     assert unquoted.returncode == 0
     assert unquoted.stdout.strip() == "quoted.conf"
+
+
+def test_nginx_include_must_be_readable_by_the_operator(tmp_path: Path) -> None:
+    readable = Path(os.path.realpath(tmp_path)) / "readable.conf"
+    readable.write_text("worker_processes 1;\n")
+    assert bash(f'hw_deploy_nginx_include_readable "{readable}" example-operator').returncode == 0
+    missing = Path(os.path.realpath(tmp_path)) / "missing.conf"
+    assert bash(f'hw_deploy_nginx_include_readable "{missing}" example-operator').returncode != 0
+    if os.geteuid() != 0:
+        hidden = Path(os.path.realpath(tmp_path)) / "hidden.conf"
+        hidden.write_text("worker_processes 1;\n")
+        hidden.chmod(0)
+        try:
+            assert bash(f'hw_deploy_nginx_include_readable "{hidden}" example-operator').returncode != 0
+        finally:
+            hidden.chmod(0o644)
 
 
 def test_protected_nginx_files_refuse_a_user_owned_or_foreign_path(tmp_path: Path) -> None:
@@ -854,6 +1015,14 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "hw_deploy_timer_path_unit_ok" in helper
     assert "hw_deploy_environment_value" in helper
     assert "hw_deploy_nginx_restart_needed" in helper
+    assert "hw_deploy_nginx_activation_matches" in helper
+    assert "hw_deploy_unit_keys_ok" in helper
+    assert "hw_deploy_unit_sandbox_ok" in helper
+    assert "hw_deploy_nginx_include_readable" in helper
+    assert "home-warden-deploy.lock" in helper
+    assert "home-warden-nginx-activation" in helper
+    assert 'sha256sum "${snapshot_dir}/nginx.dump"' in helper
+    assert 'chmod 600 "${tmp}"' in helper
     assert "chgrp --no-dereference" in helper
     assert "chmod --no-dereference" in helper
     assert "@@STAGE_PATH_FILE@@" in helper
@@ -903,5 +1072,13 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "nginx_dump_sha256=${nginx_dump_sha256}" in setup
     assert 'deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"' in setup
     assert "s|@@DEPLOY_HELPER@@|${deploy_helper_dest}|g" in setup
+    assert "home-warden-deploy.lock" in setup
+    assert "acquire_deploy_lock" in setup
+    assert "release_deploy_lock" in setup
+    assert "flock --exclusive --timeout 60" in setup
+    assert "install_deploy_lock" in setup
+    nginx_pid = (ROOT / "scripts" / "lib" / "nginx-pid").read_text()
+    assert "os.fchown" in nginx_pid
+    assert "sudo python3" in nginx_pid
     assert "stage_dir=${stage_dir}" in setup
     assert 'rm -f -- "${scratch_dir}/on-deploy-activation-pending"' in setup
