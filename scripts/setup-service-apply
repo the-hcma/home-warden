@@ -1465,7 +1465,8 @@ record_nginx_keep_path() {
   # A runtime value is not a pathname yet. nginx expands it during the dump.
   [[ "${path}" != *'$'* && "${path}" != data:* && "${path}" != engine:* ]] || return 0
   if [[ "${path}" != /* ]]; then
-    path="${plan_scratch_dir}/${path}"
+    # Relative certificate and input paths resolve from the main config directory.
+    path="$(dirname -- "${plan_home_nginx_conf}")/${path}"
   fi
   case "${path}" in
     "${plan_scratch_dir}"/*) nginx_keep_paths+=("${path}") ;;

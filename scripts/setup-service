@@ -74,7 +74,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
-repo_dir="$(cd "${script_dir}/.." && pwd)"
+repo_dir="$(cd "${script_dir}/.." && pwd -P)"
 readonly repo_dir
 readonly unit_template_dir="${repo_dir}/etc/systemd"
 readonly system_unit_dir="/etc/systemd/system"
@@ -1729,6 +1729,13 @@ require_installed_reload_scripts() {
   if [[ ! -f "${path}" || -L "${path}" ]]; then
     fail_missing_unattended_deploy "reload library is not installed: ${path}"
   fi
+  # The helper sources these root-owned copies, which are separate from the
+  # reload libraries installed under lib/.
+  for path in "${installed_host_guard}" "${installed_nginx_pid_lib}"; do
+    if [[ ! -f "${path}" || -L "${path}" ]]; then
+      fail_missing_unattended_deploy "reload library is not installed: ${path}"
+    fi
+  done
 }
 
 install_deploy_libraries() {
@@ -1742,9 +1749,16 @@ install_deploy_libraries() {
 }
 
 install_deploy_lock() {
+  local owner_gid=""
+
   if ((dry_run)); then
     echo "DRY-RUN: would write ${deploy_lock_file} and ${deploy_transaction_lock_file}"
     return 0
+  fi
+  # The login name is not always a group name. Use the operator's primary group.
+  if ! owner_gid="$(id -g "${owner}")"; then
+    echo "ERROR: cannot resolve the operator group for the deploy locks" >&2
+    exit 1
   fi
   run sudo install -d -o root -g root -m 755 "$(dirname "${deploy_lock_file}")"
   if [[ -L "${deploy_lock_file}" || ( -e "${deploy_lock_file}" && ! -f "${deploy_lock_file}" ) ]]; then
@@ -1752,9 +1766,9 @@ install_deploy_lock() {
     exit 1
   fi
   if [[ ! -f "${deploy_lock_file}" ]]; then
-    run sudo install -o root -g "${owner}" -m 660 /dev/null "${deploy_lock_file}"
+    run sudo install -o root -g "${owner_gid}" -m 660 /dev/null "${deploy_lock_file}"
   else
-    run sudo chown "root:${owner}" "${deploy_lock_file}"
+    run sudo chown "root:${owner_gid}" "${deploy_lock_file}"
     run sudo chmod 660 "${deploy_lock_file}"
   fi
   if [[ -L "${deploy_transaction_lock_file}" ||
@@ -1763,9 +1777,9 @@ install_deploy_lock() {
     exit 1
   fi
   if [[ ! -f "${deploy_transaction_lock_file}" ]]; then
-    run sudo install -o root -g "${owner}" -m 660 /dev/null "${deploy_transaction_lock_file}"
+    run sudo install -o root -g "${owner_gid}" -m 660 /dev/null "${deploy_transaction_lock_file}"
   else
-    run sudo chown "root:${owner}" "${deploy_transaction_lock_file}"
+    run sudo chown "root:${owner_gid}" "${deploy_transaction_lock_file}"
     run sudo chmod 660 "${deploy_transaction_lock_file}"
   fi
 }

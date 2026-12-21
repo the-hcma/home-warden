@@ -328,58 +328,13 @@ hw_deploy_home_sandbox_bind_ok() {
 }
 
 # hw_deploy_ip_literal_ok <value> — 0 when value is one IPv4 or IPv6 address.
+# Prepare accepts the same spellings with ipaddress.ip_address, including an
+# IPv6 literal whose tail is a dotted IPv4 address.
 hw_deploy_ip_literal_ok() {
   local -r value="${1:-}"
-  local count=0
-  local group=""
-  local head=""
-  local octet=""
-  local tail=""
-  local -a groups=()
-  local -a octets=()
 
-  if [[ "${value}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    IFS=. read -r -a octets <<<"${value}"
-    ((${#octets[@]} == 4)) || return 1
-    for octet in "${octets[@]}"; do
-      [[ "${octet}" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
-      ((octet <= 255)) || return 1
-    done
-    return 0
-  fi
-  [[ "${value}" == *:* ]] || return 1
-  [[ "${value}" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
-  [[ "${value}" != *:::* ]] || return 1
-  if [[ "${value}" == *::* ]]; then
-    head="${value%%::*}"
-    tail="${value#*::}"
-    [[ "${tail}" != *::* ]] || return 1
-  else
-    head="${value}"
-    tail=""
-  fi
-  if [[ -n "${head}" ]]; then
-    IFS=: read -r -a groups <<<"${head}"
-    for group in "${groups[@]}"; do
-      [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
-    done
-    count=${#groups[@]}
-  fi
-  if [[ -n "${tail}" ]]; then
-    groups=()
-    IFS=: read -r -a groups <<<"${tail}"
-    for group in "${groups[@]}"; do
-      [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
-    done
-    count=$((count + ${#groups[@]}))
-  fi
-  if [[ "${value}" == *::* ]]; then
-    # :: stands in for at least one group, so the written groups stay under 8.
-    ((count < 8)) || return 1
-  else
-    ((count == 8)) || return 1
-  fi
-  return 0
+  [[ -n "${value}" ]] || return 1
+  python3 -I -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "${value}" >/dev/null 2>&1
 }
 
 # hw_deploy_logrotate_stanza_ok <line> <scratch-dir> — 0 when every path on a

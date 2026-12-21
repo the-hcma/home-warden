@@ -268,6 +268,13 @@ def test_nginx_pid_repair_refuses_a_symlink_pid_file(tmp_path: Path) -> None:
     assert target.read_text() == "keep\n"
 
 
+def test_ip_literal_accepts_ipv6_with_a_dotted_ipv4_tail() -> None:
+    assert bash("hw_deploy_ip_literal_ok '::ffff:127.0.0.1'").returncode == 0
+    assert bash("hw_deploy_ip_literal_ok '127.0.0.1'").returncode == 0
+    assert bash("hw_deploy_ip_literal_ok '::1'").returncode == 0
+    assert bash("hw_deploy_ip_literal_ok 'not-an-address'").returncode != 0
+
+
 def test_nginx_statement_parser_splits_directives_that_share_a_line(tmp_path: Path) -> None:
     conf = tmp_path / "nginx.conf"
     conf.write_text('worker_processes 1; load_module /home/example-operator/module.so;\ninclude "/tmp/other.conf";\n')
@@ -1647,6 +1654,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "hw_deploy_socket_service_ok" in helper
     assert "hw_deploy_environment_single" in stage
     assert "hw_deploy_ip_literal_ok" in stage
+    assert "ipaddress.ip_address" in stage
     assert "hw_deploy_routing_domains_ok" in stage
     assert "hw_deploy_sudoers_nopasswd_ok" in stage
     assert "hw_deploy_unit_assignments" in stage
@@ -1678,8 +1686,12 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert "copy_snapshot_bytes(snapshot_path(source), orig_path(source))" in nginx_reload
     assert "copy_regular(source, orig_path(source))" not in nginx_reload
     assert '["runuser", "--user", owner, "--", "test", "-r", path]' in nginx_reload
-    assert "An embedded # stays in the token." in nginx_reload
-    assert "skip_ws_and_comments" in nginx_reload
+    assert "A quote or # starts a quoted token or a comment only at a token boundary." in nginx_reload
+    assert "next_nginx_token" in nginx_reload
+    assert "skip_ws_and_comments" not in nginx_reload
+    assert "must_snapshot.add(live_conf)" in nginx_reload
+    assert "snapshot_read_path" in nginx_reload
+    assert "copy_snapshot_bytes(rewritten, dest)" in nginx_reload
     assert "leave_distro_live" in nginx_reload
     assert "glob_stays_live" in nginx_reload
     assert "snapshot_module" in nginx_reload
@@ -1762,6 +1774,10 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'remove_generated_dropin "${pdns_dropin_dest}"' in setup
     assert "nginx_dump_sha256=${nginx_dump_sha256}" in setup
     assert 'deploy_helper_dest="${installed_host_guard_dir}/setup-service-apply"' in setup
+    assert 'repo_dir="$(cd "${script_dir}/.." && pwd -P)"' in setup
+    assert 'owner_gid="$(id -g "${owner}")"' in setup
+    assert 'for path in "${installed_host_guard}" "${installed_nginx_pid_lib}"; do' in setup
+    assert 'path="$(dirname -- "${plan_home_nginx_conf}")/${path}"' in helper
     assert "s|@@DEPLOY_HELPER@@|${deploy_helper_dest}|g" in setup
     assert "home-warden-deploy.lock" in setup
     assert "acquire_deploy_lock" in setup

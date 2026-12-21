@@ -267,47 +267,68 @@ def copy_snapshot_bytes(src, dest):
         os.close(src_fd)
 
 
-def skip_ws_and_comments(text):
-    index = 0
+def next_nginx_token(text, index):
+    # A quote or # starts a quoted token or a comment only at a token boundary.
+    # ${ keeps the brace inside the token, matching nginx 1.28.
     length = len(text)
-    while index < length:
-        if text[index].isspace():
-            index += 1
-            continue
-        if text[index] == "#":
-            end = text.find("\n", index)
-            if end < 0:
-                return ""
-            index = end + 1
-            continue
-        break
-    return text[index:]
-
-
-def decode_arg(text):
-    text = skip_ws_and_comments(text)
-    if not text:
-        return None, text
-    if text[0] in "\"'":
-        quote = text[0]
-        index = 1
+    while index < length and text[index].isspace():
+        index += 1
+    if index >= length:
+        return None, index, index
+    if text[index] == "#":
+        end = text.find("\n", index)
+        if end < 0:
+            return None, length, length
+        return next_nginx_token(text, end + 1)
+    start = index
+    if text[index] in "\"'":
+        quote = text[index]
+        index += 1
         token = []
-        while index < len(text):
-            if text[index] == "\\" and index + 1 < len(text):
+        while index < length:
+            if text[index] == "\\" and index + 1 < length:
                 token.append(text[index + 1])
                 index += 2
                 continue
             if text[index] == quote:
-                return "".join(token), text[index + 1 :]
+                return "".join(token), start, index + 1
             token.append(text[index])
             index += 1
-        return None, text
-    index = 0
-    while index < len(text) and not text[index].isspace() and text[index] not in ";{}":
+        return None, start, length
+    token = []
+    variable = False
+    while index < length:
+        char = text[index]
+        if char == "\\" and index + 1 < length:
+            token.append(text[index + 1])
+            index += 2
+            variable = False
+            continue
+        if char == "$":
+            token.append(char)
+            index += 1
+            variable = True
+            continue
+        if char == "{" and variable:
+            token.append(char)
+            index += 1
+            variable = False
+            continue
+        if char.isspace() or char in ";{}":
+            break
+        token.append(char)
         index += 1
-    if index == 0:
+        variable = False
+    if index == start:
+        return None, start, index
+    return "".join(token), start, index
+
+
+def decode_arg(text):
+    token, _start, end = next_nginx_token(text, 0)
+    if token is None:
         return None, text
-    return text[:index], text[index:]
+    return token, text[end:]
 
 
 def load_modules_pinned(path):
@@ -318,50 +339,17 @@ def load_modules_pinned(path):
         return False
     index = 0
     length = len(text)
-    at_token_start = True
     while index < length:
-        char = text[index]
-        if char == "#" and at_token_start:
-            end = text.find("\n", index)
-            if end < 0:
-                break
-            index = end + 1
-            at_token_start = True
+        word, _start, end = next_nginx_token(text, index)
+        if word is None:
+            break
+        index = end
+        if word != "load_module":
             continue
-        if char in "\"'":
-            start = index
-            index += 1
-            quote = char
-            while index < length:
-                if text[index] == "\\" and index + 1 < length:
-                    index += 2
-                    continue
-                if text[index] == quote:
-                    index += 1
-                    break
-                index += 1
-            decoded, _rest = decode_arg(text[start:index])
-            if decoded == "load_module":
-                arg, _tail = decode_arg(text[index:])
-                pinned = pinned_module(arg) if arg else None
-                if pinned is None or arg != pinned:
-                    return False
-            at_token_start = False
-            continue
-        if char.isspace() or char in ";{}":
-            index += 1
-            at_token_start = True
-            continue
-        start = index
-        while index < length and not text[index].isspace() and text[index] not in ";{}\"'":
-            index += 1
-        word = text[start:index]
-        if word == "load_module":
-            arg, _tail = decode_arg(text[index:])
-            pinned = pinned_module(arg) if arg else None
-            if pinned is None or arg != pinned:
-                return False
-        at_token_start = False
+        arg, _tail = decode_arg(text[index:])
+        pinned = pinned_module(arg) if arg else None
+        if pinned is None or arg != pinned:
+            return False
     return True
 
 
@@ -389,48 +377,16 @@ def include_tokens(text):
     tokens = []
     index = 0
     length = len(text)
-    at_token_start = True
     while index < length:
-        char = text[index]
-        if char == "#" and at_token_start:
-            end = text.find("\n", index)
-            if end < 0:
-                break
-            index = end + 1
-            at_token_start = True
+        word, _start, end = next_nginx_token(text, index)
+        if word is None:
+            break
+        index = end
+        if word != "include":
             continue
-        if char in "\"'":
-            start = index
-            index += 1
-            quote = char
-            while index < length:
-                if text[index] == "\\" and index + 1 < length:
-                    index += 2
-                    continue
-                if text[index] == quote:
-                    index += 1
-                    break
-                index += 1
-            decoded, _rest = decode_arg(text[start:index])
-            if decoded == "include":
-                arg, _tail = decode_arg(text[index:])
-                if arg:
-                    tokens.append(arg)
-            at_token_start = False
-            continue
-        if char.isspace() or char in ";{}":
-            index += 1
-            at_token_start = True
-            continue
-        start = index
-        while index < length and not text[index].isspace() and text[index] not in ";{}\"'":
-            index += 1
-        word = text[start:index]
-        if word == "include":
-            arg, _tail = decode_arg(text[index:])
-            if arg:
-                tokens.append(arg)
-        at_token_start = False
+        arg, _tail = decode_arg(text[index:])
+        if arg:
+            tokens.append(arg)
     return tokens
 
 
@@ -458,6 +414,11 @@ for item in raw:
 
 main_dir = os.path.dirname(live_conf)
 must_snapshot = set()
+# The caller validates the snapshot path of the main config, so that file is
+# always copied even when it and its includes could stay live.
+must_snapshot.add(live_conf)
+if os.path.islink(live_conf):
+    must_snapshot.add(os.path.realpath(live_conf))
 for path in scanned:
     try:
         info = os.lstat(path)
@@ -579,8 +540,8 @@ for path in copy_paths:
     if stat.S_ISLNK(info.st_mode):
         source = os.path.realpath(path)
         if source not in must_snapshot and leave_distro_live(source):
-            if path not in must_snapshot:
-                continue
+            # Keep the verified alias even when the protected target stays live.
+            # The later live comparison requires that snapshot symlink.
             if not os.path.isfile(source) or os.path.islink(source):
                 raise SystemExit("nginx-test-and-reload: config path changed")
             dest = snapshot_path(path)
@@ -603,46 +564,75 @@ for path in copy_paths:
     copy_snapshot_bytes(snapshot_path(source), orig_path(source))
     copied.add(source)
 
-for path in copy_paths:
-    if path not in must_snapshot or not os.path.islink(path):
-        continue
-    source = os.path.realpath(path)
-    dest = snapshot_path(path)
-    if os.path.lexists(dest):
-        continue
-    if source not in copied:
-        continue
-    ensure_dir(os.path.dirname(dest))
-    os.symlink(snapshot_path(source), dest)
-
 manifest = os.path.join(snapshot_root, "manifest")
 with open(manifest, "wb") as handle:
     for source in sorted(copied):
         handle.write(source.encode() + b"\0")
 
-# Rewrite include and load_module arguments so nginx -t opens the snapshot
-# copies and the verified module files. Relative includes become absolute
-# snapshot paths, matching the scanner's resolution from the main
-# configuration directory.
+# Rewrite include, load_module, and relative read paths so nginx -t, whose
+# -c now names the snapshot, opens the snapshot copies, the verified module
+# files, and the original certificate paths. Relative includes and relative
+# reads resolve from the main configuration directory.
+
+
+def keep_path_directive(word):
+    if word in (
+        "auth_basic_user_file",
+        "ssl_certificate",
+        "ssl_certificate_key",
+        "ssl_client_certificate",
+        "ssl_crl",
+        "ssl_dhparam",
+        "ssl_password_file",
+        "ssl_session_ticket_key",
+        "ssl_stapling_file",
+        "ssl_trusted_certificate",
+    ):
+        return True
+    return word.endswith(
+        (
+            "_ssl_certificate",
+            "_ssl_certificate_key",
+            "_ssl_crl",
+            "_ssl_password_file",
+            "_ssl_trusted_certificate",
+        )
+    )
+
+
+def quote_path(path):
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def snapshot_include(token):
     if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
         return None
     resolved = token if token.startswith("/") else os.path.join(main_dir, token)
+    relative = not token.startswith("/")
     if any(char in resolved for char in "*?["):
         if glob_stays_live(resolved):
-            return None
+            return resolved if relative else None
         return snapshot_path(resolved)
-    if resolved not in must_snapshot and leave_distro_live(resolved):
-        return None
+    if resolved not in must_snapshot and match_left_live(resolved):
+        # Changing -c moves relative includes under the snapshot directory.
+        return resolved if relative else None
     if os.path.lexists(snapshot_path(resolved)):
-        return snapshot_path(resolved)
+        snap = snapshot_path(resolved)
+        # The scan accepts a symlink include only under the distro trees, so a
+        # live-target alias stays on its live pathname during validation.
+        if os.path.islink(snap):
+            try:
+                live = os.path.realpath(snap)
+            except OSError:
+                live = ""
+            if live and leave_distro_live(live):
+                return resolved if relative else None
+        return snap
     source = resolved
     if os.path.islink(resolved):
         source = os.path.realpath(resolved)
         if source not in must_snapshot and leave_distro_live(source):
-            return source
+            return resolved if relative else None
     if source in copied:
         return snapshot_path(source)
     return None
@@ -655,85 +645,69 @@ def snapshot_module(token):
     return pinned
 
 
-def quote_path(path):
-    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def snapshot_read_path(token):
+    if (
+        not token
+        or token.startswith("/")
+        or "$" in token
+        or token.startswith("data:")
+        or token.startswith("engine:")
+        or "\\" in token
+        or token in (".", "..")
+        or token.startswith("../")
+        or "/../" in token
+    ):
+        return None
+    return os.path.join(main_dir, token)
 
 
 def rewrite_includes(text):
     out = []
     index = 0
     length = len(text)
-    at_token_start = True
     while index < length:
-        char = text[index]
-        if char == "#" and at_token_start:
-            end = text.find("\n", index)
-            if end < 0:
-                out.append(text[index:])
-                break
-            out.append(text[index : end + 1])
-            index = end + 1
-            at_token_start = True
-            continue
-        if char in "\"'":
-            quote = char
-            start = index
-            index += 1
-            while index < length:
-                if text[index] == "\\" and index + 1 < length:
-                    index += 2
-                    continue
-                if text[index] == quote:
-                    index += 1
-                    break
-                index += 1
-            token = text[start:index]
-            decoded, _rest = decode_arg(token)
-            if decoded in ("include", "load_module"):
-                out.append(token)
-                cursor = index
-                while cursor < length and text[cursor].isspace():
-                    cursor += 1
-                arg, _tail = decode_arg(text[cursor:])
-                if decoded == "include":
-                    replacement = snapshot_include(arg) if arg else None
-                else:
-                    replacement = snapshot_module(arg) if arg else None
-                if replacement is not None:
-                    out.append(text[index:cursor])
-                    out.append(quote_path(replacement))
-                    index = cursor + (len(text[cursor:]) - len(_tail))
-                    at_token_start = False
-                    continue
-            else:
-                out.append(token)
-            at_token_start = False
-            continue
-        if char.isspace() or char in ";{}":
-            out.append(char)
-            index += 1
-            at_token_start = True
-            continue
-        start = index
-        # A # at a token boundary is a comment. An embedded # stays in the token.
-        while index < length and not text[index].isspace() and text[index] not in ";{}\"'":
-            index += 1
-        word = text[start:index]
-        out.append(word)
-        if word in ("include", "load_module"):
+        word, start, end = next_nginx_token(text, index)
+        if word is None:
             cursor = index
             while cursor < length and text[cursor].isspace():
                 cursor += 1
-            arg, tail = decode_arg(text[cursor:])
-            if word == "include":
-                replacement = snapshot_include(arg) if arg else None
-            else:
-                replacement = snapshot_module(arg) if arg else None
+            if cursor < length and text[cursor] in ";{}":
+                out.append(text[index : cursor + 1])
+                index = cursor + 1
+                continue
+            out.append(text[index:])
+            break
+        out.append(text[index:start])
+        out.append(text[start:end])
+        index = end
+        if word in ("include", "load_module"):
+            arg, arg_start, arg_end = next_nginx_token(text, index)
+            if arg is None:
+                continue
+            replacement = snapshot_include(arg) if word == "include" else snapshot_module(arg)
             if replacement is not None:
-                out.append(text[index:cursor])
+                out.append(text[index:arg_start])
                 out.append(quote_path(replacement))
-                index = len(text) - len(tail)
-        at_token_start = False
+                index = arg_end
+            continue
+        if not keep_path_directive(word):
+            continue
+        while True:
+            cursor = index
+            while cursor < length and text[cursor].isspace():
+                cursor += 1
+            if cursor >= length or text[cursor] in ";{}":
+                break
+            arg, arg_start, arg_end = next_nginx_token(text, index)
+            if arg is None:
+                break
+            replacement = snapshot_read_path(arg)
+            out.append(text[index:arg_start])
+            if replacement is None:
+                out.append(text[arg_start:arg_end])
+            else:
+                out.append(quote_path(replacement))
+            index = arg_end
     return "".join(out)
 
 
@@ -746,6 +720,26 @@ for source in sorted(copied):
         with open(dest, "w", encoding="utf-8", errors="surrogateescape") as handle:
             handle.write(rewritten)
         os.chmod(dest, 0o600)
+
+# A copied distro alias becomes the rewritten target bytes. A symlink into
+# the snapshot would fail the scan, and the live comparison no longer
+# requires that alias to resolve to the live target.
+for path in copy_paths:
+    if path not in must_snapshot or not os.path.islink(path):
+        continue
+    source = os.path.realpath(path)
+    if source not in copied:
+        continue
+    dest = snapshot_path(path)
+    rewritten = snapshot_path(source)
+    if os.path.lexists(dest):
+        if os.path.islink(dest):
+            os.unlink(dest)
+        elif os.path.isfile(dest) and not os.path.islink(dest):
+            continue
+        else:
+            raise SystemExit("nginx-test-and-reload: config path changed")
+    copy_snapshot_bytes(rewritten, dest)
 
 owner_gid = pwd.getpwnam(owner).pw_gid
 for root, dirs, files in os.walk(snapshot_root):
@@ -828,6 +822,21 @@ reload_snapshot_matches_live() {
         if hw_deploy_root_controlled_ok "${source}"; then
           if [[ -L "${path}" ]]; then
             snap_link="${reload_snapshot}${path}"
+            found=0
+            while IFS= read -r -d '' entry || [[ -n "${entry}" ]]; do
+              if [[ "${entry}" == "${source}" ]]; then
+                found=1
+                break
+              fi
+            done <"${manifest}"
+            if ((found)); then
+              # The copied target was rewritten into a regular snapshot file.
+              if [[ -L "${snap_link}" || ! -f "${snap_link}" ]]; then
+                match_failed=1
+                break
+              fi
+              continue
+            fi
             if [[ ! -L "${snap_link}" ]]; then
               match_failed=1
               break
