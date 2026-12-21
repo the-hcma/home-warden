@@ -830,6 +830,25 @@ def test_a_more_specific_vpn_route_via_the_wrong_gateway_fails(tmp_path: Path) -
     assert status == "fail" and "192.0.2.1" in detail
 
 
+def test_a_tied_vpn_route_via_the_wrong_gateway_fails_in_either_order(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    good_then_bad = (
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32, 24, 198, 51, 100, 192, 0, 2, 99;"
+    )
+    bad_then_good = (
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 99, 24, 198, 51, 100, 192, 0, 2, 32;"
+    )
+    for routes in (good_then_bad, bad_then_good):
+        (home / "dhcp" / "dhcpd.conf").write_text(
+            DHCP4.replace(
+                "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;",
+                routes,
+            )
+        )
+        status, detail = _results(home)[CHECK_VPN_NETWORKS]
+        assert status == "fail" and "192.0.2.99" in detail, detail
+
+
 def test_an_unclosed_dhcp_subnet_fails_the_vpn_route_check(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "dhcp" / "dhcpd.conf").write_text(DHCP4.replace("}\nhost site-0", "host site-0", 1))
@@ -1392,6 +1411,19 @@ def test_an_ipv6_only_relay_is_not_required_to_trust_an_ipv4_vpn_network(tmp_pat
     assert status == "fail" and "postfix/alpha" in detail and "198.51.100.0/24" in detail
 
 
+def test_a_classless_route_expression_assignment_is_rejected(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
+        "option rfc3442-classless-static-routes = concat(24, 198, 51, 100, 192, 0, 2, 99);\n"
+        "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\n"
+        "host site-0 {\nfixed-address 192.0.2.32;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "expression" in detail
+
+
 def test_a_classless_route_name_bound_to_another_option_code_fails(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "dhcp" / "dhcpd.conf").write_text(DHCP4.replace("code 121", "code 249"))
@@ -1819,6 +1851,28 @@ def test_a_trailing_nginx_backslash_keeps_the_next_line_deny(tmp_path: Path) -> 
         home,
         "nginx/conf/nginx.conf",
         "server {\n    allow 192.0.2.0/24;\n    set $note x\\\n#tag; deny all;\n    root /srv/www;\n}\n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_a_trailing_nginx_backslash_with_spaces_keeps_allow_inside_a_string(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    # Trailing spaces after `\` must stay: trimming would end the line on `\`, join the next line with a
+    # single space, and let that backslash eat the space so the opening quote never starts — turning the
+    # `allow` that belongs inside the log_format string into an access rule before `deny all`.
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "http {\n"
+        "    log_format example prefix\\   \n"
+        '"\n'
+        "allow 198.51.100.0/24;\n"
+        '";\n'
+        "    deny all;\n"
+        "    server {\n"
+        "    }\n"
+        "}\n",
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "198.51.100.0/24" in detail

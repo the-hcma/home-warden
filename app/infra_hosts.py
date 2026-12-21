@@ -32,17 +32,22 @@ a host is adding a directory.
   route, and the classless-route declaration is checked only when a routed IPv4 network exists. The recursor
   check in `vpn-pushes-dhcp-settings` uses that same client pool. The name must already be bound, at global
   scope, to option code 121 as an array of 8-bit integers; dhcpd 4.4.3 accepts that declaration with or without
-  spaces around `=`, rejects the name until that definition, and a later definition replaces an earlier one. A
-  subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set
-  one, wherever that declaration sits. A commented nginx line is not an allow. A `#` or an opening quote starts
-  only at a token boundary, so `foo#bar` and `it's` stay one token. A newline starts a new token unless a quoted
-  string is still open, or an unquoted backslash escapes that newline. Quote state continues across lines. A
-  quoted directive or block name is the same directive. `allow` and `deny` are access rules only in `http`,
-  `stream`, `server`, `location` and `limit_except`; the same words inside `map` are lookup keys. A stream
-  server inherits the stream block's finished access list. A backslash keeps the
-  next character inside the current nginx token, including outside quotes, so an escaped space, `#`, `;`, `{`
-  or `}` is not a delimiter. The `}` of `${...}` stays inside that token, and so does a `}` that does not
-  start a token. An escaped newline stays a line break, so the next line's first character is not escaped.
+  spaces around `=`, rejects the name until that definition, and a later definition replaces an earlier one. An
+  expression assignment (`option name = concat(...)`) is rejected rather than mistaken for that binding, so an
+  earlier route list cannot silently survive a replacement the check cannot read. A subnet inherits that option
+  from its `shared-network`, or from the global declaration, when it does not set one, wherever that declaration
+  sits. Equally specific classless routes that still cover an address are all checked before any of them consumes
+  that coverage, so a wrong gateway listed after a correct one for the same prefix is still reported. A commented
+  nginx line is not an allow. A `#` or an opening quote starts only at a token boundary, so `foo#bar` and `it's`
+  stay one token. A newline starts a new token unless a quoted string is still open, or a backslash escapes that
+  newline. Quote state continues across lines. Raw line whitespace is kept while statements accumulate, so a
+  trailing backslash followed by spaces is not trimmed into a line-continuation. A quoted directive or block name
+  is the same directive. `allow` and `deny` are access rules only in `http`, `stream`, `server`, `location` and
+  `limit_except`; the same words inside `map` are lookup keys. A stream server inherits the stream block's finished
+  access list. A backslash keeps the next character inside the current nginx token, including outside quotes, so an
+  escaped space, `#`, `;`, `{` or `}` is not a delimiter. The `}` of `${...}` stays inside that token, and so does a
+  `}` that does not start a token. An escaped newline stays a line break, so the next line's first character is not
+  escaped.
   A relative nginx `include` is
   resolved from `nginx/conf` and read in the block that includes it; an include outside the checkout is left
   alone. `nginx/conf/nginx.conf` itself must resolve inside the checkout. An include path that cannot be
@@ -456,6 +461,18 @@ def _dhcp_vpn_scopes(
             and "=" in statement
             and terminator == ";"
         ):
+            # `option name = expr` is an expression assignment (unsupported here). `option name code N = type`
+            # is the binding. Treating the former as a binding would leave an earlier route list in effect.
+            tokens = statement.replace("=", " = ").split()
+            if len(tokens) >= 3 and tokens[2] == "=":
+                return (
+                    [],
+                    {},
+                    (
+                        "dhcp/dhcpd.conf assigns rfc3442-classless-static-routes with an expression, "
+                        "which is not modelled"
+                    ),
+                )
             if stack:
                 return [], {}, "dhcp/dhcpd.conf defines the classless static route option inside a block"
             binding = _classless_binding(statement)
@@ -680,23 +697,23 @@ def _nginx_deny_lists(
             start_boundary = boundary
             kept, quote, boundary = _without_nginx_comment(raw, quote, boundary)
             continues = _nginx_escapes_newline(kept, start_quote, start_boundary)
-            if continued and pending:
-                pending = f"{pending}\n{kept}"
-                continued = continues
+            # Keep raw whitespace: trimming a trailing backslash-plus-spaces line would move where a quote
+            # can open on the next line and can turn an `allow` inside a multiline string into a rule.
+            if not kept.strip() and not pending and not continues:
+                continued = False
+                continue
+            if not pending:
+                start = number
+                pending = kept
             else:
-                line = kept.strip()
-                if not line and not pending:
-                    continued = continues
-                    continue
-                if not pending:
-                    start = number
-                pending = f"{pending} {line}".strip()
-                continued = continues
+                pending = f"{pending}\n{kept}"
+            continued = continues
             while pending:
                 cut = _nginx_statement_end(pending)
                 if cut is None:
                     break
-                statement, pending = pending[:cut].strip(), pending[cut:].strip()
+                statement, pending = pending[:cut], pending[cut:]
+                statement = statement.strip()
                 words = statement.split()
                 if words:
                     words[0] = _nginx_directive(words[0])
@@ -810,15 +827,18 @@ def _nginx_directive(word: str) -> str:
 
 
 def _nginx_escapes_newline(line: str, quote: str, boundary: bool) -> bool:
-    """Whether `line` ends with an unquoted backslash that escapes the following newline.
+    """Whether `line` ends with a backslash that escapes the following newline.
 
-    nginx 1.28.3 keeps the next line inside the current token. An even number of trailing backslashes ends the
-    token, and a backslash inside a quoted string is left to the quote state.
+    nginx 1.28.3 keeps the next character (including a newline) inside the current token when a backslash
+    precedes it, inside or outside quotes. A backslash followed by any other character on the same line
+    escapes that character instead, so trailing spaces after a backslash do not continue the line.
     """
     index = 0
     while index < len(line):
         char = line[index]
         if quote:
+            if char == "\\" and index + 1 == len(line):
+                return True
             if char == "\\" and index + 1 < len(line):
                 index += 2
                 continue
@@ -1587,27 +1607,39 @@ def _vpn_route_problem(
     gateways: set[str],
 ) -> str | None:
     """Why DHCP does not send `network` to one of `gateways`, or None when the longest matching routes do.
-    Several routes may cover the network together. The default route does not count."""
+    Several routes may cover the network together. The default route does not count.
+
+    Every equally specific route that still overlaps the uncovered addresses is checked before any of them
+    consumes coverage, so a wrong gateway listed after a correct one for the same prefix is still reported.
+    """
     overlapping = [(route, gateway) for route, gateway in routes if route.prefixlen > 0 and route.overlaps(network)]
     pending: list[ipaddress.IPv4Network] = [network]
     wrong: set[str] = set()
     for prefix in sorted({route.prefixlen for route, _gateway in overlapping}, reverse=True):
+        if not pending:
+            break
         for route, gateway in overlapping:
-            if route.prefixlen != prefix or not pending:
+            if route.prefixlen != prefix:
                 continue
-            kept: list[ipaddress.IPv4Network] = []
-            hit = False
-            for part in pending:
-                if not part.overlaps(route):
-                    kept.append(part)
-                    continue
-                hit = True
-                if part.subnet_of(route):
-                    continue
-                kept.extend(part.address_exclude(route))
-            if hit and str(gateway) not in gateways:
+            if any(part.overlaps(route) for part in pending) and str(gateway) not in gateways:
                 wrong.add(str(gateway))
-            pending = kept
+        kept: list[ipaddress.IPv4Network] = []
+        for part in pending:
+            remaining = [part]
+            for route, _gateway in overlapping:
+                if route.prefixlen != prefix:
+                    continue
+                next_remaining: list[ipaddress.IPv4Network] = []
+                for piece in remaining:
+                    if not piece.overlaps(route):
+                        next_remaining.append(piece)
+                    elif piece.subnet_of(route):
+                        continue
+                    else:
+                        next_remaining.extend(piece.address_exclude(route))
+                remaining = next_remaining
+            kept.extend(remaining)
+        pending = kept
     if wrong:
         names = ", ".join(sorted(wrong))
         return f"routes VPN network {network} via {names}, not a fixed-address of the VPN host"
