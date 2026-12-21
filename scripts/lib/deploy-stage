@@ -102,7 +102,7 @@ hw_deploy_dest_allowed() {
 hw_deploy_dropin_ok() {
   local -r dest="${1:-}"
   local -r file="${2:-}"
-  local -r owner_home="${3:-}"
+  local -r recorded_home="${3:-}"
   local line=""
   local path=""
   local -a lines=()
@@ -134,7 +134,7 @@ hw_deploy_dropin_ok() {
       [[ "${lines[3]}" == BindReadOnlyPaths=-* ]] || return 1
       path="${lines[3]#BindReadOnlyPaths=-}"
       hw_deploy_abs_path_ok "${path}" || return 1
-      [[ "${path}" == "${owner_home}"/* ]] || return 1
+      [[ "${path}" == "${recorded_home}"/* ]] || return 1
       hw_deploy_path_symlink_free "${path}" || return 1
       ;;
     /etc/systemd/resolved.conf.d/home-warden-local-zones.conf)
@@ -325,6 +325,48 @@ hw_deploy_nginx_activation_matches() {
   [[ "${stamp_commit}" == "${commit}" && "${stamp_invocation}" == "${invocation}" ]]
 }
 
+# hw_deploy_nginx_arg <text> — print the first nginx argument in text, with one
+# matching pair of surrounding quotes removed. A quoted argument may contain
+# spaces. An unmatched quote fails.
+hw_deploy_nginx_arg() {
+  local text="${1:-}"
+  local char=""
+  local i=0
+  local length=0
+  local quote=""
+  local token=""
+
+  text="${text#"${text%%[![:space:]]*}"}"
+  [[ -n "${text}" ]] || return 1
+  length=${#text}
+  char="${text:0:1}"
+  if [[ "${char}" == '"' || "${char}" == "'" ]]; then
+    quote="${char}"
+    i=1
+    while ((i < length)); do
+      char="${text:i:1}"
+      if [[ "${char}" == "\\" ]]; then
+        token+="${char}"
+        i=$((i + 1))
+        ((i < length)) || return 1
+        token+="${text:i:1}"
+        i=$((i + 1))
+        continue
+      fi
+      if [[ "${char}" == "${quote}" ]]; then
+        printf '%s\n' "${token}"
+        return 0
+      fi
+      token+="${char}"
+      i=$((i + 1))
+    done
+    return 1
+  fi
+  token="${text%%[[:space:]]*}"
+  [[ -n "${token}" ]] || return 1
+  printf '%s\n' "${token}"
+}
+
 # hw_deploy_nginx_each_statement <file> — print each nginx statement as one
 # line. Directives end at a semicolon, including when two directives share a
 # line. A quote or # starts a quoted token or a comment only at a token
@@ -337,20 +379,19 @@ hw_deploy_nginx_each_statement() {
   local -r file="${1:-}"
   local at_token_start=1
   local char=""
-  local content=""
   local escaped=0
-  local i=0
-  local length=0
+  local fd=""
   local quote=""
   local statement=""
   local trimmed=""
   local variable=0
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
-  content="$(cat -- "${file}")" || return 1
-  length=${#content}
-  while ((i < length)); do
-    char="${content:i:1}"
+  # Read one character at a time. Indexing the whole file once per character
+  # copies the remaining string on each step and scales quadratically.
+  # -N keeps a newline as a character; -n treats it as the record delimiter.
+  exec {fd}<"${file}" || return 1
+  while IFS= read -r -N 1 -u "${fd}" char || [[ -n "${char}" ]]; do
     if ((escaped)); then
       if [[ "${char}" == $'\n' || "${char}" == $'\r' ]]; then
         statement+=" "
@@ -360,7 +401,7 @@ hw_deploy_nginx_each_statement() {
       escaped=0
       at_token_start=0
       variable=0
-      i=$((i + 1))
+      char=""
       continue
     fi
     if [[ "${char}" == "\\" ]]; then
@@ -368,20 +409,21 @@ hw_deploy_nginx_each_statement() {
       escaped=1
       at_token_start=0
       variable=0
-      i=$((i + 1))
+      char=""
       continue
     fi
     if [[ -n "${quote}" ]]; then
       # A newline inside quotes would split one statement across the lines the
       # helper reads back, so a later fragment could skip the pid and log check.
       if [[ "${char}" == $'\n' || "${char}" == $'\r' ]]; then
+        exec {fd}<&-
         return 1
       fi
       statement+="${char}"
       if [[ "${char}" == "${quote}" ]]; then
         quote=""
       fi
-      i=$((i + 1))
+      char=""
       continue
     fi
     case "${char}" in
@@ -395,11 +437,16 @@ hw_deploy_nginx_each_statement() {
         ;;
       '#')
         if ((at_token_start)); then
-          while ((i < length)) && [[ "${content:i:1}" != $'\n' ]]; do
-            i=$((i + 1))
+          while IFS= read -r -N 1 -u "${fd}" char || [[ -n "${char}" ]]; do
+            if [[ "${char}" == $'\n' ]]; then
+              char=""
+              break
+            fi
+            char=""
           done
           at_token_start=1
           variable=0
+          char=""
           continue
         fi
         statement+="${char}"
@@ -461,8 +508,9 @@ hw_deploy_nginx_each_statement() {
         variable=0
         ;;
     esac
-    i=$((i + 1))
+    char=""
   done
+  exec {fd}<&-
   [[ -z "${quote}" && "${escaped}" -eq 0 ]] || return 1
   trimmed="${statement#"${statement%%[![:space:]]*}"}"
   trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
@@ -478,14 +526,14 @@ hw_deploy_nginx_execution_ok() {
   local directive=""
   local value=""
 
-  directive="$(hw_deploy_nginx_unquote "${statement%%[[:space:]]*}")"
+  directive="$(hw_deploy_nginx_arg "${statement}")" || return 1
   case "${directive}" in
     perl | perl_modules | perl_require | perl_set | ssl_engine) return 1 ;;
     js_* | lua_* | *_by_lua | *_by_lua_block | *_by_lua_file) return 1 ;;
-    ssl_certificate | ssl_certificate_key)
-      value="${statement#"${statement%%[[:space:]]*}"}"
-      value="${value#"${value%%[![:space:]]*}"}"
-      value="$(hw_deploy_nginx_unquote "${value%%[[:space:]]*}")"
+    proxy_ssl_certificate | proxy_ssl_certificate_key | ssl_certificate | ssl_certificate_key)
+      value="${statement#"${statement%%[![:space:]]*}"}"
+      value="${value#"${directive}"}"
+      value="$(hw_deploy_nginx_arg "${value}")" || return 1
       [[ "${value}" != engine:* ]] || return 1
       ;;
   esac
@@ -629,11 +677,11 @@ hw_deploy_nginx_user_ok() {
   local rest=""
   local user=""
 
-  directive="$(hw_deploy_nginx_unquote "${statement%%[[:space:]]*}")"
+  directive="$(hw_deploy_nginx_arg "${statement}")" || return 1
   [[ "${directive}" == "user" ]] || return 0
-  rest="${statement#"${statement%%[[:space:]]*}"}"
-  rest="${rest#"${rest%%[![:space:]]*}"}"
-  user="$(hw_deploy_nginx_unquote "${rest%%[[:space:]]*}")"
+  rest="${statement#"${statement%%[![:space:]]*}"}"
+  rest="${rest#"${directive}"}"
+  user="$(hw_deploy_nginx_arg "${rest}")" || return 1
   [[ "${user}" == "${service_user}" ]]
 }
 
@@ -648,16 +696,16 @@ hw_deploy_nginx_write_path_ok() {
   local path=""
   local rest=""
 
-  directive="$(hw_deploy_nginx_unquote "${statement%%[[:space:]]*}")"
+  directive="$(hw_deploy_nginx_arg "${statement}")" || return 1
   case "${directive}" in
     pid | error_log | access_log | lock_file | client_body_temp_path | proxy_temp_path | \
       fastcgi_temp_path | scgi_temp_path | uwsgi_temp_path | proxy_cache_path | \
       fastcgi_cache_path | scgi_cache_path | uwsgi_cache_path) ;;
     *) return 0 ;;
   esac
-  rest="${statement#"${statement%%[[:space:]]*}"}"
-  rest="${rest#"${rest%%[![:space:]]*}"}"
-  path="$(hw_deploy_nginx_unquote "${rest%%[[:space:]]*}")"
+  rest="${statement#"${statement%%[![:space:]]*}"}"
+  rest="${rest#"${directive}"}"
+  path="$(hw_deploy_nginx_arg "${rest}")" || return 1
   # off disables access_log only. On nginx 1.28, pid off and error_log off name a file.
   if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then
     return 0
@@ -769,13 +817,13 @@ hw_deploy_path_symlink_free() {
 # key. Returns 1 when the key is absent. Does not evaluate the file. A symlink
 # is refused: the caller would otherwise read whatever the link points at.
 hw_deploy_plan_get() {
-  local -r plan="$1"
+  local -r plan_file="$1"
   local -r key="$2"
   local line
   local name
   local value
 
-  [[ -f "${plan}" && ! -L "${plan}" ]] || return 1
+  [[ -f "${plan_file}" && ! -L "${plan_file}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
     [[ "${line}" == *=* ]] || continue
     name="${line%%=*}"
@@ -784,7 +832,7 @@ hw_deploy_plan_get() {
       printf '%s\n' "${value}"
       return 0
     fi
-  done <"${plan}"
+  done <"${plan_file}"
   return 1
 }
 
@@ -1268,7 +1316,7 @@ hw_deploy_unit_privilege_ok() {
   local -r dest="${2:-}"
   local -r secret="${3:-}"
   local -r scratch_dir="${4:-}"
-  local -r owner_home="${5:-}"
+  local -r recorded_home="${5:-}"
   local assignment=""
   local command=""
   local current=""
@@ -1283,7 +1331,7 @@ hw_deploy_unit_privilege_ok() {
   local -r protected_environment="/usr/local/etc/home-warden/environment"
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
-  [[ -n "${scratch_dir}" && -n "${owner_home}" ]] || return 1
+  [[ -n "${scratch_dir}" && -n "${recorded_home}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "${line}" || "${line}" == \#* ]] && continue
@@ -1317,9 +1365,11 @@ hw_deploy_unit_privilege_ok() {
           command="${command:1}"
         done
         if ((privileged)); then
-          if [[ "${command}" == "/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service" ]] &&
-            { [[ "${dest}" == "/etc/systemd/system/home-warden-certbot.service" && "${key}" == "ExecStartPost" ]] ||
-              [[ "${dest}" == "/etc/systemd/system/home-warden-catalog-heal.service" && "${key}" == "ExecStopPost" ]]; }; then
+          if [[ "${command}" == "/usr/bin/systemctl start home-warden-reload.service" ]] &&
+            { [[ "${dest}" == "/etc/systemd/system/home-warden-certbot.service" &&
+              "${key}" == "ExecStartPost" ]] ||
+              [[ "${dest}" == "/etc/systemd/system/home-warden-catalog-heal.service" &&
+              "${key}" == "ExecStopPost" ]]; }; then
             privileged_hook=1
             continue
           fi
@@ -1332,7 +1382,8 @@ hw_deploy_unit_privilege_ok() {
         fi
         env_name="${assignment%%=*}"
         case "${env_name}" in
-          BASHOPTS | BASH_ENV | ENV | LD_AUDIT | LD_LIBRARY_PATH | LD_PRELOAD | SHELLOPTS)
+          BASHOPTS | BASH_ENV | ENV | LD_AUDIT | LD_DEBUG | LD_DEBUG_OUTPUT | LD_LIBRARY_PATH | LD_PRELOAD | \
+            SHELLOPTS)
             return 1
             ;;
         esac
@@ -1347,7 +1398,7 @@ hw_deploy_unit_privilege_ok() {
         [[ "${env_path}" == -* ]] && env_path="${env_path#-}"
         hw_deploy_abs_path_ok "${env_path}" || return 1
         hw_deploy_path_symlink_free "${env_path}" || return 1
-        if [[ "${env_path}" == "${owner_home}/"* ]]; then
+        if [[ "${env_path}" == "${recorded_home}/"* ]]; then
           :
         elif [[ "${env_path}" == "${protected_environment}/"* ]]; then
           :
@@ -1373,7 +1424,9 @@ hw_deploy_unit_privilege_ok() {
             /etc/systemd/system/home-warden-catalog-heal.service) ;;
           *) return 1 ;;
         esac
-        [[ "${value}" == "BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS" ]] || return 1
+        [[ "${value}" == \
+          "BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS" ]] ||
+          return 1
         unset_environment="${value}"
         ;;
       AmbientCapabilities | BindPaths | BindReadOnlyPaths | CapabilityBoundingSet | LoadCredentialEncrypted | PAMName | RootDirectory | RootImage | SetCredential)
@@ -1386,9 +1439,10 @@ hw_deploy_unit_privilege_ok() {
         ;;
     esac
   done <"${file}"
-  # UnsetEnvironment is applied after EnvironmentFile, so the root hook cannot inherit LD_PRELOAD.
+  # UnsetEnvironment is applied after EnvironmentFile, so the root hook cannot inherit loader variables.
   if ((privileged_hook)); then
-    [[ "${unset_environment}" == "BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS" ]] || return 1
+    [[ "${unset_environment}" == \
+      "BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS" ]] || return 1
   fi
   return 0
 }
@@ -1404,7 +1458,7 @@ hw_deploy_unit_sandbox_ok() {
   local -r scratch="${3:-}"
   local -r conf="${4:-}"
   local -r repo="${5:-}"
-  local -r owner_home="${6:-}"
+  local -r recorded_home="${6:-}"
   local -r client_pki_store="${7:-}"
   local key=""
   local line=""
@@ -1414,7 +1468,7 @@ hw_deploy_unit_sandbox_ok() {
   local -a tokens=()
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
-  [[ -n "${scratch}" && -n "${conf}" && -n "${repo}" && -n "${owner_home}" &&
+  [[ -n "${scratch}" && -n "${conf}" && -n "${repo}" && -n "${recorded_home}" &&
     -n "${client_pki_store}" ]] || return 1
   hw_deploy_abs_path_ok "${client_pki_store}" || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -1451,7 +1505,12 @@ hw_deploy_unit_sandbox_ok() {
           # A leading '-' lets systemd skip a path that has disappeared.
           [[ "${token}" == -* ]] && token="${token#-}"
           hw_deploy_abs_path_ok "${token}" || return 1
-          [[ "${token}" == "${owner_home}" || "${token}" == "${owner_home}/"* ]] || return 1
+          if [[ "${token}" == "${recorded_home}" || "${token}" == "${recorded_home}/"* ||
+            "${token}" == "${scratch}" || "${token}" == "${scratch}/"* ||
+            "${token}" == "${conf}" || "${token}" == "${conf}/"* ]]; then
+            continue
+          fi
+          return 1
         done
         ;;
       ReadWritePaths)
@@ -1472,7 +1531,7 @@ hw_deploy_unit_sandbox_ok() {
             [[ "${token}" == "${conf}" || "${token}" == "${conf}/"* ]] && continue
           fi
           if [[ "${dest}" == "/etc/systemd/system/home-warden-client-pki-crl.service" ]]; then
-            if [[ "${token}" == "${repo}" || "${token}" == "${repo}/"* || "${token}" == "${owner_home}/"* ||
+            if [[ "${token}" == "${repo}" || "${token}" == "${repo}/"* || "${token}" == "${recorded_home}/"* ||
               "${token}" == "${client_pki_store}" || "${token}" == "${client_pki_store}/"* ]]; then
               continue
             fi

@@ -145,7 +145,7 @@ WantedBy=multi-user.target
 
 - Challenge: **DNS-01 via Cloudflare** (`python3-certbot-dns-cloudflare`, token in gitignored `conf/cloudflare.ini`).
 - `home-warden-certbot.service`: oneshot, `scripts/cert-renewer` (per-domain `certbot renew` / `certonly`).
-- Deploy hook: `ExecStartPost=-+systemctl try-reload-or-restart home-warden-nginx.service` on the oneshot unit itself (`+` runs as root regardless of the unit's own `User=`, `-` ignores failure) — no passwordless sudo needed for the timer.
+- Deploy hook: `ExecStartPost=-+systemctl start home-warden-reload.service` on the oneshot unit itself (`+` runs as root regardless of the unit's own `User=`, `-` ignores failure). That root unit has no operator EnvironmentFile and runs the installed nginx test-and-reload copy.
 - `home-warden-certbot.timer`: daily at 04:30, `Persistent=true`.
 
 ---

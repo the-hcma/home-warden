@@ -169,9 +169,9 @@ if [[ "${stage_dir}" != "${marker_scratch_dir}/deploy-stage" ]]; then
   exit 2
 fi
 case "${stage_dir}" in
-  "${owner_home}"/*) ;;
+  "${owner_home}"/* | "${marker_scratch_dir}"/*) ;;
   *)
-    echo "setup-service-apply: stage directory is outside the operator home" >&2
+    echo "setup-service-apply: stage directory is outside the recorded scratch directory" >&2
     exit 2
     ;;
 esac
@@ -682,23 +682,23 @@ load_plan() {
     exit 2
   fi
   case "${plan_scratch_dir}" in
-    "${owner_home}"/*) ;;
+    "${owner_home}"/* | "${marker_scratch_dir}") ;;
     *)
-      echo "setup-service-apply: scratch dir is outside the operator home" >&2
+      echo "setup-service-apply: scratch dir is outside the recorded scratch directory" >&2
       exit 2
       ;;
   esac
   case "${plan_conf_dir}" in
-    "${owner_home}"/*) ;;
+    "${owner_home}"/* | "${marker_conf_dir}") ;;
     *)
-      echo "setup-service-apply: conf dir is outside the operator home" >&2
+      echo "setup-service-apply: conf dir is outside the recorded conf directory" >&2
       exit 2
       ;;
   esac
   case "${plan_home_nginx_conf}" in
-    "${owner_home}"/*) ;;
+    "${owner_home}"/* | "${plan_conf_dir}"/* | "${plan_scratch_dir}"/*) ;;
     *)
-      echo "setup-service-apply: nginx conf is outside the operator home" >&2
+      echo "setup-service-apply: nginx conf is outside the recorded conf and scratch directories" >&2
       exit 2
       ;;
   esac
@@ -730,14 +730,24 @@ if [[ ! -x "${nginx_bin}" ]]; then
 fi
 readonly nginx_bin
 
+# path_in_recorded_tree <path> — 0 when the path is the operator home or one of
+# the recorded conf and scratch trees. /etc itself is never one of those trees.
+path_in_recorded_tree() {
+  local -r path="$1"
+
+  case "${path}" in
+    "${owner_home}" | "${owner_home}/"*) return 0 ;;
+    "${plan_conf_dir}" | "${plan_conf_dir}/"*) return 0 ;;
+    "${plan_scratch_dir}" | "${plan_scratch_dir}/"*) return 0 ;;
+  esac
+  return 1
+}
+
 # ensure_nginx_scratch_directory <path> — create each missing directory from the
-# scratch directory down to path. A symlink anywhere on that walk is refused, and
-# mkdir does not follow a final symlink.
+# scratch directory down to path. Each component is opened without following a
+# symlink, so a parent replaced after the name check cannot redirect the mkdir.
 ensure_nginx_scratch_directory() {
   local -r path="$1"
-  local current="${plan_scratch_dir}"
-  local rest=""
-  local segment=""
 
   case "${path}" in
     "${plan_scratch_dir}" | "${plan_scratch_dir}/"*) ;;
@@ -746,35 +756,38 @@ ensure_nginx_scratch_directory() {
       exit 2
       ;;
   esac
-  if [[ -L "${plan_scratch_dir}" || ! -d "${plan_scratch_dir}" ]]; then
-    echo "setup-service-apply: refusing symlink or missing scratch directory ${plan_scratch_dir}" >&2
-    exit 2
-  fi
-  rest="${path#"${plan_scratch_dir}"}"
-  rest="${rest#/}"
-  while [[ -n "${rest}" ]]; do
-    segment="${rest%%/*}"
-    if [[ "${rest}" == "${segment}" ]]; then
-      rest=""
-    else
-      rest="${rest#*/}"
-    fi
-    current="${current}/${segment}"
-    if [[ -L "${current}" ]]; then
-      echo "setup-service-apply: refusing symlink nginx write directory ${current}" >&2
-      exit 2
-    fi
-    if [[ ! -e "${current}" ]]; then
-      if ! mkdir -- "${current}"; then
-        echo "setup-service-apply: could not create nginx write directory ${current}" >&2
-        exit 2
-      fi
-    fi
-    if [[ -L "${current}" || ! -d "${current}" ]]; then
-      echo "setup-service-apply: refusing nginx write directory ${current}" >&2
-      exit 2
-    fi
-  done
+  python3 -I - "${plan_scratch_dir}" "${path}" <<'PY'
+import os
+import stat
+import sys
+
+scratch, path = sys.argv[1:]
+if path != scratch and not path.startswith(scratch.rstrip("/") + "/"):
+    raise SystemExit("setup-service-apply: nginx write directory must stay under scratch")
+parts = [part for part in path.split("/") if part]
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    walked = ""
+    for part in parts:
+        walked = f"{walked}/{part}"
+        try:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if walked == scratch or not walked.startswith(scratch.rstrip("/") + "/"):
+                raise SystemExit(f"setup-service-apply: refusing symlink or missing scratch directory {scratch}")
+            os.mkdir(part, 0o755, dir_fd=dir_fd)
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError as exc:
+            raise SystemExit(f"setup-service-apply: refusing nginx write directory {walked}: {exc}") from exc
+        info = os.fstat(next_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            os.close(next_fd)
+            raise SystemExit(f"setup-service-apply: refusing nginx write directory {walked}")
+        os.close(dir_fd)
+        dir_fd = next_fd
+finally:
+    os.close(dir_fd)
+PY
 }
 
 # freeze_nginx_default_write_paths — create missing scratch write destinations,
@@ -809,16 +822,17 @@ freeze_nginx_default_write_paths() {
   done
 }
 
-# freeze_nginx_path <path> — freeze an operator-home path this run can replace.
-# Distro files stay untouched, and a flag that was already set is left alone.
+# freeze_nginx_path <path> — freeze a recorded conf, scratch, or operator-home
+# path this run can replace. Distro files and /etc itself stay untouched, and a
+# flag that was already set is left alone.
 freeze_nginx_path() {
   local -r path="$1"
   local frozen=""
   local resolved=""
 
+  path_in_recorded_tree "${path}" || return 0
   case "${path}" in
-    "${owner_home}" | "${owner_home}/"*) ;;
-    *) return 0 ;;
+    / | /etc | /usr | /var | /home) return 0 ;;
   esac
   # Scratch stays mutable so health jobs can create and rename state files.
   # nginx -T covers that directory with a private mount instead of freezing it.
@@ -841,10 +855,7 @@ freeze_nginx_path() {
   # A path that walks through the scratch modules alias resolves to the distro
   # module tree. Freezing that inode would pin a file this deploy does not own.
   if resolved="$(realpath --canonicalize-existing -- "${path}")"; then
-    case "${resolved}" in
-      "${owner_home}" | "${owner_home}/"*) ;;
-      *) return 0 ;;
-    esac
+    path_in_recorded_tree "${resolved}" || return 0
   fi
   record_frozen_path "${path}"
   if ! chattr +i "${path}"; then
@@ -874,16 +885,28 @@ freeze_nginx_write_destination() {
     *)
       parent="$(dirname -- "${path}")"
       ensure_nginx_scratch_directory "${parent}"
-      if [[ ! -e "${path}" && ! -L "${path}" ]]; then
-        if ! (set -o noclobber && : >"${path}"); then
-          echo "setup-service-apply: could not create nginx write path ${path}" >&2
-          exit 2
-        fi
-      fi
-      if [[ -L "${path}" || ! -f "${path}" ]]; then
-        echo "setup-service-apply: refusing nginx write path ${path}" >&2
-        exit 2
-      fi
+      python3 -I - "${parent}" "${path}" <<'PY'
+import os
+import stat
+import sys
+
+parent, path = sys.argv[1:]
+name = os.path.basename(path)
+dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+    except FileExistsError:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"setup-service-apply: refusing nginx write path {path}")
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PY
       ;;
   esac
 }
@@ -911,7 +934,10 @@ freeze_nginx_ancestors() {
   local -r path="$1"
 
   parent="$(dirname -- "${path}")"
-  while [[ "${parent}" == "${owner_home}" || "${parent}" == "${owner_home}/"* ]]; do
+  while path_in_recorded_tree "${parent}"; do
+    case "${parent}" in
+      / | /etc | /usr | /var | /home) break ;;
+    esac
     if [[ -L "${parent}" ]]; then
       # setup-service creates this alias so a relative load_module can name a
       # distro module. Freeze the scratch directory that holds the alias, and
@@ -931,7 +957,13 @@ freeze_nginx_ancestors() {
     else
       freeze_nginx_path "${parent}"
     fi
-    [[ "${parent}" == "${owner_home}" ]] && break
+    if [[ "${parent}" == "${owner_home}" ]]; then
+      break
+    fi
+    if [[ ( "${parent}" == "${plan_conf_dir}" || "${parent}" == "${plan_scratch_dir}" ) &&
+      "${parent}" != "${owner_home}/"* ]]; then
+      break
+    fi
     parent="$(dirname -- "${parent}")"
   done
 }
@@ -955,16 +987,28 @@ resolve_nginx_include() {
     echo "setup-service-apply: nginx include missing: ${path}" >&2
     exit 2
   fi
-  case "${path}" in
-    "${owner_home}" | "${owner_home}/"*) ;;
-    *)
-      if ! hw_deploy_protected_file_ok "${path}" /etc/nginx /usr/share/nginx; then
-        echo "setup-service-apply: refusing nginx include outside the operator home: ${path}" >&2
-        exit 2
-      fi
-      ;;
-  esac
+  if ! path_in_recorded_tree "${path}"; then
+    if ! hw_deploy_protected_file_ok "${path}" /etc/nginx /usr/share/nginx; then
+      echo "setup-service-apply: refusing nginx include outside the recorded trees: ${path}" >&2
+      exit 2
+    fi
+  fi
   printf '%s\n' "${path}"
+}
+
+# freeze_nginx_glob_tree <directory> — freeze every directory a nested include
+# glob can enter, including a child directory that currently has no matching file.
+freeze_nginx_glob_tree() {
+  local -r glob_dir="$1"
+  local found=""
+
+  [[ -d "${glob_dir}" && ! -L "${glob_dir}" ]] || return 0
+  freeze_nginx_ancestors "${glob_dir}"
+  freeze_nginx_path "${glob_dir}"
+  while IFS= read -r -d '' found; do
+    [[ -n "${found}" ]] || continue
+    freeze_nginx_path "${found}"
+  done < <(find -P "${glob_dir}" -mindepth 1 -type d -print0)
 }
 
 # refuse_nginx_module_load — nginx loads load_module while parsing, including
@@ -1025,29 +1069,34 @@ refuse_nginx_module_load() {
     fi
     while IFS= read -r line || [[ -n "${line}" ]]; do
       [[ -z "${line}" ]] && continue
-      directive="$(hw_deploy_nginx_unquote "${line%%[[:space:]]*}")"
+      if ! directive="$(hw_deploy_nginx_arg "${line}")"; then
+        echo "setup-service-apply: could not parse nginx config ${file}" >&2
+        exit 2
+      fi
       if ! hw_deploy_nginx_execution_ok "${line}"; then
         echo "setup-service-apply: refusing nginx directive that executes operator code in ${file}" >&2
         exit 2
       fi
       if [[ "${directive}" == "load_module" ]]; then
-        module_path="${line#"${line%%[[:space:]]*}"}"
-        module_path="${module_path#"${module_path%%[![:space:]]*}"}"
-        if ! hw_deploy_nginx_module_ok "${module_path}" "${plan_scratch_dir}"; then
+        module_path="${line#"${line%%[![:space:]]*}"}"
+        module_path="${module_path#"${directive}"}"
+        if ! module_path="$(hw_deploy_nginx_arg "${module_path}")" ||
+          ! hw_deploy_nginx_module_ok "${module_path}" "${plan_scratch_dir}"; then
           echo "setup-service-apply: refusing nginx load_module in ${file}" >&2
           exit 2
         fi
-        module_path="$(hw_deploy_nginx_unquote "${module_path}")"
         if [[ "${module_path}" != /* ]]; then
           module_path="${plan_scratch_dir}/${module_path}"
         fi
         freeze_nginx_written_path "${module_path}"
       fi
       require_nginx_write_path "${line}" "${file}"
+      record_nginx_keep_path "${line}"
       if [[ "${directive}" == "include" ]]; then
-        include="${line#"${line%%[[:space:]]*}"}"
-        include="${include#"${include%%[![:space:]]*}"}"
-        if ! resolved="$(hw_deploy_nginx_include_path "${include}" "${plan_home_nginx_conf}")"; then
+        include="${line#"${line%%[![:space:]]*}"}"
+        include="${include#"${directive}"}"
+        if ! include="$(hw_deploy_nginx_arg "${include}")" ||
+          ! resolved="$(hw_deploy_nginx_include_path "${include}" "${plan_home_nginx_conf}")"; then
           echo "setup-service-apply: refusing nginx include ${include}" >&2
           exit 2
         fi
@@ -1055,16 +1104,13 @@ refuse_nginx_module_load() {
           # Expand first, then validate and freeze each concrete path. Taking
           # dirname of the unresolved glob would freeze the wrong directory
           # when the pattern itself contains a path separator. An empty match
-          # still freezes the directory the glob inspects, so a new file cannot
-          # appear between this expansion and nginx -T.
+          # still freezes every directory the glob can enter, so a new file
+          # cannot appear between this expansion and nginx -T.
           glob_dir="${resolved}"
           while [[ "${glob_dir}" == *[\*\?\[]* ]]; do
             glob_dir="$(dirname -- "${glob_dir}")"
           done
-          if [[ -d "${glob_dir}" && ! -L "${glob_dir}" ]]; then
-            freeze_nginx_ancestors "${glob_dir}"
-            freeze_nginx_path "${glob_dir}"
-          fi
+          freeze_nginx_glob_tree "${glob_dir}"
           while IFS= read -r -d '' match; do
             [[ -n "${match}" ]] || continue
             [[ -e "${match}" || -L "${match}" ]] || continue
@@ -1098,6 +1144,33 @@ require_apply_dump_matches_plan() {
   fi
 }
 
+# record_nginx_keep_path <statement> — remember a read-only file nginx -T opens
+# under the scratch directory, including a certificate named by the config.
+record_nginx_keep_path() {
+  local -r statement="$1"
+  local directive=""
+  local path=""
+  local rest=""
+
+  directive="$(hw_deploy_nginx_arg "${statement}")" || return 0
+  case "${directive}" in
+    auth_basic_user_file | proxy_ssl_certificate | proxy_ssl_certificate_key | proxy_ssl_crl | \
+      proxy_ssl_trusted_certificate | ssl_certificate | ssl_certificate_key | ssl_client_certificate | \
+      ssl_crl | ssl_dhparam | ssl_password_file | ssl_trusted_certificate) ;;
+    *) return 0 ;;
+  esac
+  rest="${statement#"${statement%%[![:space:]]*}"}"
+  rest="${rest#"${directive}"}"
+  path="$(hw_deploy_nginx_arg "${rest}")" || return 0
+  [[ "${path}" != engine:* ]] || return 0
+  if [[ "${path}" != /* ]]; then
+    path="${plan_scratch_dir}/${path}"
+  fi
+  case "${path}" in
+    "${plan_scratch_dir}"/*) nginx_keep_paths+=("${path}") ;;
+  esac
+}
+
 # record_nginx_write_path <statement> — remember a concrete pid, log, lock, temp,
 # or cache path the scan accepted. Off, stderr, memory, and syslog destinations
 # are not files under the scratch directory.
@@ -1109,16 +1182,16 @@ record_nginx_write_path() {
   local path=""
   local rest=""
 
-  directive="$(hw_deploy_nginx_unquote "${statement%%[[:space:]]*}")"
+  directive="$(hw_deploy_nginx_arg "${statement}")" || return 0
   case "${directive}" in
     pid | error_log | access_log | lock_file | client_body_temp_path | proxy_temp_path | \
       fastcgi_temp_path | scgi_temp_path | uwsgi_temp_path | proxy_cache_path | \
       fastcgi_cache_path | scgi_cache_path | uwsgi_cache_path) ;;
     *) return 0 ;;
   esac
-  rest="${statement#"${statement%%[[:space:]]*}"}"
-  rest="${rest#"${rest%%[![:space:]]*}"}"
-  path="$(hw_deploy_nginx_unquote "${rest%%[[:space:]]*}")"
+  rest="${statement#"${statement%%[![:space:]]*}"}"
+  rest="${rest#"${directive}"}"
+  path="$(hw_deploy_nginx_arg "${rest}")" || return 0
   if [[ "${directive}" == "access_log" && "${path}" == "off" ]]; then
     return 0
   fi
@@ -1303,7 +1376,18 @@ def copy_keep(path):
     relative = rel(path)
     ensure_parent(relative)
     dest = os.path.join(scratch_overlay, relative)
-    src = open_nofollow(path, False)
+    if os.path.lexists(dest):
+        return
+    source = path
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise SystemExit("setup-service-apply: nginx config path changed") from exc
+    if stat.S_ISLNK(info.st_mode):
+        source = os.path.realpath(path)
+        if source != scratch_dir and not source.startswith(scratch_dir.rstrip("/") + "/"):
+            raise SystemExit("setup-service-apply: nginx config path changed")
+    src = open_nofollow(source, False)
     try:
         info = os.fstat(src)
         if not stat.S_ISREG(info.st_mode):
@@ -1350,6 +1434,33 @@ for path in sorted(write_files):
 
 for path in sorted(keep_files):
     copy_keep(path)
+
+# nginx -T also reads certificates and other files that live under scratch.
+# Copy each remaining regular file from the opened inode, and copy a symlink
+# only when its target stays inside scratch. Write paths stay empty.
+for dirpath, dirnames, filenames in os.walk(scratch_dir, followlinks=False):
+    dirnames[:] = [name for name in dirnames if name != "deploy-stage"]
+    for filename in filenames:
+        live = os.path.join(dirpath, filename)
+        if covered_by_write_dir(live) or live in write_files:
+            continue
+        relative = rel(live)
+        dest = os.path.join(scratch_overlay, relative)
+        if os.path.lexists(dest):
+            continue
+        try:
+            info = os.lstat(live)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            target = os.path.realpath(live)
+            if target != scratch_dir and not target.startswith(scratch_dir.rstrip("/") + "/"):
+                continue
+            if not os.path.isfile(target):
+                continue
+        elif not stat.S_ISREG(info.st_mode):
+            continue
+        copy_keep(live)
 
 # nginx -T runs as the operator. Write paths in the overlay must be writable
 # by that account; config copies stay root-owned and world-readable.
@@ -1904,6 +2015,8 @@ PY
 }
 
 grant_service_access() {
+  local index=0
+  local parent=""
   local path
   local -a cert_paths=()
   local -a writable_dirs=()
@@ -1979,6 +2092,44 @@ grant_service_access() {
     for path in "${writable_files[@]}"; do
       require_symlink_free "${path}" "scratch file"
     done
+    apply_grant_metadata "g+rw" "${writable_files[@]}"
+  fi
+  writable_dirs=()
+  writable_files=()
+  for ((index = 0; index < ${#nginx_write_paths[@]}; index++)); do
+    path="${nginx_write_paths[index]}"
+    case "${path}" in
+      "${plan_scratch_dir}"/*) ;;
+      *) continue ;;
+    esac
+    parent="$(dirname -- "${path}")"
+    while [[ "${parent}" == "${plan_scratch_dir}/"* ]]; do
+      case "${parent}" in
+        "${plan_scratch_dir}/logs" | "${plan_scratch_dir}/client_body_temp" | \
+          "${plan_scratch_dir}/fastcgi_temp" | "${plan_scratch_dir}/proxy_temp" | \
+          "${plan_scratch_dir}/scgi_temp" | "${plan_scratch_dir}/uwsgi_temp")
+          ;;
+        *)
+          require_symlink_free "${parent}" "scratch directory"
+          apply_grant_metadata "g=x" "${parent}"
+          ;;
+      esac
+      parent="$(dirname -- "${parent}")"
+    done
+    if [[ -L "${path}" ]]; then
+      echo "setup-service-apply: refusing symlink scratch path" >&2
+      exit 2
+    fi
+    if [[ -d "${path}" ]]; then
+      writable_dirs+=("${path}")
+    elif [[ -e "${path}" ]]; then
+      writable_files+=("${path}")
+    fi
+  done
+  if ((${#writable_dirs[@]})); then
+    apply_grant_metadata "g+rwxs" "${writable_dirs[@]}"
+  fi
+  if ((${#writable_files[@]})); then
     apply_grant_metadata "g+rw" "${writable_files[@]}"
   fi
   thaw_nginx_scan

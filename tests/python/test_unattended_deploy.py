@@ -110,6 +110,21 @@ def test_plan_get_reads_a_value_without_evaluating_the_file(tmp_path: Path) -> N
     assert linked.returncode != 0
 
 
+def test_plan_get_reads_the_named_file_when_plan_is_readonly(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot-plan"
+    other = tmp_path / "other-plan"
+    snapshot.write_text("owner=snapshot-owner\n")
+    other.write_text("owner=other-owner\n")
+    result = bash(f'readonly plan="{snapshot}"\nhw_deploy_plan_get "{other}" owner')
+    assert result.returncode == 0
+    assert result.stdout.strip() == "other-owner"
+    helper = HELPER_SOURCE.read_text()
+    assert "readonly plan\n" in helper
+    assert "local -r plan=" not in STAGE_LIB.read_text()
+    assert "local -r plan\n" not in STAGE_LIB.read_text()
+    assert "local -r owner_home" not in STAGE_LIB.read_text()
+
+
 def test_setup_service_fails_fast_without_the_sudoers_rule() -> None:
     text = SETUP_SERVICE.read_text()
     assert "--install-sudoers" in text
@@ -491,11 +506,14 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     owner_home = str(Path(os.path.realpath(tmp_path)) / "example-operator")
     scratch = f"{owner_home}/scratch/home-warden"
     Path(scratch).mkdir(parents=True)
-    unset_environment = "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n"
+    unset_environment = (
+        "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT "
+        "LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n"
+    )
     certbot = _write(
         tmp_path / "certbot.service",
         "[Service]\nUser=example-operator\n"
-        "ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n"
+        "ExecStartPost=-+/usr/bin/systemctl start home-warden-reload.service\n"
         f"{unset_environment}",
     )
     assert (
@@ -507,8 +525,7 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     )
     certbot_stop = _write(
         tmp_path / "certbot-stop.service",
-        "[Service]\nUser=example-operator\n"
-        "ExecStopPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n",
+        "[Service]\nUser=example-operator\nExecStopPost=-+/usr/bin/systemctl start home-warden-reload.service\n",
     )
     assert (
         bash(
@@ -520,7 +537,7 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     heal = _write(
         tmp_path / "heal.service",
         "[Service]\nUser=example-operator\n"
-        "ExecStopPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n"
+        "ExecStopPost=-+/usr/bin/systemctl start home-warden-reload.service\n"
         f"{unset_environment}",
     )
     bare_hook = _write(
@@ -691,9 +708,10 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
     unset_outside = _write(
         tmp_path / "unset-outside.service",
         "[Unit]\n"
-        "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n"
+        "UnsetEnvironment=BASHOPTS BASH_ENV ENV LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT "
+        "LD_LIBRARY_PATH LD_PRELOAD SHELLOPTS\n"
         "[Service]\nUser=example-operator\n"
-        "ExecStartPost=-+/usr/bin/systemctl try-reload-or-restart home-warden-nginx.service\n",
+        "ExecStartPost=-+/usr/bin/systemctl start home-warden-reload.service\n",
     )
     assert (
         bash(
@@ -935,6 +953,7 @@ def test_nginx_write_path_stays_under_scratch_and_refuses_a_symlink(tmp_path: Pa
     logs.mkdir(parents=True)
     assert bash(f'hw_deploy_nginx_write_path_ok "pid {scratch}/nginx.pid" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "error_log logs/error.log" "{scratch}"').returncode == 0
+    assert bash(f'hw_deploy_nginx_write_path_ok "error_log \\"logs/request trace.log\\"" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "access_log off" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "pid off" "{scratch}"').returncode == 0
     assert bash(f'hw_deploy_nginx_write_path_ok "error_log off" "{scratch}"').returncode == 0
@@ -1133,7 +1152,7 @@ def test_nginx_glob_matches_keep_a_newline_inside_the_filename(tmp_path: Path) -
     weird.write_text("server {}\n")
     matched = bash(f"hw_deploy_nginx_glob_matches '{base}/*.conf'")
     assert matched.returncode == 0
-    assert weird.name.encode() in matched.stdout.encode()
+    assert matched.stdout.encode() == str(weird).encode() + b"\0"
 
 
 def test_nginx_execution_directives_and_script_modules_are_refused() -> None:
@@ -1145,6 +1164,8 @@ def test_nginx_execution_directives_and_script_modules_are_refused() -> None:
         "ssl_engine pkcs11",
         "ssl_certificate engine:pkcs11:id",
         "ssl_certificate_key engine:pkcs11:id",
+        "proxy_ssl_certificate engine:pkcs11:id",
+        "proxy_ssl_certificate_key engine:pkcs11:id",
     )
     for statement in refused:
         assert bash(f"hw_deploy_nginx_execution_ok {statement!r}").returncode != 0
@@ -1429,11 +1450,14 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'install -o root -g root -m 600 "${copy_tmp}" "${dest}"' in helper
     assert 'rm -f -- "${dest}"' in helper
     assert "glob_dir=" in helper
+    assert "freeze_nginx_glob_tree" in helper
     assert "ledger_present=1" in helper
     assert helper.index("ledger_present=1") < helper.index("\nthaw_frozen_ledger\n")
     assert "if ((ledger_present)) || stage_is_immutable; then" in helper
     assert "plan service account does not match the install marker" in helper
     setup = SETUP_SERVICE.read_text()
+    assert "nginx-conf-statements" in setup
+    assert "home-warden-reload.service" in (ROOT / "etc" / "systemd" / "home-warden-certbot.service").read_text()
     assert "install_reload_scripts" in setup
     assert "require_installed_reload_scripts" in setup
     assert "deploy_helper_nopasswd" in setup
