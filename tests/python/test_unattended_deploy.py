@@ -636,6 +636,8 @@ def test_deployed_commit_defaults_to_the_checkout_head(tmp_path: Path) -> None:
     assert bash(f'hw_deploy_resolve_commit "not-a-commit" "{repo}"').returncode != 0
     setup = SETUP_SERVICE.read_text()
     assert 'hw_deploy_resolve_commit "${DEPLOYED_COMMIT:-}" "${repo_dir}"' in setup
+    assert "readonly deployed_commit" in setup
+    assert 'deployed_commit="$(git -C "${repo_dir}" rev-parse HEAD' not in setup
 
 
 def test_deployed_commit_is_read_from_the_unit_and_the_process_environment(tmp_path: Path) -> None:

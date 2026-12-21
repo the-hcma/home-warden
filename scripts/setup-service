@@ -1746,7 +1746,7 @@ print_status() {
   else
     echo "  client CA store: ${client_pki_store} <no CA, CRL refresh timer skipped>"
   fi
-  echo "  deployed commit: ${deployed_commit:-$(git -C "${repo_dir}" rev-parse --short HEAD 2>/dev/null || echo '<unset>')}"
+  echo "  deployed commit: ${deployed_commit}"
   echo "  service log:     ${scratch_dir}/home-warden.log"
   echo "  config.toml:     ${home_warden_config_path}"
   echo "  nginx error log: ${scratch_dir}/logs/error.log"
@@ -1978,7 +1978,6 @@ main() {
     exit 1
   fi
 
-  deployed_commit="$(git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || true)"
   expand_unit "${unit_template_dir}/home-warden-nginx.socket" "${system_unit_dir}/home-warden-nginx.socket"
   expand_unit "${unit_template_dir}/home-warden-nginx.service" "${system_unit_dir}/home-warden-nginx.service"
   install_ipv6_socket_dropins
