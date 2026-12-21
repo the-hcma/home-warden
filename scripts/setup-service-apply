@@ -1282,6 +1282,13 @@ freeze_nginx_glob_at() {
       child="${directory}/${component}"
     fi
     if [[ -n "${remainder}" ]]; then
+      # A missing literal directory can appear after the scan. Freeze the
+      # nearest existing parent so that later match cannot be added unseen.
+      if [[ ! -d "${child}" || -L "${child}" ]]; then
+        freeze_nginx_ancestors "${directory}"
+        freeze_nginx_path "${directory}"
+        return 0
+      fi
       freeze_nginx_glob_at "${child}" "${remainder}"
     fi
     return 0

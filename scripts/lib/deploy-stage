@@ -216,6 +216,37 @@ hw_deploy_environment_value() {
   printf '%s\n' "${value}"
 }
 
+# hw_deploy_exec_command_ok <command> — 0 when one Exec command has no
+# privileged prefix. systemd prefixes combine. : disables expansion, + and !
+# keep privileges, and systemd 259 also accepts | as a shell prefix.
+hw_deploy_exec_command_ok() {
+  local command="${1:-}"
+  local privileged=0
+
+  command="$(hw_deploy_trim "${command}")"
+  [[ -n "${command}" ]] || return 1
+  # A quoted executable hides the privilege prefix from a raw scan.
+  if [[ "${command}" == \"* ]]; then
+    command="${command#\"}"
+    command="${command%%\"*}"
+  elif [[ "${command}" == \'* ]]; then
+    command="${command#\'}"
+    command="${command%%\'*}"
+  fi
+  while [[ "${command}" == [-@:+!\|]* ]]; do
+    if [[ "${command}" == \|* ]]; then
+      return 1
+    fi
+    if [[ "${command}" == +* || "${command}" == !* ]]; then
+      privileged=1
+    fi
+    command="${command:1}"
+  done
+  if ((privileged)); then
+    return 1
+  fi
+}
+
 # hw_deploy_exec_path <value> — print the executable a unit line names, without quotes.
 hw_deploy_exec_path() {
   local value="${1:-}"
@@ -227,6 +258,57 @@ hw_deploy_exec_path() {
     value="${value%%[[:space:]]*}"
   fi
   printf '%s\n' "${value}"
+}
+
+# hw_deploy_exec_prefixes_ok <value> — 0 when every command in an Exec value
+# has no privileged prefix. systemd treats an unquoted ; as a command
+# separator. A quoted semicolon, including nginx's 'daemon off;', stays an
+# argument.
+hw_deploy_exec_prefixes_ok() {
+  local -r value="${1:-}"
+  local char=""
+  local command=""
+  local index=0
+  local length=0
+  local piece=""
+  local quote=""
+
+  [[ "${value}" != *\\* ]] || return 1
+  length="${#value}"
+  while ((index <= length)); do
+    if ((index == length)); then
+      char=""
+    else
+      char="${value:index:1}"
+    fi
+    if [[ -n "${quote}" ]]; then
+      piece+="${char}"
+      if [[ "${char}" == "${quote}" ]]; then
+        quote=""
+      fi
+      index=$((index + 1))
+      continue
+    fi
+    if [[ "${char}" == \" || "${char}" == \' ]]; then
+      quote="${char}"
+      piece+="${char}"
+      index=$((index + 1))
+      continue
+    fi
+    if [[ "${char}" == ";" || -z "${char}" ]]; then
+      command="$(hw_deploy_trim "${piece}")"
+      hw_deploy_exec_command_ok "${command}" || return 1
+      piece=""
+      if [[ -z "${char}" ]]; then
+        break
+      fi
+      index=$((index + 1))
+      continue
+    fi
+    piece+="${char}"
+    index=$((index + 1))
+  done
+  [[ -z "${quote}" ]]
 }
 
 # hw_deploy_flag_ok <value> — plan flags are 0 or 1.
@@ -1345,6 +1427,49 @@ hw_deploy_root_ancestry_ok() {
   return 0
 }
 
+# hw_deploy_root_controlled_ok <path> — 0 when the path and every ancestor are
+# root-owned, not symlinks, and not group- or world-writable. The path may be
+# a directory or a regular file. A missing path is refused.
+hw_deploy_root_controlled_ok() {
+  local -r path="${1:-}"
+  local mode=""
+  local prefix=""
+  local segment=""
+  local uid=""
+  local -a segments=()
+
+  hw_deploy_abs_path_ok "${path}" || return 1
+  hw_deploy_path_symlink_free "${path}" || return 1
+  [[ -e "${path}" && ! -L "${path}" ]] || return 1
+  if mode="$(stat -c '%a' / 2>/dev/null)"; then
+    uid="$(stat -c '%u' /)" || return 1
+  else
+    mode="$(stat -f '%OLp' /)" || return 1
+    uid="$(stat -f '%u' /)" || return 1
+  fi
+  [[ "${uid}" == "0" ]] || return 1
+  (( (8#${mode} & 8#022) == 0 )) || return 1
+  IFS=/ read -r -a segments <<<"${path#/}"
+  for segment in "${segments[@]}"; do
+    prefix="${prefix}/${segment}"
+    [[ -e "${prefix}" && ! -L "${prefix}" ]] || return 1
+    if mode="$(stat -c '%a' "${prefix}" 2>/dev/null)"; then
+      uid="$(stat -c '%u' "${prefix}")" || return 1
+    else
+      mode="$(stat -f '%OLp' "${prefix}")" || return 1
+      uid="$(stat -f '%u' "${prefix}")" || return 1
+    fi
+    [[ "${uid}" == "0" ]] || return 1
+    (( (8#${mode} & 8#022) == 0 )) || return 1
+    if [[ "${prefix}" != "${path}" ]]; then
+      [[ -d "${prefix}" ]] || return 1
+    elif [[ ! -d "${prefix}" && ! -f "${prefix}" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 # hw_deploy_root_unit_env_ok <file> <dest> <home> <scratch> <nginx-conf> <owner>
 # <group> <pdns-yaml> <repo> — 0 when a root reload unit sets only the generated
 # Environment values and WorkingDirectory, and names no EnvironmentFile.
@@ -1757,13 +1882,11 @@ hw_deploy_unit_privilege_ok() {
   local -r scratch_dir="${4:-}"
   local -r recorded_home="${5:-}"
   local assignment=""
-  local command=""
   local current=""
   local env_name=""
   local env_path=""
   local key=""
   local line=""
-  local privileged=0
   local value=""
   local -r protected_environment="/usr/local/etc/home-warden/environment"
 
@@ -1781,33 +1904,10 @@ hw_deploy_unit_privilege_ok() {
     value="$(hw_deploy_trim "${line#*=}")"
     case "${key}" in
       ExecStart | ExecStartPre | ExecStartPost | ExecReload | ExecStop | ExecStopPost | ExecCondition)
-        command="${value}"
         # systemd decodes C escapes before it reads a privilege prefix, so
         # \x2b becomes +. A backslash in an Exec token is refused outright.
-        [[ "${command}" != *\\* ]] || return 1
-        # A quoted executable hides the privilege prefix from a raw scan.
-        if [[ "${command}" == \"* ]]; then
-          command="${command#\"}"
-          command="${command%%\"*}"
-        elif [[ "${command}" == \'* ]]; then
-          command="${command#\'}"
-          command="${command%%\'*}"
-        fi
-        privileged=0
-        # systemd prefixes combine. : disables expansion, + and ! keep privileges.
-        # systemd 259 also accepts | as a shell prefix, including |+ and +|.
-        while [[ "${command}" == [-@:+!\|]* ]]; do
-          if [[ "${command}" == \|* ]]; then
-            return 1
-          fi
-          if [[ "${command}" == +* || "${command}" == !* ]]; then
-            privileged=1
-          fi
-          command="${command:1}"
-        done
-        if ((privileged)); then
-          return 1
-        fi
+        # An unquoted ; starts another command, and every command is checked.
+        hw_deploy_exec_prefixes_ok "${value}" || return 1
         ;;
       Environment)
         if ! assignment="$(hw_deploy_environment_single "${value}")"; then

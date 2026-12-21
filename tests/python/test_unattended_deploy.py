@@ -844,6 +844,29 @@ def test_unit_privilege_validator_allows_only_the_generated_exceptions(tmp_path:
         ).returncode
         != 0
     )
+    command_list = _write(
+        tmp_path / "command-list.service",
+        "[Service]\nUser=example-operator\nExecStartPost=/usr/bin/true ; +/usr/bin/id\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{command_list}" /etc/systemd/system/home-warden-healthcheck.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        != 0
+    )
+    nginx_exec = _write(
+        tmp_path / "nginx-exec.service",
+        "[Service]\nUser=home-warden-nginx\n"
+        "ExecStart=/usr/sbin/nginx -p /scratch/ -c /conf/nginx.conf -g 'daemon off;'\n",
+    )
+    assert (
+        bash(
+            f'hw_deploy_unit_privilege_ok "{nginx_exec}" /etc/systemd/system/home-warden-nginx.service '
+            f'"{secret}" "{scratch}" "{owner_home}"'
+        ).returncode
+        == 0
+    )
 
 
 def test_unit_keys_accept_a_generated_subset_and_refuse_unlisted_directives(tmp_path: Path) -> None:
@@ -1657,6 +1680,10 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert '["runuser", "--user", owner, "--", "test", "-r", path]' in nginx_reload
     assert "An embedded # stays in the token." in nginx_reload
     assert "skip_ws_and_comments" in nginx_reload
+    assert "leave_distro_live" in nginx_reload
+    assert "glob_stays_live" in nginx_reload
+    assert "snapshot_module" in nginx_reload
+    assert "hw_deploy_root_controlled_ok" in nginx_reload
     assert "grep -Fxq" not in nginx_reload
     assert "os.symlink(source, dest)" in nginx_reload
     assert "os.path.realpath(dest) != source" in nginx_reload
@@ -1684,6 +1711,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'install -o root -g root -m 600 "${copy_tmp}" "${dest}"' in helper
     assert 'rm -f -- "${dest}"' in helper
     assert "freeze_nginx_glob" in helper
+    assert "A missing literal directory can appear after the scan." in helper
     assert "freeze_nginx_glob_tree" not in helper
     assert "find -P" not in helper
     assert "os.walk(scratch_dir" not in helper

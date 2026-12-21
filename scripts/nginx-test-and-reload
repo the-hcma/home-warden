@@ -104,9 +104,11 @@ acquire_reload_lock() {
 }
 
 # snapshot_reload_config — copy scanned operator config into a private tree
-# and rewrite includes so validation reads only those copies. Distro files stay
-# on their live paths. The snapshot stays root-owned; the operator can read it.
-# The snapshot directory stays in reload_snapshot.
+# and rewrite includes so validation reads only those copies. A distro file
+# stays live only when it and its ancestry are root-controlled and every
+# load_module already names the resolved module. The snapshot stays
+# root-owned; the operator can read it. The snapshot directory stays in
+# reload_snapshot.
 snapshot_reload_config() {
   local paths_file=""
 
@@ -121,15 +123,17 @@ snapshot_reload_config() {
     rm -f -- "${paths_file}"
     return 1
   fi
-  if ! python3 -I - "${home_nginx_conf}" "${reload_snapshot}" "${paths_file}" "${owner}" <<'PY'
+  if ! python3 -I - "${home_nginx_conf}" "${reload_snapshot}" "${paths_file}" "${owner}" "${scratch_dir}" <<'PY'
+import glob
 import os
 import pwd
 import stat
 import subprocess
 import sys
 
-live_conf, snapshot_root, paths_file, owner = sys.argv[1:]
+live_conf, snapshot_root, paths_file, owner, scratch_dir = sys.argv[1:]
 distro = ("/etc/nginx", "/usr/share/nginx")
+module_root = "/usr/lib/nginx/modules"
 orig_root = os.path.join(snapshot_root, "orig")
 
 
@@ -139,6 +143,55 @@ def under(path, root):
 
 def distro_path(path):
     return any(under(path, root) for root in distro)
+
+
+def root_controlled(path):
+    if not path.startswith("/"):
+        return False
+    current = ""
+    try:
+        info = os.lstat("/")
+    except OSError:
+        return False
+    if info.st_uid != 0 or (info.st_mode & 0o022):
+        return False
+    parts = [part for part in path.split("/") if part]
+    for index, part in enumerate(parts):
+        current += "/" + part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or (info.st_mode & 0o022):
+            return False
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            return False
+        if index == len(parts) - 1 and not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            return False
+    return True
+
+
+def module_name_ok(base):
+    lowered = base.lower()
+    return not any(token in lowered for token in ("lua", "njs", "perl")) and not lowered.endswith("_js_module.so")
+
+
+def pinned_module(token):
+    if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
+        return None
+    written = token if token.startswith("/") else os.path.join(scratch_dir, token)
+    try:
+        resolved = os.path.realpath(written)
+        info = os.lstat(resolved)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or not root_controlled(resolved):
+        return None
+    if not under(resolved, os.path.realpath(module_root)):
+        return None
+    if not module_name_ok(os.path.basename(written)) or not module_name_ok(os.path.basename(resolved)):
+        return None
+    return resolved
 
 
 def snapshot_path(path):
@@ -214,57 +267,6 @@ def copy_snapshot_bytes(src, dest):
         os.close(src_fd)
 
 
-copied = set()
-with open(paths_file, "rb") as handle:
-    raw = handle.read().split(b"\0")
-for item in raw:
-    if not item:
-        continue
-    path = item.decode()
-    if distro_path(path):
-        continue
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        continue
-    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-        ensure_dir(snapshot_path(path))
-        continue
-    source = path
-    if stat.S_ISLNK(info.st_mode):
-        source = os.path.realpath(path)
-        if distro_path(source):
-            if not os.path.isfile(source) or os.path.islink(source):
-                raise SystemExit("nginx-test-and-reload: config path changed")
-            dest = snapshot_path(path)
-            ensure_dir(os.path.dirname(dest))
-            if os.path.lexists(dest):
-                if not os.path.islink(dest) or os.path.realpath(dest) != source:
-                    raise SystemExit("nginx-test-and-reload: config path changed")
-                continue
-            os.symlink(source, dest)
-            continue
-    if source in copied:
-        continue
-    if not os.path.isfile(source) or os.path.islink(source):
-        raise SystemExit("nginx-test-and-reload: config path changed")
-    if not operator_can_read(source):
-        raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
-    copy_regular(source, snapshot_path(source))
-    copy_snapshot_bytes(snapshot_path(source), orig_path(source))
-    copied.add(source)
-
-manifest = os.path.join(snapshot_root, "manifest")
-with open(manifest, "wb") as handle:
-    for source in sorted(copied):
-        handle.write(source.encode() + b"\0")
-
-# Rewrite include arguments so nginx -t opens the snapshot copies. Relative
-# includes become absolute snapshot paths, matching the scanner's resolution
-# from the main configuration directory.
-main_dir = os.path.dirname(live_conf)
-
-
 def skip_ws_and_comments(text):
     index = 0
     length = len(text)
@@ -308,24 +310,349 @@ def decode_arg(text):
     return text[:index], text[index:]
 
 
+def load_modules_pinned(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    index = 0
+    length = len(text)
+    at_token_start = True
+    while index < length:
+        char = text[index]
+        if char == "#" and at_token_start:
+            end = text.find("\n", index)
+            if end < 0:
+                break
+            index = end + 1
+            at_token_start = True
+            continue
+        if char in "\"'":
+            start = index
+            index += 1
+            quote = char
+            while index < length:
+                if text[index] == "\\" and index + 1 < length:
+                    index += 2
+                    continue
+                if text[index] == quote:
+                    index += 1
+                    break
+                index += 1
+            decoded, _rest = decode_arg(text[start:index])
+            if decoded == "load_module":
+                arg, _tail = decode_arg(text[index:])
+                pinned = pinned_module(arg) if arg else None
+                if pinned is None or arg != pinned:
+                    return False
+            at_token_start = False
+            continue
+        if char.isspace() or char in ";{}":
+            index += 1
+            at_token_start = True
+            continue
+        start = index
+        while index < length and not text[index].isspace() and text[index] not in ";{}\"'":
+            index += 1
+        word = text[start:index]
+        if word == "load_module":
+            arg, _tail = decode_arg(text[index:])
+            pinned = pinned_module(arg) if arg else None
+            if pinned is None or arg != pinned:
+                return False
+        at_token_start = False
+    return True
+
+
+def leave_distro_live(path):
+    if not distro_path(path) or not root_controlled(path):
+        return False
+    if os.path.isfile(path) and not os.path.islink(path):
+        return load_modules_pinned(path)
+    return True
+
+
+def match_left_live(path):
+    if leave_distro_live(path):
+        return True
+    if not os.path.islink(path):
+        return False
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False
+    return leave_distro_live(resolved)
+
+
+def include_tokens(text):
+    tokens = []
+    index = 0
+    length = len(text)
+    at_token_start = True
+    while index < length:
+        char = text[index]
+        if char == "#" and at_token_start:
+            end = text.find("\n", index)
+            if end < 0:
+                break
+            index = end + 1
+            at_token_start = True
+            continue
+        if char in "\"'":
+            start = index
+            index += 1
+            quote = char
+            while index < length:
+                if text[index] == "\\" and index + 1 < length:
+                    index += 2
+                    continue
+                if text[index] == quote:
+                    index += 1
+                    break
+                index += 1
+            decoded, _rest = decode_arg(text[start:index])
+            if decoded == "include":
+                arg, _tail = decode_arg(text[index:])
+                if arg:
+                    tokens.append(arg)
+            at_token_start = False
+            continue
+        if char.isspace() or char in ";{}":
+            index += 1
+            at_token_start = True
+            continue
+        start = index
+        while index < length and not text[index].isspace() and text[index] not in ";{}\"'":
+            index += 1
+        word = text[start:index]
+        if word == "include":
+            arg, _tail = decode_arg(text[index:])
+            if arg:
+                tokens.append(arg)
+        at_token_start = False
+    return tokens
+
+
+def resolve_include(token, main_dir):
+    if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
+        return None
+    return token if token.startswith("/") else os.path.join(main_dir, token)
+
+
+def read_config(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+            return handle.read()
+    except OSError:
+        raise SystemExit("nginx-test-and-reload: config path changed")
+
+
+scanned = []
+with open(paths_file, "rb") as handle:
+    raw = handle.read().split(b"\0")
+for item in raw:
+    if not item:
+        continue
+    scanned.append(item.decode())
+
+main_dir = os.path.dirname(live_conf)
+must_snapshot = set()
+for path in scanned:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        continue
+    if not match_left_live(path):
+        must_snapshot.add(path)
+        if stat.S_ISLNK(info.st_mode):
+            must_snapshot.add(os.path.realpath(path))
+
+
+def glob_prefix(pattern):
+    kept = []
+    for part in pattern.split("/"):
+        if any(char in part for char in "*?["):
+            break
+        kept.append(part)
+    prefix = "/".join(kept)
+    return prefix if prefix.startswith("/") else "/" + prefix
+
+
+def glob_stays_live(pattern):
+    prefix = glob_prefix(pattern)
+    if not leave_distro_live(prefix):
+        return False
+    for match in glob.glob(pattern):
+        if not match_left_live(match):
+            return False
+        resolved = os.path.realpath(match) if os.path.islink(match) else match
+        if match in must_snapshot or resolved in must_snapshot:
+            return False
+    return True
+
+
+changed = True
+while changed:
+    changed = False
+    for path in scanned:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            continue
+        source = os.path.realpath(path) if stat.S_ISLNK(info.st_mode) else path
+        if path in must_snapshot and source in must_snapshot:
+            continue
+        if not os.path.isfile(source) or os.path.islink(source):
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        for token in include_tokens(read_config(source)):
+            resolved = resolve_include(token, main_dir)
+            if resolved is None:
+                must_snapshot.add(path)
+                must_snapshot.add(source)
+                changed = True
+                break
+            if any(char in resolved for char in "*?["):
+                forces = not glob_stays_live(resolved)
+            else:
+                target = os.path.realpath(resolved) if os.path.islink(resolved) else resolved
+                forces = (
+                    resolved in must_snapshot
+                    or target in must_snapshot
+                    or not match_left_live(resolved)
+                )
+            if forces:
+                must_snapshot.add(path)
+                must_snapshot.add(source)
+                changed = True
+                break
+    if changed:
+        continue
+    for path in scanned:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            continue
+        source = os.path.realpath(path) if stat.S_ISLNK(info.st_mode) else path
+        if path not in must_snapshot and source not in must_snapshot:
+            continue
+        if not os.path.isfile(source) or os.path.islink(source):
+            raise SystemExit("nginx-test-and-reload: config path changed")
+        for token in include_tokens(read_config(source)):
+            resolved = resolve_include(token, main_dir)
+            if resolved is None or not any(char in resolved for char in "*?["):
+                continue
+            if glob_stays_live(resolved):
+                continue
+            for match in glob.glob(resolved):
+                if match not in must_snapshot:
+                    must_snapshot.add(match)
+                    changed = True
+                if os.path.islink(match):
+                    target = os.path.realpath(match)
+                    if target not in must_snapshot:
+                        must_snapshot.add(target)
+                        changed = True
+
+copy_paths = list(scanned)
+for path in sorted(must_snapshot):
+    if path not in copy_paths:
+        copy_paths.append(path)
+
+copied = set()
+for path in copy_paths:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        if path in must_snapshot or not leave_distro_live(path):
+            ensure_dir(snapshot_path(path))
+        continue
+    source = path
+    if stat.S_ISLNK(info.st_mode):
+        source = os.path.realpath(path)
+        if source not in must_snapshot and leave_distro_live(source):
+            if path not in must_snapshot:
+                continue
+            if not os.path.isfile(source) or os.path.islink(source):
+                raise SystemExit("nginx-test-and-reload: config path changed")
+            dest = snapshot_path(path)
+            ensure_dir(os.path.dirname(dest))
+            if os.path.lexists(dest):
+                if not os.path.islink(dest) or os.path.realpath(dest) != source:
+                    raise SystemExit("nginx-test-and-reload: config path changed")
+                continue
+            os.symlink(source, dest)
+            continue
+    if source not in must_snapshot and leave_distro_live(source) and path not in must_snapshot:
+        continue
+    if source in copied:
+        continue
+    if not os.path.isfile(source) or os.path.islink(source):
+        raise SystemExit("nginx-test-and-reload: config path changed")
+    if not operator_can_read(source):
+        raise SystemExit("nginx-test-and-reload: operator cannot read a scanned config file")
+    copy_regular(source, snapshot_path(source))
+    copy_snapshot_bytes(snapshot_path(source), orig_path(source))
+    copied.add(source)
+
+for path in copy_paths:
+    if path not in must_snapshot or not os.path.islink(path):
+        continue
+    source = os.path.realpath(path)
+    dest = snapshot_path(path)
+    if os.path.lexists(dest):
+        continue
+    if source not in copied:
+        continue
+    ensure_dir(os.path.dirname(dest))
+    os.symlink(snapshot_path(source), dest)
+
+manifest = os.path.join(snapshot_root, "manifest")
+with open(manifest, "wb") as handle:
+    for source in sorted(copied):
+        handle.write(source.encode() + b"\0")
+
+# Rewrite include and load_module arguments so nginx -t opens the snapshot
+# copies and the verified module files. Relative includes become absolute
+# snapshot paths, matching the scanner's resolution from the main
+# configuration directory.
+
+
 def snapshot_include(token):
     if not token or "\\" in token or token in (".", "..") or token.startswith("../") or "/../" in token:
         return None
     resolved = token if token.startswith("/") else os.path.join(main_dir, token)
-    if distro_path(resolved):
-        return None
     if any(char in resolved for char in "*?["):
+        if glob_stays_live(resolved):
+            return None
         return snapshot_path(resolved)
+    if resolved not in must_snapshot and leave_distro_live(resolved):
+        return None
     if os.path.lexists(snapshot_path(resolved)):
         return snapshot_path(resolved)
     source = resolved
     if os.path.islink(resolved):
         source = os.path.realpath(resolved)
-        if distro_path(source):
+        if source not in must_snapshot and leave_distro_live(source):
             return source
     if source in copied:
         return snapshot_path(source)
     return None
+
+
+def snapshot_module(token):
+    pinned = pinned_module(token)
+    if pinned is None:
+        raise SystemExit("nginx-test-and-reload: refusing nginx load_module")
+    return pinned
 
 
 def quote_path(path):
@@ -362,13 +689,16 @@ def rewrite_includes(text):
                 index += 1
             token = text[start:index]
             decoded, _rest = decode_arg(token)
-            if decoded in ("include",):
+            if decoded in ("include", "load_module"):
                 out.append(token)
                 cursor = index
                 while cursor < length and text[cursor].isspace():
                     cursor += 1
                 arg, _tail = decode_arg(text[cursor:])
-                replacement = snapshot_include(arg) if arg else None
+                if decoded == "include":
+                    replacement = snapshot_include(arg) if arg else None
+                else:
+                    replacement = snapshot_module(arg) if arg else None
                 if replacement is not None:
                     out.append(text[index:cursor])
                     out.append(quote_path(replacement))
@@ -390,12 +720,15 @@ def rewrite_includes(text):
             index += 1
         word = text[start:index]
         out.append(word)
-        if word == "include":
+        if word in ("include", "load_module"):
             cursor = index
             while cursor < length and text[cursor].isspace():
                 cursor += 1
             arg, tail = decode_arg(text[cursor:])
-            replacement = snapshot_include(arg) if arg else None
+            if word == "include":
+                replacement = snapshot_include(arg) if arg else None
+            else:
+                replacement = snapshot_module(arg) if arg else None
             if replacement is not None:
                 out.append(text[index:cursor])
                 out.append(quote_path(replacement))
@@ -448,8 +781,8 @@ PY
 }
 
 # reload_snapshot_matches_live — 0 when every copied operator file still matches
-# the live tree. A checkout that changed during validation is refused so the
-# path unit can retry.
+# the live tree. A distro file is skipped only while it stays root-controlled.
+# A checkout that changed during validation is refused so the path unit can retry.
 reload_snapshot_matches_live() {
   local entry=""
   local match_failed=0
@@ -477,9 +810,6 @@ reload_snapshot_matches_live() {
   fi
   while IFS= read -r -d '' path; do
     [[ -n "${path}" ]] || continue
-    case "${path}" in
-      /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*) continue ;;
-    esac
     if [[ -d "${path}" && ! -L "${path}" ]]; then
       continue
     fi
@@ -492,22 +822,27 @@ reload_snapshot_matches_live() {
     fi
     case "${source}" in
       /etc/nginx | /etc/nginx/* | /usr/share/nginx | /usr/share/nginx/*)
-        if [[ -L "${path}" ]]; then
-          snap_link="${reload_snapshot}${path}"
-          if [[ ! -L "${snap_link}" ]]; then
-            match_failed=1
-            break
+        # Leave a distro file live only while it and its ancestry stay
+        # root-controlled. An operator-writable distro include must still
+        # match the snapshot taken before validation.
+        if hw_deploy_root_controlled_ok "${source}"; then
+          if [[ -L "${path}" ]]; then
+            snap_link="${reload_snapshot}${path}"
+            if [[ ! -L "${snap_link}" ]]; then
+              match_failed=1
+              break
+            fi
+            if ! snap_target="$(realpath --canonicalize-existing -- "${snap_link}")"; then
+              match_failed=1
+              break
+            fi
+            if [[ "${snap_target}" != "${source}" ]]; then
+              match_failed=1
+              break
+            fi
           fi
-          if ! snap_target="$(realpath --canonicalize-existing -- "${snap_link}")"; then
-            match_failed=1
-            break
-          fi
-          if [[ "${snap_target}" != "${source}" ]]; then
-            match_failed=1
-            break
-          fi
+          continue
         fi
-        continue
         ;;
     esac
     [[ -f "${source}" && ! -L "${source}" ]] || continue
