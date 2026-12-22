@@ -38,9 +38,15 @@ def _check_list_files(home_dir: Path) -> tuple[list[Path], list[str]]:
     """Every checks.yml under hosts/, and a problem for each host directory that cannot be examined."""
     hosts = home_dir / "hosts"
     try:
-        entries = sorted(hosts.iterdir())
-    except FileNotFoundError:
+        kind = _entry_kind(hosts)
+    except OSError as exc:
+        return [], [f"cannot examine {hosts}: {exc.strerror or type(exc).__name__}"]
+    if kind == "missing":
         return [], []
+    if kind != "dir":
+        return [], [f"{hosts} is not a directory"]
+    try:
+        entries = sorted(hosts.iterdir())
     except OSError as exc:
         return [], [f"cannot list {hosts}: {exc.strerror or type(exc).__name__}"]
     files: list[Path] = []

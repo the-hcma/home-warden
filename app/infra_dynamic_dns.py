@@ -105,8 +105,6 @@ def probe_dynamic_dns(
     except DynamicDnsStorageError as exc:
         problems.append(str(exc))
     adopted = state is not None and state.adopted
-    if config is not None and not config.enabled and not adopted:
-        problems = []  # a job that was never adopted is not judged by its state file, readable or not
     if problems:
         # Hold the records of whichever file could still be read, so their alert state is kept.
         # The names of whichever input could still be read: settings first, else the last check's own list.

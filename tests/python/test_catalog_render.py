@@ -490,6 +490,7 @@ def test_report_token_is_included_only_on_the_home_warden_report_vhost(tmp_path:
     assert "return 421;" not in bare_rendered
     wrong_port = _proxy_service(
         name="home-warden",
+        report_vhost=True,
         server_name="warden.example.com",
         forward_client_cert=True,
         client_cert={"ca_bundle": str(tmp_path / "ca.pem"), "crl": str(tmp_path / "ca.crl"), "mode": "optional"},

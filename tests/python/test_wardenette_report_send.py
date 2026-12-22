@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from app.wardenette_report_cli import _post, _resolve, _SendError
+from app.wardenette_report_cli import _post, _resolve, _SendError, _status_code
 
 
 def test_an_informational_status_is_not_the_report_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,6 +110,60 @@ def test_an_unusable_address_family_tries_the_next_address(tmp_path: Path, monke
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+def test_a_malformed_status_line_is_rejected() -> None:
+    assert _status_code(b"HTTP/1.1 204 No Content") == 204
+    assert _status_code(b"HTTP/1.0 204 No Content") == 204
+    for line in (b"HTTP/1.1 0204 No Content", b"HTTP/2 204 No Content", b"HTTP/1.1 99 No Content"):
+        with pytest.raises(_SendError, match="unreadable status line"):
+            _status_code(line)
+
+
+def test_semicolon_parameters_stay_in_the_request_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ca_cert, ca_key = _ca()
+    server_cert, server_key = _issued(ca_cert, ca_key, "localhost", server=True)
+    client_cert, client_key = _issued(ca_cert, ca_key, "wardenette-alpha")
+    ca_path = tmp_path / "ca.pem"
+    cert_path = tmp_path / "client.pem"
+    key_path = tmp_path / "client.key"
+    server_cert_path = tmp_path / "server.pem"
+    server_key_path = tmp_path / "server.key"
+    ca_path.write_bytes(ca_cert)
+    cert_path.write_bytes(client_cert)
+    key_path.write_bytes(client_key)
+    server_cert_path.write_bytes(server_cert)
+    server_key_path.write_bytes(server_key)
+    seen: list[str] = []
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = int(listener.getsockname()[1])
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(server_cert_path), str(server_key_path))
+
+    def serve() -> None:
+        conn, _addr = listener.accept()
+        try:
+            with context.wrap_socket(conn, server_side=True) as tls:
+                request = tls.recv(4096).decode("ascii", "replace")
+                seen.append(request.split("\r\n", 1)[0])
+                tls.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_URL", f"https://localhost:{port}/api/v1/report;rev=1?full=1")
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_CERT", str(cert_path))
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_KEY", str(key_path))
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_CA", str(ca_path))
+    try:
+        _post(b"{}")
+    finally:
+        thread.join(timeout=5)
+        listener.close()
+    assert seen == ["POST /api/v1/report;rev=1?full=1 HTTP/1.1"]
 
 
 def test_a_broken_http_response_is_a_send_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

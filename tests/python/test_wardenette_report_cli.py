@@ -12,6 +12,21 @@ from app.home_wardenette_cli import main
 from app.wardenette_report_cli import report
 
 
+def test_a_dangling_parent_directory_is_not_treated_as_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mirror = tmp_path / "mirror"
+    checkout = tmp_path / "checkout"
+    mirror.mkdir()
+    (mirror / "hosts").symlink_to(tmp_path / "missing-hosts")
+    fallback = checkout / "hosts" / "alpha" / "home-wardenette" / "checks.yml"
+    fallback.parent.mkdir(parents=True)
+    fallback.write_text("checks: []\n", encoding="utf-8")
+    monkeypatch.setenv("HOME_WARDENETTE_HOST", "alpha")
+    monkeypatch.setenv("HOME_WARDENETTE_MIRROR", str(mirror))
+    monkeypatch.setenv("HOME_WARDENETTE_PULL_CHECKOUT", str(checkout))
+    monkeypatch.delenv("HOME_WARDENETTE_CHECKS", raising=False)
+    assert report(dry_run=True) == 2
+
+
 def test_a_broken_check_list_is_not_treated_as_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mirror = tmp_path / "mirror"
     checkout = tmp_path / "checkout"

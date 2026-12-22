@@ -7,7 +7,8 @@ from pathlib import Path
 
 from app.wardenette_report import ReportedCheck
 
-_MD_ARRAY = re.compile(r"^(md\d+)\s*:")
+# Kernel mdstat names are mdN, md_dN, or a name created through new_array. Each starts with md.
+_MD_ARRAY = re.compile(r"^(md\S+)\s*:")
 
 
 def raid_scrub(check_id: str, mdstat: Path) -> ReportedCheck:
@@ -18,7 +19,7 @@ def raid_scrub(check_id: str, mdstat: Path) -> ReportedCheck:
     named = _mdstat_arrays(text)
     if not named:
         return ReportedCheck(check_id, f"{mdstat} names no array", "fail")
-    scrubbing = _scrubbing_arrays(text)
+    scrubbing = set(_scrubbing_arrays(text))
     mismatch = Path("/sys/block")
     bad: list[str] = []
     unread = 0
@@ -41,6 +42,17 @@ def raid_scrub(check_id: str, mdstat: Path) -> ReportedCheck:
             continue
         if count:
             bad.append(f"{name} mismatch_cnt={count}")
+    try:
+        later = mdstat.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        if bad:
+            return ReportedCheck(check_id, "; ".join(bad), "fail")
+        detail = f"cannot re-read {mdstat}: {exc.strerror or type(exc).__name__}"
+        return ReportedCheck(check_id, detail, "skip")
+    # A scrub that starts after the first read clears the counter. That array is not a finished result.
+    started = _scrubbing_arrays(later) - scrubbing
+    if started:
+        scrubbing.update(started)
     if bad:
         return ReportedCheck(check_id, "; ".join(bad), "fail")
     if scrubbing:

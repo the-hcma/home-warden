@@ -544,7 +544,7 @@ def test_a_run_that_failed_before_any_name_does_not_add_a_configuration_alert(tm
     assert next(r for r in results if r.address == "configuration").status == "skip"
 
 
-def test_a_disabled_job_with_a_corrupt_state_file_is_skipped(tmp_path: Path) -> None:
+def test_a_disabled_job_with_a_corrupt_state_file_fails(tmp_path: Path) -> None:
     bad = tmp_path / "state.json"
     bad.write_text("{not json", encoding="utf-8")
     results = probe_dynamic_dns(
@@ -554,7 +554,8 @@ def test_a_disabled_job_with_a_corrupt_state_file_is_skipped(tmp_path: Path) -> 
         state_path=bad,
         config_path=_config(tmp_path, enabled=False),
     )
-    assert _failures(results) == []
+    assert [r.address for r in results if r.status == "fail"] == ["configuration"]
+    assert "unreadable" in _failures(results)[0]
 
 
 def test_a_job_switched_off_after_it_ran_fails(tmp_path: Path) -> None:

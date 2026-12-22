@@ -279,6 +279,58 @@ def test_raid_scrub_in_progress_skips_even_when_a_mismatch_is_counted(
     assert "scrub is running" in result.detail
 
 
+def test_raid_named_and_partitionable_arrays_are_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mdstat = tmp_path / "mdstat"
+    mdstat.write_text("md0 : active raid1\nmd_d0 : active raid1\nmd_home : active raid1\n", encoding="utf-8")
+    sys_block = tmp_path / "sys"
+    for name, count in (("md0", "0"), ("md_d0", "2"), ("md_home", "4")):
+        counter = sys_block / name / "md" / "mismatch_cnt"
+        counter.parent.mkdir(parents=True)
+        counter.write_text(f"{count}\n", encoding="utf-8")
+    real_path = Path
+    monkeypatch.setattr(
+        "app.wardenette_raid.Path",
+        lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
+    )
+    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
+    result = run_checks(load_checks(path))[0]
+    assert result.status == "fail"
+    assert "md_d0 mismatch_cnt=2" in result.detail
+    assert "md_home mismatch_cnt=4" in result.detail
+
+
+def test_raid_scrub_that_starts_after_the_counter_read_is_a_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mdstat = tmp_path / "mdstat"
+    mdstat.write_text("md0 : active raid1\n", encoding="utf-8")
+    sys_block = tmp_path / "sys"
+    counter = sys_block / "md0" / "md" / "mismatch_cnt"
+    counter.parent.mkdir(parents=True)
+    counter.write_text("0\n", encoding="utf-8")
+    reads = {"count": 0}
+    real_read = Path.read_text
+
+    def read_text(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        if self == mdstat:
+            reads["count"] += 1
+            if reads["count"] == 1:
+                return "md0 : active raid1\n"
+            return "md0 : active raid1\n      [==>..................]  check = 12.3%\n"
+        return real_read(self, encoding=encoding, errors=errors)
+
+    real_path = Path
+    monkeypatch.setattr(
+        "app.wardenette_raid.Path",
+        lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
+    )
+    monkeypatch.setattr(Path, "read_text", read_text)
+    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
+    result = run_checks(load_checks(path))[0]
+    assert result.status == "skip"
+    assert "scrub is running" in result.detail
+
+
 def test_raid_scrub_on_one_array_does_not_hide_another_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -387,6 +439,13 @@ def test_a_relative_job_command_is_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="absolute path"):
         load_checks(path)
+
+
+def test_checks_valid_fails_a_dangling_hosts_directory(tmp_path: Path) -> None:
+    (tmp_path / "hosts").symlink_to(tmp_path / "missing-hosts")
+    result = check_lists(tmp_path)[0]
+    assert result.status == "fail"
+    assert "not a directory" in result.detail
 
 
 def test_checks_valid_skips_when_no_list_exists(tmp_path: Path) -> None:

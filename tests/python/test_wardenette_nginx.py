@@ -116,6 +116,10 @@ def test_nginx_accepts_a_verified_reporter_and_rejects_forged_headers(
             assert cased == 204
             assert stored.is_file()
             stored.unlink()
+            # No SNI leaves $ssl_server_name empty, so the rendered guard returns 421.
+            unnamed = _post_without_sni(nginx_port, ca_path, client_cert_path, client_key_path)
+            assert unnamed == 421
+            assert not stored.exists()
         # A local process can reach the loopback backend. Without the hop token nginx adds, forged headers name nobody.
         direct = _post_http(backend_port, forged=True, token="")
         assert direct == 403
@@ -338,6 +342,32 @@ def _post(
         headers["X-Warden-Proxy-Token"] = TOKEN
     try:
         conn.request("POST", "/api/v1/wardenette/report", body=json.dumps(_report()), headers=headers)
+        response = conn.getresponse()
+        response.read()
+        return response.status
+    finally:
+        conn.close()
+
+
+def _post_without_sni(port: int, ca_path: Path, client_cert: Path, client_key: Path) -> int:
+    context = ssl.create_default_context(cafile=str(ca_path))
+    context.load_cert_chain(str(client_cert), str(client_key))
+    context.check_hostname = False
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        wrapped = context.wrap_socket(raw)
+    except Exception:
+        raw.close()
+        raise
+    conn = http.client.HTTPSConnection("localhost", port, context=context, timeout=5)
+    conn.sock = wrapped
+    try:
+        conn.request(
+            "POST",
+            "/api/v1/wardenette/report",
+            body=json.dumps(_report()),
+            headers={"Content-Type": "application/json", "Host": "localhost"},
+        )
         response = conn.getresponse()
         response.read()
         return response.status

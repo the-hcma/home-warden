@@ -79,6 +79,29 @@ class _SendError(Exception):
     pass
 
 
+def _checkout_list(root: Path, host: str) -> Path | None:
+    """The check list in this checkout, or None when this checkout does not declare one.
+
+    A hosts, host, or home-wardenette path that is present and broken is a configuration error. Treating it as
+    absent would fall through to a lower-priority checkout, or send an empty report.
+    """
+    if not _present_directory(root):
+        return None
+    hosts = root / "hosts"
+    if not _present_directory(hosts):
+        return None
+    host_dir = hosts / host
+    if not _present_directory(host_dir):
+        return None
+    declared = host_dir / "home-wardenette"
+    if not _present_directory(declared):
+        return None
+    path = declared / "checks.yml"
+    if _regular_file(path):
+        return path
+    return None
+
+
 def _checks_path(host: str) -> Path | None:
     override = os.environ.get("HOME_WARDENETTE_CHECKS", "")
     if override:
@@ -94,9 +117,9 @@ def _checks_path(host: str) -> Path | None:
     for root in roots:
         if not root:
             continue
-        path = Path(root) / "hosts" / host / "home-wardenette" / "checks.yml"
-        if _regular_file(path):
-            return path
+        found = _checkout_list(Path(root), host)
+        if found is not None:
+            return found
     return None
 
 
@@ -161,6 +184,8 @@ def _post(body: bytes) -> None:
     host = parsed.hostname or ""
     port = parsed.port or 443
     path = parsed.path or "/"
+    if parsed.params:
+        path = f"{path};{parsed.params}"
     if parsed.query:
         path = f"{path}?{parsed.query}"
     try:
@@ -207,6 +232,26 @@ def _post_https(
     if last_error is not None:
         raise _SendError(f"the report was not sent: {last_error}") from last_error
     raise _SendError("the report was not sent: the report host did not resolve")
+
+
+def _present_directory(path: Path) -> bool:
+    """True when path is a directory. False when it is absent. A present path that is not a directory is an error."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _ConfigError(f"cannot examine {path}: {exc.strerror or type(exc).__name__}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            info = path.stat()
+        except FileNotFoundError as exc:
+            raise _ConfigError(f"{path} is a dangling symlink") from exc
+        except OSError as exc:
+            raise _ConfigError(f"cannot examine {path}: {exc.strerror or type(exc).__name__}") from exc
+    if stat.S_ISDIR(info.st_mode):
+        return True
+    raise _ConfigError(f"{path} is not a directory")
 
 
 def _read_line(tls: ssl.SSLSocket, deadline: float, buf: bytes) -> tuple[bytes, bytes]:
@@ -281,9 +326,10 @@ def _resolve(host: str, port: int, deadline: float) -> list[tuple]:
 def _status_code(line: bytes) -> int:
     text = line.decode("ascii", "replace")
     parts = text.split(" ")
-    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+    code = parts[1] if len(parts) >= 2 else ""
+    if parts[0] not in ("HTTP/1.0", "HTTP/1.1") or len(code) != 3 or not code.isascii() or not code.isdigit():
         raise _SendError(f"the report was not sent: unreadable status line {text!r}")
-    status = int(parts[1])
+    status = int(code)
     if status < 100 or status > 599:
         raise _SendError(f"the report was not sent: unreadable status line {text!r}")
     return status
