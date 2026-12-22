@@ -33,21 +33,22 @@ a host is adding a directory.
   check in `vpn-pushes-dhcp-settings` uses that same client pool. The name must already be bound, at global
   scope, to option code 121 as an array of 8-bit integers; dhcpd 4.4.3 accepts that declaration with or without
   spaces around `=`, rejects the name until that definition, and a later definition replaces an earlier one. An
-  expression assignment (`option name = concat(...)`) is rejected rather than mistaken for that binding, so an
-  earlier route list cannot silently survive a replacement the check cannot read. A subnet inherits that option
-  from its `shared-network`, or from the global declaration, when it does not set one, wherever that declaration
-  sits. Equally specific classless routes that still cover an address are all checked before any of them consumes
-  that coverage, so a wrong gateway listed after a correct one for the same prefix is still reported. A commented
-  nginx line is not an allow. A `#` or an opening quote starts only at a token boundary, so `foo#bar` and `it's`
-  stay one token. A newline starts a new token unless a quoted string is still open, or a backslash escapes that
-  newline. Quote state continues across lines. Raw line whitespace is kept while statements accumulate, so a
-  trailing backslash followed by spaces is not trimmed into a line-continuation. A quoted directive or block name
-  is the same directive. `allow` and `deny` are access rules only in `http`, `stream`, `server`, `location` and
-  `limit_except`; the same words inside `map` are lookup keys. A stream server inherits the stream block's finished
-  access list. A backslash keeps the next character inside the current nginx token, including outside quotes, so an
-  escaped space, `#`, `;`, `{` or `}` is not a delimiter. The `}` of `${...}` stays inside that token, and so does a
-  `}` that does not start a token. An escaped newline stays a line break, so the next line's first character is not
-  escaped.
+  expression assignment (`option name = concat(...)`, including with no spaces around `=`) is rejected rather than
+  mistaken for that binding, so an earlier route list cannot silently survive a replacement the check cannot read.
+  A subnet inherits that option from its `shared-network`, or from the global declaration, when it does not set one,
+  wherever that declaration sits. Equally specific classless routes that still cover an address are all checked
+  before any of them consumes that coverage, so a wrong gateway listed after a correct one for the same prefix is
+  still reported. A commented nginx line is not an allow. A `#` or an opening quote starts only at a token boundary,
+  so `foo#bar` and `it's` stay one token. A newline starts a new token unless a quoted string is still open, or a
+  backslash escapes that newline. Quote state continues across lines. Raw line whitespace is kept while statements
+  accumulate, so a trailing backslash followed by spaces is not trimmed into a line-continuation. Whitespace-only
+  remainders after a completed statement are cleared so a valid file is not reported unfinished. A quoted directive
+  or block name is the same directive. `allow` and `deny` are access rules only in `http`, `stream`, `server`,
+  `location` and `limit_except`; the same words inside `map` are lookup keys. A stream server inherits the stream
+  block's finished access list. A backslash keeps the next character inside the current nginx token, including
+  outside quotes, so an escaped space, `#`, `;`, `{` or `}` is not a delimiter. The `}` of `${...}` stays inside that
+  token, and so does a `}` that does not start a token. An escaped newline stays a line break, so the next line's
+  first character is not escaped. OpenVPN `dhcp-option` / `DNS` / `DOMAIN-SEARCH` push tokens are compared exactly.
   A relative nginx `include` is
   resolved from `nginx/conf` and read in the block that includes it; an include outside the checkout is left
   alone. `nginx/conf/nginx.conf` itself must resolve inside the checkout. An include path that cannot be
@@ -456,36 +457,31 @@ def _dhcp_vpn_scopes(
             elif kind == "host":
                 host_name = ""
             continue
+        # Normalize `=` before matching the option name so `option name=expr` is not mistaken for a different
+        # option, and so a compact expression assignment cannot leave an earlier route list in effect.
+        option_tokens = [word.lower() for word in statement.replace("=", " = ").split()]
         if (
-            [word.lower() for word in words[:2]] == ["option", "rfc3442-classless-static-routes"]
-            and "=" in statement
+            len(option_tokens) >= 2
+            and option_tokens[0] == "option"
+            and option_tokens[1] == "rfc3442-classless-static-routes"
             and terminator == ";"
         ):
-            # `option name = expr` is an expression assignment (unsupported here). `option name code N = type`
-            # is the binding. Treating the former as a binding would leave an earlier route list in effect.
-            tokens = statement.replace("=", " = ").split()
-            if len(tokens) >= 3 and tokens[2] == "=":
-                return (
-                    [],
-                    {},
-                    (
-                        "dhcp/dhcpd.conf assigns rfc3442-classless-static-routes with an expression, "
-                        "which is not modelled"
-                    ),
-                )
-            if stack:
-                return [], {}, "dhcp/dhcpd.conf defines the classless static route option inside a block"
-            binding = _classless_binding(statement)
-            continue
-        if (
-            [word.lower() for word in words[:2]]
-            == [
-                "option",
-                "rfc3442-classless-static-routes",
-            ]
-            and "=" not in statement
-            and terminator == ";"
-        ):
+            if "=" in statement:
+                # `option name = expr` is an expression assignment (unsupported here). `option name code N = type`
+                # is the binding. Treating the former as a binding would leave an earlier route list in effect.
+                if len(option_tokens) >= 3 and option_tokens[2] == "=":
+                    return (
+                        [],
+                        {},
+                        (
+                            "dhcp/dhcpd.conf assigns rfc3442-classless-static-routes with an expression, "
+                            "which is not modelled"
+                        ),
+                    )
+                if stack:
+                    return [], {}, "dhcp/dhcpd.conf defines the classless static route option inside a block"
+                binding = _classless_binding(statement)
+                continue
             if binding is None or binding[0] != 121 or not binding[1]:
                 return (
                     [],
@@ -714,6 +710,10 @@ def _nginx_deny_lists(
                     break
                 statement, pending = pending[:cut], pending[cut:]
                 statement = statement.strip()
+                # Between statements only whitespace is insignificant; leaving it in `pending` would keep the
+                # previous line as `start` and can fail a valid file as an unfinished directive at EOF.
+                if not pending.strip():
+                    pending = ""
                 words = statement.split()
                 if words:
                     words[0] = _nginx_directive(words[0])
@@ -1363,13 +1363,14 @@ def _vpn_pushes_dhcp(home_dir: Path, view: _DhcpView | None) -> AgreementResult:
             elif option == "push" and len(tokens) >= 2:
                 argument = tokens[1]
                 words = argument.split()
-                if words and words[0].lower() == "dns":
+                # OpenVPN option names and DHCP option types are case-sensitive; clients ignore a mismatched push.
+                if words and words[0] == "dns":
                     problems.append(
                         f"{name} pushes a dns option, which this check does not read (and which overrides dhcp-option)"
                     )
-                elif len(words) >= 3 and words[0].lower() == "dhcp-option" and words[1].upper() == "DNS":
+                elif len(words) >= 3 and words[0] == "dhcp-option" and words[1] == "DNS":
                     pushed_dns.append(words[2])
-                elif len(words) >= 3 and words[0].lower() == "dhcp-option" and words[1].upper() == "DOMAIN-SEARCH":
+                elif len(words) >= 3 and words[0] == "dhcp-option" and words[1] == "DOMAIN-SEARCH":
                     pushed_search.append(words[2])
         if bridge_directives > len(bridges):
             problems.append(f"{name} is a server-bridge with no client pool, so allow_from coverage is not checked")
