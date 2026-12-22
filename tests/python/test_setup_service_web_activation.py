@@ -6,6 +6,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 HELPER_SOURCE = ROOT / "scripts" / "setup-service-apply"
 STAGE_LIB = ROOT / "scripts" / "lib" / "deploy-stage"
@@ -16,6 +18,23 @@ def test_a_matching_web_stamp_does_not_restart_the_web_ui(tmp_path: Path) -> Non
     assert result.returncode == 0, result.stderr
     assert "restart" not in actions
     assert (tmp_path / "web-activation").read_text() == "commit=abc123\ninvocation=inv-now\n"
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    ["files_changed", "inactive", "on_deploy_changed", "resume_pending"],
+)
+def test_a_matching_web_stamp_still_restarts_when_activation_requires_it(tmp_path: Path, trigger: str) -> None:
+    result, actions = _apply_web_ui_unit(
+        tmp_path,
+        stamp_invocation="inv-now",
+        running_invocation="inv-now",
+        restarted_invocation="inv-new",
+        trigger=trigger,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "restart" in actions
+    assert (tmp_path / "web-activation").read_text() == "commit=abc123\ninvocation=inv-new\n"
 
 
 def test_a_stale_web_stamp_restarts_the_web_ui(tmp_path: Path) -> None:
@@ -57,6 +76,7 @@ def _apply_web_ui_unit(
     running_invocation: str,
     restarted_invocation: str = "",
     stamp_commit: str = "abc123",
+    trigger: str = "",
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     helper = HELPER_SOURCE.read_text()
     start = helper.index("# apply_web_ui_unit")
@@ -72,12 +92,20 @@ def _apply_web_ui_unit(
         "set -euo pipefail\n"
         f'source "{STAGE_LIB}"\n'
         f"web_activation_file={shlex.quote(str(stamp))}\n"
-        "web_ui_files_changed=0\n"
-        "resume_pending_activation=0\n"
+        f"web_ui_files_changed={1 if trigger == 'files_changed' else 0}\n"
+        f"resume_pending_activation={1 if trigger == 'resume_pending' else 0}\n"
         f"action_log={shlex.quote(str(action_log))}\n"
         f"invocation_file={shlex.quote(str(invocation_file))}\n"
         f"restarted_invocation={shlex.quote(restarted_invocation or running_invocation)}\n"
-        'flag() { [[ "$1" == web_ui_enabled ]]; }\n'
+        "flag() {\n"
+        '  if [[ "$1" == web_ui_enabled ]]; then\n'
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == on_deploy_changed ]]; then\n'
+        f"    return {0 if trigger == 'on_deploy_changed' else 1}\n"
+        "  fi\n"
+        "  return 1\n"
+        "}\n"
         "hw_deploy_environment_value() { printf '%s\\n' abc123; }\n"
         f"{_install_stub()}"
         "systemctl() {\n"
@@ -86,7 +114,7 @@ def _apply_web_ui_unit(
         "    return 0\n"
         "  fi\n"
         '  if [[ "$1" == "is-active" ]]; then\n'
-        "    return 0\n"
+        f"    return {1 if trigger == 'inactive' else 0}\n"
         "  fi\n"
         '  if [[ "$1" == "restart" ]]; then\n'
         "    printf '%s\\n' restart >>\"${action_log}\"\n"

@@ -2342,7 +2342,6 @@ def _confirm_running(
     restarts: list[str],
     *,
     uid: str = "42 42",
-    budget: str = "30",
     invocation: str = "inv-now",
     stamped_invocation: str = "",
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
@@ -2367,7 +2366,6 @@ def _confirm_running(
         "plan_service_group=svc\n"
         "plan_scratch_dir=/tmp/scratch\n"
         f"nginx_activation_file={shlex.quote(str(stamp))}\n"
-        f"export CONFIRM_RUNNING_BUDGET_SEC={shlex.quote(budget)}\n"
         f"phase_list=({quoted_states})\n"
         f"count_list=({quoted_restarts})\n"
         "_next_listed() {\n"
@@ -2513,30 +2511,34 @@ def test_confirm_running_fails_at_once_when_nginx_restarts(tmp_path: Path) -> No
     assert sleeps == []
 
 
-def test_confirm_running_fails_at_once_when_the_master_uid_is_wrong(tmp_path: Path) -> None:
-    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], uid="7 7")
+def test_confirm_running_fails_at_once_when_the_confirmed_master_uid_is_wrong(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(
+        tmp_path,
+        ["active"],
+        ["0"],
+        uid="7 7",
+        invocation="inv-now",
+        stamped_invocation="inv-now",
+    )
     assert result.returncode == 1
     assert "nginx master runs as 7:7, expected 42:42" in result.stderr
     assert sleeps == []
 
 
-def test_confirm_running_stops_polling_when_the_budget_runs_out(tmp_path: Path) -> None:
-    result, sleeps = _confirm_running(tmp_path, ["activating"], ["0"], budget="10")
+def test_confirm_running_fails_when_a_new_master_never_drops_to_the_service_account(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], uid="7 7")
     assert result.returncode == 1
-    assert "state=activating" in result.stderr
+    assert "nginx master runs as 7:7, expected 42:42" in result.stderr
     assert sleeps
     assert set(sleeps) == {"0.2"}
 
 
-@pytest.mark.parametrize(
-    "budget",
-    ["0", "1", "08", "09", "090", "9", "91", "100", "1.5", "abc", "18446744073709551646"],
-)
-def test_confirm_running_rejects_a_budget_outside_10_to_90(tmp_path: Path, budget: str) -> None:
-    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], budget=budget)
-    assert result.returncode == 2
-    assert "CONFIRM_RUNNING_BUDGET_SEC" in result.stderr
-    assert sleeps == []
+def test_confirm_running_stops_polling_when_the_budget_runs_out(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["activating"], ["0"])
+    assert result.returncode == 1
+    assert "state=activating" in result.stderr
+    assert sleeps
+    assert set(sleeps) == {"0.2"}
 
 
 def test_pdns_missing_checker_diagnostic_goes_to_stderr(tmp_path: Path) -> None:

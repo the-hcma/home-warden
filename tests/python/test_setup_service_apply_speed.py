@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 HELPER_SOURCE = ROOT / "scripts" / "setup-service-apply"
 
 
-def test_confirm_running_accepts_a_new_invocation_when_the_budget_equals_the_settle(tmp_path: Path) -> None:
-    result, sleeps = _confirm_running(tmp_path, budget="10")
+def test_confirm_running_accepts_a_new_invocation_after_the_settle(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path)
     assert result.returncode == 0, result.stderr
     assert "home-warden-nginx.service is up" in result.stdout
     assert sleeps
@@ -21,21 +21,34 @@ def test_confirm_running_accepts_a_new_invocation_when_the_budget_equals_the_set
     assert (tmp_path / "stamp-invocation").read_text() == "inv-new\n"
 
 
+def test_confirm_running_fails_when_replacements_keep_restarting_the_settle(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(
+        tmp_path,
+        invocations=[f"inv-{index}" for index in range(80)],
+    )
+    assert result.returncode == 1
+    assert "is not staying up" in result.stderr
+    assert sleeps
+    # The sleep stub advances SECONDS by 1, and the shell clock can add another
+    # second while the loop runs, so the overall stop lands near 40 polls.
+    assert len(sleeps) >= 30
+    assert len(sleeps) < 50
+
+
 def test_confirm_running_finishes_the_settle_after_activation_uses_the_budget(tmp_path: Path) -> None:
-    result, sleeps = _confirm_running(tmp_path, budget="10", states=["activating", "activating", "active"])
+    result, sleeps = _confirm_running(tmp_path, states=["activating"] * 30 + ["active"])
     assert result.returncode == 0, result.stderr
     assert "home-warden-nginx.service is up" in result.stdout
     assert sleeps
     assert set(sleeps) == {"0.2"}
     elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
-    assert elapsed >= 10
+    assert elapsed >= 40
     assert (tmp_path / "stamp-invocation").read_text() == "inv-new\n"
 
 
 def test_confirm_running_restarts_the_settle_when_the_invocation_changes(tmp_path: Path) -> None:
     result, sleeps = _confirm_running(
         tmp_path,
-        budget="30",
         invocations=["inv-a", "inv-a", "inv-a", "inv-b"],
     )
     assert result.returncode == 0, result.stderr
@@ -45,6 +58,16 @@ def test_confirm_running_restarts_the_settle_when_the_invocation_changes(tmp_pat
     elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
     assert elapsed >= 13
     assert (tmp_path / "stamp-invocation").read_text() == "inv-b\n"
+
+
+def test_confirm_running_waits_while_a_new_master_drops_to_the_service_account(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, uids=["0 0", "0 0", "42 42"])
+    assert result.returncode == 0, result.stderr
+    assert "home-warden-nginx.service is up" in result.stdout
+    assert sleeps
+    elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
+    assert elapsed >= 12
+    assert (tmp_path / "stamp-invocation").read_text() == "inv-new\n"
 
 
 def test_nginx_activation_stamp_refuses_a_changed_invocation(tmp_path: Path) -> None:
@@ -94,9 +117,9 @@ def test_nginx_activation_stamp_refuses_a_changed_invocation(tmp_path: Path) -> 
 def _confirm_running(
     tmp_path: Path,
     *,
-    budget: str,
     invocations: list[str] | None = None,
     states: list[str] | None = None,
+    uids: list[str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     helper = HELPER_SOURCE.read_text()
     start = helper.index("# report_nginx_not_staying_up")
@@ -106,8 +129,11 @@ def _confirm_running(
     phase_index.write_text("0\n")
     quoted_states = " ".join(shlex.quote(state) for state in (states or ["active"]))
     quoted_invocations = " ".join(shlex.quote(invocation) for invocation in (invocations or ["inv-new"]))
+    quoted_uids = " ".join(shlex.quote(uid) for uid in (uids or ["42 42"]))
     invocation_index = tmp_path / "invocation-index"
     invocation_index.write_text("0\n")
+    uid_index = tmp_path / "uid-index"
+    uid_index.write_text("0\n")
     runner = tmp_path / "confirm-running"
     runner.write_text(
         "#!/usr/bin/env bash\n"
@@ -116,11 +142,12 @@ def _confirm_running(
         "plan_service_group=svc\n"
         "plan_scratch_dir=/tmp/scratch\n"
         f"nginx_activation_file={shlex.quote(str(tmp_path / 'nginx-activation'))}\n"
-        f"export CONFIRM_RUNNING_BUDGET_SEC={shlex.quote(budget)}\n"
         f"phase_list=({quoted_states})\n"
         f"invocation_list=({quoted_invocations})\n"
+        f"uid_list=({quoted_uids})\n"
         f"phase_index={shlex.quote(str(phase_index))}\n"
         f"invocation_index={shlex.quote(str(invocation_index))}\n"
+        f"uid_index={shlex.quote(str(uid_index))}\n"
         "_next_state() {\n"
         "  local _i=0\n"
         "  local _n=0\n"
@@ -140,7 +167,16 @@ def _confirm_running(
         "}\n"
         "id() { printf '%s\\n' 42; }\n"
         "getent() { printf '%s\\n' 'svc:x:42:'; }\n"
-        "ps() { printf '%s\\n' '42 42'; }\n"
+        "ps() {\n"
+        '  _i="$(tr -d \'[:space:]\' < "${uid_index}")"\n'
+        '  _n="${#uid_list[@]}"\n'
+        '  _pick="${_i}"\n'
+        "  if ((_pick >= _n)); then\n"
+        "    _pick=$((_n - 1))\n"
+        "  fi\n"
+        '  printf \'%s\\n\' "$((_i + 1))" >"${uid_index}"\n'
+        "  printf '%s\\n' \"${uid_list[_pick]}\"\n"
+        "}\n"
         "hw_deploy_plan_get() { return 1; }\n"
         "write_nginx_activation_stamp() { printf '%s\\n' \"${1:-}\" >> "
         f"{shlex.quote(str(tmp_path / 'stamp-invocation'))}; }}\n"
