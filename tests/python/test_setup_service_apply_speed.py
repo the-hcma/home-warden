@@ -75,6 +75,64 @@ def test_confirm_running_finishes_the_settle_after_activation_uses_the_budget(tm
     assert elapsed >= 10
 
 
+def test_confirm_running_restarts_the_settle_when_the_invocation_changes(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(
+        tmp_path,
+        budget="30",
+        invocations=["inv-a", "inv-a", "inv-a", "inv-b"],
+    )
+    assert result.returncode == 0, result.stderr
+    assert "home-warden-nginx.service is up" in result.stdout
+    assert sleeps
+    assert set(sleeps) == {"0.2"}
+    elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
+    assert elapsed >= 13
+
+
+def test_nginx_activation_stamp_refuses_a_changed_invocation(tmp_path: Path) -> None:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("# write_nginx_activation_stamp")
+    end = helper.index("\n# write_web_activation_stamp")
+    stamp = tmp_path / "nginx-activation"
+    runner = tmp_path / "write-stamp"
+    runner.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"nginx_activation_file={shlex.quote(str(stamp))}\n"
+        "hw_deploy_environment_value() { printf '%s\\n' abc123; }\n"
+        "install() {\n"
+        "  local make_dir=0\n"
+        "  while (($#)); do\n"
+        '    case "$1" in\n'
+        "      -d) make_dir=1; shift ;;\n"
+        "      -o | -g | -m) shift 2 ;;\n"
+        "      --) shift; break ;;\n"
+        "      *) break ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  if ((make_dir)); then\n"
+        '    mkdir -p -- "$@"\n'
+        "    return 0\n"
+        "  fi\n"
+        '  cp -- "$1" "$2"\n'
+        "}\n"
+        "systemctl() {\n"
+        '  if [[ "$1" == "show" && "$2" == "--property=InvocationID" ]]; then\n'
+        "    printf '%s\\n' inv-b\n"
+        "    return 0\n"
+        "  fi\n"
+        "  return 0\n"
+        "}\n"
+        f"{helper[start:end]}\n"
+        "write_nginx_activation_stamp inv-a\n"
+    )
+    runner.chmod(0o755)
+    result = subprocess.run([str(runner)], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1
+    assert "could not record the nginx activation stamp" in result.stderr
+    assert not stamp.exists()
+
+
 def test_removing_a_shared_optional_environment_file_marks_the_web_ui(tmp_path: Path) -> None:
     runner, config_dir, protected = _protect_environment_harness(tmp_path)
     certbot_env = config_dir / "home-warden-certbot.env"
@@ -96,7 +154,11 @@ def test_removing_a_shared_optional_environment_file_marks_the_web_ui(tmp_path: 
 
 
 def _confirm_running(
-    tmp_path: Path, *, budget: str, states: list[str] | None = None
+    tmp_path: Path,
+    *,
+    budget: str,
+    invocations: list[str] | None = None,
+    states: list[str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     helper = HELPER_SOURCE.read_text()
     start = helper.index("# report_nginx_not_staying_up")
@@ -105,6 +167,9 @@ def _confirm_running(
     phase_index = tmp_path / "phase-index"
     phase_index.write_text("0\n")
     quoted_states = " ".join(shlex.quote(state) for state in (states or ["active"]))
+    quoted_invocations = " ".join(shlex.quote(invocation) for invocation in (invocations or ["inv-new"]))
+    invocation_index = tmp_path / "invocation-index"
+    invocation_index.write_text("0\n")
     runner = tmp_path / "confirm-running"
     runner.write_text(
         "#!/usr/bin/env bash\n"
@@ -115,7 +180,9 @@ def _confirm_running(
         f"nginx_activation_file={shlex.quote(str(tmp_path / 'nginx-activation'))}\n"
         f"export CONFIRM_RUNNING_BUDGET_SEC={shlex.quote(budget)}\n"
         f"phase_list=({quoted_states})\n"
+        f"invocation_list=({quoted_invocations})\n"
         f"phase_index={shlex.quote(str(phase_index))}\n"
+        f"invocation_index={shlex.quote(str(invocation_index))}\n"
         "_next_state() {\n"
         "  local _i=0\n"
         "  local _n=0\n"
@@ -156,7 +223,14 @@ def _confirm_running(
         "    return 0\n"
         "  fi\n"
         '  if [[ "$1" == "show" && "$2" == "--property=InvocationID" ]]; then\n'
-        "    printf '%s\\n' inv-new\n"
+        '    _i="$(tr -d \'[:space:]\' < "${invocation_index}")"\n'
+        '    _n="${#invocation_list[@]}"\n'
+        '    _pick="${_i}"\n'
+        "    if ((_pick >= _n)); then\n"
+        "      _pick=$((_n - 1))\n"
+        "    fi\n"
+        '    printf \'%s\\n\' "$((_i + 1))" >"${invocation_index}"\n'
+        "    printf '%s\\n' \"${invocation_list[_pick]}\"\n"
         "    return 0\n"
         "  fi\n"
         "  return 0\n"

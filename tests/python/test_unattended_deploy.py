@@ -2444,7 +2444,9 @@ def test_apply_units_does_not_reload_systemd_on_every_enable() -> None:
     start = helper.index("apply_units() {")
     end = helper.index("\nconfirm_running() {")
     block = helper[start:end]
-    assert "systemctl daemon-reload" in block
+    apply_block = helper[start : helper.index("\n# report_nginx_not_staying_up")]
+    assert apply_block.count("systemctl daemon-reload") == 2
+    assert apply_block.rstrip().endswith("systemctl daemon-reload\n}")
     for line in block.splitlines():
         stripped = line.strip()
         if (
@@ -2523,7 +2525,10 @@ def test_confirm_running_stops_polling_when_the_budget_runs_out(tmp_path: Path) 
     assert set(sleeps) == {"0.2"}
 
 
-@pytest.mark.parametrize("budget", ["0", "1", "08", "09", "090", "9", "91", "1.5", "abc"])
+@pytest.mark.parametrize(
+    "budget",
+    ["0", "1", "08", "09", "090", "9", "91", "100", "1.5", "abc", "18446744073709551646"],
+)
 def test_confirm_running_rejects_a_budget_outside_10_to_90(tmp_path: Path, budget: str) -> None:
     result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], budget=budget)
     assert result.returncode == 2

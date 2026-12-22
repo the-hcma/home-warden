@@ -22,6 +22,7 @@ readonly frozen_ledger_file="/usr/local/etc/home-warden-deploy-frozen"
 readonly deploy_lock_file="/usr/local/etc/home-warden-deploy.lock"
 readonly nginx_activation_file="/usr/local/etc/home-warden-nginx-activation"
 readonly protected_environment_dir="/usr/local/etc/home-warden/environment"
+readonly web_activation_file="/usr/local/etc/home-warden-web-activation"
 
 usage() {
   echo "Usage: setup-service-apply" >&2
@@ -2848,6 +2849,7 @@ apply_units() {
   local invocation_id=""
   local on_deploy_changed=0
   local running_commit=""
+  local web_restart_needed=0
 
   if systemctl list-unit-files nginx.service >/dev/null 2>&1; then
     systemctl disable --now nginx.service --no-reload 2>/dev/null || true
@@ -2855,7 +2857,8 @@ apply_units() {
   fi
 
   # enable, disable, and mask reload the manager unless --no-reload is set.
-  # One explicit reload after the unit files are installed is enough.
+  # Reload once after the unit files are installed, and once more after the
+  # enable and disable calls, so the live dependency graph matches the disk.
   systemctl daemon-reload
   systemctl reset-failed home-warden-nginx.service home-warden-nginx.socket 2>/dev/null || true
   if flag ipv6_socket_dropins_changed; then
@@ -2907,9 +2910,23 @@ apply_units() {
     systemctl enable home-warden.service --no-reload
     # A retry after a failed apply can see the new unit already installed.
     # Restart then too, or the previous process keeps the old unit and environment.
+    # A standalone on-deploy can record the new commit before this helper runs,
+    # so the web stamp is what proves this process was started for that commit.
+    web_restart_needed=0
     if ((web_ui_files_changed)) || ((resume_pending_activation)) || flag on_deploy_changed ||
       ! systemctl is-active --quiet home-warden.service; then
+      web_restart_needed=1
+    fi
+    installed_commit="$(
+      hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true
+    )"
+    invocation_id="$(systemctl show --property=InvocationID --value home-warden.service 2>/dev/null || true)"
+    if ! hw_deploy_nginx_activation_matches "${web_activation_file}" "${installed_commit}" "${invocation_id}"; then
+      web_restart_needed=1
+    fi
+    if ((web_restart_needed)); then
       systemctl restart home-warden.service
+      write_web_activation_stamp
     fi
   elif systemctl is-enabled --quiet home-warden.service 2>/dev/null ||
     systemctl is-active --quiet home-warden.service 2>/dev/null; then
@@ -2945,6 +2962,7 @@ apply_units() {
   else
     systemctl start home-warden-nginx.service
   fi
+  systemctl daemon-reload
 }
 
 # report_nginx_not_staying_up <state> <initial-restarts> <restarts> — print the
@@ -2966,10 +2984,11 @@ report_nginx_not_staying_up() {
 # invocation returns on the first check. Any other invocation is Type=simple:
 # systemd reports active before nginx has finished loading, and a crash is
 # restarted after RestartSec=5. Poll every 0.2s until that new invocation has
-# stayed up for 10 seconds. CONFIRM_RUNNING_BUDGET_SEC (default 30, from 10 to
-# 90) limits how long confirm waits for that settle to start. Once the new
-# invocation is active, the settle finishes even if the budget has elapsed.
-# An inactive, failed, or restarted unit fails at once.
+# stayed up for 10 seconds. A different InvocationID restarts that settle.
+# CONFIRM_RUNNING_BUDGET_SEC (default 30, from 10 to 90) limits how long
+# confirm waits for that settle to start. Once the new invocation is active,
+# the settle finishes even if the budget has elapsed. An inactive, failed, or
+# restarted unit fails at once.
 confirm_running() {
   local expected_ids=""
   local initial_restarts=""
@@ -2977,6 +2996,7 @@ confirm_running() {
   local main_pid=""
   local restarts=""
   local running_ids=""
+  local settle_invocation=""
   local settle_started=-1
   local stamped_invocation=""
   local start_seconds=0
@@ -2985,7 +3005,7 @@ confirm_running() {
   local -r poll_interval_seconds="0.2"
   local -r settle_seconds=10
 
-  if [[ ! "${budget_seconds}" =~ ^(0|[1-9][0-9]*)$ ]] ||
+  if [[ ! "${budget_seconds}" =~ ^[1-9][0-9]?$ ]] ||
     ((budget_seconds < settle_seconds || budget_seconds > 90)); then
     echo "setup-service-apply: CONFIRM_RUNNING_BUDGET_SEC must be a whole number from 10 to 90" >&2
     exit 2
@@ -3015,15 +3035,19 @@ confirm_running() {
         if [[ "${running_ids}" == "${expected_ids}" ]]; then
           invocation="$(systemctl show --property=InvocationID --value home-warden-nginx.service 2>/dev/null || true)"
           if [[ -n "${stamped_invocation}" && "${invocation}" == "${stamped_invocation}" ]]; then
-            write_nginx_activation_stamp
+            write_nginx_activation_stamp "${invocation}"
             echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
             return 0
+          fi
+          if [[ "${invocation}" != "${settle_invocation}" ]]; then
+            settle_started=-1
+            settle_invocation="${invocation}"
           fi
           if ((settle_started < 0)); then
             settle_started="${SECONDS}"
           fi
           if ((SECONDS - settle_started >= settle_seconds)); then
-            write_nginx_activation_stamp
+            write_nginx_activation_stamp "${invocation}"
             echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
             return 0
           fi
@@ -3048,17 +3072,20 @@ confirm_running() {
   done
 }
 
-# write_nginx_activation_stamp — record the commit and InvocationID of the
-# nginx process this apply just confirmed. The next unchanged deploy skips the
-# restart only when that stamp still matches the running invocation.
+# write_nginx_activation_stamp <invocation> — record the commit and the
+# InvocationID this apply just confirmed. The next unchanged deploy skips the
+# restart only when that stamp still matches the running invocation. A
+# replacement between the confirm and this write is refused.
 write_nginx_activation_stamp() {
+  local -r expected_invocation="${1:-}"
   local commit=""
   local invocation=""
   local tmp=""
 
   commit="$(hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true)"
   invocation="$(systemctl show --property=InvocationID --value home-warden-nginx.service 2>/dev/null || true)"
-  if [[ -z "${commit}" || -z "${invocation}" || "${invocation}" == "0" ]]; then
+  if [[ -z "${commit}" || -z "${expected_invocation}" || "${expected_invocation}" == "0" ||
+    "${invocation}" != "${expected_invocation}" ]]; then
     echo "setup-service-apply: could not record the nginx activation stamp" >&2
     exit 1
   fi
@@ -3066,6 +3093,27 @@ write_nginx_activation_stamp() {
   tmp="$(mktemp)"
   printf 'commit=%s\ninvocation=%s\n' "${commit}" "${invocation}" >"${tmp}"
   install -o root -g root -m 644 "${tmp}" "${nginx_activation_file}"
+  rm -f -- "${tmp}"
+}
+
+# write_web_activation_stamp — record the commit and InvocationID of the web
+# UI process this apply just restarted. The next unchanged deploy skips the
+# restart only when that stamp still matches the running invocation.
+write_web_activation_stamp() {
+  local commit=""
+  local invocation=""
+  local tmp=""
+
+  commit="$(hw_deploy_environment_value /etc/systemd/system/home-warden-nginx.service DEPLOYED_COMMIT || true)"
+  invocation="$(systemctl show --property=InvocationID --value home-warden.service 2>/dev/null || true)"
+  if [[ -z "${commit}" || -z "${invocation}" || "${invocation}" == "0" ]]; then
+    echo "setup-service-apply: could not record the web UI activation stamp" >&2
+    exit 1
+  fi
+  install -d -o root -g root -m 755 "$(dirname "${web_activation_file}")"
+  tmp="$(mktemp)"
+  printf 'commit=%s\ninvocation=%s\n' "${commit}" "${invocation}" >"${tmp}"
+  install -o root -g root -m 644 "${tmp}" "${web_activation_file}"
   rm -f -- "${tmp}"
 }
 
