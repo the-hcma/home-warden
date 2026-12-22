@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from http import HTTPStatus
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.catalog_health_settings import enforce_host_guard
+from app.catalog_health_settings import enforce_host_guard, infra_alert_env_override
 from app.infra_alert_config import InfraAlertStorageError, load_infra_alert_to_strict, save_infra_alert_to
 from app.mail_identity import is_bare_from_address
 
@@ -50,11 +49,6 @@ def put_infra_health_settings(body: InfraHealthSettingsIn) -> InfraHealthSetting
     return _settings_out(saved)
 
 
-def _environment_alert_to() -> str | None:
-    value = (os.environ.get("INFRA_HEALTH_ALERT_TO") or "").strip()
-    return value or None
-
-
 def _require_host_guard(caller: str) -> None:
     if not enforce_host_guard(caller):
         raise HTTPException(
@@ -66,7 +60,7 @@ def _require_host_guard(caller: str) -> None:
 def _settings_out(saved: str | None) -> InfraHealthSettingsOut:
     # One snapshot: a second read of config.toml could observe a concurrent save and
     # make the saved address disagree with the effective one.
-    override = _environment_alert_to()
+    override = infra_alert_env_override()
     return InfraHealthSettingsOut(
         alert_to=saved or "",
         effective_alert_to=override if override is not None else (saved or ""),

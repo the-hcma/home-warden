@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ def test_a_saved_recipient_is_used_when_the_environment_is_unset(
     config_dir = tmp_path / "home-warden"
     config_dir.mkdir()
     monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     save_infra_alert_to("ops@example.com", config_dir / "config.toml")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     assert load_infra_alert_to(config_dir / "config.toml") == "ops@example.com"
@@ -34,6 +36,7 @@ def test_a_blank_environment_value_falls_through_to_the_saved_recipient(
     config_dir = tmp_path / "home-warden"
     config_dir.mkdir()
     save_infra_alert_to("ops@example.com", config_dir / "config.toml")
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("INFRA_HEALTH_ALERT_TO", "   ")
     assert infra_alert_to() == "ops@example.com"
@@ -45,9 +48,33 @@ def test_a_non_empty_environment_value_overrides_the_saved_recipient(
     config_dir = tmp_path / "home-warden"
     config_dir.mkdir()
     save_infra_alert_to("saved@example.com", config_dir / "config.toml")
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("INFRA_HEALTH_ALERT_TO", "env@example.com")
     assert infra_alert_to() == "env@example.com"
+
+
+def test_the_timer_env_file_supplies_the_override_without_loading_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "xdg" / "home-warden"
+    config_dir.mkdir(parents=True)
+    save_infra_alert_to("saved@example.com", config_dir / "config.toml")
+    env_dir = tmp_path / ".config"
+    env_dir.mkdir()
+    env_file = env_dir / "home-warden-infra-health.env"
+    env_file.write_text("CATALOG_HEALTH_TIMEOUT_SEC=60\nINFRA_HEALTH_ALERT_TO=env@example.com\n")
+    monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    timeout_before = os.environ.get("CATALOG_HEALTH_TIMEOUT_SEC")
+    assert infra_alert_to() == "env@example.com"
+    assert os.environ.get("CATALOG_HEALTH_TIMEOUT_SEC") == timeout_before
+    monkeypatch.setenv("INFRA_HEALTH_ALERT_TO", "process@example.com")
+    assert infra_alert_to() == "process@example.com"
+    monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    env_file.write_text("INFRA_HEALTH_ALERT_TO=\n")
+    assert infra_alert_to() == "saved@example.com"
 
 
 def test_saving_the_recipient_keeps_smtp_and_other_config(tmp_path: Path) -> None:

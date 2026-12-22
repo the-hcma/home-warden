@@ -276,6 +276,23 @@ def home_repo_dir() -> Path:
     return Path(os.environ.get("HOME_REPO_DIR") or str(Path.home() / "home"))
 
 
+def infra_alert_env_override() -> str | None:
+    """Non-empty `INFRA_HEALTH_ALERT_TO` from this process, else from the timer's env file.
+
+    The web unit does not load `~/.config/home-warden-infra-health.env`, because that file also sets probe
+    timeouts. Settings and a manual check still read this one key, the same way `heal_alert_to` reads the
+    catalog-heal file, and a blank value falls through.
+    """
+    env = (os.environ.get("INFRA_HEALTH_ALERT_TO") or "").strip()
+    if env:
+        return env
+    file_value = _env_file_value(
+        Path.home() / ".config" / "home-warden-infra-health.env",
+        "INFRA_HEALTH_ALERT_TO",
+    )
+    return (file_value or "").strip() or None
+
+
 def infra_alert_resend_seconds() -> float:
     """How often an ongoing infrastructure failure re-alerts (`INFRA_HEALTH_RESEND_SEC`, default 6 hours)."""
     return float(os.environ.get("INFRA_HEALTH_RESEND_SEC", str(6 * 3600)))
@@ -284,13 +301,13 @@ def infra_alert_resend_seconds() -> float:
 def infra_alert_to() -> str | None:
     """Operator address the infrastructure check emails; no default, as for `heal_alert_to`.
 
-    A non-empty `INFRA_HEALTH_ALERT_TO` wins, so a host that already set that variable keeps it.
+    A non-empty process value or the timer env file wins, so a host that already set that variable keeps it.
     A blank value falls through to `[infra_health] alert_to` in `config.toml`, which Settings can change
     without editing the unit environment.
     """
-    env = (os.environ.get("INFRA_HEALTH_ALERT_TO") or "").strip()
-    if env:
-        return env
+    override = infra_alert_env_override()
+    if override:
+        return override
     return load_infra_alert_to()
 
 

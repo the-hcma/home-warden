@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -42,6 +43,7 @@ def test_infra_health_settings_routes_require_session(method: str, path: str, pa
 
 def test_get_effective_recipient_uses_the_loaded_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     config = tmp_path / "config.toml"
     save_infra_alert_to("ops@example.com", config)
     client = make_client()
@@ -61,6 +63,7 @@ def test_get_effective_recipient_uses_the_loaded_snapshot(tmp_path: Path, monkey
 
 def test_get_reports_no_recipient_when_nothing_is_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     client = make_client()
     with (
         patch("app.api.infra_health_settings_routes.enforce_host_guard", return_value=True),
@@ -73,6 +76,7 @@ def test_get_reports_no_recipient_when_nothing_is_saved(tmp_path: Path, monkeypa
 
 def test_put_saves_the_recipient_and_get_returns_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     config = tmp_path / "config.toml"
     client = make_client()
     with (
@@ -90,6 +94,7 @@ def test_put_saves_the_recipient_and_get_returns_it(tmp_path: Path, monkeypatch:
 
 def test_put_clears_the_saved_recipient(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     config = tmp_path / "config.toml"
     save_infra_alert_to("ops@example.com", config)
     client = make_client()
@@ -142,6 +147,32 @@ def test_get_reports_an_unreadable_config(tmp_path: Path) -> None:
         response = client.get("/settings/infra-health")
     assert response.status_code == 500
     assert "unknown" in response.json()["detail"]
+
+
+def test_get_reports_the_timer_env_file_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = tmp_path / "config.toml"
+    save_infra_alert_to("saved@example.com", config)
+    env_dir = tmp_path / ".config"
+    env_dir.mkdir()
+    (env_dir / "home-warden-infra-health.env").write_text(
+        "CATALOG_HEALTH_TIMEOUT_SEC=60\nINFRA_HEALTH_ALERT_TO=env@example.com\n"
+    )
+    timeout_before = os.environ.get("CATALOG_HEALTH_TIMEOUT_SEC")
+    client = make_client()
+    with (
+        patch("app.api.infra_health_settings_routes.enforce_host_guard", return_value=True),
+        patch("app.infra_alert_config.config_path", return_value=config),
+    ):
+        response = client.get("/settings/infra-health")
+    assert response.status_code == 200
+    assert response.json() == {
+        "alert_to": "saved@example.com",
+        "effective_alert_to": "env@example.com",
+        "environment_overrides": True,
+    }
+    assert os.environ.get("CATALOG_HEALTH_TIMEOUT_SEC") == timeout_before
 
 
 def test_get_shows_when_the_environment_overrides_the_saved_recipient(
