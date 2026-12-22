@@ -2984,7 +2984,8 @@ confirm_running() {
   local -r poll_interval_seconds="0.2"
   local -r settle_seconds=10
 
-  if [[ ! "${budget_seconds}" =~ ^[0-9]+$ ]] || ((budget_seconds < settle_seconds || budget_seconds > 90)); then
+  if [[ ! "${budget_seconds}" =~ ^(0|[1-9][0-9]*)$ ]] ||
+    ((budget_seconds < settle_seconds || budget_seconds > 90)); then
     echo "setup-service-apply: CONFIRM_RUNNING_BUDGET_SEC must be a whole number from 10 to 90" >&2
     exit 2
   fi
