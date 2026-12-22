@@ -61,6 +61,8 @@ def test_confirm_running_accepts_a_new_invocation_when_the_budget_equals_the_set
     assert "home-warden-nginx.service is up" in result.stdout
     assert sleeps
     assert set(sleeps) == {"0.2"}
+    elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
+    assert elapsed >= 10
 
 
 def test_confirm_running_finishes_the_settle_after_activation_uses_the_budget(tmp_path: Path) -> None:
@@ -69,6 +71,8 @@ def test_confirm_running_finishes_the_settle_after_activation_uses_the_budget(tm
     assert "home-warden-nginx.service is up" in result.stdout
     assert sleeps
     assert set(sleeps) == {"0.2"}
+    elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
+    assert elapsed >= 10
 
 
 def test_removing_a_shared_optional_environment_file_marks_the_web_ui(tmp_path: Path) -> None:
@@ -158,7 +162,9 @@ def _confirm_running(
         "  return 0\n"
         "}\n"
         f"{helper[start:end]}\n"
+        "confirm_seconds=\"${SECONDS}\"\n"
         "confirm_running\n"
+        "printf 'elapsed=%s\\n' \"$((SECONDS - confirm_seconds))\"\n"
     )
     runner.chmod(0o755)
     result = subprocess.run([str(runner)], capture_output=True, text=True, timeout=5)

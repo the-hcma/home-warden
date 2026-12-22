@@ -2429,7 +2429,9 @@ def _confirm_running(
         "  return 0\n"
         "}\n"
         f"{helper[start:end]}\n"
+        "confirm_seconds=\"${SECONDS}\"\n"
         "confirm_running\n"
+        "printf 'elapsed=%s\\n' \"$((SECONDS - confirm_seconds))\"\n"
     )
     runner.chmod(0o755)
     result = subprocess.run([str(runner)], capture_output=True, text=True, timeout=5)
@@ -2474,6 +2476,8 @@ def test_confirm_running_waits_for_a_new_invocation_to_stay_up(tmp_path: Path) -
     assert "home-warden-nginx.service is up" in result.stdout
     assert sleeps
     assert set(sleeps) == {"0.2"}
+    elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
+    assert elapsed >= 10
 
 
 def test_confirm_running_polls_while_nginx_is_activating_and_then_accepts_it(tmp_path: Path) -> None:
