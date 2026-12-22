@@ -69,8 +69,8 @@ jobs:
     runs-on: ubuntu-latest
     # The work is ~15s, but the apt step below sits on a mirror that is sometimes slow: .github/ci/apt-install retries it
     # inside a 300s budget (a 20s `apt-get update` cap failed with exit 124 in the merge queue, #201), so the job and the
-    # step get that budget plus the work, and stay bounded; the shellcheck step adds its own 8 minutes for the pinned download, so the job keeps margin above its three bounded steps (7 + 8 + 2).
-    timeout-minutes: 20
+    # step get that budget plus the work, and stay bounded; the shellcheck step adds its own 12 minutes for the pinned download (its worst case is about 10), so the job keeps margin above its three bounded steps (7 + 12 + 2).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -98,8 +98,9 @@ jobs:
           nginx -t -c "$PWD/nginx/nginx.conf"
 
       - name: shellcheck
-        # The canonical wrapper downloads the pinned shellcheck: worst case 3 attempts x 120s plus backoff (about 6 minutes).
-        timeout-minutes: 8
+        # The canonical wrapper downloads the pinned shellcheck: worst case 3 transfers of at most 120s plus 2 waits of up to
+        # 120s (Retry-After or backoff), about 10 minutes; the step limit leaves it room to print its own error.
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           .github/ci/shellcheck
