@@ -10,6 +10,7 @@ Kinds: `cert-file`, `disk`, `file-fresh`, `raid-scrub`, `unit`, `units-failed`, 
 from __future__ import annotations
 
 import calendar
+import math
 import os
 import re
 import shutil
@@ -201,7 +202,7 @@ def _parse_check(entry: object) -> CheckSpec:
     if not valid_check_id(check_id) or not isinstance(check_id, str):
         raise ValueError(f"invalid check id {check_id!r}")
     kind = entry.get("kind")
-    if kind not in CHECK_KINDS:
+    if not isinstance(kind, str) or kind not in CHECK_KINDS:
         raise ValueError(f"check {check_id!r}: kind must be one of {', '.join(sorted(CHECK_KINDS))}")
     settings = {str(k): v for k, v in entry.items() if k not in ("id", "kind")}
     _validate_settings(check_id, str(kind), settings)
@@ -210,7 +211,7 @@ def _parse_check(entry: object) -> CheckSpec:
 
 def _positive(entry: dict[str, object], key: str) -> float:
     value = entry.get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{key} must be a positive number")
     return float(value)
 
@@ -225,23 +226,29 @@ def _raid_scrub(spec: CheckSpec, runner: Callable[..., subprocess.CompletedProce
         return ReportedCheck(spec.check_id, f"{mdstat} names no array", "fail")
     mismatch = Path("/sys/block")
     bad: list[str] = []
+    unread = 0
     try:
         arrays = sorted(p for p in mismatch.iterdir() if p.name.startswith("md"))
-    except OSError:
-        arrays = []
+    except OSError as exc:
+        return ReportedCheck(spec.check_id, f"cannot list RAID arrays: {exc.strerror or type(exc).__name__}", "skip")
+    if not arrays:
+        return ReportedCheck(spec.check_id, f"{mdstat} names an array but sysfs lists none", "skip")
     for array in arrays:
         counter = array / "md" / "mismatch_cnt"
         try:
             count = int(counter.read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
+            unread += 1
             continue
         if count:
             bad.append(f"{array.name} mismatch_cnt={count}")
-    if "recovery" in text or "resync" in text:
-        return ReportedCheck(spec.check_id, "a scrub is running", "ok")
+    del runner
     if bad:
         return ReportedCheck(spec.check_id, "; ".join(bad), "fail")
-    del runner
+    if unread:
+        return ReportedCheck(spec.check_id, f"{unread} array counter(s) could not be read", "skip")
+    if "recovery" in text or "resync" in text:
+        return ReportedCheck(spec.check_id, "a scrub is running", "ok")
     return ReportedCheck(spec.check_id, "no array reports a mismatch", "ok")
 
 
@@ -286,7 +293,7 @@ def _size(value: int) -> str:
 
 def _systemctl_show(unit: str, scope: str, runner: Callable[..., subprocess.CompletedProcess[str]]) -> dict[str, str]:
     proc = runner(
-        [*_scope_args(scope), "show", unit, "--property=ActiveState,LastTriggerUSec,Result,UnitFileState"],
+        [*_scope_args(scope), "show", "--property=ActiveState,LastTriggerUSec,Result,UnitFileState", "--", unit],
         timeout=COMMAND_TIMEOUT,
     )
     if proc.returncode != 0:
@@ -329,6 +336,8 @@ def _unit(spec: CheckSpec, now: float, runner: Callable[..., subprocess.Complete
     values = _systemctl_show(unit, scope, runner)
     active = values.get("ActiveState", "")
     if unit.endswith(".timer"):
+        if active not in ("active", "reloading"):
+            return ReportedCheck(spec.check_id, f"{unit} is {active or 'unknown'}", "fail")
         max_age = _positive(spec.settings, "max_age_sec")
         stamp = values.get("LastTriggerUSec", "")
         triggered = _systemd_time(stamp)
@@ -377,12 +386,16 @@ def _ups(spec: CheckSpec, runner: Callable[..., subprocess.CompletedProcess[str]
             key, _, value = line.partition(":")
             values[key.strip()] = value.strip()
     status = values.get("ups.status", "")
+    if not status:
+        return ReportedCheck(spec.check_id, f"{name} reported no UPS status", "fail")
     charge_text = values.get("battery.charge", "")
     try:
         charge = float(charge_text)
     except ValueError:
         return ReportedCheck(spec.check_id, f"{name} reported no battery charge", "fail")
-    detail = f"{name} {status or 'unknown'} at {charge:.0f}%"
+    if not math.isfinite(charge):
+        return ReportedCheck(spec.check_id, f"{name} reported no battery charge", "fail")
+    detail = f"{name} {status} at {charge:.0f}%"
     if "OB" in status.split() or "LB" in status.split():
         return ReportedCheck(spec.check_id, detail, "fail")
     if charge < min_charge:
@@ -427,14 +440,21 @@ def _validate_settings(check_id: str, kind: str, settings: dict[str, object]) ->
                 _bytes(settings, "min_free_bytes")
             if "min_free_percent" in settings:
                 percent = settings["min_free_percent"]
-                if isinstance(percent, bool) or not isinstance(percent, (int, float)) or not 0 < float(percent) <= 100:
+                if (
+                    isinstance(percent, bool)
+                    or not isinstance(percent, (int, float))
+                    or not math.isfinite(percent)
+                    or not 0 < float(percent) <= 100
+                ):
                     raise ValueError("min_free_percent must be between 0 and 100")
         elif kind == "file-fresh":
             _text(settings, "path")
             _positive(settings, "max_age_sec")
             _bytes(settings, "min_size_bytes")
             if "glob" in settings:
-                _text(settings, "glob")
+                pattern = _text(settings, "glob")
+                if pattern.startswith("/") or ".." in Path(pattern).parts:
+                    raise ValueError("glob must be a relative pattern")
         elif kind == "units-failed":
             if _text(settings, "scope") not in SCOPES:
                 raise ValueError("scope must be user or system")

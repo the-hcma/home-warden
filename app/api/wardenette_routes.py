@@ -2,8 +2,8 @@
 
 Not behind the web UI's session: the sender is a machine. Its identity is the client certificate nginx verified, handed
 to the app by `app.state.wardenette_identity` (a callable from the request to a host name, or None). The default reads
-`X-SSL-Client-Verify` and `X-SSL-Client-DN` only from a loopback peer, and only when verify is SUCCESS. A request that
-did not come through that proxy names nobody, so the endpoint fails closed.
+`X-SSL-Client-Verify` and `X-SSL-Client-DN` only when `WARDENETTE_TRUST_PROXY_HEADERS=1`, the raw TCP peer is loopback,
+and verify is SUCCESS. A request that did not come through that proxy names nobody, so the endpoint fails closed.
 """
 
 from __future__ import annotations

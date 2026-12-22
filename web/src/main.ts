@@ -718,7 +718,9 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
 
   if (form.forwardClientCert) {
     service.forward_client_cert = true;
-  } else if (forUpdate) {
+  } else if (forUpdate && base?.forward_client_cert != null) {
+    // Only an editor that opened a service with this field may clear it: a snapshot without the field must not
+    // delete a value another operator saved since.
     service.forward_client_cert = null;
   } else {
     delete service.forward_client_cert;

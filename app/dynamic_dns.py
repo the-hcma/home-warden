@@ -140,6 +140,7 @@ class DynamicDnsNameResult:
     ipv6_source: str = ""
     # Added with #378: change times and how long a peer has been silent. Defaults keep older state files readable.
     changes: tuple[str, ...] = ()
+    peer_checked: bool = False
     peer_silent: bool = False
     peer_silent_since: str = ""
 
@@ -326,13 +327,20 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
                     ipv6=_json_str(item, "ipv6"),
                     ipv6_source=_json_str(item, "ipv6_source"),
                     changes=_json_str_tuple(item, "changes"),
+                    peer_checked=item.get("peer_checked") is True,
                     peer_silent=item.get("peer_silent") is True,
                     peer_silent_since=_json_str(item, "peer_silent_since"),
                 )
             )
     enabled = bool(data.get("enabled"))
+    # A file written before `adopted` existed counts as adopted only when it says the job was enabled. An explicit
+    # false stays false, including an enabled run that listed no names and never published.
+    if "adopted" in data:
+        adopted = data.get("adopted") is True
+    else:
+        adopted = enabled
     return DynamicDnsState(
-        adopted=data.get("adopted") is True or enabled,
+        adopted=adopted,
         alert_epoch=_json_float(data, "alert_epoch"),
         alerting=data.get("alerting") is True,
         checked_at=_json_str(data, "checked_at"),
@@ -878,10 +886,21 @@ def _finish(
         kept_key = ""
     checked_at = to_utc_iso(datetime.datetime.now(datetime.timezone.utc))
     adopted = bool(previous.adopted) if previous is not None else False
-    if previous is not None and previous.enabled:
+    # The unreadable-config placeholder is not a real name list, so it must not mark the job adopted.
+    if config.enabled and config.names and config.names != ("(unreadable-config)",):
         adopted = True
-    if config.enabled and config.names:
-        adopted = True
+    # A failed pass that recorded no name result must not erase flap history or a peer-silence start.
+    # An unreadable config still clears the per-name results: there is no current name list to keep them for.
+    reused = False
+    if (
+        not names
+        and previous is not None
+        and config.enabled
+        and previous.names
+        and config.names != ("(unreadable-config)",)
+    ):
+        names = previous.names
+        reused = True
     state = _state(
         config,
         adopted=adopted,
@@ -891,7 +910,7 @@ def _finish(
         ipv4=ipv4,
         ipv6=ipv6,
         ipv6_note=ipv6_note,
-        names=_with_watch_history(names, previous, checked_at),
+        names=_with_watch_history(names, previous, checked_at, count_updates=not reused),
         error=error,
         ok=ok,
         pending_recovery=pending_recovery,
@@ -1351,6 +1370,7 @@ def _sync_name(
             aaaa="skipped",
             detail=detail,
             name=name,
+            peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
             peer_silent=bool(target.peer and target.wants_aaaa and not target.fault),
         )
     aaaa_result = sync_dns_address_set(
@@ -1375,6 +1395,7 @@ def _sync_name(
         name=name,
         ipv6=target.ipv6,
         ipv6_source=target.source,
+        peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
     )
 
 
@@ -1450,6 +1471,7 @@ def _unchanged_result(target: _Target) -> DynamicDnsNameResult:
         name=target.name,
         ipv6=target.ipv6,
         ipv6_source=target.source,
+        peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
         peer_silent=bool(target.peer and target.wants_aaaa and not target.ipv6 and not target.fault),
     )
 
@@ -1467,7 +1489,11 @@ def _uses_host_ipv6(targets: tuple[_Target, ...]) -> bool:
 
 
 def _with_watch_history(
-    names: tuple[DynamicDnsNameResult, ...], previous: DynamicDnsState | None, checked_at: str
+    names: tuple[DynamicDnsNameResult, ...],
+    previous: DynamicDnsState | None,
+    checked_at: str,
+    *,
+    count_updates: bool = True,
 ) -> tuple[DynamicDnsNameResult, ...]:
     """Carry each name's recent change times and peer-silence start into this check's result."""
     prior = {item.name: item for item in previous.names} if previous is not None else {}
@@ -1476,7 +1502,10 @@ def _with_watch_history(
     for item in names:
         old = prior.get(item.name)
         changes = list(old.changes) if old is not None else []
-        if item.a == "updated" or item.aaaa == "updated":
+        # Each family update is its own record change, so an A and an AAAA update in one run count as two.
+        if count_updates and item.a == "updated":
+            changes.append(checked_at)
+        if count_updates and item.aaaa == "updated":
             changes.append(checked_at)
         if now is not None:
             kept_changes: list[str] = []
@@ -1485,10 +1514,25 @@ def _with_watch_history(
                 if parsed is not None and now - parsed <= HISTORY_KEEP_SEC:
                     kept_changes.append(stamp)
             changes = kept_changes
+        checked = item.peer_checked
+        silent = item.peer_silent
         silent_since = ""
-        if item.peer_silent:
+        if not checked and old is not None:
+            # A probe that could not run is not an answer. Keep the last probe's silence clock.
+            checked = old.peer_checked
+            silent = old.peer_silent
+            silent_since = old.peer_silent_since
+        elif silent:
             silent_since = old.peer_silent_since if old is not None and old.peer_silent_since else checked_at
-        kept.append(replace(item, changes=tuple(changes), peer_silent_since=silent_since))
+        kept.append(
+            replace(
+                item,
+                changes=tuple(changes),
+                peer_checked=checked,
+                peer_silent=silent,
+                peer_silent_since=silent_since,
+            )
+        )
     return tuple(kept)
 
 
@@ -1513,6 +1557,7 @@ def _write_state(path: Path, state: DynamicDnsState) -> None:
                 "ipv6": item.ipv6,
                 "ipv6_source": item.ipv6_source,
                 "name": item.name,
+                "peer_checked": item.peer_checked,
                 "peer_silent": item.peer_silent,
                 "peer_silent_since": item.peer_silent_since,
             }

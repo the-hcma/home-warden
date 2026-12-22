@@ -44,6 +44,7 @@ from app.catalog_health_settings import scratch_dir
 from app.dynamic_dns import (
     FAMILIES_A,
     FAMILIES_AAAA,
+    HISTORY_KEEP_SEC,
     DynamicDnsConfig,
     DynamicDnsState,
     DynamicDnsStorageError,
@@ -258,7 +259,8 @@ def _freshness(state: DynamicDnsState, now: float) -> InfraResult:
 
 
 def _flap(item_changes: tuple[str, ...], now: float) -> tuple[str, str]:
-    window = _env_seconds("DYNAMIC_DNS_FLAP_WINDOW_SEC", DEFAULT_FLAP_WINDOW_SEC)
+    # The state file keeps two hours of change times, so a longer window would silently undercount.
+    window = min(_env_seconds("DYNAMIC_DNS_FLAP_WINDOW_SEC", DEFAULT_FLAP_WINDOW_SEC), HISTORY_KEEP_SEC)
     limit = int(_env_seconds("DYNAMIC_DNS_FLAP_CHANGES", float(DEFAULT_FLAP_CHANGES)))
     recent = 0
     for stamp in item_changes:
@@ -278,10 +280,12 @@ def _last_result(state: DynamicDnsState) -> InfraResult:
     )
 
 
-def _peer(config: DynamicDnsConfig, item_name: str, silent: bool, since: str, now: float) -> InfraResult:
+def _peer(config: DynamicDnsConfig, item_name: str, checked: bool, silent: bool, since: str, now: float) -> InfraResult:
     address = f"{item_name} peer"
     if not config.options_for(item_name).ipv6_peer:
         return InfraResult(address, "this name does not follow a peer", ROLE_DYNAMIC_DNS, "skip")
+    if not checked:
+        return InfraResult(address, "the last check did not probe this peer", ROLE_DYNAMIC_DNS, "skip")
     if not silent:
         return InfraResult(address, "the peer answered the last probe", ROLE_DYNAMIC_DNS, "ok")
     limit = _env_seconds("DYNAMIC_DNS_PEER_SILENT_SEC", DEFAULT_PEER_SILENT_SEC)
@@ -318,7 +322,7 @@ def _peer_and_flap(config: DynamicDnsConfig, state: DynamicDnsState, now: float)
             continue
         status, detail = _flap(item.changes, now)
         rows.append(InfraResult(f"{name} flap", detail, ROLE_DYNAMIC_DNS, status))
-        rows.append(_peer(config, name, item.peer_silent, item.peer_silent_since, now))
+        rows.append(_peer(config, name, item.peer_checked, item.peer_silent, item.peer_silent_since, now))
     return rows
 
 

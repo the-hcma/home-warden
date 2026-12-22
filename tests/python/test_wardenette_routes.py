@@ -57,6 +57,27 @@ def test_a_header_naming_a_host_is_not_an_identity() -> None:
     assert not _stored().exists()
 
 
+def test_trusted_loopback_headers_identify_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WARDENETTE_TRUST_PROXY_HEADERS", "1")
+    app = create_app(session_secret="test-session-secret")
+
+    async def record_peer(scope, receive, send):  # type: ignore[no-untyped-def]
+        if scope["type"] == "http":
+            scope = dict(scope)
+            scope["warden_tcp_peer"] = ("127.0.0.1", 9)
+            scope["client"] = ("203.0.113.9", 9)
+        await app(scope, receive, send)
+
+    client = TestClient(record_peer, base_url="https://testserver")
+    resp = client.post(
+        "/api/v1/wardenette/report",
+        json=_body(),
+        headers={"X-SSL-Client-Verify": "SUCCESS", "X-SSL-Client-DN": "CN=wardenette-alpha"},
+    )
+    assert resp.status_code == 204
+    assert _stored().exists()
+
+
 def test_forwarded_headers_from_the_test_client_are_not_an_identity() -> None:
     resp = _client().post(
         "/api/v1/wardenette/report",

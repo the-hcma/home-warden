@@ -9,6 +9,7 @@ follows the HTTPS-only deployment story.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
@@ -105,7 +106,16 @@ def create_app(
 
 
 def _wardenette_identity_from_proxy(request: Request) -> str | None:
-    peer = request.client.host if request.client is not None else None
+    # Fail closed until the operator has reloaded nginx so every vhost overwrites or clears the certificate headers.
+    if os.environ.get("WARDENETTE_TRUST_PROXY_HEADERS") != "1":
+        return None
+    # uvicorn rewrites request.client from X-Forwarded-For. The TCP peer recorded before that rewrite is the one
+    # that must be loopback: nginx connects from 127.0.0.1, and a remote reporter's forwarded address is not.
+    recorded = request.scope.get("warden_tcp_peer")
+    if isinstance(recorded, (list, tuple)) and recorded and isinstance(recorded[0], str):
+        peer = recorded[0]
+    else:
+        peer = request.client.host if request.client is not None else None
     return identity_from_proxy(
         dn=request.headers.get(CLIENT_DN_HEADER),
         peer=peer,

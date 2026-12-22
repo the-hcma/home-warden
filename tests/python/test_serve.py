@@ -78,5 +78,6 @@ def test_main_trusts_forwarded_headers_only_from_the_backend_loopback_peer(
 
     main()
 
-    assert captured["proxy_headers"] is True
-    assert captured["forwarded_allow_ips"] == BACKEND_LOOPBACK_HOST == "127.0.0.1"
+    # Proxy headers are applied by the wrapper after the raw TCP peer is recorded, so uvicorn must not rewrite first.
+    assert captured["proxy_headers"] is False
+    assert BACKEND_LOOPBACK_HOST == "127.0.0.1"

@@ -605,6 +605,7 @@ def test_a_peer_silent_past_the_limit_fails(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["peer_checked"] = True
     state["names"][0]["peer_silent"] = True
     state["names"][0]["peer_silent_since"] = _iso(2 * 3600)
     path = tmp_path / "state.json"
@@ -624,6 +625,7 @@ def test_a_short_peer_silence_is_not_a_finding(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["peer_checked"] = True
     state["names"][0]["peer_silent"] = True
     state["names"][0]["peer_silent_since"] = _iso(600)
     path = tmp_path / "state.json"

@@ -11,6 +11,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import yaml
+
 from app.mail_identity import short_hostname
 from app.timefmt import to_utc_iso
 from app.wardenette_checks import clip_detail, load_checks, run_checks
@@ -32,7 +34,10 @@ def report(*, dry_run: bool = False) -> int:
     try:
         host = _host()
         path = _checks_path(host)
-        specs = load_checks(path) if path is not None else ()
+        try:
+            specs = load_checks(path) if path is not None else ()
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise _ConfigError(f"cannot read the check list: {exc}") from exc
         checks = run_checks(specs)
         interval = _interval()
         payload = {
@@ -64,6 +69,12 @@ def report(*, dry_run: bool = False) -> int:
 
 class _ConfigError(Exception):
     pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        return None
 
 
 class _SendError(Exception):
@@ -123,15 +134,20 @@ def _post(body: bytes) -> None:
         )
     if not url.startswith("https://"):
         raise _ConfigError("HOME_WARDENETTE_REPORT_URL must be an https URL")
-    context = ssl.create_default_context(cafile=ca or None)
     try:
+        context = ssl.create_default_context(cafile=ca or None)
         context.load_cert_chain(cert, key)
     except (OSError, ssl.SSLError) as exc:
-        raise _ConfigError(f"cannot load the report certificate: {exc}") from exc
+        raise _ConfigError(f"cannot load the report certificate or CA: {exc}") from exc
     request = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=context),
+        _NoRedirect,
+    )
     try:
         # The URL was required to be https above, so this cannot open a file: or custom scheme.
-        with urllib.request.urlopen(request, timeout=READ_TIMEOUT, context=context) as response:  # nosec B310
+        # Redirects are refused: urllib would turn the POST into a GET, and a later 204 would look like success.
+        with opener.open(request, timeout=READ_TIMEOUT) as response:
             if response.status != 204:
                 raise _SendError(f"home-warden answered {response.status}")
     except urllib.error.HTTPError as exc:

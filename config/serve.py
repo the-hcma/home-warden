@@ -10,13 +10,28 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import os
+from typing import Any, cast
 
 import uvicorn
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from app.api.app import create_app
 from app.home_warden_config import BACKEND_LOOPBACK_HOST
 
 DEFAULT_PORT = 8090
+
+
+class _RecordTcpPeer:
+    """Remember the TCP peer, then hand the request to the proxy-header middleware."""
+
+    def __init__(self, app: object) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, object], receive: object, send: object) -> None:
+        if scope.get("type") == "http":
+            scope = dict(scope)
+            scope["warden_tcp_peer"] = scope.get("client")
+        await self.app(scope, receive, send)  # type: ignore[operator]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -63,12 +78,16 @@ def main() -> None:
     # the only peer address a forwarded header can legitimately arrive
     # from -- trusting anything wider would let a non-nginx source on this
     # host spoof the header and bypass or hijack the per-IP throttle.
+    # Record the TCP peer before forwarded headers rewrite request.client. The report endpoint trusts certificate
+    # headers only from that raw loopback peer; the rewritten address is the remote reporter.
     uvicorn.run(
-        create_app(),
+        _RecordTcpPeer(
+            # uvicorn's and Starlette's ASGI types are structurally identical but nominally distinct.
+            ProxyHeadersMiddleware(cast(Any, create_app()), trusted_hosts=BACKEND_LOOPBACK_HOST)
+        ),
         host=host,
         port=port,
-        proxy_headers=True,
-        forwarded_allow_ips=BACKEND_LOOPBACK_HOST,
+        proxy_headers=False,
     )
 
 

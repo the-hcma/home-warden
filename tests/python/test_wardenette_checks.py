@@ -21,28 +21,47 @@ def _proc(stdout: str = "", returncode: int = 0, stderr: str = "") -> subprocess
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def test_a_non_finite_threshold_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "checks.yml",
+        "checks:\n  - id: fresh\n    kind: file-fresh\n    path: /data\n    max_age_sec: .nan\n    min_size_bytes: 1\n",
+    )
+    with pytest.raises(ValueError, match="positive number"):
+        load_checks(path)
+
+
+def test_a_list_kind_is_rejected(tmp_path: Path) -> None:
+    path = _write(tmp_path / "checks.yml", "checks:\n  - id: disk-data\n    kind: []\n    path: /data\n")
+    with pytest.raises(ValueError, match="kind must be one of"):
+        load_checks(path)
+
+
 def test_a_missing_threshold_is_rejected(tmp_path: Path) -> None:
     path = _write(tmp_path / "checks.yml", "checks:\n  - id: disk-data\n    kind: disk\n    path: /data\n")
     with pytest.raises(ValueError, match="min_free_bytes or min_free_percent"):
         load_checks(path)
 
 
-def test_disk_fails_below_the_declared_free_space(tmp_path: Path) -> None:
-    usage = os.statvfs(tmp_path)
-    free = usage.f_bavail * usage.f_frsize
+def _usage(free_blocks: int, total_blocks: int) -> os.statvfs_result:
+    return os.statvfs_result((1024, 1024, total_blocks, free_blocks, free_blocks, 0, 0, 0, 0, 255))
+
+
+def test_disk_fails_below_the_declared_free_space(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "statvfs", lambda _path: _usage(1, 100))
     path = _write(
         tmp_path / "checks.yml",
-        f"checks:\n  - id: disk-tmp\n    kind: disk\n    path: {tmp_path}\n    min_free_bytes: {free + 1}\n",
+        f"checks:\n  - id: disk-tmp\n    kind: disk\n    path: {tmp_path}\n    min_free_bytes: 2048\n",
     )
     result = run_checks(load_checks(path))[0]
     assert result.status == "fail"
     assert "free of" in result.detail
 
 
-def test_disk_passes_when_enough_space_is_free(tmp_path: Path) -> None:
+def test_disk_passes_when_enough_space_is_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "statvfs", lambda _path: _usage(50, 100))
     path = _write(
         tmp_path / "checks.yml",
-        f"checks:\n  - id: disk-tmp\n    kind: disk\n    path: {tmp_path}\n    min_free_percent: 0.1\n",
+        f"checks:\n  - id: disk-tmp\n    kind: disk\n    path: {tmp_path}\n    min_free_percent: 10\n",
     )
     assert run_checks(load_checks(path))[0].status == "ok"
 
