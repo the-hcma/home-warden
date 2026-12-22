@@ -19,18 +19,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    import yaml
-else:
-    try:
-        import yaml
-    except ImportError:  # reading a check list fails closed when PyYAML is absent; importing this module still works
-        yaml = None
 
 from app.infra_agreement import AgreementResult
+from app.wardenette_raid import raid_scrub
 from app.wardenette_report import MAX_CHECKS, MAX_DETAIL_CHARS, ReportedCheck, valid_check_id, valid_host
+from app.wardenette_yaml import load_yaml
 
 CHECK_KINDS = frozenset({"cert-file", "disk", "file-fresh", "raid-scrub", "unit", "units-failed", "ups"})
 CHECK_LISTS = "checks-valid"
@@ -47,7 +40,6 @@ _CHECK_KEYS = {
     "ups": frozenset({"id", "kind", "min_charge", "name"}),
 }
 _JOB_KEYS = frozenset({"command", "id", "on_calendar", "timeout", "user"})
-_MD_ARRAY = re.compile(r"^(md\d+)\s*:")
 
 _KIB = 1024
 _SECONDS_PER_DAY = 86400
@@ -89,7 +81,7 @@ def clip_detail(text: str) -> str:
 
 def load_checks(path: Path) -> tuple[CheckSpec, ...]:
     """The checks declared in `path`. Raises ValueError when the file is not a well-formed list."""
-    data = _load_yaml(path.read_text(encoding="utf-8"))
+    data = load_yaml(path.read_text(encoding="utf-8"))
     if data is None:
         return ()
     if not isinstance(data, dict):
@@ -203,42 +195,6 @@ def _file_fresh(spec: CheckSpec, now: float) -> ReportedCheck:
     return ReportedCheck(spec.check_id, detail, "ok")
 
 
-def _load_yaml(text: str) -> object:
-    """Parse checks.yml and reject a repeated mapping key, which PyYAML would otherwise keep only the last of."""
-    if yaml is None:
-        raise ValueError("PyYAML is required to read a check list")
-    parser = yaml
-
-    class _UniqueLoader(parser.SafeLoader):
-        pass
-
-    def construct_mapping(
-        loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
-    ) -> dict[object, object]:
-        mapping: dict[object, object] = {}
-        for key_node, value_node in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            if key in mapping:
-                raise ValueError(f"duplicate key {key!r}")
-            mapping[key] = loader.construct_object(value_node, deep=deep)
-        return mapping
-
-    _UniqueLoader.add_constructor(parser.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)
-    try:
-        return parser.load(text, Loader=_UniqueLoader)
-    except parser.YAMLError as exc:
-        raise ValueError(str(exc)) from exc
-
-
-def _mdstat_arrays(text: str) -> tuple[str, ...]:
-    names: list[str] = []
-    for line in text.splitlines():
-        match = _MD_ARRAY.match(line)
-        if match and match.group(1) not in names:
-            names.append(match.group(1))
-    return tuple(names)
-
-
 def _newest(path: Path, pattern: str) -> Path | None:
     if path.is_file():
         return path
@@ -280,47 +236,15 @@ def _positive(entry: dict[str, object], key: str) -> float:
     return number
 
 
-def _raid_scrub(spec: CheckSpec, runner: Callable[..., subprocess.CompletedProcess[str]]) -> ReportedCheck:
-    mdstat = Path(_text(spec.settings, "path"))
-    try:
-        text = mdstat.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return ReportedCheck(spec.check_id, f"cannot read {mdstat}: {exc.strerror or type(exc).__name__}", "fail")
-    named = _mdstat_arrays(text)
-    if not named:
-        return ReportedCheck(spec.check_id, f"{mdstat} names no array", "fail")
-    mismatch = Path("/sys/block")
-    bad: list[str] = []
-    unread = 0
-    try:
-        present = {p.name for p in mismatch.iterdir() if p.name.startswith("md")}
-    except OSError as exc:
-        return ReportedCheck(spec.check_id, f"cannot list RAID arrays: {exc.strerror or type(exc).__name__}", "skip")
-    arrays = [mismatch / name for name in named if name in present]
-    if not arrays:
-        return ReportedCheck(spec.check_id, f"{mdstat} names an array but sysfs lists none", "skip")
-    for array in arrays:
-        counter = array / "md" / "mismatch_cnt"
-        try:
-            count = int(counter.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            unread += 1
-            continue
-        if count:
-            bad.append(f"{array.name} mismatch_cnt={count}")
-    del runner
-    if bad:
-        return ReportedCheck(spec.check_id, "; ".join(bad), "fail")
-    if unread:
-        return ReportedCheck(spec.check_id, f"{unread} array counter(s) could not be read", "skip")
-    if _scrub_running(text):
-        return ReportedCheck(spec.check_id, "a scrub is running", "ok")
-    return ReportedCheck(spec.check_id, "no array reports a mismatch", "ok")
-
-
 def _run(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
     # argv is built by this module from validated settings, never from a shell string.
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)  # nosec B603
+    # C locale keeps systemctl's weekday names in the form the timer parser expects.
+    env = os.environ.copy()
+    env["LANG"] = "C"
+    env["LC_ALL"] = "C"
+    return subprocess.run(  # nosec B603
+        argv, capture_output=True, text=True, timeout=timeout, check=False, env=env
+    )
 
 
 def _run_one(spec: CheckSpec, now: float, runner: Callable[..., subprocess.CompletedProcess[str]]) -> ReportedCheck:
@@ -336,7 +260,8 @@ def _run_one(spec: CheckSpec, now: float, runner: Callable[..., subprocess.Compl
         if spec.kind == "ups":
             return _ups(spec, runner)
         if spec.kind == "raid-scrub":
-            return _raid_scrub(spec, runner)
+            del runner
+            return raid_scrub(spec.check_id, Path(_text(spec.settings, "path")))
         if spec.kind == "cert-file":
             return _cert_file(spec, now, runner)
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
@@ -346,11 +271,6 @@ def _run_one(spec: CheckSpec, now: float, runner: Callable[..., subprocess.Compl
 
 def _scope_args(scope: str) -> list[str]:
     return ["systemctl", "--user"] if scope == "user" else ["systemctl"]
-
-
-def _scrub_running(text: str) -> bool:
-    """True only for a check (scrub). recovery and resync rebuild an array and are not a scrub."""
-    return any("check =" in line for line in text.splitlines())
 
 
 def _size(value: int) -> str:

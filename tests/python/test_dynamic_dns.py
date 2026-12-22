@@ -1169,7 +1169,41 @@ def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> 
     assert state.names[0].peer_checked is False
     assert state.names[0].peer_silent is True
     assert state.names[0].peer_silent_since == "2026-12-08T20:00:00Z"
+    assert state.names[0].peer_key == "192.0.2.32:0"
     assert alerts and "injected config error" in alerts[0]
+
+
+def test_a_run_that_does_not_probe_keeps_the_recorded_peer() -> None:
+    from app.dynamic_dns import _with_watch_history
+
+    previous = DynamicDnsState(
+        checked_at="2026-12-08T20:00:00Z",
+        enabled=True,
+        error="",
+        ipv4="192.0.2.10",
+        ipv6="",
+        ipv6_note="",
+        names=(
+            DynamicDnsNameResult(
+                a="unchanged",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                peer_checked=True,
+                peer_key="192.0.2.32:0",
+                peer_silent=True,
+                peer_silent_since="2026-12-08T20:00:00Z",
+            ),
+        ),
+        ok=True,
+        ttl=120,
+    )
+    current = (DynamicDnsNameResult(a="unchanged", aaaa="skipped", detail="", name="apex.example.com", peer_key=""),)
+    kept = _with_watch_history(current, previous, "2026-12-08T20:02:00Z")
+    assert kept[0].peer_key == "192.0.2.32:0"
+    assert kept[0].peer_silent is True
+    assert kept[0].peer_silent_since == "2026-12-08T20:00:00Z"
+    assert kept[0].peer_checked is False
 
 
 def test_cli_records_a_config_failure_only_when_the_job_was_already_enabled(

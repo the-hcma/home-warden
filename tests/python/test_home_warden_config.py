@@ -24,7 +24,6 @@ def test_build_web_ui_catalog_service_returns_none_when_fqdn_unset() -> None:
 def test_build_web_ui_catalog_service_returns_proxy_entry_when_fqdn_set() -> None:
     service = build_web_ui_catalog_service(HomeWardenConfig(fqdn="warden.example.com"))
     assert service == {
-        "forward_client_cert": True,
         "forward_client_ip": True,
         "forward_host_header": True,
         "kind": "proxy",
@@ -41,11 +40,11 @@ def test_build_web_ui_catalog_service_returns_proxy_entry_when_fqdn_set() -> Non
 
 def test_web_ui_vhost_requests_a_client_certificate_only_when_both_files_are_set() -> None:
     bare = build_web_ui_catalog_service(HomeWardenConfig(fqdn="warden.example.com"))
-    assert bare is not None and "client_cert" not in bare
+    assert bare is not None and "client_cert" not in bare and "forward_client_cert" not in bare
     half = build_web_ui_catalog_service(
         HomeWardenConfig(fqdn="warden.example.com", wardenette_client_ca="/etc/home-warden/client-ca.crt")
     )
-    assert half is not None and "client_cert" not in half
+    assert half is not None and "client_cert" not in half and "forward_client_cert" not in half
     both = build_web_ui_catalog_service(
         HomeWardenConfig(
             fqdn="warden.example.com",
@@ -54,6 +53,7 @@ def test_web_ui_vhost_requests_a_client_certificate_only_when_both_files_are_set
         )
     )
     assert both is not None
+    assert both["forward_client_cert"] is True
     assert both["client_cert"] == {
         "ca_bundle": "/etc/home-warden/client-ca.crt",
         "crl": "/etc/home-warden/client-ca.crl",

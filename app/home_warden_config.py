@@ -31,7 +31,6 @@ def build_web_ui_catalog_service(config: HomeWardenConfig) -> dict | None:
     if not fqdn:
         return None
     service: dict = {
-        "forward_client_cert": True,
         "forward_client_ip": True,
         "forward_host_header": True,
         "kind": "proxy",
@@ -48,7 +47,10 @@ def build_web_ui_catalog_service(config: HomeWardenConfig) -> dict | None:
     crl = config.wardenette_client_crl.strip()
     if ca and crl:
         # optional: the UI stays reachable without a certificate, and a reporter that presents one can verify.
+        # Certificate headers and the report hop token are forwarded only with this client-CA policy, because
+        # $ssl_client_verify describes the TLS connection and another vhost may be the one that asked for a cert.
         service["client_cert"] = {"ca_bundle": ca, "crl": crl, "mode": "optional"}
+        service["forward_client_cert"] = True
     return service
 
 

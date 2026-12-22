@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import datetime
 import ipaddress
-import json
 import math
 import os
 import re
@@ -52,6 +51,7 @@ from app.dynamic_dns import (
     load_dynamic_dns_state,
 )
 from app.home_warden_config import config_path as config_file
+from app.infra_dynamic_dns_drift import load_drift, store_drift
 from app.infra_probes import InfraResult
 
 ROLE_DYNAMIC_DNS = "dynamic-dns"
@@ -293,6 +293,8 @@ def _peer(
     options = config.options_for(item_name)
     if not options.ipv6_peer:
         return InfraResult(address, "this name does not follow a peer", ROLE_DYNAMIC_DNS, "skip")
+    if not config.ipv6 or options.families == FAMILIES_A:
+        return InfraResult(address, "this name does not publish a peer AAAA", ROLE_DYNAMIC_DNS, "skip")
     expected = f"{options.ipv6_peer}:{options.ipv6_peer_port}"
     if peer_key and peer_key != expected:
         return InfraResult(address, "the configured peer changed; waiting for the next probe", ROLE_DYNAMIC_DNS, "skip")
@@ -350,7 +352,7 @@ def _published(
 ) -> list[InfraResult]:
     grace = _env_seconds("DYNAMIC_DNS_DRIFT_GRACE_SEC", max(MIN_DRIFT_GRACE_SEC, 3.0 * max(state.ttl, 0)))
     path = drift_path or dynamic_dns_drift_path()
-    seen = _load_drift(path)
+    seen = load_drift(path)
     rows: list[InfraResult] = []
     wanted = _wanted(config, state)
     # A record not asked about this pass (the job left it alone) keeps its running clock; a name no longer listed
@@ -413,7 +415,7 @@ def _published(
                 )
             )
     if record:
-        problem = _store_drift(path, next_seen)
+        problem = store_drift(path, next_seen)
         if problem:
             rows.append(InfraResult("drift clock", problem, ROLE_DYNAMIC_DNS, "fail"))
         else:
@@ -457,28 +459,6 @@ def _dig_resolver(name: str, kind: str) -> list[str] | None:
         if len(fields) >= 5 and fields[2] == "IN" and fields[3] == kind:
             found.append(fields[4])
     return found
-
-
-def _load_drift(path: Path) -> dict[str, float]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
-
-
-def _store_drift(path: Path, seen: dict[str, float]) -> str:
-    """ "" when saved, else why not: a clock that cannot be saved would keep every mismatch inside its grace."""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
-        temp.write_text(json.dumps(seen, sort_keys=True), encoding="utf-8")
-        temp.replace(path)
-    except OSError as exc:
-        return f"could not save the drift clock to {path}: {exc}"
-    return ""
 
 
 def _ip(text: str) -> str:

@@ -1,7 +1,7 @@
 """nginx-to-uvicorn identity for host reports (#382).
 
 The route tests fabricate the recorded TCP peer and the forwarded headers. This test runs the real path: a throwaway
-nginx with a rendered `forward_client_cert` vhost in front of the same middleware stack `config.serve` starts, so a
+nginx with the rendered `home-warden` report vhost in front of the same middleware stack `config.serve` starts, so a
 verified client is accepted and a client-supplied identity header is rejected.
 
 The renderer includes `/etc/home-warden/wardenette-proxy-token*.conf`. The test rewrites that include to a temporary
@@ -77,7 +77,7 @@ def test_nginx_accepts_a_verified_reporter_and_rejects_forged_headers(
                     "forward_client_ip": True,
                     "forward_host_header": True,
                     "kind": "proxy",
-                    "name": "warden",
+                    "name": "home-warden",
                     "server_name": "localhost",
                     "upstream": {"host": "127.0.0.1", "path": "/", "port": backend_port, "scheme": "http"},
                 }
@@ -169,6 +169,21 @@ def _ca() -> tuple[bytes, ec.EllipticCurvePrivateKey]:
         .not_valid_before(now)
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
         .sign(key, hashes.SHA384())
     )
     return cert.public_bytes(serialization.Encoding.PEM), key
@@ -208,9 +223,21 @@ def _issued(
         .not_valid_before(now)
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
     )
     if server:
         builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        builder = builder.add_extension(
+            x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
+        )
+    else:
+        builder = builder.add_extension(
+            x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False
+        )
     cert = builder.sign(ca_key, hashes.SHA384())
     private = key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()

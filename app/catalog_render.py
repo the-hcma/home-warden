@@ -46,6 +46,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.home_warden_config import BACKEND_LOOPBACK_HOST, WEB_UI_SERVICE_NAME
+
 DEFAULT_CLIENT_MAX_BODY_SIZE = "10m"
 DEFAULT_SSL_PROTOCOLS = "TLSv1.2 TLSv1.3"
 # Host snippet that sets X-Warden-Proxy-Token. A wildcard that matches nothing is accepted by nginx -t, so a host
@@ -389,6 +391,17 @@ def _escape_map_pattern(value: str) -> str:
     return "".join(out)
 
 
+def _forwards_report_token(service: dict) -> bool:
+    """The hop token goes only to the report vhost, and only when that vhost asks for a client certificate."""
+    if service.get("name") != WEB_UI_SERVICE_NAME or not service.get("forward_client_cert"):
+        return False
+    client_cert = service.get("client_cert")
+    if not isinstance(client_cert, dict) or client_cert.get("mode") not in ("optional", "required"):
+        return False
+    upstream = service.get("upstream")
+    return isinstance(upstream, dict) and upstream.get("host") in (BACKEND_LOOPBACK_HOST, "::1")
+
+
 def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
     del ctx  # unused for now; kept for a consistent per-kind signature
     directives = [_directive("proxy_pass", args=[_upstream_url(service["upstream"])])]
@@ -404,8 +417,10 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
         # SUCCESS, so a request that did not present a verified certificate cannot name a reporting host.
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", "$ssl_client_verify"]))
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-DN", "$ssl_client_s_dn"]))
-        # After the clear, so the host snippet can set the token nginx alone knows.
-        directives.append(_directive("include", args=[WARDENETTE_PROXY_TOKEN_INCLUDE]))
+        if _forwards_report_token(service):
+            # After the clear, so the host snippet can set the token nginx alone knows. Other vhosts that forward
+            # a client certificate still do not receive the report credential.
+            directives.append(_directive("include", args=[WARDENETTE_PROXY_TOKEN_INCLUDE]))
     else:
         # The backend is loopback-only and would otherwise trust a client-supplied copy of these headers.
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", ""]))

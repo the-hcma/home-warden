@@ -71,6 +71,9 @@ class _ConfigError(Exception):
     pass
 
 
+_MAX_TCP_PORT = 65535
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: object, **kwargs: object) -> None:
         del args, kwargs
@@ -159,17 +162,17 @@ def _post(body: bytes) -> None:
         ssl.SSLError,
         OSError,
         ValueError,
-        http.client.InvalidURL,
+        http.client.HTTPException,
     ) as exc:
         raise _SendError(f"the report was not sent: {exc}") from exc
 
 
 def _https_url(url: str) -> bool:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        return False
     try:
+        parsed = urllib.parse.urlparse(url)
         port = parsed.port
     except ValueError:
         return False
-    return port is None or 1 <= port <= 65535
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    return port is None or 1 <= port <= _MAX_TCP_PORT

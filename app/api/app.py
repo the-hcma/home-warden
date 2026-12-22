@@ -106,6 +106,11 @@ def create_app(
     return app
 
 
+def _token_matches(presented: str, expected: str) -> bool:
+    # compare_digest on str raises TypeError when either value is non-ASCII; the encoded bytes do not.
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
 def _wardenette_identity_from_proxy(request: Request) -> str | None:
     # Fail closed until the operator has reloaded nginx so every vhost overwrites or clears the certificate headers.
     if os.environ.get("WARDENETTE_TRUST_PROXY_HEADERS") != "1":
@@ -114,7 +119,7 @@ def _wardenette_identity_from_proxy(request: Request) -> str | None:
     # from a host snippet the renderer includes; an empty configured token refuses every report.
     expected = os.environ.get("WARDENETTE_PROXY_TOKEN", "")
     presented = request.headers.get("x-warden-proxy-token", "")
-    if not expected or not hmac.compare_digest(presented, expected):
+    if not expected or not _token_matches(presented, expected):
         return None
     # uvicorn rewrites request.client from X-Forwarded-For. Only the TCP peer recorded before that rewrite counts.
     # A missing record is not loopback: the rewritten address can be the remote reporter.

@@ -71,7 +71,7 @@ def make_cert(domain: str) -> None:
     )
 
 
-for domain in ("ci-proxy.example.com", "ci-static.example.com", "ci-mtls.example.com"):
+for domain in ("ci-proxy.example.com", "ci-static.example.com", "ci-mtls.example.com", "warden.example.com"):
     make_cert(domain)
 
 ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -131,6 +131,18 @@ cat >"${fixture_json}" <<EOF
         "verify_depth": 1,
         "crl": "${work_dir}/mtls/ca.crl",
         "allow_cn": ["ci-render-validate-test-client"]
+      }
+    },
+    {
+      "name": "home-warden",
+      "server_name": "warden.example.com",
+      "kind": "proxy",
+      "upstream": {"scheme": "http", "host": "127.0.0.1", "port": 8090, "path": "/"},
+      "forward_client_cert": true,
+      "client_cert": {
+        "mode": "optional",
+        "ca_bundle": "${work_dir}/mtls/ca.pem",
+        "crl": "${work_dir}/mtls/ca.crl"
       }
     }
   ],

@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from app.infra_dynamic_dns import probe_dynamic_dns
+from app.dynamic_dns import FAMILIES_A, DynamicDnsConfig, NameOptions
+from app.infra_dynamic_dns import _peer, probe_dynamic_dns
 
 NOW = datetime.datetime(2026, 12, 16, 20, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
 PEER_V6 = "2001:db8:0:1:ce48:3aff:fe09:efa5"
@@ -655,6 +656,26 @@ def test_a_short_peer_silence_is_not_a_finding(tmp_path: Path) -> None:
         now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
     )
     assert next(r for r in results if r.address == "ny.example.com peer").status == "ok"
+
+
+def test_a_peer_is_not_judged_when_current_settings_publish_no_peer_aaaa() -> None:
+    silent_since = _iso(2 * 3600)
+    ipv6_off = DynamicDnsConfig(
+        enabled=True,
+        ipv6=False,
+        names=("ny.example.com",),
+        records=(NameOptions(name="ny.example.com", ipv6_peer="192.0.2.32"),),
+    )
+    a_only = DynamicDnsConfig(
+        enabled=True,
+        ipv6=True,
+        names=("ny.example.com",),
+        records=(NameOptions(families=FAMILIES_A, name="ny.example.com", ipv6_peer="192.0.2.32"),),
+    )
+    for config in (ipv6_off, a_only):
+        peer = _peer(config, "ny.example.com", True, True, silent_since, NOW, "192.0.2.32:0")
+        assert peer.status == "skip"
+        assert "does not publish a peer AAAA" in peer.detail
 
 
 def test_current_settings_beat_a_previous_aaaa_result(tmp_path: Path) -> None:
