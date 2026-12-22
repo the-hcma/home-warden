@@ -2188,6 +2188,51 @@ check_staged_list_line() {
   esac
 }
 
+# record_web_ui_environment_files <unit> — remember each operator EnvironmentFile
+# basename the web unit loads. An earlier unit can refresh a shared copy before
+# the web unit is installed, so the restart decision cannot wait for that compare.
+record_web_ui_environment_files() {
+  local -r unit="$1"
+  local env_path=""
+  local key_part=""
+  local line=""
+  local trimmed=""
+
+  web_ui_protected_environment_names=()
+  [[ -f "${unit}" && ! -L "${unit}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    hw_deploy_trim_into trimmed "${line}"
+    if [[ "${trimmed}" == *=* ]]; then
+      hw_deploy_trim_into key_part "${trimmed%%=*}"
+    else
+      key_part=""
+    fi
+    if [[ "${key_part}" == "EnvironmentFile" ]]; then
+      hw_deploy_trim_into env_path "${trimmed#*=}"
+      if [[ "${env_path}" == -* ]]; then
+        env_path="${env_path#-}"
+      fi
+      if [[ "${env_path}" == "${owner_home}/"* ]]; then
+        web_ui_protected_environment_names+=("$(basename -- "${env_path}")")
+      fi
+    fi
+  done <"${unit}"
+}
+
+# web_ui_loads_environment_copy <basename> — true when the staged web unit loads
+# that protected copy.
+web_ui_loads_environment_copy() {
+  local -r copy_name="$1"
+  local known=""
+
+  for known in "${web_ui_protected_environment_names[@]+"${web_ui_protected_environment_names[@]}"}"; do
+    if [[ "${known}" == "${copy_name}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 install_staged_files() {
   local action=""
   local dest=""
@@ -2196,6 +2241,7 @@ install_staged_files() {
   local parsed=""
   local src=""
   local tmp=""
+  local web_unit_src=""
   local -r list="${snapshot_dir}/install.list"
 
   # Validate the whole snapshot before the first install or removal.
@@ -2203,6 +2249,22 @@ install_staged_files() {
     [[ -n "${line}" ]] || continue
     check_staged_list_line "${line}"
   done <"${list}"
+
+  web_ui_protected_environment_names=()
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ -n "${line}" ]] || continue
+    if ! parsed="$(hw_deploy_parse_list_line "${line}")"; then
+      echo "setup-service-apply: refusing stage list line" >&2
+      exit 2
+    fi
+    IFS=$'\t' read -r action _ dest name <<<"${parsed}"
+    if [[ "${action}" == "install" && "${dest}" == /etc/systemd/system/home-warden.service ]]; then
+      web_unit_src="${snapshot_dir}/files/${name}"
+    fi
+  done <"${list}"
+  if [[ -n "${web_unit_src}" ]]; then
+    record_web_ui_environment_files "${web_unit_src}"
+  fi
 
   while IFS= read -r line || [[ -n "${line}" ]]; do
     [[ -n "${line}" ]] || continue
@@ -2232,7 +2294,7 @@ install_staged_files() {
           # Rewrite before install. A failed EnvironmentFile copy must not
           # leave the operator path in the unit systemd will start.
           rewritten="$(mktemp)"
-          protect_unit_environment_files "${tmp}" "${rewritten}" "${dest}"
+          protect_unit_environment_files "${tmp}" "${rewritten}"
           rm -f "${tmp}"
           tmp="${rewritten}"
         fi
@@ -2253,15 +2315,15 @@ install_staged_files() {
   done <"${list}"
 }
 
-# protect_unit_environment_files <unit> <rewritten> <dest> — copy each operator
+# protect_unit_environment_files <unit> <rewritten> — copy each operator
 # EnvironmentFile into a root-owned directory and write the unit with those
 # copies to <rewritten>. systemd would otherwise reopen the operator path.
-# When dest is the web UI unit, a changed copy sets web_ui_files_changed so
-# apply_units restarts that service.
+# A changed copy the web unit loads sets web_ui_files_changed, including when
+# an earlier unit refreshes that shared copy first.
 protect_unit_environment_files() {
   local -r unit="$1"
   local -r rewritten_unit="$2"
-  local -r dest_unit="${3:-}"
+  local copy_name=""
   local copy_tmp=""
   local dest=""
   local env_path=""
@@ -2290,7 +2352,8 @@ protect_unit_environment_files() {
         env_path="${env_path#-}"
       fi
       if [[ "${env_path}" == "${owner_home}/"* ]]; then
-        dest="${protected_environment_dir}/$(basename -- "${env_path}")"
+        copy_name="$(basename -- "${env_path}")"
+        dest="${protected_environment_dir}/${copy_name}"
         if [[ -L "${env_path}" ]]; then
           echo "setup-service-apply: refusing symlink EnvironmentFile ${env_path}" >&2
           rm -f "${tmp}"
@@ -2303,7 +2366,7 @@ protect_unit_environment_files() {
             rm -f "${tmp}" "${copy_tmp}"
             exit 2
           fi
-          if [[ "${dest_unit}" == /etc/systemd/system/home-warden.service ]]; then
+          if web_ui_loads_environment_copy "${copy_name}"; then
             if [[ ! -f "${dest}" ]] || ! cmp -s -- "${copy_tmp}" "${dest}"; then
               web_ui_files_changed=1
             fi
@@ -2317,7 +2380,7 @@ protect_unit_environment_files() {
         else
           # Drop a leftover copy so systemd skips the missing optional file
           # instead of loading the previous snapshot.
-          if [[ "${dest_unit}" == /etc/systemd/system/home-warden.service && -e "${dest}" ]]; then
+          if web_ui_loads_environment_copy "${copy_name}" && [[ -e "${dest}" ]]; then
             web_ui_files_changed=1
           fi
           rm -f -- "${dest}"
@@ -2717,6 +2780,7 @@ grant_service_access() {
 resume_pending_activation=0
 pending_legacy=0
 web_ui_files_changed=0
+web_ui_protected_environment_names=()
 
 pending_flag() {
   local -r key="$1"
@@ -2903,7 +2967,8 @@ report_nginx_not_staying_up() {
 # systemd reports active before nginx has finished loading, and a crash is
 # restarted after RestartSec=5. Poll every 0.2s until that new invocation has
 # stayed up for 10 seconds, or until CONFIRM_RUNNING_BUDGET_SEC (default 30,
-# at most 90) runs out. An inactive, failed, or restarted unit fails at once.
+# from 10 to 90) runs out. A shorter budget cannot cover that settle. An
+# inactive, failed, or restarted unit fails at once.
 confirm_running() {
   local expected_ids=""
   local initial_restarts=""
@@ -2919,8 +2984,8 @@ confirm_running() {
   local -r poll_interval_seconds="0.2"
   local -r settle_seconds=10
 
-  if [[ ! "${budget_seconds}" =~ ^[0-9]+$ ]] || ((budget_seconds < 1 || budget_seconds > 90)); then
-    echo "setup-service-apply: CONFIRM_RUNNING_BUDGET_SEC must be a whole number from 1 to 90" >&2
+  if [[ ! "${budget_seconds}" =~ ^[0-9]+$ ]] || ((budget_seconds < settle_seconds || budget_seconds > 90)); then
+    echo "setup-service-apply: CONFIRM_RUNNING_BUDGET_SEC must be a whole number from 10 to 90" >&2
     exit 2
   fi
   if [[ -f "${nginx_activation_file}" && ! -L "${nginx_activation_file}" ]]; then
