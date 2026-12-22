@@ -28,6 +28,7 @@ def test_build_web_ui_catalog_service_returns_proxy_entry_when_fqdn_set() -> Non
         "forward_host_header": True,
         "kind": "proxy",
         "name": "home-warden",
+        "report_vhost": True,
         "server_name": "warden.example.com",
         "upstream": {
             "host": BACKEND_LOOPBACK_HOST,

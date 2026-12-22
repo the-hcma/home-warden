@@ -17,15 +17,18 @@ def load_yaml(text: str) -> object:
     """Parse checks.yml and reject a repeated mapping key, which PyYAML would otherwise keep only the last of."""
     if yaml is None:
         raise ValueError("PyYAML is required to read a check list")
-    loader = _UniqueLoader(text)
+    loader = None
     try:
+        # Construction reads the text. A non-printable character raises ReaderError here, which is a YAMLError.
+        loader = _UniqueLoader(text)
         return loader.get_single_data()
     except yaml.YAMLError as exc:
         raise ValueError(str(exc)) from exc
     except TypeError as exc:
         raise ValueError("mapping keys must be scalars") from exc
     finally:
-        loader.dispose()
+        if loader is not None:
+            loader.dispose()
 
 
 if yaml is not None:

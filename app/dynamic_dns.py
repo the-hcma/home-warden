@@ -818,6 +818,15 @@ def _config_from(table: dict[str, object]) -> DynamicDnsConfig:
     )
 
 
+def _configured_peer_key(config: DynamicDnsConfig, name: str) -> str:
+    """The peer this name publishes now, or empty when it publishes none."""
+    options = config.options_for(name)
+    wants_aaaa = config.ipv6 and options.families in (FAMILIES_AAAA, FAMILIES_BOTH)
+    if options.ipv6_peer and wants_aaaa:
+        return f"{options.ipv6_peer}:{options.ipv6_peer_port}"
+    return ""
+
+
 def _family_status(result_status: str) -> str:
     """Map a Cloudflare sync status onto the check table.
 
@@ -896,7 +905,7 @@ def _finish(
     # A/AAAA statuses as this check's result. An unreadable config does the same: the publish result is cleared.
     reused = False
     if not names and previous is not None and config.enabled and previous.names:
-        names = _history_only(previous.names, config.names)
+        names = _history_only(previous.names, config)
         reused = True
     state = _state(
         config,
@@ -919,18 +928,27 @@ def _finish(
 
 def _history_only(
     previous: tuple[DynamicDnsNameResult, ...],
-    names: tuple[str, ...],
+    config: DynamicDnsConfig,
 ) -> tuple[DynamicDnsNameResult, ...]:
     """Keep flap and peer history from the last check, and drop that check's publish result.
 
-    An unreadable config has no current name list, so every previous name is kept. A readable config keeps only
-    the names it still lists.
+    An unreadable config has no current name list, so every previous name and its peer clock are kept. A readable
+    config keeps only the names it still lists, and keeps a peer clock only while that name still publishes the
+    same peer.
     """
-    keep = None if names == ("(unreadable-config)",) else set(names)
+    unreadable = config.names == ("(unreadable-config)",)
+    keep = None if unreadable else set(config.names)
     kept: list[DynamicDnsNameResult] = []
     for item in previous:
         if keep is not None and item.name not in keep:
             continue
+        peer_key = item.peer_key
+        silent = item.peer_silent
+        silent_since = item.peer_silent_since
+        if not unreadable and peer_key != _configured_peer_key(config, item.name):
+            peer_key = ""
+            silent = False
+            silent_since = ""
         kept.append(
             DynamicDnsNameResult(
                 a="",
@@ -938,9 +956,9 @@ def _history_only(
                 detail="",
                 name=item.name,
                 changes=item.changes,
-                peer_key=item.peer_key,
-                peer_silent=item.peer_silent,
-                peer_silent_since=item.peer_silent_since,
+                peer_key=peer_key,
+                peer_silent=silent,
+                peer_silent_since=silent_since,
             )
         )
     return tuple(kept)

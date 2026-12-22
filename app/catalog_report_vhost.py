@@ -8,9 +8,13 @@ from app.home_warden_config import BACKEND_LOOPBACK_HOST, BACKEND_LOOPBACK_PORT,
 # without the snippet still loads; the backend then refuses reports because the header stays empty.
 WARDENETTE_PROXY_TOKEN_INCLUDE = "/etc/home-warden/wardenette-proxy-token*.conf"
 
+_REGEX_META = frozenset(".^$*+?()[]{}|\\")
+
 
 def forwards_report_token(service: dict) -> bool:
     """True only for the generated report backend, on loopback port 8090, when it asks for a client certificate."""
+    if service.get("report_vhost") is not True:
+        return False
     if service.get("name") != WEB_UI_SERVICE_NAME or not service.get("forward_client_cert"):
         return False
     client_cert = service.get("client_cert")
@@ -22,3 +26,9 @@ def forwards_report_token(service: dict) -> bool:
         and upstream.get("host") in (BACKEND_LOOPBACK_HOST, "::1")
         and upstream.get("port") == BACKEND_LOOPBACK_PORT
     )
+
+
+def report_sni_pattern(server_name: str) -> str:
+    """Anchored pattern for this vhost's server_name. DNS names are matched without regard to case."""
+    escaped = "".join(f"\\{char}" if char in _REGEX_META else char for char in server_name)
+    return f"^{escaped}$"

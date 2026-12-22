@@ -18,6 +18,9 @@ def raid_scrub(check_id: str, mdstat: Path) -> ReportedCheck:
     named = _mdstat_arrays(text)
     if not named:
         return ReportedCheck(check_id, f"{mdstat} names no array", "fail")
+    if _scrub_running(text):
+        # Linux clears mismatch_cnt when a scrub starts, and a count read during the scrub is not a finished result.
+        return ReportedCheck(check_id, "a scrub is running", "skip")
     mismatch = Path("/sys/block")
     bad: list[str] = []
     unread = 0
@@ -41,9 +44,6 @@ def raid_scrub(check_id: str, mdstat: Path) -> ReportedCheck:
         return ReportedCheck(check_id, "; ".join(bad), "fail")
     if unread:
         return ReportedCheck(check_id, f"{unread} array counter(s) could not be read", "skip")
-    if _scrub_running(text):
-        # Linux clears mismatch_cnt when a scrub starts, so a zero count during the scrub is not a clean result.
-        return ReportedCheck(check_id, "a scrub is running", "skip")
     return ReportedCheck(check_id, "no array reports a mismatch", "ok")
 
 
@@ -57,5 +57,5 @@ def _mdstat_arrays(text: str) -> tuple[str, ...]:
 
 
 def _scrub_running(text: str) -> bool:
-    """True only for a check (scrub). recovery and resync rebuild an array and are not a scrub."""
-    return any("check =" in line for line in text.splitlines())
+    """True for a check or a repair scrub. recovery and resync rebuild an array and are not a scrub."""
+    return any("check =" in line or "repair =" in line for line in text.splitlines())

@@ -235,6 +235,50 @@ def test_raid_missing_array_is_not_cleared_by_another_array(tmp_path: Path, monk
     assert "could not be read" in result.detail
 
 
+def test_raid_repair_scrub_in_progress_is_a_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mdstat = tmp_path / "mdstat"
+    mdstat.write_text(
+        "md0 : active raid1\n      [==>..................]  repair = 12.3%\n",
+        encoding="utf-8",
+    )
+    sys_block = tmp_path / "sys"
+    counter = sys_block / "md0" / "md" / "mismatch_cnt"
+    counter.parent.mkdir(parents=True)
+    counter.write_text("0\n", encoding="utf-8")
+    real_path = Path
+    monkeypatch.setattr(
+        "app.wardenette_raid.Path",
+        lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
+    )
+    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
+    result = run_checks(load_checks(path))[0]
+    assert result.status == "skip"
+    assert "scrub is running" in result.detail
+
+
+def test_raid_scrub_in_progress_skips_even_when_a_mismatch_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mdstat = tmp_path / "mdstat"
+    mdstat.write_text(
+        "md0 : active raid1\n      [==>..................]  check = 12.3%\n",
+        encoding="utf-8",
+    )
+    sys_block = tmp_path / "sys"
+    counter = sys_block / "md0" / "md" / "mismatch_cnt"
+    counter.parent.mkdir(parents=True)
+    counter.write_text("3\n", encoding="utf-8")
+    real_path = Path
+    monkeypatch.setattr(
+        "app.wardenette_raid.Path",
+        lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
+    )
+    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
+    result = run_checks(load_checks(path))[0]
+    assert result.status == "skip"
+    assert "scrub is running" in result.detail
+
+
 def test_raid_scrub_in_progress_is_a_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mdstat = tmp_path / "mdstat"
     mdstat.write_text(
@@ -254,6 +298,36 @@ def test_raid_scrub_in_progress_is_a_skip(tmp_path: Path, monkeypatch: pytest.Mo
     result = run_checks(load_checks(path))[0]
     assert result.status == "skip"
     assert "scrub is running" in result.detail
+
+
+def test_run_checks_samples_the_clock_for_each_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recording = tmp_path / "fresh"
+    recording.write_text("ok\n", encoding="utf-8")
+    path = _write(
+        tmp_path / "checks.yml",
+        "checks:\n"
+        "  - id: first\n"
+        "    kind: disk\n"
+        f"    path: {tmp_path}\n"
+        "    min_free_percent: 0.1\n"
+        "  - id: second\n"
+        "    kind: file-fresh\n"
+        f"    path: {recording}\n"
+        "    max_age_sec: 30\n"
+        "    min_size_bytes: 1\n",
+    )
+    samples = iter((recording.stat().st_mtime + 10, recording.stat().st_mtime + 40))
+    monkeypatch.setattr("app.wardenette_checks.time.time", lambda: next(samples))
+    results = run_checks(load_checks(path))
+    assert results[0].status == "ok"
+    assert results[1].status == "fail"
+
+
+def test_a_non_printable_check_list_is_a_configuration_error(tmp_path: Path) -> None:
+    path = tmp_path / "checks.yml"
+    path.write_bytes(b"checks:\n  - id: disk\n    kind: disk\n    path: /tmp\x00\n")
+    with pytest.raises(ValueError):
+        load_checks(path)
 
 
 def test_a_sequence_mapping_key_is_a_configuration_error(tmp_path: Path) -> None:
@@ -301,6 +375,15 @@ def test_checks_valid_fails_a_malformed_list(tmp_path: Path) -> None:
     result = check_lists(tmp_path)[0]
     assert result.status == "fail"
     assert "alpha/checks.yml" in result.detail
+
+
+def test_checks_valid_fails_a_dangling_check_list(tmp_path: Path) -> None:
+    declared = tmp_path / "hosts" / "alpha" / "home-wardenette" / "checks.yml"
+    declared.parent.mkdir(parents=True)
+    declared.symlink_to(tmp_path / "missing.yml")
+    result = check_lists(tmp_path)[0]
+    assert result.status == "fail"
+    assert "not a regular file" in result.detail
 
 
 def test_checks_valid_fails_when_a_host_directory_cannot_be_examined(tmp_path: Path) -> None:

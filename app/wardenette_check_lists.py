@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 
 from app.infra_agreement import AgreementResult
@@ -49,8 +50,25 @@ def _check_list_files(home_dir: Path) -> tuple[list[Path], list[str]]:
             if not host_dir.is_dir():
                 continue
             path = host_dir / "home-wardenette" / "checks.yml"
-            if path.is_file():
-                files.append(path)
+            kind = _declared_kind(path)
         except OSError as exc:
             problems.append(f"{host_dir.name}: cannot examine check list: {exc.strerror or type(exc).__name__}")
+            continue
+        if kind == "missing":
+            continue
+        if kind != "file":
+            problems.append(f"{host_dir.name}/checks.yml is not a regular file")
+            continue
+        files.append(path)
     return files, problems
+
+
+def _declared_kind(path: Path) -> str:
+    """`missing`, `file`, or `other`. A dangling symlink is `other`, not absent."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    return "other"

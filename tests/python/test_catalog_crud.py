@@ -110,6 +110,18 @@ def test_delete_service_raises_not_found_for_a_missing_name() -> None:
         delete_service(catalog, "missing")
 
 
+def test_validate_service_rejects_the_generated_report_vhost_marker() -> None:
+    service = {
+        "kind": "proxy",
+        "name": "home-warden",
+        "report_vhost": True,
+        "server_name": "warden.example.com",
+        "upstream": {"host": "127.0.0.1", "path": "/", "port": 8090, "scheme": "http"},
+    }
+    with pytest.raises(CatalogValidationError, match="report_vhost"):
+        validate_service(service)
+
+
 def test_validate_service_accepts_a_valid_static_entry() -> None:
     service = {
         "kind": "static",

@@ -93,9 +93,14 @@ def run_checks(
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[ReportedCheck, ...]:
     """Run each declared check once. A check that cannot run is a skip, never an ok."""
-    moment = time.time() if now is None else now
     execute = runner or _run
-    return tuple(_run_one(spec, moment, execute) for spec in specs)
+    results: list[ReportedCheck] = []
+    for spec in specs:
+        # A pinned `now` stays fixed for the test. A live run samples the clock for each check, so a slow earlier
+        # check cannot leave a later threshold judged against the time the run started.
+        moment = time.time() if now is None else now
+        results.append(_run_one(spec, moment, execute))
+    return tuple(results)
 
 
 def _bytes(entry: dict[str, object], key: str) -> int:

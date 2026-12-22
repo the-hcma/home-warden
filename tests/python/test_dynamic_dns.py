@@ -1174,6 +1174,45 @@ def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> 
     assert alerts and "injected config error" in alerts[0]
 
 
+def test_a_failed_pass_drops_a_peer_clock_the_settings_no_longer_publish(tmp_path: Path) -> None:
+    from app.dynamic_dns import _finish
+
+    state_path = tmp_path / "state.json"
+    previous = _state(
+        names=(
+            DynamicDnsNameResult(
+                a="unchanged",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                peer_checked=True,
+                peer_key="192.0.2.32:0",
+                peer_silent=True,
+                peer_silent_since="2026-12-08T20:00:00Z",
+            ),
+        )
+    )
+    state = _finish(
+        _config(),
+        previous=previous,
+        resolved_state=state_path,
+        dry_run=False,
+        notify=lambda _message: True,
+        now=datetime.datetime(2026, 12, 8, 22, 0, tzinfo=datetime.timezone.utc).timestamp(),
+        resend_seconds=3600,
+        ipv4="",
+        ipv6="",
+        ipv6_note="",
+        names=(),
+        error="no public address discovered",
+        ok=False,
+        snapshot_key=None,
+    )
+    assert state.names[0].peer_key == ""
+    assert state.names[0].peer_silent is False
+    assert state.names[0].peer_silent_since == ""
+
+
 def test_successive_publisher_runs_record_both_updates_and_the_peer_silence_clock(tmp_path: Path) -> None:
     from app.dynamic_dns_peer import PeerResult
 

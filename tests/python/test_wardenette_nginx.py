@@ -83,6 +83,7 @@ def test_nginx_accepts_a_verified_reporter_and_rejects_forged_headers(
                     "forward_host_header": True,
                     "kind": "proxy",
                     "name": "home-warden",
+                    "report_vhost": True,
                     "server_name": "localhost",
                     "upstream": {"host": "127.0.0.1", "path": "/", "port": backend_port, "scheme": "http"},
                 },
@@ -110,6 +111,11 @@ def test_nginx_accepts_a_verified_reporter_and_rejects_forged_headers(
             mismatched = _post_with_sni(nginx_port, ca_path, client_cert_path, client_key_path, sni="other.example.com")
             assert mismatched == 421
             assert not stored.exists()
+            # DNS names ignore case. The handshake SNI may differ in case from server_name and still be this vhost.
+            cased = _post_with_sni(nginx_port, ca_path, client_cert_path, client_key_path, sni="LOCALHOST")
+            assert cased == 204
+            assert stored.is_file()
+            stored.unlink()
         # A local process can reach the loopback backend. Without the hop token nginx adds, forged headers name nobody.
         direct = _post_http(backend_port, forged=True, token="")
         assert direct == 403

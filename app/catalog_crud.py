@@ -292,6 +292,8 @@ def validate_service(service: dict) -> dict:
         raise CatalogValidationError(f"service entry must be an object, got {type(service).__name__}")
 
     candidate = copy.deepcopy(service)
+    if "report_vhost" in candidate:
+        raise CatalogValidationError("field 'report_vhost' is set only on the generated web UI vhost")
     candidate["kind"] = _required_string(candidate, "kind")
     candidate["name"] = _required_string(candidate, "name")
     candidate["server_name"] = _required_string(candidate, "server_name")

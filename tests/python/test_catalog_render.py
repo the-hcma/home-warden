@@ -463,6 +463,7 @@ def test_forward_client_cert_directives(tmp_path: Path) -> None:
 def test_report_token_is_included_only_on_the_home_warden_report_vhost(tmp_path: Path) -> None:
     report = _proxy_service(
         name="home-warden",
+        report_vhost=True,
         forward_client_cert=True,
         client_cert={"ca_bundle": str(tmp_path / "ca.pem"), "crl": str(tmp_path / "ca.crl"), "mode": "optional"},
         upstream={"scheme": "http", "host": "127.0.0.1", "port": 8090, "path": "/"},
@@ -496,9 +497,20 @@ def test_report_token_is_included_only_on_the_home_warden_report_vhost(tmp_path:
     files_block = rendered.split("server_name files.example.com;")[1].split("server_name ")[0]
     report_block = rendered.split("server_name home-warden.example.com;")[1]
     assert "return 421;" not in files_block
-    assert "if ($ssl_server_name != $server_name)" in report_block
+    assert "if ($ssl_server_name !~* '^home-warden\\.example\\.com$')" in report_block
     assert "return 421;" in report_block
+    hand_authored = _proxy_service(
+        name="home-warden",
+        server_name="warden.example.com",
+        forward_client_cert=True,
+        client_cert={"ca_bundle": str(tmp_path / "ca.pem"), "crl": str(tmp_path / "ca.crl"), "mode": "optional"},
+        upstream={"scheme": "http", "host": "127.0.0.1", "port": 8090, "path": "/"},
+    )
+    hand_rendered = render_catalog({"services": [hand_authored]}, RenderContext(certs_live_dir=tmp_path))
+    assert "wardenette-proxy-token" not in hand_rendered
+    assert "return 421;" not in hand_rendered
     _parse_ok(rendered, tmp_path)
+    _parse_ok(hand_rendered, tmp_path)
     _parse_ok(bare_rendered, tmp_path)
     _parse_ok(wrong_port_rendered, tmp_path)
 

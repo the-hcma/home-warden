@@ -46,7 +46,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.catalog_report_vhost import WARDENETTE_PROXY_TOKEN_INCLUDE, forwards_report_token
+from app.catalog_report_vhost import WARDENETTE_PROXY_TOKEN_INCLUDE, forwards_report_token, report_sni_pattern
 
 DEFAULT_CLIENT_MAX_BODY_SIZE = "10m"
 DEFAULT_SSL_PROTOCOLS = "TLSv1.2 TLSv1.3"
@@ -392,11 +392,11 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
     del ctx  # unused for now; kept for a consistent per-kind signature
     directives: list[dict] = []
     if forwards_report_token(service):
-        # $ssl_client_verify is the TLS handshake. Refuse a request whose SNI named a different vhost.
+        # $ssl_client_verify is the TLS handshake. DNS names ignore case, and $ssl_server_name keeps the client's.
         directives.append(
             _directive(
                 "if",
-                args=["$ssl_server_name", "!=", "$server_name"],
+                args=["$ssl_server_name", "!~*", report_sni_pattern(str(service["server_name"]))],
                 block=[_directive("return", args=["421"])],
             )
         )

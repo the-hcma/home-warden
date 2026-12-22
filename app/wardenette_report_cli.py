@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import datetime
-import http.client
 import json
 import os
 import socket
 import ssl
-import urllib.error
+import stat
+import threading
+import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from app.mail_identity import short_hostname
@@ -71,13 +71,8 @@ class _ConfigError(Exception):
     pass
 
 
+_MAX_STATUS_LINE = 8192
 _MAX_TCP_PORT = 65535
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: object, **kwargs: object) -> None:
-        del args, kwargs
-        return None
 
 
 class _SendError(Exception):
@@ -88,7 +83,7 @@ def _checks_path(host: str) -> Path | None:
     override = os.environ.get("HOME_WARDENETTE_CHECKS", "")
     if override:
         path = Path(override)
-        if not path.is_file():
+        if not _regular_file(path):
             raise _ConfigError(f"HOME_WARDENETTE_CHECKS is not a file: {path}")
         return path
     roots = [
@@ -100,7 +95,7 @@ def _checks_path(host: str) -> Path | None:
         if not root:
             continue
         path = Path(root) / "hosts" / host / "home-wardenette" / "checks.yml"
-        if path.is_file():
+        if _regular_file(path):
             return path
     return None
 
@@ -111,6 +106,24 @@ def _host() -> str:
     if not valid_host(host):
         raise _ConfigError(f"not a valid host name: {host!r}")
     return host
+
+
+def _host_header(host: str, port: int) -> str:
+    shown = f"[{host}]" if ":" in host else host
+    if port == 443:
+        return shown
+    return f"{shown}:{port}"
+
+
+def _https_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    return port is None or 1 <= port <= _MAX_TCP_PORT
 
 
 def _interval() -> int:
@@ -142,37 +155,125 @@ def _post(body: bytes) -> None:
         context.load_cert_chain(cert, key)
     except (OSError, ssl.SSLError) as exc:
         raise _ConfigError(f"cannot load the report certificate or CA: {exc}") from exc
-    request = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=context),
-        _NoRedirect,
-    )
+    # One deadline covers name lookup, connect, TLS, and the response. A redirect is refused, not followed.
+    deadline = time.monotonic() + READ_TIMEOUT
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
     try:
-        # The URL was required to be https above, so this cannot open a file: or custom scheme.
-        # Redirects are refused: urllib would turn the POST into a GET, and a later 204 would look like success.
-        with opener.open(request, timeout=READ_TIMEOUT) as response:
-            if response.status != 204:
-                raise _SendError(f"home-warden answered {response.status}")
-    except urllib.error.HTTPError as exc:
-        raise _SendError(f"home-warden answered {exc.code}") from exc
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        socket.timeout,
-        ssl.SSLError,
-        OSError,
-        ValueError,
-        http.client.HTTPException,
-    ) as exc:
+        _post_https(host, port, path, body, context, deadline)
+    except _SendError:
+        raise
+    except (TimeoutError, socket.timeout, ssl.SSLError, OSError, ValueError) as exc:
         raise _SendError(f"the report was not sent: {exc}") from exc
 
 
-def _https_url(url: str) -> bool:
+def _post_https(
+    host: str,
+    port: int,
+    path: str,
+    body: bytes,
+    context: ssl.SSLContext,
+    deadline: float,
+) -> None:
+    last_error: OSError | None = None
+    for family, socktype, proto, _canon, sockaddr in _resolve(host, port, deadline):
+        remaining = _remaining(deadline)
+        raw = socket.socket(family, socktype, proto)
+        try:
+            raw.settimeout(remaining)
+            raw.connect(sockaddr)
+        except OSError as exc:
+            raw.close()
+            last_error = exc
+            continue
+        try:
+            with context.wrap_socket(raw, server_hostname=host) as tls:
+                _write_request(tls, host, port, path, body, deadline)
+                status = _read_status(tls, deadline)
+        except _SendError:
+            raise
+        except (TimeoutError, socket.timeout, ssl.SSLError, OSError) as exc:
+            raise _SendError(f"the report was not sent: {exc}") from exc
+        if status != 204:
+            raise _SendError(f"home-warden answered {status}")
+        return
+    if last_error is not None:
+        raise _SendError(f"the report was not sent: {last_error}") from last_error
+    raise _SendError("the report was not sent: the report host did not resolve")
+
+
+def _read_status(tls: ssl.SSLSocket, deadline: float) -> int:
+    buf = b""
+    while b"\r\n" not in buf:
+        tls.settimeout(_remaining(deadline))
+        chunk = tls.recv(1024)
+        if not chunk:
+            raise _SendError("the report was not sent: the response ended before a status line")
+        buf += chunk
+        if len(buf) > _MAX_STATUS_LINE:
+            raise _SendError("the report was not sent: the status line is too long")
+    line = buf.split(b"\r\n", 1)[0].decode("ascii", "replace")
+    parts = line.split(" ")
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise _SendError(f"the report was not sent: unreadable status line {line!r}")
+    return int(parts[1])
+
+
+def _regular_file(path: Path) -> bool:
+    """True when path is a regular file. A missing path is false. Anything else present is a configuration error."""
     try:
-        parsed = urllib.parse.urlparse(url)
-        port = parsed.port
-    except ValueError:
+        info = path.lstat()
+    except FileNotFoundError:
         return False
-    if parsed.scheme != "https" or not parsed.hostname:
-        return False
-    return port is None or 1 <= port <= _MAX_TCP_PORT
+    except OSError as exc:
+        raise _ConfigError(f"cannot examine {path}: {exc.strerror or type(exc).__name__}") from exc
+    if stat.S_ISREG(info.st_mode):
+        return True
+    raise _ConfigError(f"{path} is not a regular file")
+
+
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _SendError("the report was not sent: the 15-second deadline passed")
+    return left
+
+
+def _resolve(host: str, port: int, deadline: float) -> list[tuple]:
+    """Look up host within the remaining deadline. getaddrinfo itself has no timeout."""
+    found: list[tuple] = []
+    error: list[BaseException] = []
+
+    def lookup() -> None:
+        try:
+            found.extend(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except OSError as exc:
+            error.append(exc)
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(_remaining(deadline))
+    if worker.is_alive():
+        raise _SendError("the report was not sent: name lookup timed out")
+    if error:
+        raise _SendError(f"the report was not sent: {error[0]}") from error[0]
+    if not found:
+        raise _SendError("the report was not sent: the report host did not resolve")
+    return found
+
+
+def _write_request(tls: ssl.SSLSocket, host: str, port: int, path: str, body: bytes, deadline: float) -> None:
+    request = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: {_host_header(host, port)}\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode("ascii") + body
+    tls.settimeout(_remaining(deadline))
+    tls.sendall(request)

@@ -35,6 +35,8 @@ def build_web_ui_catalog_service(config: HomeWardenConfig) -> dict | None:
         "forward_host_header": True,
         "kind": "proxy",
         "name": WEB_UI_SERVICE_NAME,
+        # Only this generated entry may receive the report hop token. A catalog file cannot set the marker.
+        "report_vhost": True,
         "server_name": fqdn,
         "upstream": {
             "host": BACKEND_LOOPBACK_HOST,
