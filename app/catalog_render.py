@@ -46,13 +46,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.home_warden_config import BACKEND_LOOPBACK_HOST, WEB_UI_SERVICE_NAME
+from app.catalog_report_vhost import WARDENETTE_PROXY_TOKEN_INCLUDE, forwards_report_token
 
 DEFAULT_CLIENT_MAX_BODY_SIZE = "10m"
 DEFAULT_SSL_PROTOCOLS = "TLSv1.2 TLSv1.3"
-# Host snippet that sets X-Warden-Proxy-Token. A wildcard that matches nothing is accepted by nginx -t, so a host
-# without the snippet still loads; the backend then refuses reports because the header stays empty.
-WARDENETTE_PROXY_TOKEN_INCLUDE = "/etc/home-warden/wardenette-proxy-token*.conf"
 
 
 @dataclass
@@ -391,35 +388,31 @@ def _escape_map_pattern(value: str) -> str:
     return "".join(out)
 
 
-def _forwards_report_token(service: dict) -> bool:
-    """The hop token goes only to the report vhost, and only when that vhost asks for a client certificate."""
-    if service.get("name") != WEB_UI_SERVICE_NAME or not service.get("forward_client_cert"):
-        return False
-    client_cert = service.get("client_cert")
-    if not isinstance(client_cert, dict) or client_cert.get("mode") not in ("optional", "required"):
-        return False
-    upstream = service.get("upstream")
-    return isinstance(upstream, dict) and upstream.get("host") in (BACKEND_LOOPBACK_HOST, "::1")
-
-
 def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
     del ctx  # unused for now; kept for a consistent per-kind signature
-    directives = [_directive("proxy_pass", args=[_upstream_url(service["upstream"])])]
+    directives: list[dict] = []
+    if forwards_report_token(service):
+        # $ssl_client_verify is the TLS handshake. Refuse a request whose SNI named a different vhost.
+        directives.append(
+            _directive(
+                "if",
+                args=["$ssl_server_name", "!=", "$server_name"],
+                block=[_directive("return", args=["421"])],
+            )
+        )
+    directives.append(_directive("proxy_pass", args=[_upstream_url(service["upstream"])]))
 
     if service.get("forward_host_header"):
         directives.append(_directive("proxy_set_header", args=["Host", "$host"]))
 
-    # Clear a client-supplied hop token on every proxy vhost. The backend trusts certificate headers only when this
-    # header matches WARDENETTE_PROXY_TOKEN, so a local process that did not come through nginx cannot name a host.
+    # Clear a client-supplied hop token on every proxy vhost. Only the report backend checks this header.
     directives.append(_directive("proxy_set_header", args=["X-Warden-Proxy-Token", ""]))
     if service.get("forward_client_cert"):
-        # Overwrite anything the client sent. The backend trusts these only from loopback, and only when verify is
-        # SUCCESS, so a request that did not present a verified certificate cannot name a reporting host.
+        # Overwrite anything the client sent. The backend trusts these only from loopback, and only on SUCCESS.
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", "$ssl_client_verify"]))
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-DN", "$ssl_client_s_dn"]))
-        if _forwards_report_token(service):
-            # After the clear, so the host snippet can set the token nginx alone knows. Other vhosts that forward
-            # a client certificate still do not receive the report credential.
+        if forwards_report_token(service):
+            # After the clear, so the host snippet can set the token. Other client-certificate vhosts do not get it.
             directives.append(_directive("include", args=[WARDENETTE_PROXY_TOKEN_INCLUDE]))
     else:
         # The backend is loopback-only and would otherwise trust a client-supplied copy of these headers.

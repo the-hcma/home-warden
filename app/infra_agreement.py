@@ -118,7 +118,7 @@ def check_agreement(home_dir: Path) -> list[AgreementResult]:
     from app.infra_hosts import check_hosts  # here because infra_hosts imports AgreementResult from this module
     from app.infra_remote import check_probes
     from app.infra_rpz import check_rpz
-    from app.wardenette_checks import check_lists
+    from app.wardenette_check_lists import check_lists
 
     results.extend(check_hosts(home_dir))
     results.extend(check_rpz(home_dir))

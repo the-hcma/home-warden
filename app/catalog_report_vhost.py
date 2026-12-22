@@ -1,0 +1,24 @@
+"""Which rendered vhost may receive the home-wardenette report hop token."""
+
+from __future__ import annotations
+
+from app.home_warden_config import BACKEND_LOOPBACK_HOST, BACKEND_LOOPBACK_PORT, WEB_UI_SERVICE_NAME
+
+# Host snippet that sets X-Warden-Proxy-Token. A wildcard that matches nothing is accepted by nginx -t, so a host
+# without the snippet still loads; the backend then refuses reports because the header stays empty.
+WARDENETTE_PROXY_TOKEN_INCLUDE = "/etc/home-warden/wardenette-proxy-token*.conf"
+
+
+def forwards_report_token(service: dict) -> bool:
+    """True only for the generated report backend, on loopback port 8090, when it asks for a client certificate."""
+    if service.get("name") != WEB_UI_SERVICE_NAME or not service.get("forward_client_cert"):
+        return False
+    client_cert = service.get("client_cert")
+    if not isinstance(client_cert, dict) or client_cert.get("mode") not in ("optional", "required"):
+        return False
+    upstream = service.get("upstream")
+    return (
+        isinstance(upstream, dict)
+        and upstream.get("host") in (BACKEND_LOOPBACK_HOST, "::1")
+        and upstream.get("port") == BACKEND_LOOPBACK_PORT
+    )

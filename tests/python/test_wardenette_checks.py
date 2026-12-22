@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from app.wardenette_checks import check_lists, load_checks, run_checks
+from app.wardenette_check_lists import check_lists
+from app.wardenette_checks import load_checks, run_checks
 
 
 def _write(path: Path, text: str) -> Path:
@@ -140,6 +141,25 @@ def test_ups_fails_on_battery(tmp_path: Path) -> None:
     assert "OB" in result.detail
 
 
+def test_ups_fails_when_the_ups_is_off_or_shutting_down(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "checks.yml",
+        "checks:\n  - id: ups\n    kind: ups\n    name: ups@localhost\n    min_charge: 40\n",
+    )
+
+    def runner_for(status: str):
+        def runner(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            del argv, timeout
+            return _proc(f"ups.status: {status}\nbattery.charge: 80\n")
+
+        return runner
+
+    off = run_checks(load_checks(path), runner=runner_for("OFF"))[0]
+    shutdown = run_checks(load_checks(path), runner=runner_for("OL FSD"))[0]
+    assert off.status == "fail" and "OFF" in off.detail
+    assert shutdown.status == "fail" and "FSD" in shutdown.detail
+
+
 def test_cert_file_fails_inside_the_declared_days(tmp_path: Path) -> None:
     cert = tmp_path / "server.crt"
     cert.write_text("not a real certificate\n", encoding="utf-8")
@@ -215,6 +235,27 @@ def test_raid_missing_array_is_not_cleared_by_another_array(tmp_path: Path, monk
     assert "could not be read" in result.detail
 
 
+def test_raid_scrub_in_progress_is_a_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mdstat = tmp_path / "mdstat"
+    mdstat.write_text(
+        "md0 : active raid1\n      [==>..................]  check = 12.3%\n",
+        encoding="utf-8",
+    )
+    sys_block = tmp_path / "sys"
+    counter = sys_block / "md0" / "md" / "mismatch_cnt"
+    counter.parent.mkdir(parents=True)
+    counter.write_text("0\n", encoding="utf-8")
+    real_path = Path
+    monkeypatch.setattr(
+        "app.wardenette_raid.Path",
+        lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
+    )
+    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
+    result = run_checks(load_checks(path))[0]
+    assert result.status == "skip"
+    assert "scrub is running" in result.detail
+
+
 def test_a_sequence_mapping_key_is_a_configuration_error(tmp_path: Path) -> None:
     path = _write(tmp_path / "checks.yml", "checks:\n  - ? [disk]\n    : {id: disk, kind: disk, path: /tmp}\n")
     with pytest.raises(ValueError, match="mapping keys must be scalars"):
@@ -260,3 +301,15 @@ def test_checks_valid_fails_a_malformed_list(tmp_path: Path) -> None:
     result = check_lists(tmp_path)[0]
     assert result.status == "fail"
     assert "alpha/checks.yml" in result.detail
+
+
+def test_checks_valid_fails_when_a_host_directory_cannot_be_examined(tmp_path: Path) -> None:
+    host = tmp_path / "hosts" / "alpha"
+    _write(host / "home-wardenette" / "checks.yml", "checks: []\n")
+    host.chmod(0)
+    try:
+        result = check_lists(tmp_path)[0]
+    finally:
+        host.chmod(0o755)
+    assert result.status == "fail"
+    assert "alpha" in result.detail

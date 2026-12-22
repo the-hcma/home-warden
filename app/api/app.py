@@ -106,9 +106,28 @@ def create_app(
     return app
 
 
-def _token_matches(presented: str, expected: str) -> bool:
-    # compare_digest on str raises TypeError when either value is non-ASCII; the encoded bytes do not.
-    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+def _presented_token(request: Request) -> bytes | None:
+    """The raw hop-token header. Starlette decodes header bytes as latin-1, which is not the bytes nginx sent."""
+    presented: bytes | None = None
+    headers = request.scope.get("headers")
+    if not isinstance(headers, list):
+        return None
+    for item in headers:
+        if not (isinstance(item, (list, tuple)) and len(item) == 2):
+            return None
+        key, value = item
+        if key != b"x-warden-proxy-token":
+            continue
+        if presented is not None or not isinstance(value, bytes):
+            return None
+        presented = value
+    return presented
+
+
+def _token_matches(presented: bytes, expected: str) -> bool:
+    # Compare the bytes on the wire with the configured token's UTF-8 bytes. A latin-1 decode re-encoded as UTF-8
+    # is a different value, and compare_digest on str raises TypeError when either value is non-ASCII.
+    return hmac.compare_digest(presented, expected.encode("utf-8"))
 
 
 def _wardenette_identity_from_proxy(request: Request) -> str | None:
@@ -118,8 +137,8 @@ def _wardenette_identity_from_proxy(request: Request) -> str | None:
     # A local process can connect to the loopback backend and forge the certificate headers. nginx adds this token
     # from a host snippet the renderer includes; an empty configured token refuses every report.
     expected = os.environ.get("WARDENETTE_PROXY_TOKEN", "")
-    presented = request.headers.get("x-warden-proxy-token", "")
-    if not expected or not _token_matches(presented, expected):
+    presented = _presented_token(request)
+    if not expected or presented is None or not _token_matches(presented, expected):
         return None
     # uvicorn rewrites request.client from X-Forwarded-For. Only the TCP peer recorded before that rewrite counts.
     # A missing record is not loopback: the rewritten address can be the remote reporter.

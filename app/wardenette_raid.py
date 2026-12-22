@@ -42,7 +42,8 @@ def raid_scrub(check_id: str, mdstat: Path) -> ReportedCheck:
     if unread:
         return ReportedCheck(check_id, f"{unread} array counter(s) could not be read", "skip")
     if _scrub_running(text):
-        return ReportedCheck(check_id, "a scrub is running", "ok")
+        # Linux clears mismatch_cnt when a scrub starts, so a zero count during the scrub is not a clean result.
+        return ReportedCheck(check_id, "a scrub is running", "skip")
     return ReportedCheck(check_id, "no array reports a mismatch", "ok")
 
 

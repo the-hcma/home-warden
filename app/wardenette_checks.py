@@ -20,13 +20,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.infra_agreement import AgreementResult
 from app.wardenette_raid import raid_scrub
-from app.wardenette_report import MAX_CHECKS, MAX_DETAIL_CHARS, ReportedCheck, valid_check_id, valid_host
+from app.wardenette_report import MAX_CHECKS, MAX_DETAIL_CHARS, ReportedCheck, valid_check_id
 from app.wardenette_yaml import load_yaml
 
 CHECK_KINDS = frozenset({"cert-file", "disk", "file-fresh", "raid-scrub", "unit", "units-failed", "ups"})
-CHECK_LISTS = "checks-valid"
 COMMAND_TIMEOUT = 15.0
 SCOPES = frozenset({"system", "user"})
 
@@ -51,27 +49,6 @@ class CheckSpec:
     check_id: str
     kind: str
     settings: dict[str, object]
-
-
-def check_lists(home_dir: Path) -> list[AgreementResult]:
-    """Offline shape check of every `hosts/*/home-wardenette/checks.yml`. Nothing is run."""
-    files = sorted((home_dir / "hosts").glob("*/home-wardenette/checks.yml"))
-    if not files:
-        return [AgreementResult(CHECK_LISTS, "no hosts/*/home-wardenette/checks.yml file exists", "skip")]
-    problems: list[str] = []
-    for path in files:
-        host = path.parent.parent.name
-        label = f"{host}/{path.name}"
-        if not valid_host(host):
-            problems.append(f"{label} is not under a valid host name")
-            continue
-        try:
-            load_checks(path)
-        except (OSError, ValueError) as exc:
-            problems.append(f"{label}: {exc}")
-    if problems:
-        return [AgreementResult(CHECK_LISTS, "; ".join(problems), "fail")]
-    return [AgreementResult(CHECK_LISTS, f"{len(files)} check list(s) are well formed", "ok")]
 
 
 def clip_detail(text: str) -> str:
@@ -399,7 +376,7 @@ def _ups(spec: CheckSpec, runner: Callable[..., subprocess.CompletedProcess[str]
     if not math.isfinite(charge):
         return ReportedCheck(spec.check_id, f"{name} reported no battery charge", "fail")
     detail = f"{name} {status} at {charge:.0f}%"
-    if "OB" in status.split() or "LB" in status.split():
+    if set(status.split()) & {"FSD", "LB", "OB", "OFF"}:
         return ReportedCheck(spec.check_id, detail, "fail")
     if charge < min_charge:
         return ReportedCheck(spec.check_id, detail, "fail")

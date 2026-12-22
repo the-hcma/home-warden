@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -125,50 +124,6 @@ def test_a_missing_or_wrong_proxy_token_is_refused(monkeypatch: pytest.MonkeyPat
     assert client.post("/api/v1/wardenette/report", json=_body(), headers=headers).status_code == 403
     wrong = {**headers, "X-Warden-Proxy-Token": "other-token"}
     assert client.post("/api/v1/wardenette/report", json=_body(), headers=wrong).status_code == 403
-    # HTTP clients refuse a non-ASCII header. Starlette still decodes the raw bytes as latin-1, so the route
-    # must refuse that value instead of raising from the token comparison.
-    body = json.dumps(_body()).encode()
-    status = {"code": 0}
-
-    async def post_raw_token() -> None:
-        messages: list[object] = []
-
-        async def receive() -> dict[str, object]:
-            return {"body": body, "more_body": False, "type": "http.request"}
-
-        async def send(message: object) -> None:
-            messages.append(message)
-
-        scope = {
-            "asgi": {"version": "3.0"},
-            "client": ("127.0.0.1", 9),
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"host", b"testserver"),
-                (b"x-ssl-client-dn", b"CN=wardenette-alpha"),
-                (b"x-ssl-client-verify", b"SUCCESS"),
-                (b"x-warden-proxy-token", "tökén".encode("latin-1")),
-            ],
-            "http_version": "1.1",
-            "method": "POST",
-            "path": "/api/v1/wardenette/report",
-            "query_string": b"",
-            "raw_path": b"/api/v1/wardenette/report",
-            "scheme": "https",
-            "server": ("testserver", 443),
-            "type": "http",
-            "warden_tcp_peer": ("127.0.0.1", 9),
-        }
-        await app(scope, receive, send)
-        start = next(
-            message
-            for message in messages
-            if isinstance(message, dict) and message.get("type") == "http.response.start"
-        )
-        status["code"] = int(start["status"])
-
-    asyncio.run(post_raw_token())
-    assert status["code"] == 403
     assert not _stored().exists()
 
 

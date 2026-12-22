@@ -51,12 +51,17 @@ def test_nginx_accepts_a_verified_reporter_and_rejects_forged_headers(
     monkeypatch.setenv("WARDENETTE_REPORTS_DIR", str(tmp_path / "reports"))
     ca_cert, ca_key = _ca()
     server_cert, server_key = _issued(ca_cert, ca_key, "localhost", server=True)
+    other_cert, other_key = _issued(ca_cert, ca_key, "other.example.com", server=True, dns_name="other.example.com")
     client_cert, client_key = _issued(ca_cert, ca_key, "wardenette-alpha", server=False)
     crl = _crl(ca_cert, ca_key)
     live = tmp_path / "certs" / "localhost"
     live.mkdir(parents=True)
     (live / "fullchain.pem").write_bytes(server_cert)
     (live / "privkey.pem").write_bytes(server_key)
+    other_live = tmp_path / "certs" / "other.example.com"
+    other_live.mkdir(parents=True)
+    (other_live / "fullchain.pem").write_bytes(other_cert)
+    (other_live / "privkey.pem").write_bytes(other_key)
     ca_path = tmp_path / "ca.pem"
     crl_path = tmp_path / "ca.crl"
     client_cert_path = tmp_path / "client.pem"
@@ -80,7 +85,13 @@ def test_nginx_accepts_a_verified_reporter_and_rejects_forged_headers(
                     "name": "home-warden",
                     "server_name": "localhost",
                     "upstream": {"host": "127.0.0.1", "path": "/", "port": backend_port, "scheme": "http"},
-                }
+                },
+                {
+                    "kind": "proxy",
+                    "name": "other",
+                    "server_name": "other.example.com",
+                    "upstream": {"host": "127.0.0.1", "path": "/", "port": backend_port, "scheme": "http"},
+                },
             ]
         }
         rendered = render_catalog(catalog, RenderContext(certs_live_dir=tmp_path / "certs", listen_ipv6=False))
@@ -94,6 +105,10 @@ def test_nginx_accepts_a_verified_reporter_and_rejects_forged_headers(
             stored.unlink()
             forged = _post(nginx_port, ca_path, None, None, forged=True)
             assert forged == 403
+            assert not stored.exists()
+            # SNI selected the other vhost, so this handshake's certificate result is not the report vhost's.
+            mismatched = _post_with_sni(nginx_port, ca_path, client_cert_path, client_key_path, sni="other.example.com")
+            assert mismatched == 421
             assert not stored.exists()
         # A local process can reach the loopback backend. Without the hop token nginx adds, forged headers name nobody.
         direct = _post_http(backend_port, forged=True, token="")
@@ -128,7 +143,7 @@ uvicorn.run(
 
 @contextmanager
 def _backend(tmp_path: Path) -> Iterator[int]:
-    port = _free_port()
+    port = _report_backend_port()
     process = subprocess.Popen(
         [sys.executable, "-c", _BACKEND_SCRIPT],
         env=_backend_env(tmp_path, port),
@@ -208,8 +223,24 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _report_backend_port() -> int:
+    # The renderer includes the hop token only for the generated backend port.
+    port = 8090
+    with socket.socket() as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError as exc:
+            pytest.fail(f"report backend port {port} is not free: {exc}")
+    return port
+
+
 def _issued(
-    ca_cert: bytes, ca_key: ec.EllipticCurvePrivateKey, common_name: str, *, server: bool
+    ca_cert: bytes,
+    ca_key: ec.EllipticCurvePrivateKey,
+    common_name: str,
+    *,
+    server: bool,
+    dns_name: str = "localhost",
 ) -> tuple[bytes, bytes]:
     key = ec.generate_private_key(ec.SECP384R1())
     issuer = x509.load_pem_x509_certificate(ca_cert).subject
@@ -230,7 +261,7 @@ def _issued(
         )
     )
     if server:
-        builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(dns_name)]), critical=False)
         builder = builder.add_extension(
             x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
         )
@@ -301,6 +332,40 @@ def _post(
         headers["X-Warden-Proxy-Token"] = TOKEN
     try:
         conn.request("POST", "/api/v1/wardenette/report", body=json.dumps(_report()), headers=headers)
+        response = conn.getresponse()
+        response.read()
+        return response.status
+    finally:
+        conn.close()
+
+
+def _post_with_sni(
+    port: int,
+    ca_path: Path,
+    client_cert: Path,
+    client_key: Path,
+    *,
+    sni: str,
+) -> int:
+    context = ssl.create_default_context(cafile=str(ca_path))
+    context.load_cert_chain(str(client_cert), str(client_key))
+    # The certificate of the SNI vhost is not the name in the Host header, so hostname checks follow the SNI.
+    context.check_hostname = False
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        wrapped = context.wrap_socket(raw, server_hostname=sni)
+    except Exception:
+        raw.close()
+        raise
+    conn = http.client.HTTPSConnection("localhost", port, context=context, timeout=5)
+    conn.sock = wrapped
+    try:
+        conn.request(
+            "POST",
+            "/api/v1/wardenette/report",
+            body=json.dumps(_report()),
+            headers={"Content-Type": "application/json", "Host": "localhost"},
+        )
         response = conn.getresponse()
         response.read()
         return response.status

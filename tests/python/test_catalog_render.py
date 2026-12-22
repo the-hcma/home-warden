@@ -484,8 +484,23 @@ def test_report_token_is_included_only_on_the_home_warden_report_vhost(tmp_path:
     bare_rendered = render_catalog({"services": [bare]}, RenderContext(certs_live_dir=tmp_path))
     assert "wardenette-proxy-token" not in bare_rendered
     assert "$ssl_client_verify" not in bare_rendered
+    wrong_port = _proxy_service(
+        name="home-warden",
+        server_name="warden.example.com",
+        forward_client_cert=True,
+        client_cert={"ca_bundle": str(tmp_path / "ca.pem"), "crl": str(tmp_path / "ca.crl"), "mode": "optional"},
+        upstream={"scheme": "http", "host": "127.0.0.1", "port": 8080, "path": "/"},
+    )
+    wrong_port_rendered = render_catalog({"services": [wrong_port]}, RenderContext(certs_live_dir=tmp_path))
+    assert "wardenette-proxy-token" not in wrong_port_rendered
+    files_block = rendered.split("server_name files.example.com;")[1].split("server_name ")[0]
+    report_block = rendered.split("server_name home-warden.example.com;")[1]
+    assert "return 421;" not in files_block
+    assert "if ($ssl_server_name != $server_name)" in report_block
+    assert "return 421;" in report_block
     _parse_ok(rendered, tmp_path)
     _parse_ok(bare_rendered, tmp_path)
+    _parse_ok(wrong_port_rendered, tmp_path)
 
 
 def test_client_cert_headers_are_cleared_when_not_forwarded(tmp_path: Path) -> None:

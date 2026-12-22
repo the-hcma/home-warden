@@ -716,7 +716,15 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
     delete service.client_cert;
   }
 
-  if (form.forwardClientCert) {
+  if (form.kind !== "proxy") {
+    // The backend accepts forward_client_cert only on a proxy service. A checkbox left checked after a kind
+    // switch must not be written onto a static service.
+    if (forUpdate && base?.forward_client_cert != null) {
+      service.forward_client_cert = null;
+    } else {
+      delete service.forward_client_cert;
+    }
+  } else if (form.forwardClientCert) {
     service.forward_client_cert = true;
   } else if (forUpdate && base?.forward_client_cert != null) {
     // Only an editor that opened a service with this field may clear it: a snapshot without the field must not
@@ -1591,10 +1599,12 @@ function mountCatalogManager(root: HTMLElement): () => void {
       state.form.forwardHostHeader = checked;
       markPreviewStale();
     });
-    appendCheckbox(form, "Forward client certificate (X-SSL-Client-DN)", state.form.forwardClientCert, (checked) => {
-      state.form.forwardClientCert = checked;
-      markPreviewStale();
-    });
+    if (state.form.kind === "proxy") {
+      appendCheckbox(form, "Forward client certificate (X-SSL-Client-DN)", state.form.forwardClientCert, (checked) => {
+        state.form.forwardClientCert = checked;
+        markPreviewStale();
+      });
+    }
     appendCheckbox(form, "Forward client IP (X-Forwarded-For)", state.form.forwardClientIp, (checked) => {
       state.form.forwardClientIp = checked;
       markPreviewStale();

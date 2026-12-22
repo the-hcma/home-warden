@@ -1548,15 +1548,16 @@ def _with_watch_history(
                     kept_changes.append(stamp)
             changes = kept_changes
         # A probe that could not run is not an answer: do not present the last probe as this check's result.
-        # The recorded peer and its silence clock stay, so a later run for a different peer cannot inherit them.
+        # A result that names no peer is a name that does not publish one now, so its silence clock is cleared.
+        # A probe that could not run keeps the peer on the result itself.
         checked = item.peer_checked
         silent = item.peer_silent
         silent_since = ""
         peer_key = item.peer_key
-        if not checked and old is not None and not peer_key and old.peer_key:
-            peer_key = old.peer_key
-        same_peer = old is not None and (not peer_key or not old.peer_key or peer_key == old.peer_key)
-        if not checked and old is not None and same_peer:
+        same_peer = old is not None and peer_key != "" and peer_key == old.peer_key
+        if not peer_key:
+            silent = False
+        elif not checked and old is not None and same_peer:
             silent = old.peer_silent
             silent_since = old.peer_silent_since
         elif silent:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 
 import pytest
 
@@ -82,3 +83,28 @@ def test_main_trusts_forwarded_headers_only_from_the_backend_loopback_peer(
     assert captured["proxy_headers"] is False
     assert isinstance(captured["app"], serve._RecordTcpPeer)
     assert BACKEND_LOOPBACK_HOST == "127.0.0.1"
+
+
+def test_the_tcp_peer_is_recorded_before_forwarded_headers_rewrite_the_client() -> None:
+    seen: dict[str, object] = {}
+
+    async def rewrite(scope: dict[str, object], receive: object, send: object) -> None:
+        del receive, send
+        seen["recorded"] = scope.get("warden_tcp_peer")
+        scope["client"] = ("192.0.2.10", 443)
+
+    async def run() -> None:
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request"}
+
+        async def send(message: object) -> None:
+            del message
+
+        await serve._RecordTcpPeer(rewrite)(
+            {"type": "http", "client": ("127.0.0.1", 9)},
+            receive,
+            send,
+        )
+
+    asyncio.run(run())
+    assert seen["recorded"] == ("127.0.0.1", 9)
