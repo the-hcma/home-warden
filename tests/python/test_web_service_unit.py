@@ -240,7 +240,7 @@ def test_a_unit_that_is_disabled_but_still_running_is_stopped_when_the_web_ui_is
         r"\s+systemctl is-active --quiet home-warden\.service 2>/dev/null"
     )
     assert re.search(pattern, helper)
-    assert "systemctl disable --now home-warden.service" in helper
+    assert "systemctl disable --now home-warden.service --no-reload" in helper
 
 
 def test_every_path_valued_environment_assignment_in_the_unit_is_quoted() -> None:
@@ -315,11 +315,13 @@ def test_setup_service_installs_and_starts_the_unit_only_when_the_web_ui_is_enab
     helper = (SETUP.parent / "setup-service-apply").read_text()
     enable = (
         r"if flag web_ui_enabled; then\n"
-        r"\s+systemctl enable home-warden\.service\n"
+        r"\s+systemctl enable home-warden\.service --no-reload\n"
+        r"\s+if \(\(web_ui_files_changed\)\) \|\| flag on_deploy_changed \|\|\n"
+        r"\s+! systemctl is-active --quiet home-warden\.service; then\n"
         r"\s+systemctl restart home-warden\.service"
     )
     assert re.search(enable, helper)
-    assert "systemctl disable --now home-warden.service" in helper
+    assert "systemctl disable --now home-warden.service --no-reload" in helper
 
 
 def test_setup_service_reads_no_fqdn_from_a_missing_file(tmp_path: Path) -> None:

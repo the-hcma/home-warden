@@ -2232,9 +2232,14 @@ install_staged_files() {
           # Rewrite before install. A failed EnvironmentFile copy must not
           # leave the operator path in the unit systemd will start.
           rewritten="$(mktemp)"
-          protect_unit_environment_files "${tmp}" "${rewritten}"
+          protect_unit_environment_files "${tmp}" "${rewritten}" "${dest}"
           rm -f "${tmp}"
           tmp="${rewritten}"
+        fi
+        if [[ "${dest}" == /etc/systemd/system/home-warden.service ]]; then
+          if [[ ! -f "${dest}" ]] || ! cmp -s -- "${tmp}" "${dest}"; then
+            web_ui_files_changed=1
+          fi
         fi
         install -d -o root -g root -m 755 "$(dirname "${dest}")"
         install -o root -g root -m 644 "${tmp}" "${dest}"
@@ -2248,12 +2253,15 @@ install_staged_files() {
   done <"${list}"
 }
 
-# protect_unit_environment_files <unit> <rewritten> — copy each operator
+# protect_unit_environment_files <unit> <rewritten> <dest> — copy each operator
 # EnvironmentFile into a root-owned directory and write the unit with those
 # copies to <rewritten>. systemd would otherwise reopen the operator path.
+# When dest is the web UI unit, a changed copy sets web_ui_files_changed so
+# apply_units restarts that service.
 protect_unit_environment_files() {
   local -r unit="$1"
   local -r rewritten_unit="$2"
+  local -r dest_unit="${3:-}"
   local copy_tmp=""
   local dest=""
   local env_path=""
@@ -2268,14 +2276,14 @@ protect_unit_environment_files() {
   tmp="$(mktemp)"
   while IFS= read -r line || [[ -n "${line}" ]]; do
     rewritten="${line}"
-    trimmed="$(hw_deploy_trim "${line}")"
+    hw_deploy_trim_into trimmed "${line}"
     if [[ "${trimmed}" == *=* ]]; then
-      key_part="$(hw_deploy_trim "${trimmed%%=*}")"
+      hw_deploy_trim_into key_part "${trimmed%%=*}"
     else
       key_part=""
     fi
     if [[ "${key_part}" == "EnvironmentFile" ]]; then
-      env_path="$(hw_deploy_trim "${trimmed#*=}")"
+      hw_deploy_trim_into env_path "${trimmed#*=}"
       optional=""
       if [[ "${env_path}" == -* ]]; then
         optional="-"
@@ -2295,6 +2303,11 @@ protect_unit_environment_files() {
             rm -f "${tmp}" "${copy_tmp}"
             exit 2
           fi
+          if [[ "${dest_unit}" == /etc/systemd/system/home-warden.service ]]; then
+            if [[ ! -f "${dest}" ]] || ! cmp -s -- "${copy_tmp}" "${dest}"; then
+              web_ui_files_changed=1
+            fi
+          fi
           install -o root -g root -m 600 "${copy_tmp}" "${dest}"
           rm -f "${copy_tmp}"
         elif [[ -z "${optional}" ]]; then
@@ -2304,6 +2317,9 @@ protect_unit_environment_files() {
         else
           # Drop a leftover copy so systemd skips the missing optional file
           # instead of loading the previous snapshot.
+          if [[ "${dest_unit}" == /etc/systemd/system/home-warden.service && -e "${dest}" ]]; then
+            web_ui_files_changed=1
+          fi
           rm -f -- "${dest}"
         fi
         rewritten="EnvironmentFile=${optional}${dest}"
@@ -2700,6 +2716,7 @@ grant_service_access() {
 
 resume_pending_activation=0
 pending_legacy=0
+web_ui_files_changed=0
 
 pending_flag() {
   local -r key="$1"
@@ -2769,24 +2786,26 @@ apply_units() {
   local running_commit=""
 
   if systemctl list-unit-files nginx.service >/dev/null 2>&1; then
-    systemctl disable --now nginx.service 2>/dev/null || true
-    systemctl mask nginx.service 2>/dev/null || true
+    systemctl disable --now nginx.service --no-reload 2>/dev/null || true
+    systemctl mask nginx.service --no-reload 2>/dev/null || true
   fi
 
+  # enable, disable, and mask reload the manager unless --no-reload is set.
+  # One explicit reload after the unit files are installed is enough.
   systemctl daemon-reload
   systemctl reset-failed home-warden-nginx.service home-warden-nginx.socket 2>/dev/null || true
   if flag ipv6_socket_dropins_changed; then
     systemctl stop home-warden-nginx.service home-warden-nginx.socket
   fi
-  systemctl enable --now home-warden-nginx.socket
-  systemctl enable home-warden-nginx.service
-  systemctl enable --now home-warden-certbot.timer
-  systemctl enable --now home-warden-reload.path
+  systemctl enable --now home-warden-nginx.socket --no-reload
+  systemctl enable home-warden-nginx.service --no-reload
+  systemctl enable --now home-warden-certbot.timer --no-reload
+  systemctl enable --now home-warden-reload.path --no-reload
   if flag reload_watch_dropin_changed; then
     systemctl restart home-warden-reload.path
   fi
   if flag pdns_enabled; then
-    systemctl enable --now home-warden-pdns-reload.path
+    systemctl enable --now home-warden-pdns-reload.path --no-reload
     if flag pdns_dropin_changed; then
       systemctl try-restart pdns.service
     fi
@@ -2794,38 +2813,41 @@ apply_units() {
   if flag resolved_dropin_changed; then
     systemctl restart systemd-resolved.service
   fi
-  systemctl enable --now home-warden-healthcheck.timer
-  systemctl enable --now home-warden-dynamic-dns.timer
+  systemctl enable --now home-warden-healthcheck.timer --no-reload
+  systemctl enable --now home-warden-dynamic-dns.timer --no-reload
   if flag catalog_heal_enabled; then
-    systemctl enable --now home-warden-catalog-heal.timer
+    systemctl enable --now home-warden-catalog-heal.timer --no-reload
   fi
   if flag infra_health_enabled; then
-    systemctl enable --now home-warden-infra-health.timer
+    systemctl enable --now home-warden-infra-health.timer --no-reload
   fi
   if flag declared_dns_enabled; then
     if flag declared_dns_activate; then
-      systemctl enable --now home-warden-declared-dns.path
-      systemctl enable --now home-warden-declared-dns.timer
+      systemctl enable --now home-warden-declared-dns.path --no-reload
+      systemctl enable --now home-warden-declared-dns.timer --no-reload
     else
-      systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+      systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer --no-reload
       systemctl stop home-warden-declared-dns.service
     fi
   elif ! flag declared_dns_activate; then
     if systemctl cat home-warden-declared-dns.path >/dev/null 2>&1 ||
       systemctl cat home-warden-declared-dns.timer >/dev/null 2>&1; then
-      systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer
+      systemctl disable --now home-warden-declared-dns.path home-warden-declared-dns.timer --no-reload
       systemctl stop home-warden-declared-dns.service
     fi
   fi
   if flag client_pki_crl_enabled; then
-    systemctl enable --now home-warden-client-pki-crl.timer
+    systemctl enable --now home-warden-client-pki-crl.timer --no-reload
   fi
   if flag web_ui_enabled; then
-    systemctl enable home-warden.service
-    systemctl restart home-warden.service
+    systemctl enable home-warden.service --no-reload
+    if ((web_ui_files_changed)) || flag on_deploy_changed ||
+      ! systemctl is-active --quiet home-warden.service; then
+      systemctl restart home-warden.service
+    fi
   elif systemctl is-enabled --quiet home-warden.service 2>/dev/null ||
     systemctl is-active --quiet home-warden.service 2>/dev/null; then
-    systemctl disable --now home-warden.service 2>/dev/null || true
+    systemctl disable --now home-warden.service --no-reload 2>/dev/null || true
   fi
 
   if flag on_deploy_changed; then
@@ -2859,37 +2881,76 @@ apply_units() {
   fi
 }
 
-confirm_running() {
-  local expected_ids running_ids
-  local i state restarts initial_restarts
-  local main_pid
-  local -r settle_seconds=10
+# report_nginx_not_staying_up <state> <initial-restarts> <restarts> — print the
+# unit status and the last journal lines, then exit 1.
+report_nginx_not_staying_up() {
+  local -r state="$1"
+  local -r initial_restarts="$2"
+  local -r restarts="$3"
 
+  systemctl --no-pager --full status home-warden-nginx.socket home-warden-nginx.service || true
+  echo "setup-service-apply: home-warden-nginx.service is not staying up" \
+    "(state=${state}, restarts ${initial_restarts}->${restarts})" >&2
+  journalctl --unit=home-warden-nginx.service --lines 20 --no-pager >&2 || true
+  exit 1
+}
+
+# confirm_running — accept nginx as soon as it is active as the service account.
+# A unit that is still activating or reloading is polled every 0.2s until it is
+# active or CONFIRM_RUNNING_BUDGET_SEC (default 10, at most 90) runs out. An
+# already-active unit returns on the first check. An inactive, failed, or
+# restarted unit fails at once.
+confirm_running() {
+  local expected_ids=""
+  local initial_restarts=""
+  local main_pid=""
+  local restarts=""
+  local running_ids=""
+  local start_seconds=0
+  local state=""
+  local -r budget_seconds="${CONFIRM_RUNNING_BUDGET_SEC:-10}"
+  local -r poll_interval_seconds="0.2"
+
+  if [[ ! "${budget_seconds}" =~ ^[0-9]+$ ]] || ((budget_seconds < 1 || budget_seconds > 90)); then
+    echo "setup-service-apply: CONFIRM_RUNNING_BUDGET_SEC must be a whole number from 1 to 90" >&2
+    exit 2
+  fi
   initial_restarts="$(systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0)"
-  for ((i = 0; i < settle_seconds; i++)); do
-    sleep 1
+  expected_ids="$(id -u "${plan_service_user}"):$(getent group "${plan_service_group}" | cut -d: -f3)"
+  start_seconds="${SECONDS}"
+  while true; do
     state="$(systemctl is-active home-warden-nginx.service 2>/dev/null || true)"
     restarts="$(systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0)"
-    if [[ "${state}" != "active" || "${restarts}" != "${initial_restarts}" ]]; then
-      systemctl --no-pager --full status home-warden-nginx.socket home-warden-nginx.service || true
-      echo "setup-service-apply: home-warden-nginx.service is not staying up" \
-        "(state=${state}, restarts ${initial_restarts}->${restarts})" >&2
-      journalctl --unit=home-warden-nginx.service --lines 20 --no-pager >&2 || true
-      exit 1
+    if [[ "${restarts}" != "${initial_restarts}" ]]; then
+      report_nginx_not_staying_up "${state}" "${initial_restarts}" "${restarts}"
     fi
+    case "${state}" in
+      activating | reloading) ;;
+      active)
+        main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
+        running_ids=""
+        if [[ -n "${main_pid}" && "${main_pid}" != 0 ]]; then
+          running_ids="$(ps -o uid=,gid= -p "${main_pid}" 2>/dev/null | awk '{ print $1 ":" $2 }' || true)"
+        fi
+        if [[ "${running_ids}" == "${expected_ids}" ]]; then
+          write_nginx_activation_stamp
+          echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
+          return 0
+        fi
+        if [[ -n "${running_ids}" ]]; then
+          echo "setup-service-apply: nginx master runs as ${running_ids}, expected ${expected_ids}" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        report_nginx_not_staying_up "${state}" "${initial_restarts}" "${restarts}"
+        ;;
+    esac
+    if ((SECONDS - start_seconds >= budget_seconds)); then
+      report_nginx_not_staying_up "${state}" "${initial_restarts}" "${restarts}"
+    fi
+    sleep "${poll_interval_seconds}"
   done
-  expected_ids="$(id -u "${plan_service_user}"):$(getent group "${plan_service_group}" | cut -d: -f3)"
-  running_ids=""
-  main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
-  if [[ -n "${main_pid}" && "${main_pid}" != 0 ]]; then
-    running_ids="$(ps -o uid=,gid= -p "${main_pid}" 2>/dev/null | awk '{ print $1 ":" $2 }' || true)"
-  fi
-  if [[ "${running_ids}" != "${expected_ids}" ]]; then
-    echo "setup-service-apply: nginx master runs as ${running_ids:-?}, expected ${expected_ids}" >&2
-    exit 1
-  fi
-  write_nginx_activation_stamp
-  echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
 }
 
 # write_nginx_activation_stamp — record the commit and InvocationID of the
