@@ -308,6 +308,7 @@ CI lives in `.github/workflows/ci.yml`:
 - Signed commits (`the-hcma/repository-helpers/actions/check-signed-commits`)
 - Guard (merged PR)
 - Secret scan (`.github/ci/secret-scan`)
+- Desloppify (`.github/ci/desloppify` — the org quality gate, an exact copy of `scripts/lib/ci-desloppify` in repository-helpers: re-sync it with `github-repo-lint --apply-fix` instead of editing it here; `.github/ci/desloppify.json` excludes the two vendored wrappers that exceed the scan's file-size limit, `.github/ci/desloppify` and `.github/ci/secret-scan`)
 - Validate (required files + optional `nginx -t`)
 - Python (`.github/ci/python-static` [ruff + pyright] + `.github/ci/pytest`, via `uv`)
 - Nginx security lint (`.github/ci/nginx-security-lint` — Gixy-Next, see above)

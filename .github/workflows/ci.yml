@@ -263,6 +263,27 @@ jobs:
       - name: Web (typecheck + build)
         run: bash .github/ci/web-build
 
+  desloppify:
+    name: Desloppify
+    needs: guard
+    if: needs.guard.outputs.skip != 'true' && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: the-hcma/repository-helpers/actions/setup-tmp-layout@02aa1c5764834cbdcf0d175d24eced999dab62cd
+      - name: Desloppify ratchet
+        env:
+          DESLOPPIFY_BASE: ${{ github.event.pull_request.base.sha || '' }}
+          DESLOPPIFY_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash .github/ci/desloppify
+
   secret-scan:
     name: Secret Scan
     needs: guard
