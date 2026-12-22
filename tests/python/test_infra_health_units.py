@@ -65,6 +65,8 @@ def test_the_unit_environment_names_are_the_ones_the_app_reads() -> None:
         assert name in settings
     example = (REPO / "etc" / "home-warden-infra-health.env.example").read_text()
     assert "INFRA_HEALTH_ALERT_TO" in example
+    assert "Settings page" in example
+    assert "alert_to" in (REPO / "app" / "infra_alert_config.py").read_text()
 
 
 def _bash(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:

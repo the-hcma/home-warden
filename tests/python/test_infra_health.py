@@ -132,10 +132,12 @@ def test_state_file_is_private(tmp_path: Path) -> None:
 
 
 def test_without_a_recipient_the_alert_goes_to_stderr(tmp_path: Path, capsys) -> None:
-    from app.infra_health import _send_alert
+    from app.infra_health import NO_ALERT_RECIPIENT, _send_alert
 
     _send_alert(subject="s", body="b", smtp_config=None, alert_to=None, trigger="failing")
-    assert "no INFRA_HEALTH_ALERT_TO" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert NO_ALERT_RECIPIENT in err
+    assert "ALERT SEND" not in err
 
 
 def test_without_smtp_the_alert_goes_to_stderr(capsys) -> None:

@@ -37,7 +37,7 @@ Writers take a lock on the directory and an older report never replaces a newer 
 
 ## How reports are judged
 
-`infra-health-check` and `GET /health/infrastructure` read the stored reports and the declared check lists, and return rows with the role `wardenette`. The alert state, the mail on a new failure and on recovery, and the web page are the existing ones.
+`infra-health-check` and `GET /health/infrastructure` read the stored reports and the declared check lists, and return rows with the role `wardenette`. The alert state, the mail on a new failure and on recovery, and the web page are the existing ones. That mail goes to the infrastructure alert recipient saved in Settings, through the saved SMTP settings. A non-empty `INFRA_HEALTH_ALERT_TO` in the process environment or in `~/.config/home-warden-infra-health.env` is mailed instead of that saved recipient, and a blank value is not.
 
 | Row | Meaning |
 | --- | --- |

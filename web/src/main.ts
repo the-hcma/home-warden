@@ -88,6 +88,11 @@ type ApplyResponse = {
   service?: ServiceEntry;
   stream?: StreamEntry;
 };
+type InfraHealthSettingsOut = {
+  alert_to: string;
+  effective_alert_to: string;
+  environment_overrides: boolean;
+};
 type SmtpConfigOut = {
   from_address: string;
   from_display_name: string;
@@ -766,6 +771,7 @@ const CERTIFICATES_TIMEOUT_MS = 30_000;
 const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
 // Settings and last-check reads are local; a stall longer than this releases the card instead of hanging.
 const DYNAMIC_DNS_TIMEOUT_MS = 15_000;
+const INFRA_HEALTH_SETTINGS_TIMEOUT_MS = 15_000;
 // The server probes the services concurrently, so with nothing answering (the case this page exists to show) it takes
 // about the longest service's addresses x CATALOG_HEALTH_TIMEOUT_SEC (5 s by default). nginx cuts a proxied request
 // off at 60 s unless proxy_read_timeout says otherwise, so this stays just under it: the browser then reports a timeout
@@ -3471,6 +3477,125 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   }
 }
 
+function infraHealthAlertLead(environmentOverrides: boolean | null): string {
+  const stopMailing =
+    environmentOverrides === null
+      ? "Leave the field blank to stop mailing when INFRA_HEALTH_ALERT_TO is not set. " +
+        "While that variable is set, clearing this field does not stop email; remove the variable instead."
+      : environmentOverrides
+        ? "INFRA_HEALTH_ALERT_TO overrides this field, so clearing it does not stop email. " +
+          "Remove that variable to change who is mailed."
+        : "Leave the field blank to stop mailing.";
+  return (
+    "The scheduled infrastructure check emails this address when a probe fails, and again when it recovers. " +
+    `Delivery uses the SMTP settings above. ${stopMailing} The check still reports the failure.`
+  );
+}
+
+function mountInfraHealthAlertCard(isDisposed: () => boolean): HTMLElement {
+  const card = document.createElement("section");
+  const heading = document.createElement("h2");
+  const lead = document.createElement("p");
+  const status = document.createElement("p");
+  const form = document.createElement("form");
+  const saveButton = document.createElement("button");
+  let request = 0;
+  let ready = false;
+
+  styleSection(card);
+  heading.textContent = "Infrastructure alerts";
+  lead.classList.add("message");
+  lead.textContent = infraHealthAlertLead(null);
+  form.noValidate = true;
+  saveButton.type = "submit";
+  saveButton.textContent = "Save alert recipient";
+  const recipientInput = appendTextInput(form, "Alert recipient", "", () => {}, "email");
+  form.append(saveButton);
+  const setEditable = (on: boolean): void => {
+    saveButton.disabled = !on;
+    recipientInput.disabled = !on;
+  };
+  setEditable(false);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void save();
+  });
+  status.textContent = "Loading infrastructure alert recipient…";
+  card.append(heading, lead, status, form);
+  void load();
+  return card;
+
+  function show(settings: InfraHealthSettingsOut, message: string): void {
+    recipientInput.value = settings.alert_to;
+    lead.textContent = infraHealthAlertLead(settings.environment_overrides);
+    status.classList.remove("error-banner");
+    status.classList.add("message");
+    if (settings.environment_overrides) {
+      status.textContent =
+        `${message} INFRA_HEALTH_ALERT_TO is set, so the scheduled check currently mails ` +
+        `${settings.effective_alert_to || "nobody"}.`;
+      return;
+    }
+    if (settings.effective_alert_to === "") {
+      status.textContent = `${message} No recipient is configured, so a failed check is logged and not mailed.`;
+      return;
+    }
+    status.textContent = message;
+  }
+
+  async function load(): Promise<void> {
+    const current = ++request;
+    try {
+      const settings = await fetchJson<InfraHealthSettingsOut>("/settings/infra-health", {
+        method: "GET",
+        signal: AbortSignal.timeout(INFRA_HEALTH_SETTINGS_TIMEOUT_MS),
+      });
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      ready = true;
+      show(settings, "Saved recipient loaded.");
+      setEditable(true);
+    } catch (error: unknown) {
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      status.classList.add("error-banner");
+      status.textContent = error instanceof Error ? error.message : "Failed to load the infrastructure alert recipient";
+    }
+  }
+
+  async function save(): Promise<void> {
+    if (!ready) {
+      return;
+    }
+    const current = ++request;
+    setEditable(false);
+    try {
+      const saved = await fetchJson<InfraHealthSettingsOut>("/settings/infra-health", {
+        body: JSON.stringify({ alert_to: recipientInput.value.trim() }),
+        headers: { "Content-Type": "application/json" },
+        method: "PUT",
+        signal: AbortSignal.timeout(INFRA_HEALTH_SETTINGS_TIMEOUT_MS),
+      });
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      show(saved, "Saved. The next scheduled check uses this recipient.");
+    } catch (error: unknown) {
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      status.classList.add("error-banner");
+      status.textContent = error instanceof Error ? error.message : "Failed to save the infrastructure alert recipient";
+    } finally {
+      if (!isDisposed() && current === request) {
+        setEditable(ready);
+      }
+    }
+  }
+}
+
 function mountSettingsPanel(root: HTMLElement): () => void {
   // Inputs are built ONCE and never torn down/rebuilt on a keystroke --
   // only their .value is ever set imperatively (on initial load, on save,
@@ -3504,7 +3629,8 @@ function mountSettingsPanel(root: HTMLElement): () => void {
 
   heading.textContent = "SMTP settings";
   lead.classList.add("message");
-  lead.textContent = "Outgoing email for catalog-health and dynamic DNS alerts. Fill in the fields, send a successful test email, then save (the Save button is at the bottom of this card).";
+  lead.textContent =
+    "Outgoing email for catalog-health, dynamic DNS, and infrastructure alerts. Fill in the fields, send a successful test email, then save (the Save button is at the bottom of this card).";
   form.noValidate = true;
   testForm.noValidate = true;
   testHeading.textContent = "Send test email";
@@ -3554,7 +3680,7 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   styleSection(card);
   currentHost.classList.add("message");
   card.append(heading, lead, currentHost, statusHost, form, testHeading, testForm, saveHint, actions);
-  root.replaceChildren(card, mountDynamicDnsCard(() => disposed));
+  root.replaceChildren(card, mountInfraHealthAlertCard(() => disposed), mountDynamicDnsCard(() => disposed));
 
   updateButtons();
   updateStatus();

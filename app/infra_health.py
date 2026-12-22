@@ -42,6 +42,7 @@ from app.timefmt import format_timestamp
 # next run.
 ALERT_RESERVE_SECONDS = 60.0
 MAX_ROWS_PER_MAIL = 50
+NO_ALERT_RECIPIENT = "no alert recipient configured"
 REMOTE_PASS_BUDGET_SECONDS = 600.0
 ROLE_CATALOG = "catalog"
 RUN_TIMEOUT_ENV = "INFRA_HEALTH_RUN_TIMEOUT_SECONDS"
@@ -311,7 +312,7 @@ def _send_alert(*, subject: str, body: str, smtp_config: SmtpConfig | None, aler
     rest of this run's report."""
     body = with_provenance(body, host=short_hostname(), subsystem="infrastructure", trigger=trigger)
     if not alert_to:
-        print(f"infra-health-check: ALERT (no INFRA_HEALTH_ALERT_TO configured): {subject}\n{body}", file=sys.stderr)
+        print(f"infra-health-check: ALERT ({NO_ALERT_RECIPIENT}): {subject}\n{body}", file=sys.stderr)
         return True
     if smtp_config is None or not smtp_send_ready(smtp_config):
         print(f"infra-health-check: ALERT (SMTP not configured): {subject}\n{body}", file=sys.stderr)

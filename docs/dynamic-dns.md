@@ -41,7 +41,7 @@ Leave the job disabled while an existing crontab publisher is still installed. T
 
 ## Monitoring
 
-`infra-health-check` (and the infrastructure page) also watches the job from outside, so a stopped timer or a record changed by hand is reported even when the job itself sends nothing (#378). It reads the settings, the state file and public DNS (`1.1.1.1`) and never writes to Cloudflare. Each result has the role `dynamic-dns`, goes through the same transition mail as the other checks, and is skipped on a host where the job is off. Turning the job off in Settings is therefore a choice the watcher respects: it does not mail about a job that was switched off, so an accidental switch-off is not reported.
+`infra-health-check` (and the infrastructure page) also watches the job from outside, so a stopped timer or a record changed by hand is reported even when the job itself sends nothing (#378). It reads the settings, the state file and public DNS (`1.1.1.1`) and never writes to Cloudflare. Each result has the role `dynamic-dns`, goes through the same transition mail as the other checks (the infrastructure alert recipient saved in Settings, through the saved SMTP settings), and is skipped on a host where the job is off. Turning the job off in Settings is therefore a choice the watcher respects: it does not mail about a job that was switched off, so an accidental switch-off is not reported.
 
 - **Configuration:** the job is on but lists no names, or is on and has never recorded a check.
 - **Freshness:** the last check is older than `DYNAMIC_DNS_MAX_AGE_SEC` (default 1200 seconds, since a full batch can run about 11 minutes). The finding says how long ago it ran.
