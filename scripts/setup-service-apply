@@ -2966,9 +2966,10 @@ report_nginx_not_staying_up() {
 # invocation returns on the first check. Any other invocation is Type=simple:
 # systemd reports active before nginx has finished loading, and a crash is
 # restarted after RestartSec=5. Poll every 0.2s until that new invocation has
-# stayed up for 10 seconds, or until CONFIRM_RUNNING_BUDGET_SEC (default 30,
-# from 10 to 90) runs out. A shorter budget cannot cover that settle. An
-# inactive, failed, or restarted unit fails at once.
+# stayed up for 10 seconds. CONFIRM_RUNNING_BUDGET_SEC (default 30, from 10 to
+# 90) limits how long confirm waits for that settle to start. Once the new
+# invocation is active, the settle finishes even if the budget has elapsed.
+# An inactive, failed, or restarted unit fails at once.
 confirm_running() {
   local expected_ids=""
   local initial_restarts=""
@@ -3037,7 +3038,10 @@ confirm_running() {
         report_nginx_not_staying_up "${state}" "${initial_restarts}" "${restarts}"
         ;;
     esac
-    if ((SECONDS - start_seconds >= budget_seconds)); then
+    # The budget covers the wait for a new invocation to become active. An
+    # active settle keeps its own 10 seconds, including when activation used
+    # part of the budget or integer SECONDS crossed a boundary.
+    if ((SECONDS - start_seconds >= budget_seconds)) && ((settle_started < 0)); then
       report_nginx_not_staying_up "${state}" "${initial_restarts}" "${restarts}"
     fi
     sleep "${poll_interval_seconds}"

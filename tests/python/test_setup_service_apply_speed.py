@@ -63,6 +63,14 @@ def test_confirm_running_accepts_a_new_invocation_when_the_budget_equals_the_set
     assert set(sleeps) == {"0.2"}
 
 
+def test_confirm_running_finishes_the_settle_after_activation_uses_the_budget(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, budget="10", states=["activating", "activating", "active"])
+    assert result.returncode == 0, result.stderr
+    assert "home-warden-nginx.service is up" in result.stdout
+    assert sleeps
+    assert set(sleeps) == {"0.2"}
+
+
 def test_removing_a_shared_optional_environment_file_marks_the_web_ui(tmp_path: Path) -> None:
     runner, config_dir, protected = _protect_environment_harness(tmp_path)
     certbot_env = config_dir / "home-warden-certbot.env"
@@ -83,11 +91,16 @@ def test_removing_a_shared_optional_environment_file_marks_the_web_ui(tmp_path: 
     assert not (protected / "home-warden-certbot.env").exists()
 
 
-def _confirm_running(tmp_path: Path, *, budget: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _confirm_running(
+    tmp_path: Path, *, budget: str, states: list[str] | None = None
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     helper = HELPER_SOURCE.read_text()
     start = helper.index("# report_nginx_not_staying_up")
     end = helper.index("\n# write_nginx_activation_stamp")
     sleep_log = tmp_path / "sleeps"
+    phase_index = tmp_path / "phase-index"
+    phase_index.write_text("0\n")
+    quoted_states = " ".join(shlex.quote(state) for state in (states or ["active"]))
     runner = tmp_path / "confirm-running"
     runner.write_text(
         "#!/usr/bin/env bash\n"
@@ -97,6 +110,21 @@ def _confirm_running(tmp_path: Path, *, budget: str) -> tuple[subprocess.Complet
         "plan_scratch_dir=/tmp/scratch\n"
         f"nginx_activation_file={shlex.quote(str(tmp_path / 'nginx-activation'))}\n"
         f"export CONFIRM_RUNNING_BUDGET_SEC={shlex.quote(budget)}\n"
+        f"phase_list=({quoted_states})\n"
+        f"phase_index={shlex.quote(str(phase_index))}\n"
+        "_next_state() {\n"
+        "  local _i=0\n"
+        "  local _n=0\n"
+        "  local _pick=0\n"
+        '  _i="$(tr -d \'[:space:]\' < "${phase_index}")"\n'
+        '  _n="${#phase_list[@]}"\n'
+        '  _pick="${_i}"\n'
+        "  if ((_pick >= _n)); then\n"
+        "    _pick=$((_n - 1))\n"
+        "  fi\n"
+        '  printf \'%s\\n\' "$((_i + 1))" >"${phase_index}"\n'
+        "  printf '%s\\n' \"${phase_list[_pick]}\"\n"
+        "}\n"
         "sleep() {\n"
         f"  printf '%s\\n' \"$1\" >> {shlex.quote(str(sleep_log))}\n"
         "  SECONDS=$((SECONDS + 1))\n"
@@ -112,7 +140,7 @@ def _confirm_running(tmp_path: Path, *, budget: str) -> tuple[subprocess.Complet
         "    return 0\n"
         "  fi\n"
         '  if [[ "$1" == "is-active" ]]; then\n'
-        "    printf '%s\\n' active\n"
+        "    _next_state\n"
         "    return 0\n"
         "  fi\n"
         '  if [[ "$1" == "show" && "$2" == "--property=NRestarts" ]]; then\n'
