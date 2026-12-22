@@ -104,7 +104,7 @@ def probe_dynamic_dns(
         state = load_dynamic_dns_state(state_path)
     except DynamicDnsStorageError as exc:
         problems.append(str(exc))
-    adopted = state is not None and (state.adopted or state.enabled)
+    adopted = state is not None and state.adopted
     if config is not None and not config.enabled and not adopted:
         problems = []  # a job that was never adopted is not judged by its state file, readable or not
     if problems:
@@ -280,10 +280,22 @@ def _last_result(state: DynamicDnsState) -> InfraResult:
     )
 
 
-def _peer(config: DynamicDnsConfig, item_name: str, checked: bool, silent: bool, since: str, now: float) -> InfraResult:
+def _peer(
+    config: DynamicDnsConfig,
+    item_name: str,
+    checked: bool,
+    silent: bool,
+    since: str,
+    now: float,
+    peer_key: str,
+) -> InfraResult:
     address = f"{item_name} peer"
-    if not config.options_for(item_name).ipv6_peer:
+    options = config.options_for(item_name)
+    if not options.ipv6_peer:
         return InfraResult(address, "this name does not follow a peer", ROLE_DYNAMIC_DNS, "skip")
+    expected = f"{options.ipv6_peer}:{options.ipv6_peer_port}"
+    if peer_key and peer_key != expected:
+        return InfraResult(address, "the configured peer changed; waiting for the next probe", ROLE_DYNAMIC_DNS, "skip")
     if not checked:
         return InfraResult(address, "the last check did not probe this peer", ROLE_DYNAMIC_DNS, "skip")
     if not silent:
@@ -322,7 +334,9 @@ def _peer_and_flap(config: DynamicDnsConfig, state: DynamicDnsState, now: float)
             continue
         status, detail = _flap(item.changes, now)
         rows.append(InfraResult(f"{name} flap", detail, ROLE_DYNAMIC_DNS, status))
-        rows.append(_peer(config, name, item.peer_checked, item.peer_silent, item.peer_silent_since, now))
+        rows.append(
+            _peer(config, name, item.peer_checked, item.peer_silent, item.peer_silent_since, now, item.peer_key)
+        )
     return rows
 
 

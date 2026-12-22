@@ -39,6 +39,28 @@ def test_build_web_ui_catalog_service_returns_proxy_entry_when_fqdn_set() -> Non
     }
 
 
+def test_web_ui_vhost_requests_a_client_certificate_only_when_both_files_are_set() -> None:
+    bare = build_web_ui_catalog_service(HomeWardenConfig(fqdn="warden.example.com"))
+    assert bare is not None and "client_cert" not in bare
+    half = build_web_ui_catalog_service(
+        HomeWardenConfig(fqdn="warden.example.com", wardenette_client_ca="/etc/home-warden/client-ca.crt")
+    )
+    assert half is not None and "client_cert" not in half
+    both = build_web_ui_catalog_service(
+        HomeWardenConfig(
+            fqdn="warden.example.com",
+            wardenette_client_ca="/etc/home-warden/client-ca.crt",
+            wardenette_client_crl="/etc/home-warden/client-ca.crl",
+        )
+    )
+    assert both is not None
+    assert both["client_cert"] == {
+        "ca_bundle": "/etc/home-warden/client-ca.crt",
+        "crl": "/etc/home-warden/client-ca.crl",
+        "mode": "optional",
+    }
+
+
 def test_catalog_with_web_ui_service_appends_the_self_catalog_entry() -> None:
     catalog = {"services": [{"kind": "static", "name": "downloads", "server_name": "downloads.example.com"}]}
 
@@ -92,6 +114,18 @@ def test_load_config_reads_valid_fqdn(tmp_path: Path) -> None:
     config_file = tmp_path / "config.toml"
     config_file.write_text('fqdn = "warden.example.com"\n')
     assert load_config(config_file) == HomeWardenConfig(fqdn="warden.example.com")
+
+
+def test_load_config_reads_wardenette_client_certificate_paths(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        'fqdn = "warden.example.com"\n'
+        'wardenette_client_ca = "/etc/home-warden/client-ca.crt"\n'
+        'wardenette_client_crl = "/etc/home-warden/client-ca.crl"\n'
+    )
+    loaded = load_config(config_file)
+    assert loaded.wardenette_client_ca == "/etc/home-warden/client-ca.crt"
+    assert loaded.wardenette_client_crl == "/etc/home-warden/client-ca.crl"
 
 
 def test_load_config_treats_empty_fqdn_as_disabled(tmp_path: Path) -> None:

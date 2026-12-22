@@ -158,6 +158,27 @@ def test_cert_file_fails_inside_the_declared_days(tmp_path: Path) -> None:
     assert "expires in" in result.detail
 
 
+def test_raid_recovery_is_not_reported_as_a_scrub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mdstat = tmp_path / "mdstat"
+    mdstat.write_text(
+        "md0 : active raid1\n      [==>..................]  recovery = 12.3%\n",
+        encoding="utf-8",
+    )
+    sys_block = tmp_path / "sys"
+    counter = sys_block / "md0" / "md" / "mismatch_cnt"
+    counter.parent.mkdir(parents=True)
+    counter.write_text("0\n", encoding="utf-8")
+    real_path = Path
+    monkeypatch.setattr(
+        "app.wardenette_checks.Path",
+        lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
+    )
+    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
+    result = run_checks(load_checks(path))[0]
+    assert result.status == "ok"
+    assert "scrub is running" not in result.detail
+
+
 def test_raid_scrub_fails_when_an_array_reports_a_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mdstat = tmp_path / "mdstat"
     mdstat.write_text("md0 : active raid1\n", encoding="utf-8")

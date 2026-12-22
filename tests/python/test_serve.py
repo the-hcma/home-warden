@@ -68,7 +68,7 @@ def test_main_trusts_forwarded_headers_only_from_the_backend_loopback_peer(
     captured: dict[str, object] = {}
 
     def _fake_run(app: object, **kwargs: object) -> None:
-        del app
+        captured["app"] = app
         captured.update(kwargs)
 
     monkeypatch.setattr(serve.uvicorn, "run", _fake_run)
@@ -80,4 +80,5 @@ def test_main_trusts_forwarded_headers_only_from_the_backend_loopback_peer(
 
     # Proxy headers are applied by the wrapper after the raw TCP peer is recorded, so uvicorn must not rewrite first.
     assert captured["proxy_headers"] is False
+    assert isinstance(captured["app"], serve._RecordTcpPeer)
     assert BACKEND_LOOPBACK_HOST == "127.0.0.1"

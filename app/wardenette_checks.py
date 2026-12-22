@@ -19,8 +19,15 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import yaml
+if TYPE_CHECKING:
+    import yaml
+else:
+    try:
+        import yaml
+    except ImportError:  # reading a check list fails closed when PyYAML is absent; importing this module still works
+        yaml = None
 
 from app.infra_agreement import AgreementResult
 from app.wardenette_report import MAX_CHECKS, MAX_DETAIL_CHARS, ReportedCheck, valid_check_id, valid_host
@@ -29,6 +36,18 @@ CHECK_KINDS = frozenset({"cert-file", "disk", "file-fresh", "raid-scrub", "unit"
 CHECK_LISTS = "checks-valid"
 COMMAND_TIMEOUT = 15.0
 SCOPES = frozenset({"system", "user"})
+
+_CHECK_KEYS = {
+    "cert-file": frozenset({"days", "id", "kind", "path"}),
+    "disk": frozenset({"id", "kind", "min_free_bytes", "min_free_percent", "path"}),
+    "file-fresh": frozenset({"glob", "id", "kind", "max_age_sec", "min_size_bytes", "path"}),
+    "raid-scrub": frozenset({"id", "kind", "path"}),
+    "unit": frozenset({"id", "kind", "max_age_sec", "scope", "unit"}),
+    "units-failed": frozenset({"id", "ignore", "kind", "scope"}),
+    "ups": frozenset({"id", "kind", "min_charge", "name"}),
+}
+_JOB_KEYS = frozenset({"command", "id", "on_calendar", "timeout", "user"})
+_MD_ARRAY = re.compile(r"^(md\d+)\s*:")
 
 _KIB = 1024
 _SECONDS_PER_DAY = 86400
@@ -56,7 +75,7 @@ def check_lists(home_dir: Path) -> list[AgreementResult]:
             continue
         try:
             load_checks(path)
-        except (OSError, ValueError, yaml.YAMLError) as exc:
+        except (OSError, ValueError) as exc:
             problems.append(f"{label}: {exc}")
     if problems:
         return [AgreementResult(CHECK_LISTS, "; ".join(problems), "fail")]
@@ -70,7 +89,7 @@ def clip_detail(text: str) -> str:
 
 def load_checks(path: Path) -> tuple[CheckSpec, ...]:
     """The checks declared in `path`. Raises ValueError when the file is not a well-formed list."""
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data = _load_yaml(path.read_text(encoding="utf-8"))
     if data is None:
         return ()
     if not isinstance(data, dict):
@@ -184,6 +203,42 @@ def _file_fresh(spec: CheckSpec, now: float) -> ReportedCheck:
     return ReportedCheck(spec.check_id, detail, "ok")
 
 
+def _load_yaml(text: str) -> object:
+    """Parse checks.yml and reject a repeated mapping key, which PyYAML would otherwise keep only the last of."""
+    if yaml is None:
+        raise ValueError("PyYAML is required to read a check list")
+    parser = yaml
+
+    class _UniqueLoader(parser.SafeLoader):
+        pass
+
+    def construct_mapping(
+        loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
+    ) -> dict[object, object]:
+        mapping: dict[object, object] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise ValueError(f"duplicate key {key!r}")
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _UniqueLoader.add_constructor(parser.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)
+    try:
+        return parser.load(text, Loader=_UniqueLoader)
+    except parser.YAMLError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _mdstat_arrays(text: str) -> tuple[str, ...]:
+    names: list[str] = []
+    for line in text.splitlines():
+        match = _MD_ARRAY.match(line)
+        if match and match.group(1) not in names:
+            names.append(match.group(1))
+    return tuple(names)
+
+
 def _newest(path: Path, pattern: str) -> Path | None:
     if path.is_file():
         return path
@@ -204,6 +259,9 @@ def _parse_check(entry: object) -> CheckSpec:
     kind = entry.get("kind")
     if not isinstance(kind, str) or kind not in CHECK_KINDS:
         raise ValueError(f"check {check_id!r}: kind must be one of {', '.join(sorted(CHECK_KINDS))}")
+    unknown = set(entry) - _CHECK_KEYS[kind]
+    if unknown:
+        raise ValueError(f"check {check_id!r}: unknown keys: {', '.join(sorted(str(k) for k in unknown))}")
     settings = {str(k): v for k, v in entry.items() if k not in ("id", "kind")}
     _validate_settings(check_id, str(kind), settings)
     return CheckSpec(check_id=check_id, kind=str(kind), settings=settings)
@@ -211,9 +269,15 @@ def _parse_check(entry: object) -> CheckSpec:
 
 def _positive(entry: dict[str, object], key: str) -> float:
     value = entry.get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{key} must be a positive number")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError(f"{key} must be a positive number") from None
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{key} must be a positive number")
+    return number
 
 
 def _raid_scrub(spec: CheckSpec, runner: Callable[..., subprocess.CompletedProcess[str]]) -> ReportedCheck:
@@ -222,15 +286,17 @@ def _raid_scrub(spec: CheckSpec, runner: Callable[..., subprocess.CompletedProce
         text = mdstat.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return ReportedCheck(spec.check_id, f"cannot read {mdstat}: {exc.strerror or type(exc).__name__}", "fail")
-    if "md" not in text:
+    named = _mdstat_arrays(text)
+    if not named:
         return ReportedCheck(spec.check_id, f"{mdstat} names no array", "fail")
     mismatch = Path("/sys/block")
     bad: list[str] = []
     unread = 0
     try:
-        arrays = sorted(p for p in mismatch.iterdir() if p.name.startswith("md"))
+        present = {p.name for p in mismatch.iterdir() if p.name.startswith("md")}
     except OSError as exc:
         return ReportedCheck(spec.check_id, f"cannot list RAID arrays: {exc.strerror or type(exc).__name__}", "skip")
+    arrays = [mismatch / name for name in named if name in present]
     if not arrays:
         return ReportedCheck(spec.check_id, f"{mdstat} names an array but sysfs lists none", "skip")
     for array in arrays:
@@ -247,7 +313,7 @@ def _raid_scrub(spec: CheckSpec, runner: Callable[..., subprocess.CompletedProce
         return ReportedCheck(spec.check_id, "; ".join(bad), "fail")
     if unread:
         return ReportedCheck(spec.check_id, f"{unread} array counter(s) could not be read", "skip")
-    if "recovery" in text or "resync" in text:
+    if _scrub_running(text):
         return ReportedCheck(spec.check_id, "a scrub is running", "ok")
     return ReportedCheck(spec.check_id, "no array reports a mismatch", "ok")
 
@@ -282,6 +348,11 @@ def _scope_args(scope: str) -> list[str]:
     return ["systemctl", "--user"] if scope == "user" else ["systemctl"]
 
 
+def _scrub_running(text: str) -> bool:
+    """True only for a check (scrub). recovery and resync rebuild an array and are not a scrub."""
+    return any("check =" in line for line in text.splitlines())
+
+
 def _size(value: int) -> str:
     amount = float(value)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -293,11 +364,21 @@ def _size(value: int) -> str:
 
 def _systemctl_show(unit: str, scope: str, runner: Callable[..., subprocess.CompletedProcess[str]]) -> dict[str, str]:
     proc = runner(
-        [*_scope_args(scope), "show", "--property=ActiveState,LastTriggerUSec,Result,UnitFileState", "--", unit],
+        [
+            *_scope_args(scope),
+            "show",
+            "--property=ActiveState,LastTriggerUSec,LoadState,Result,UnitFileState",
+            "--",
+            unit,
+        ],
         timeout=COMMAND_TIMEOUT,
     )
     if proc.returncode != 0:
-        raise OSError(proc.stderr.strip() or f"systemctl show {unit} failed")
+        detail = (proc.stderr or proc.stdout).strip()
+        # A missing unit is a failed check. An unavailable manager is a skip, so the alert state is kept.
+        if "not found" in detail.lower() or "could not be found" in detail.lower():
+            return {"LoadState": "not-found"}
+        raise OSError(detail or f"systemctl show {unit} failed")
     values: dict[str, str] = {}
     for line in proc.stdout.splitlines():
         if "=" in line:
@@ -334,6 +415,8 @@ def _unit(spec: CheckSpec, now: float, runner: Callable[..., subprocess.Complete
     unit = _text(spec.settings, "unit")
     scope = _text(spec.settings, "scope")
     values = _systemctl_show(unit, scope, runner)
+    if values.get("LoadState") == "not-found":
+        return ReportedCheck(spec.check_id, f"{unit} was not found", "fail")
     active = values.get("ActiveState", "")
     if unit.endswith(".timer"):
         if active not in ("active", "reloading"):
@@ -412,6 +495,9 @@ def _validate_jobs(jobs: object) -> None:
     for entry in jobs:
         if not isinstance(entry, dict):
             raise ValueError("each job must be a mapping")
+        unknown = set(entry) - _JOB_KEYS
+        if unknown:
+            raise ValueError(f"unknown job keys: {', '.join(sorted(str(k) for k in unknown))}")
         job_id = entry.get("id")
         if not valid_check_id(job_id) or not isinstance(job_id, str):
             raise ValueError(f"invalid job id {job_id!r}")
@@ -440,12 +526,13 @@ def _validate_settings(check_id: str, kind: str, settings: dict[str, object]) ->
                 _bytes(settings, "min_free_bytes")
             if "min_free_percent" in settings:
                 percent = settings["min_free_percent"]
-                if (
-                    isinstance(percent, bool)
-                    or not isinstance(percent, (int, float))
-                    or not math.isfinite(percent)
-                    or not 0 < float(percent) <= 100
-                ):
+                if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+                    raise ValueError("min_free_percent must be between 0 and 100")
+                try:
+                    number = float(percent)
+                except OverflowError:
+                    raise ValueError("min_free_percent must be between 0 and 100") from None
+                if not math.isfinite(number) or not 0 < number <= 100:
                     raise ValueError("min_free_percent must be between 0 and 100")
         elif kind == "file-fresh":
             _text(settings, "path")

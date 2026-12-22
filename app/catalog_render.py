@@ -48,6 +48,9 @@ from pathlib import Path
 
 DEFAULT_CLIENT_MAX_BODY_SIZE = "10m"
 DEFAULT_SSL_PROTOCOLS = "TLSv1.2 TLSv1.3"
+# Host snippet that sets X-Warden-Proxy-Token. A wildcard that matches nothing is accepted by nginx -t, so a host
+# without the snippet still loads; the backend then refuses reports because the header stays empty.
+WARDENETTE_PROXY_TOKEN_INCLUDE = "/etc/home-warden/wardenette-proxy-token*.conf"
 
 
 @dataclass
@@ -393,11 +396,16 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
     if service.get("forward_host_header"):
         directives.append(_directive("proxy_set_header", args=["Host", "$host"]))
 
+    # Clear a client-supplied hop token on every proxy vhost. The backend trusts certificate headers only when this
+    # header matches WARDENETTE_PROXY_TOKEN, so a local process that did not come through nginx cannot name a host.
+    directives.append(_directive("proxy_set_header", args=["X-Warden-Proxy-Token", ""]))
     if service.get("forward_client_cert"):
         # Overwrite anything the client sent. The backend trusts these only from loopback, and only when verify is
         # SUCCESS, so a request that did not present a verified certificate cannot name a reporting host.
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", "$ssl_client_verify"]))
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-DN", "$ssl_client_s_dn"]))
+        # After the clear, so the host snippet can set the token nginx alone knows.
+        directives.append(_directive("include", args=[WARDENETTE_PROXY_TOKEN_INCLUDE]))
     else:
         # The backend is loopback-only and would otherwise trust a client-supplied copy of these headers.
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", ""]))

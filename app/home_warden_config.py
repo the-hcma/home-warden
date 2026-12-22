@@ -20,13 +20,17 @@ class HomeWardenConfig:
     # unreadable or malformed value becomes) means nobody: the UI fails closed until an operator names who may use it.
     admin_users: tuple[str, ...] = ()
     fqdn: str = ""
+    # Optional client-certificate files for the generated web-UI vhost. Both must be set before that vhost asks
+    # for a certificate; otherwise a reporter cannot verify and the UI stays reachable without one.
+    wardenette_client_ca: str = ""
+    wardenette_client_crl: str = ""
 
 
 def build_web_ui_catalog_service(config: HomeWardenConfig) -> dict | None:
     fqdn = config.fqdn.strip()
     if not fqdn:
         return None
-    return {
+    service: dict = {
         "forward_client_cert": True,
         "forward_client_ip": True,
         "forward_host_header": True,
@@ -40,6 +44,12 @@ def build_web_ui_catalog_service(config: HomeWardenConfig) -> dict | None:
             "scheme": "http",
         },
     }
+    ca = config.wardenette_client_ca.strip()
+    crl = config.wardenette_client_crl.strip()
+    if ca and crl:
+        # optional: the UI stays reachable without a certificate, and a reporter that presents one can verify.
+        service["client_cert"] = {"ca_bundle": ca, "crl": crl, "mode": "optional"}
+    return service
 
 
 def catalog_with_web_ui_service(catalog: dict, config: HomeWardenConfig) -> dict:
@@ -83,7 +93,12 @@ def load_config(path: Path | None = None) -> HomeWardenConfig:
     fqdn = data.get("fqdn", "")
     if not isinstance(fqdn, str):
         return HomeWardenConfig()
-    return HomeWardenConfig(admin_users=_admin_users(data.get("admin_users")), fqdn=fqdn.strip())
+    return HomeWardenConfig(
+        admin_users=_admin_users(data.get("admin_users")),
+        fqdn=fqdn.strip(),
+        wardenette_client_ca=_config_path(data.get("wardenette_client_ca")),
+        wardenette_client_crl=_config_path(data.get("wardenette_client_crl")),
+    )
 
 
 def _admin_users(value: object) -> tuple[str, ...]:
@@ -97,3 +112,9 @@ def _admin_users(value: object) -> tuple[str, ...]:
             return ()
         names.append(item)
     return tuple(dict.fromkeys(names))
+
+
+def _config_path(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip()

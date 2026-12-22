@@ -406,8 +406,8 @@ function appendCheckbox(
     onChange(input.checked);
   });
 
-  label.textContent = labelText;
-  form.append(input, document.createTextNode(" "), label, document.createElement("br"));
+  label.append(input, document.createTextNode(` ${labelText}`));
+  form.append(label, document.createElement("br"));
 }
 
 function appendManagedByScopes(

@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import os
 import socket
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
-
-import yaml
 
 from app.mail_identity import short_hostname
 from app.timefmt import to_utc_iso
@@ -36,7 +36,7 @@ def report(*, dry_run: bool = False) -> int:
         path = _checks_path(host)
         try:
             specs = load_checks(path) if path is not None else ()
-        except (OSError, ValueError, yaml.YAMLError) as exc:
+        except (OSError, ValueError) as exc:
             raise _ConfigError(f"cannot read the check list: {exc}") from exc
         checks = run_checks(specs)
         interval = _interval()
@@ -132,7 +132,7 @@ def _post(body: bytes) -> None:
         raise _ConfigError(
             "HOME_WARDENETTE_REPORT_URL, HOME_WARDENETTE_REPORT_CERT and HOME_WARDENETTE_REPORT_KEY must be set"
         )
-    if not url.startswith("https://"):
+    if not _https_url(url):
         raise _ConfigError("HOME_WARDENETTE_REPORT_URL must be an https URL")
     try:
         context = ssl.create_default_context(cafile=ca or None)
@@ -152,5 +152,24 @@ def _post(body: bytes) -> None:
                 raise _SendError(f"home-warden answered {response.status}")
     except urllib.error.HTTPError as exc:
         raise _SendError(f"home-warden answered {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout, ssl.SSLError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        socket.timeout,
+        ssl.SSLError,
+        OSError,
+        ValueError,
+        http.client.InvalidURL,
+    ) as exc:
         raise _SendError(f"the report was not sent: {exc}") from exc
+
+
+def _https_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is None or 1 <= port <= 65535

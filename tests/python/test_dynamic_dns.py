@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import http.client
 import ipaddress
 import json
@@ -1137,7 +1138,22 @@ def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> 
     from app.dynamic_dns import record_config_failure
 
     state_path = tmp_path / "state.json"
-    previous = _state()
+    recent = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    previous = _state(
+        names=(
+            DynamicDnsNameResult(
+                a="unchanged",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                changes=(recent,),
+                peer_checked=True,
+                peer_key="192.0.2.32:0",
+                peer_silent=True,
+                peer_silent_since="2026-12-08T20:00:00Z",
+            ),
+        )
+    )
     state_path.write_text("{}")
     alerts: list[str] = []
     with (
@@ -1146,7 +1162,13 @@ def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> 
     ):
         state = record_config_failure("injected config error", state_path=state_path, alert_to="ops@example.com")
     assert state.ok is False and state.error == "injected config error"
-    assert state.names == ()
+    assert len(state.names) == 1
+    assert state.names[0].name == "apex.example.com"
+    assert state.names[0].a == "" and state.names[0].aaaa == ""
+    assert state.names[0].changes == (recent,)
+    assert state.names[0].peer_checked is False
+    assert state.names[0].peer_silent is True
+    assert state.names[0].peer_silent_since == "2026-12-08T20:00:00Z"
     assert alerts and "injected config error" in alerts[0]
 
 

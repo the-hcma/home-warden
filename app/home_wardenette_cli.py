@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 
 from app.home_wardenette import main as gate_main
+from app.wardenette_report_cli import report
 
 _GATE_MODES = frozenset({"--apply", "--check", "--pull", "--status"})
 
@@ -19,9 +20,6 @@ def main(argv: list[str] | None = None) -> int:
         if extra:
             print(f"ERROR: unexpected argument for --report: {extra[0]}", flush=True)
             return 2
-        # Imported here so the gate modes stay usable on an interpreter that has no PyYAML.
-        from app.wardenette_report_cli import report
-
         return report(dry_run="--dry-run" in args)
     if "--dry-run" in args:
         print("ERROR: --dry-run is only valid with --report", flush=True)

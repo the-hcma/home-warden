@@ -618,6 +618,27 @@ def test_a_peer_silent_past_the_limit_fails(tmp_path: Path) -> None:
     assert "silent" in peer.detail
 
 
+def test_a_changed_peer_skips_until_the_next_probe(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8") + '\n[dynamic_dns.records."ny.example.com"]\nipv6_peer = "192.0.2.32"\n',
+        encoding="utf-8",
+    )
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["peer_checked"] = True
+    state["names"][0]["peer_key"] = "192.0.2.99:4096"
+    state["names"][0]["peer_silent"] = True
+    state["names"][0]["peer_silent_since"] = _iso(2 * 3600)
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
+    )
+    peer = next(r for r in results if r.address == "ny.example.com peer")
+    assert peer.status == "skip"
+    assert "configured peer changed" in peer.detail
+
+
 def test_a_short_peer_silence_is_not_a_finding(tmp_path: Path) -> None:
     config = _config(tmp_path)
     config.write_text(

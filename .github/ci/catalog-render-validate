@@ -124,6 +124,7 @@ cat >"${fixture_json}" <<EOF
       "server_name": "ci-mtls.example.com",
       "kind": "proxy",
       "upstream": {"scheme": "http", "host": "127.0.0.1", "port": 8081, "path": "/"},
+      "forward_client_cert": true,
       "client_cert": {
         "mode": "required",
         "ca_bundle": "${work_dir}/mtls/ca.pem",

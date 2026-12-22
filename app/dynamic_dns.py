@@ -110,6 +110,7 @@ class _Target:
     ipv6: str = ""
     note: str = ""
     peer: bool = False
+    peer_key: str = ""
     source: str = ""
 
 
@@ -141,6 +142,7 @@ class DynamicDnsNameResult:
     # Added with #378: change times and how long a peer has been silent. Defaults keep older state files readable.
     changes: tuple[str, ...] = ()
     peer_checked: bool = False
+    peer_key: str = ""
     peer_silent: bool = False
     peer_silent_since: str = ""
 
@@ -328,6 +330,7 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
                     ipv6_source=_json_str(item, "ipv6_source"),
                     changes=_json_str_tuple(item, "changes"),
                     peer_checked=item.get("peer_checked") is True,
+                    peer_key=_json_str(item, "peer_key"),
                     peer_silent=item.get("peer_silent") is True,
                     peer_silent_since=_json_str(item, "peer_silent_since"),
                 )
@@ -889,17 +892,11 @@ def _finish(
     # The unreadable-config placeholder is not a real name list, so it must not mark the job adopted.
     if config.enabled and config.names and config.names != ("(unreadable-config)",):
         adopted = True
-    # A failed pass that recorded no name result must not erase flap history or a peer-silence start.
-    # An unreadable config still clears the per-name results: there is no current name list to keep them for.
+    # A failed pass that recorded no name result keeps flap and peer history, but does not republish the previous
+    # A/AAAA statuses as this check's result. An unreadable config does the same: the publish result is cleared.
     reused = False
-    if (
-        not names
-        and previous is not None
-        and config.enabled
-        and previous.names
-        and config.names != ("(unreadable-config)",)
-    ):
-        names = previous.names
+    if not names and previous is not None and config.enabled and previous.names:
+        names = _history_only(previous.names, config.names)
         reused = True
     state = _state(
         config,
@@ -918,6 +915,35 @@ def _finish(
     )
     _store(state, resolved_state, dry_run)
     return state
+
+
+def _history_only(
+    previous: tuple[DynamicDnsNameResult, ...],
+    names: tuple[str, ...],
+) -> tuple[DynamicDnsNameResult, ...]:
+    """Keep flap and peer history from the last check, and drop that check's publish result.
+
+    An unreadable config has no current name list, so every previous name is kept. A readable config keeps only
+    the names it still lists.
+    """
+    keep = None if names == ("(unreadable-config)",) else set(names)
+    kept: list[DynamicDnsNameResult] = []
+    for item in previous:
+        if keep is not None and item.name not in keep:
+            continue
+        kept.append(
+            DynamicDnsNameResult(
+                a="",
+                aaaa="",
+                detail="",
+                name=item.name,
+                changes=item.changes,
+                peer_key=item.peer_key,
+                peer_silent=item.peer_silent,
+                peer_silent_since=item.peer_silent_since,
+            )
+        )
+    return tuple(kept)
 
 
 def _json_float(data: dict[str, object], key: str) -> float:
@@ -1354,7 +1380,9 @@ def _sync_name(
     a_trouble = _trouble(a_result.status, a_result.detail) if a_result is not None else None
     if target.wants_aaaa and found.ipv6_error:
         details = [text for text in (a_trouble, found.ipv6_error) if text]
-        return DynamicDnsNameResult(a=a_status, aaaa="failed", detail="; ".join(details), name=name)
+        return DynamicDnsNameResult(
+            a=a_status, aaaa="failed", detail="; ".join(details), name=name, peer_key=target.peer_key
+        )
     if not target.ipv6:
         if target.peer and target.wants_aaaa:
             # Keep both: why the A failed, and why the AAAA was left alone.
@@ -1371,6 +1399,7 @@ def _sync_name(
             detail=detail,
             name=name,
             peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
+            peer_key=target.peer_key,
             peer_silent=bool(target.peer and target.wants_aaaa and not target.fault),
         )
     aaaa_result = sync_dns_address_set(
@@ -1396,6 +1425,7 @@ def _sync_name(
         ipv6=target.ipv6,
         ipv6_source=target.source,
         peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
+        peer_key=target.peer_key,
     )
 
 
@@ -1420,11 +1450,12 @@ def _targets(
         options = config.options_for(name)
         wants_a = options.families in (FAMILIES_A, FAMILIES_BOTH)
         wants_aaaa = config.ipv6 and options.families in (FAMILIES_AAAA, FAMILIES_BOTH)
+        peer_key = f"{options.ipv6_peer}:{options.ipv6_peer_port}" if options.ipv6_peer and wants_aaaa else ""
         if not wants_aaaa:
             targets.append(_Target(name=name, wants_a=wants_a, wants_aaaa=False))
         elif options.ipv6_peer and found.ipv6_error:
             # The host's addresses could not be read, so there is no prefix to derive from; _sync_name reports it.
-            targets.append(_Target(name=name, wants_a=wants_a, wants_aaaa=True, peer=True))
+            targets.append(_Target(name=name, peer_key=peer_key, wants_a=wants_a, wants_aaaa=True, peer=True))
         elif options.ipv6_peer:
             result = resolved[(options.ipv6_peer, options.ipv6_peer_port)]
             source = SOURCE_PEER if result.address else ""
@@ -1437,6 +1468,7 @@ def _targets(
                     ipv6=result.address,
                     note=result.note,
                     peer=True,
+                    peer_key=peer_key,
                     source=source,
                 )
             )
@@ -1472,6 +1504,7 @@ def _unchanged_result(target: _Target) -> DynamicDnsNameResult:
         ipv6=target.ipv6,
         ipv6_source=target.source,
         peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
+        peer_key=target.peer_key,
         peer_silent=bool(target.peer and target.wants_aaaa and not target.ipv6 and not target.fault),
     )
 
@@ -1514,16 +1547,20 @@ def _with_watch_history(
                 if parsed is not None and now - parsed <= HISTORY_KEEP_SEC:
                     kept_changes.append(stamp)
             changes = kept_changes
+        # A probe that could not run is not an answer: do not present the last probe as this check's result.
+        # The silence clock stays, so the next probe that finds the same peer still silent continues it.
         checked = item.peer_checked
         silent = item.peer_silent
         silent_since = ""
-        if not checked and old is not None:
-            # A probe that could not run is not an answer. Keep the last probe's silence clock.
-            checked = old.peer_checked
+        same_peer = old is not None and (not item.peer_key or not old.peer_key or item.peer_key == old.peer_key)
+        if not checked and old is not None and same_peer:
             silent = old.peer_silent
             silent_since = old.peer_silent_since
         elif silent:
-            silent_since = old.peer_silent_since if old is not None and old.peer_silent_since else checked_at
+            if old is not None and old.peer_silent and same_peer and old.peer_silent_since:
+                silent_since = old.peer_silent_since
+            else:
+                silent_since = checked_at
         kept.append(
             replace(
                 item,
@@ -1558,6 +1595,7 @@ def _write_state(path: Path, state: DynamicDnsState) -> None:
                 "ipv6_source": item.ipv6_source,
                 "name": item.name,
                 "peer_checked": item.peer_checked,
+                "peer_key": item.peer_key,
                 "peer_silent": item.peer_silent,
                 "peer_silent_since": item.peer_silent_since,
             }
