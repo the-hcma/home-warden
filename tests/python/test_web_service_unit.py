@@ -314,13 +314,14 @@ def test_setup_service_installs_and_starts_the_unit_only_when_the_web_ui_is_enab
     assert re.search(r"if \(\(web_ui_enabled\)\); then\n\s+expand_unit .*home-warden\.service", text)
     helper = (SETUP.parent / "setup-service-apply").read_text()
     enable = (
-        r"if flag web_ui_enabled; then\n"
+        r"apply_web_ui_unit\(\) \{\n"
+        r"(?:.*\n){1,12}?"
+        r"\s+if flag web_ui_enabled; then\n"
         r"\s+systemctl enable home-warden\.service --no-reload\n"
         r"\s+# A retry after a failed apply can see the new unit already installed\.\n"
         r"\s+# Restart then too, or the previous process keeps the old unit and environment\.\n"
         r"\s+# A standalone on-deploy can record the new commit before this helper runs,\n"
         r"\s+# so the web stamp is what proves this process was started for that commit\.\n"
-        r"\s+web_restart_needed=0\n"
         r"\s+if \(\(web_ui_files_changed\)\) \|\| \(\(resume_pending_activation\)\) \|\| flag on_deploy_changed \|\|\n"
         r"\s+! systemctl is-active --quiet home-warden\.service; then\n"
         r"\s+web_restart_needed=1\n"
@@ -328,7 +329,8 @@ def test_setup_service_installs_and_starts_the_unit_only_when_the_web_ui_is_enab
     )
     assert re.search(enable, helper)
     assert 'hw_deploy_nginx_activation_matches "${web_activation_file}"' in helper
-    assert "write_web_activation_stamp" in helper
+    assert 'write_web_activation_stamp "${invocation_id}"' in helper
+    assert "apply_web_ui_unit" in helper
     assert "systemctl disable --now home-warden.service --no-reload" in helper
 
 

@@ -88,7 +88,7 @@ Your current login shell only picks up the new group after you log in again; sys
 
 Everything else under your home is hidden by the unit's `ProtectHome=tmpfs`. The served conf must stay readable by that account; `setup-service` fails loudly if nginx can't start.
 
-`setup-service` then renders `User=home-warden-nginx` / `Group=home-warden-nginx`, restarts nginx whenever the running master's uid or gid doesn't match that account (so an interrupted earlier run still converges), and fails unless nginx stays up as that account (see `confirm_running`: the invocation already confirmed returns at once, and a start or restart must keep that same invocation up past one `RestartSec`). `cert-renewer` run by hand (like `on-deploy` / `nginx-test-and-reload`) takes the group from the installed unit's `Group=` unless `SERVICE_GROUP` is set.
+`setup-service` then renders `User=home-warden-nginx` / `Group=home-warden-nginx`, restarts nginx whenever the running master's uid or gid doesn't match that account (so an interrupted earlier run still converges), and fails unless nginx stays up as that account (see `confirm_running`: the invocation already confirmed returns at once, and a start or restart is accepted only after that invocation stays up past one `RestartSec`; if the invocation changes during that wait, the wait starts again for the replacement, and a crash that increments the restart count fails at once). `cert-renewer` run by hand (like `on-deploy` / `nginx-test-and-reload`) takes the group from the installed unit's `Group=` unless `SERVICE_GROUP` is set.
 
 ### Verify
 

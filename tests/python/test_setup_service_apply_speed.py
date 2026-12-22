@@ -11,6 +11,13 @@ HELPER_SOURCE = ROOT / "scripts" / "setup-service-apply"
 STAGE_LIB = ROOT / "scripts" / "lib" / "deploy-stage"
 
 
+def test_a_matching_web_stamp_does_not_restart_the_web_ui(tmp_path: Path) -> None:
+    result, actions = _apply_web_ui_unit(tmp_path, stamp_invocation="inv-now", running_invocation="inv-now")
+    assert result.returncode == 0, result.stderr
+    assert "restart" not in actions
+    assert (tmp_path / "web-activation").read_text() == "commit=abc123\ninvocation=inv-now\n"
+
+
 def test_a_shared_environment_file_refreshed_by_an_earlier_unit_marks_the_web_ui(tmp_path: Path) -> None:
     runner, config_dir, protected = _protect_environment_harness(tmp_path)
     certbot_env = config_dir / "home-warden-certbot.env"
@@ -30,6 +37,18 @@ def test_a_shared_environment_file_refreshed_by_an_earlier_unit_marks_the_web_ui
     assert result.returncode == 0, result.stderr
     assert result.stdout == "changed=1\n"
     assert (protected / "home-warden-certbot.env").read_text() == "CERTBOT_CONFIG_DIR=/srv/certs\n"
+
+
+def test_a_stale_web_stamp_restarts_the_web_ui(tmp_path: Path) -> None:
+    result, actions = _apply_web_ui_unit(
+        tmp_path,
+        stamp_invocation="inv-old",
+        running_invocation="inv-current",
+        restarted_invocation="inv-new",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "restart" in actions
+    assert (tmp_path / "web-activation").read_text() == "commit=abc123\ninvocation=inv-new\n"
 
 
 def test_an_unrelated_environment_file_does_not_mark_the_web_ui(tmp_path: Path) -> None:
@@ -63,6 +82,7 @@ def test_confirm_running_accepts_a_new_invocation_when_the_budget_equals_the_set
     assert set(sleeps) == {"0.2"}
     elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
     assert elapsed >= 10
+    assert (tmp_path / "stamp-invocation").read_text() == "inv-new\n"
 
 
 def test_confirm_running_finishes_the_settle_after_activation_uses_the_budget(tmp_path: Path) -> None:
@@ -73,6 +93,7 @@ def test_confirm_running_finishes_the_settle_after_activation_uses_the_budget(tm
     assert set(sleeps) == {"0.2"}
     elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
     assert elapsed >= 10
+    assert (tmp_path / "stamp-invocation").read_text() == "inv-new\n"
 
 
 def test_confirm_running_restarts_the_settle_when_the_invocation_changes(tmp_path: Path) -> None:
@@ -87,6 +108,7 @@ def test_confirm_running_restarts_the_settle_when_the_invocation_changes(tmp_pat
     assert set(sleeps) == {"0.2"}
     elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
     assert elapsed >= 13
+    assert (tmp_path / "stamp-invocation").read_text() == "inv-b\n"
 
 
 def test_nginx_activation_stamp_refuses_a_changed_invocation(tmp_path: Path) -> None:
@@ -153,6 +175,126 @@ def test_removing_a_shared_optional_environment_file_marks_the_web_ui(tmp_path: 
     assert not (protected / "home-warden-certbot.env").exists()
 
 
+def test_web_activation_stamp_refuses_a_changed_invocation(tmp_path: Path) -> None:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("# write_web_activation_stamp")
+    end = helper.index("\nload_plan\n")
+    stamp = tmp_path / "web-activation"
+    runner = tmp_path / "write-web-stamp"
+    runner.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"web_activation_file={shlex.quote(str(stamp))}\n"
+        "hw_deploy_environment_value() { printf '%s\\n' abc123; }\n"
+        "install() {\n"
+        "  local make_dir=0\n"
+        "  while (($#)); do\n"
+        '    case "$1" in\n'
+        "      -d) make_dir=1; shift ;;\n"
+        "      -o | -g | -m) shift 2 ;;\n"
+        "      --) shift; break ;;\n"
+        "      *) break ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  if ((make_dir)); then\n"
+        '    mkdir -p -- "$@"\n'
+        "    return 0\n"
+        "  fi\n"
+        '  cp -- "$1" "$2"\n'
+        "}\n"
+        "systemctl() {\n"
+        '  if [[ "$1" == "show" && "$2" == "--property=InvocationID" ]]; then\n'
+        "    printf '%s\\n' inv-b\n"
+        "    return 0\n"
+        "  fi\n"
+        "  return 0\n"
+        "}\n"
+        f"{helper[start:end]}\n"
+        "write_web_activation_stamp inv-a\n"
+    )
+    runner.chmod(0o755)
+    result = subprocess.run([str(runner)], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1
+    assert "could not record the web UI activation stamp" in result.stderr
+    assert not stamp.exists()
+
+
+def _apply_web_ui_unit(
+    tmp_path: Path,
+    *,
+    stamp_invocation: str,
+    running_invocation: str,
+    restarted_invocation: str = "",
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("# apply_web_ui_unit")
+    end = helper.index("\napply_units() {")
+    stamp_start = helper.index("# write_web_activation_stamp")
+    stamp_end = helper.index("\nload_plan\n")
+    stamp = tmp_path / "web-activation"
+    stamp.write_text(f"commit=abc123\ninvocation={stamp_invocation}\n")
+    action_log = tmp_path / "actions"
+    invocation_file = tmp_path / "invocation"
+    invocation_file.write_text(f"{running_invocation}\n")
+    runner = tmp_path / "apply-web-ui"
+    runner.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'source "{STAGE_LIB}"\n'
+        f"web_activation_file={shlex.quote(str(stamp))}\n"
+        "web_ui_files_changed=0\n"
+        "resume_pending_activation=0\n"
+        f"action_log={shlex.quote(str(action_log))}\n"
+        f"invocation_file={shlex.quote(str(invocation_file))}\n"
+        f"restarted_invocation={shlex.quote(restarted_invocation or running_invocation)}\n"
+        'flag() { [[ "$1" == web_ui_enabled ]]; }\n'
+        "hw_deploy_environment_value() { printf '%s\\n' abc123; }\n"
+        "install() {\n"
+        "  local make_dir=0\n"
+        "  while (($#)); do\n"
+        '    case "$1" in\n'
+        "      -d) make_dir=1; shift ;;\n"
+        "      -o | -g | -m) shift 2 ;;\n"
+        "      --) shift; break ;;\n"
+        "      *) break ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  if ((make_dir)); then\n"
+        '    mkdir -p -- "$@"\n'
+        "    return 0\n"
+        "  fi\n"
+        '  cp -- "$1" "$2"\n'
+        "}\n"
+        "systemctl() {\n"
+        '  if [[ "$1" == "enable" ]]; then\n'
+        "    printf '%s\\n' enable >>\"${action_log}\"\n"
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == "is-active" ]]; then\n'
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == "restart" ]]; then\n'
+        "    printf '%s\\n' restart >>\"${action_log}\"\n"
+        '    printf \'%s\\n\' "${restarted_invocation}" >"${invocation_file}"\n'
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == "show" && "$2" == "--property=InvocationID" ]]; then\n'
+        "    tr -d '[:space:]' <\"${invocation_file}\"\n"
+        "    printf '\\n'\n"
+        "    return 0\n"
+        "  fi\n"
+        "  return 0\n"
+        "}\n"
+        f"{helper[start:end]}\n"
+        f"{helper[stamp_start:stamp_end]}\n"
+        "apply_web_ui_unit\n"
+    )
+    runner.chmod(0o755)
+    result = subprocess.run([str(runner)], capture_output=True, text=True, timeout=5)
+    actions = action_log.read_text().splitlines() if action_log.is_file() else []
+    return result, actions
+
+
 def _confirm_running(
     tmp_path: Path,
     *,
@@ -204,7 +346,8 @@ def _confirm_running(
         "getent() { printf '%s\\n' 'svc:x:42:'; }\n"
         "ps() { printf '%s\\n' '42 42'; }\n"
         "hw_deploy_plan_get() { return 1; }\n"
-        "write_nginx_activation_stamp() { printf '%s\\n' stamped; }\n"
+        "write_nginx_activation_stamp() { printf '%s\\n' \"${1:-}\" >> "
+        f"{shlex.quote(str(tmp_path / 'stamp-invocation'))}; }}\n"
         "journalctl() { return 0; }\n"
         "systemctl() {\n"
         '  if [[ "$1" == "--no-pager" ]]; then\n'

@@ -2404,7 +2404,8 @@ def _confirm_running(
         '  done <"$1"\n'
         "  return 1\n"
         "}\n"
-        "write_nginx_activation_stamp() { printf '%s\\n' stamped; }\n"
+        "write_nginx_activation_stamp() { printf '%s\\n' \"${1:-}\" >> "
+        f"{shlex.quote(str(tmp_path / 'stamp-invocation'))}; }}\n"
         "journalctl() { return 0; }\n"
         "systemctl() {\n"
         '  if [[ "$1" == "--no-pager" ]]; then\n'
@@ -2441,7 +2442,7 @@ def _confirm_running(
 
 def test_apply_units_does_not_reload_systemd_on_every_enable() -> None:
     helper = HELPER_SOURCE.read_text()
-    start = helper.index("apply_units() {")
+    start = helper.index("apply_web_ui_unit() {")
     end = helper.index("\nconfirm_running() {")
     block = helper[start:end]
     apply_block = helper[start : helper.index("\n# report_nginx_not_staying_up")]
@@ -2470,6 +2471,7 @@ def test_confirm_running_accepts_an_already_active_nginx_without_sleeping(tmp_pa
     assert result.returncode == 0, result.stderr
     assert "home-warden-nginx.service is up" in result.stdout
     assert sleeps == []
+    assert (tmp_path / "stamp-invocation").read_text() == "inv-now\n"
 
 
 def test_confirm_running_waits_for_a_new_invocation_to_stay_up(tmp_path: Path) -> None:
@@ -2480,6 +2482,7 @@ def test_confirm_running_waits_for_a_new_invocation_to_stay_up(tmp_path: Path) -
     assert set(sleeps) == {"0.2"}
     elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
     assert elapsed >= 10
+    assert (tmp_path / "stamp-invocation").read_text() == "inv-new\n"
 
 
 def test_confirm_running_polls_while_nginx_is_activating_and_then_accepts_it(tmp_path: Path) -> None:
