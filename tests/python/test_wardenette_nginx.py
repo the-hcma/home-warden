@@ -292,7 +292,10 @@ def _nginx(tmp_path: Path, rendered: str) -> Iterator[int]:
     port = _free_port()
     prefix = tmp_path / "nginx"
     prefix.mkdir()
-    body = rendered.replace("listen 443 ssl", f"listen 127.0.0.1:{port} ssl")
+    # The CI runner cannot write nginx's default access log, the same reason the client-PKI test turns it off.
+    body = rendered.replace("listen 443 ssl", f"listen 127.0.0.1:{port} ssl").replace(
+        "http {", "http {\n    access_log off;", 1
+    )
     (prefix / "nginx.conf").write_text(
         f"worker_processes 1;\npid {prefix}/nginx.pid;\nerror_log {prefix}/error.log info;\nevents {{}}\n{body}\n"
     )
