@@ -1204,6 +1204,44 @@ def test_a_disabled_pass_keeps_flap_history(tmp_path: Path) -> None:
     assert state.names[0].a == "" and state.names[0].aaaa == ""
 
 
+def test_a_disabled_pass_clears_the_peer_silence_clock(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    recent = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    previous = _state(
+        adopted=True,
+        names=(
+            DynamicDnsNameResult(
+                a="unchanged",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                changes=(recent,),
+                peer_checked=True,
+                peer_key="192.0.2.32:0",
+                peer_silent=True,
+                peer_silent_since="2026-12-08T20:00:00Z",
+            ),
+        ),
+    )
+    path.write_text("{}")
+    config = _config(
+        enabled=False,
+        records=(NameOptions(name="apex.example.com", ipv6_peer="192.0.2.32"),),
+    )
+    with patch("app.dynamic_dns.load_dynamic_dns_state", return_value=previous):
+        state = run_dynamic_dns(
+            config,
+            cf_headers=None,
+            timeout=1,
+            max_retries=0,
+            state_path=path,
+        )
+    assert state.names[0].changes == (recent,)
+    assert state.names[0].peer_key == ""
+    assert state.names[0].peer_silent is False
+    assert state.names[0].peer_silent_since == ""
+
+
 def test_a_failed_pass_drops_a_peer_clock_the_settings_no_longer_publish(tmp_path: Path) -> None:
     from app.dynamic_dns import _finish
 

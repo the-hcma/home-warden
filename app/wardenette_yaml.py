@@ -24,6 +24,8 @@ def load_yaml(text: str) -> object:
         return loader.get_single_data()
     except yaml.YAMLError as exc:
         raise ValueError(str(exc)) from exc
+    except RecursionError as exc:
+        raise ValueError("the check list is nested too deeply") from exc
     except TypeError as exc:
         raise ValueError("mapping keys must be scalars") from exc
     finally:

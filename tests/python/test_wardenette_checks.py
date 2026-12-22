@@ -307,7 +307,7 @@ def test_raid_scrub_that_starts_after_the_counter_read_is_a_skip(
     sys_block = tmp_path / "sys"
     counter = sys_block / "md0" / "md" / "mismatch_cnt"
     counter.parent.mkdir(parents=True)
-    counter.write_text("0\n", encoding="utf-8")
+    counter.write_text("3\n", encoding="utf-8")
     reads = {"count": 0}
     real_read = Path.read_text
 

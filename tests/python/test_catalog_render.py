@@ -462,6 +462,16 @@ def test_forward_client_cert_directives(tmp_path: Path) -> None:
     _parse_ok(rendered, tmp_path)
 
 
+def test_a_string_forward_client_cert_does_not_enable_certificate_forwarding(tmp_path: Path) -> None:
+    catalog = {"services": [_proxy_service(forward_client_cert="false")]}
+    rendered = render_catalog(catalog, RenderContext(certs_live_dir=tmp_path))
+    assert "proxy_set_header X-SSL-Client-Verify '';" in rendered
+    assert "proxy_set_header X-SSL-Client-DN '';" in rendered
+    assert "$ssl_client_verify" not in rendered
+    assert "return 421;" not in rendered
+    _parse_ok(rendered, tmp_path)
+
+
 def test_report_token_is_included_only_on_the_home_warden_report_vhost(tmp_path: Path) -> None:
     report = _proxy_service(
         name="home-warden",

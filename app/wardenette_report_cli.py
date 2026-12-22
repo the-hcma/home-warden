@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import json
 import os
 import socket
@@ -145,6 +146,13 @@ def _https_url(url: str) -> bool:
     except ValueError:
         return False
     if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    # An IP literal sends no DNS SNI, and the report vhost returns 421 unless the handshake name matches.
+    try:
+        ipaddress.ip_address(parsed.hostname)
+    except ValueError:
+        pass
+    else:
         return False
     return port is None or 1 <= port <= _MAX_TCP_PORT
 

@@ -21,7 +21,7 @@ def raid_scrub(check_id: str, mdstat: Path) -> ReportedCheck:
         return ReportedCheck(check_id, f"{mdstat} names no array", "fail")
     scrubbing = set(_scrubbing_arrays(text))
     mismatch = Path("/sys/block")
-    bad: list[str] = []
+    bad: list[tuple[str, str]] = []
     unread = 0
     try:
         present = {path.name for path in mismatch.iterdir() if path.name.startswith("md")}
@@ -41,20 +41,21 @@ def raid_scrub(check_id: str, mdstat: Path) -> ReportedCheck:
             unread += 1
             continue
         if count:
-            bad.append(f"{name} mismatch_cnt={count}")
+            bad.append((name, f"{name} mismatch_cnt={count}"))
     try:
         later = mdstat.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         if bad:
-            return ReportedCheck(check_id, "; ".join(bad), "fail")
+            return ReportedCheck(check_id, "; ".join(text for _name, text in bad), "fail")
         detail = f"cannot re-read {mdstat}: {exc.strerror or type(exc).__name__}"
         return ReportedCheck(check_id, detail, "skip")
     # A scrub that starts after the first read clears the counter. That array is not a finished result.
     started = _scrubbing_arrays(later) - scrubbing
     if started:
         scrubbing.update(started)
+        bad = [item for item in bad if item[0] not in started]
     if bad:
-        return ReportedCheck(check_id, "; ".join(bad), "fail")
+        return ReportedCheck(check_id, "; ".join(text for _name, text in bad), "fail")
     if scrubbing:
         return ReportedCheck(check_id, "a scrub is running", "skip")
     if unread:

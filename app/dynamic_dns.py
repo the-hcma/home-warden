@@ -935,7 +935,8 @@ def _history_only(
 
     An unreadable config has no current name list, so every previous name and its peer clock are kept. A readable
     config keeps only the names it still lists, and keeps a peer clock only while that name still publishes the
-    same peer.
+    same peer. A disabled job publishes nothing, so its peer clock is cleared and turning the job back on starts
+    a new one. Flap history is kept either way.
     """
     unreadable = config.names == ("(unreadable-config)",)
     keep = None if unreadable else set(config.names)
@@ -946,7 +947,8 @@ def _history_only(
         peer_key = item.peer_key
         silent = item.peer_silent
         silent_since = item.peer_silent_since
-        if not unreadable and peer_key != _configured_peer_key(config, item.name):
+        stopped = not unreadable and (not config.enabled or peer_key != _configured_peer_key(config, item.name))
+        if stopped:
             peer_key = ""
             silent = False
             silent_since = ""

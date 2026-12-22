@@ -391,7 +391,7 @@ def _escape_map_pattern(value: str) -> str:
 def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
     del ctx  # unused for now; kept for a consistent per-kind signature
     directives: list[dict] = []
-    if service.get("forward_client_cert"):
+    if service.get("forward_client_cert") is True:
         # $ssl_client_verify is the TLS handshake. DNS names ignore case, and $ssl_server_name keeps the client's.
         directives.append(
             _directive(
@@ -407,7 +407,7 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
 
     # Clear a client-supplied hop token on every proxy vhost. Only the report backend checks this header.
     directives.append(_directive("proxy_set_header", args=["X-Warden-Proxy-Token", ""]))
-    if service.get("forward_client_cert"):
+    if service.get("forward_client_cert") is True:
         # Overwrite anything the client sent. The backend trusts these only from loopback, and only on SUCCESS.
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", "$ssl_client_verify"]))
         directives.append(_directive("proxy_set_header", args=["X-SSL-Client-DN", "$ssl_client_s_dn"]))

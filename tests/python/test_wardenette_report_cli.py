@@ -59,6 +59,22 @@ def test_a_malformed_report_url_is_a_configuration_error(
     assert "https URL" in capsys.readouterr().out
 
 
+def test_a_report_url_with_an_ip_literal_is_a_configuration_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cert = tmp_path / "client.pem"
+    key = tmp_path / "client.key"
+    cert.write_text("not a certificate\n", encoding="utf-8")
+    key.write_text("not a key\n", encoding="utf-8")
+    monkeypatch.setenv("HOME_WARDENETTE_HOST", "alpha")
+    monkeypatch.setenv("HOME_WARDENETTE_CHECKS", str(_checks(tmp_path)))
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_URL", "https://127.0.0.1/report")
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_CERT", str(cert))
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_KEY", str(key))
+    assert report() == 2
+    assert "https URL" in capsys.readouterr().out
+
+
 def test_a_missing_report_url_is_a_configuration_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     monkeypatch.setenv("HOME_WARDENETTE_HOST", "alpha")
     monkeypatch.setenv("HOME_WARDENETTE_CHECKS", str(_checks(tmp_path)))

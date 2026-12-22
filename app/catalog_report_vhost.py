@@ -15,7 +15,7 @@ def forwards_report_token(service: dict) -> bool:
     """True only for the generated report backend, on loopback port 8090, when it asks for a client certificate."""
     if service.get("report_vhost") is not True:
         return False
-    if service.get("name") != WEB_UI_SERVICE_NAME or not service.get("forward_client_cert"):
+    if service.get("name") != WEB_UI_SERVICE_NAME or service.get("forward_client_cert") is not True:
         return False
     client_cert = service.get("client_cert")
     if not isinstance(client_cert, dict) or client_cert.get("mode") not in ("optional", "required"):
