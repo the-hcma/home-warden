@@ -1,0 +1,129 @@
+"""Apply-helper checks for web UI EnvironmentFile changes."""
+
+from __future__ import annotations
+
+import shlex
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HELPER_SOURCE = ROOT / "scripts" / "setup-service-apply"
+STAGE_LIB = ROOT / "scripts" / "lib" / "deploy-stage"
+
+
+def test_a_shared_environment_file_refreshed_by_an_earlier_unit_marks_the_web_ui(tmp_path: Path) -> None:
+    runner, config_dir, protected = _protect_environment_harness(tmp_path)
+    certbot_env = config_dir / "home-warden-certbot.env"
+    certbot_env.write_text("CERTBOT_CONFIG_DIR=/srv/certs\n")
+    (protected / "home-warden-certbot.env").write_text("CERTBOT_CONFIG_DIR=/old/certs\n")
+    web_unit = tmp_path / "home-warden.service"
+    web_unit.write_text(f"EnvironmentFile=-{certbot_env}\n")
+    certbot_unit = tmp_path / "home-warden-certbot.service"
+    certbot_unit.write_text(f"EnvironmentFile=-{certbot_env}\n")
+    rewritten = tmp_path / "rewritten"
+    result = subprocess.run(
+        [str(runner), str(web_unit), str(certbot_unit), str(rewritten)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "changed=1\n"
+    assert (protected / "home-warden-certbot.env").read_text() == "CERTBOT_CONFIG_DIR=/srv/certs\n"
+
+
+def test_an_unrelated_environment_file_does_not_mark_the_web_ui(tmp_path: Path) -> None:
+    runner, config_dir, protected = _protect_environment_harness(tmp_path)
+    certbot_env = config_dir / "home-warden-certbot.env"
+    health_env = config_dir / "home-warden-healthcheck.env"
+    certbot_env.write_text("CERTBOT_CONFIG_DIR=/srv/certs\n")
+    health_env.write_text("HEALTHCHECK_URL=https://example.com\n")
+    (protected / "home-warden-certbot.env").write_text("CERTBOT_CONFIG_DIR=/srv/certs\n")
+    (protected / "home-warden-healthcheck.env").write_text("HEALTHCHECK_URL=https://old.example.com\n")
+    web_unit = tmp_path / "home-warden.service"
+    web_unit.write_text(f"EnvironmentFile=-{certbot_env}\n")
+    health_unit = tmp_path / "home-warden-healthcheck.service"
+    health_unit.write_text(f"EnvironmentFile=-{health_env}\n")
+    rewritten = tmp_path / "rewritten"
+    result = subprocess.run(
+        [str(runner), str(web_unit), str(health_unit), str(rewritten)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "changed=0\n"
+
+
+def test_removing_a_shared_optional_environment_file_marks_the_web_ui(tmp_path: Path) -> None:
+    runner, config_dir, protected = _protect_environment_harness(tmp_path)
+    certbot_env = config_dir / "home-warden-certbot.env"
+    (protected / "home-warden-certbot.env").write_text("CERTBOT_CONFIG_DIR=/old/certs\n")
+    web_unit = tmp_path / "home-warden.service"
+    web_unit.write_text(f"EnvironmentFile=-{certbot_env}\n")
+    certbot_unit = tmp_path / "home-warden-certbot.service"
+    certbot_unit.write_text(f"EnvironmentFile=-{certbot_env}\n")
+    rewritten = tmp_path / "rewritten"
+    result = subprocess.run(
+        [str(runner), str(web_unit), str(certbot_unit), str(rewritten)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "changed=1\n"
+    assert not (protected / "home-warden-certbot.env").exists()
+
+
+def _protect_environment_harness(tmp_path: Path) -> tuple[Path, Path, Path]:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("# record_web_ui_environment_files")
+    end = helper.index("\ninstall_staged_files() {")
+    protect_start = helper.index("# protect_unit_environment_files")
+    protect_end = helper.index("\nfreeze_grant_paths() {")
+    owner_home = tmp_path / "owner"
+    config_dir = owner_home / ".config"
+    protected = tmp_path / "protected"
+    config_dir.mkdir(parents=True)
+    protected.mkdir()
+    runner = tmp_path / "protect-environment"
+    runner.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'source "{STAGE_LIB}"\n'
+        f"owner_home={shlex.quote(str(owner_home))}\n"
+        f"protected_environment_dir={shlex.quote(str(protected))}\n"
+        "plan_owner=operator\n"
+        "web_ui_files_changed=0\n"
+        "web_ui_protected_environment_names=()\n"
+        "install() {\n"
+        "  local make_dir=0\n"
+        "  while (($#)); do\n"
+        '    case "$1" in\n'
+        "      -d) make_dir=1; shift ;;\n"
+        "      -o | -g | -m) shift 2 ;;\n"
+        "      --) shift; break ;;\n"
+        "      *) break ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  if ((make_dir)); then\n"
+        '    mkdir -p -- "$@"\n'
+        "    return 0\n"
+        "  fi\n"
+        '  cp -- "$1" "$2"\n'
+        "}\n"
+        "runuser() {\n"
+        "  shift 2\n"
+        '  if [[ "${1:-}" == "--" ]]; then\n'
+        "    shift\n"
+        "  fi\n"
+        '  "$@"\n'
+        "}\n"
+        f"{helper[start:end]}\n"
+        f"{helper[protect_start:protect_end]}\n"
+        'record_web_ui_environment_files "$1"\n'
+        'protect_unit_environment_files "$2" "$3"\n'
+        'printf "changed=%s\\n" "${web_ui_files_changed}"\n'
+    )
+    runner.chmod(0o755)
+    return runner, config_dir, protected
