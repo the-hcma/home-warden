@@ -1,3 +1,7 @@
 {
-  "excludes": [".github/ci/desloppify", ".github/ci/secret-scan"]
+  "excludes": [
+    ".github/ci/desloppify",
+    ".github/ci/secret-scan",
+    ".github/ci/shellcheck"
+  ]
 }
