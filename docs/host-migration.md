@@ -40,7 +40,7 @@ During the overlap, both hosts have the units installed. Decide per unit:
 | `home-warden-certbot.timer` | on | on (each renews its own lineages; both add DNS-01 challenge TXT records, which is fine) |
 | `home-warden-healthcheck.timer` | on | on, so both mail on their own failure |
 | `home-warden-catalog-heal.timer` | on | **off** until stage 5d; it never applies DNS, but two alert senders are noise. `setup-service` enables it whenever `services.json` exists, so run `sudo systemctl disable --now home-warden-catalog-heal.timer` after every `setup-service` run on the replacement |
-| `home-warden-declared-dns.path` / `.timer` | on when `dns/external.yml` exists | **off** until stage 5d; unattended Cloudflare writes. Use `DECLARED_DNS_ACTIVATE=0 ./scripts/setup-service --confirm-host` on the replacement so the units install but never `enable --now` (avoids a dual-writer window during setup's `confirm_running` wait). Re-run with `DECLARED_DNS_ACTIVATE=0` after every setup until stage 5d, or `sudo systemctl disable --now` if a run activated them by mistake |
+| `home-warden-declared-dns.path` / `.timer` | on when `dns/external.yml` exists | **off** until stage 5d; unattended Cloudflare writes. Use `DECLARED_DNS_ACTIVATE=0 ./scripts/setup-service --confirm-host` on the replacement so the units install but never `enable --now` (avoids a dual-writer window while setup-service is applying). Re-run with `DECLARED_DNS_ACTIVATE=0` after every setup until stage 5d, or `sudo systemctl disable --now` if a run activated them by mistake |
 | `home-warden-client-pki-crl.timer` | on (CA lives here) | off until the CA is restored there |
 | `catalog-heal --apply-dns` by hand | never during the overlap | only after stage 5 |
 

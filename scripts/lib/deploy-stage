@@ -177,7 +177,7 @@ hw_deploy_environment_single() {
   local value="${1:-}"
   local inner=""
 
-  value="$(hw_deploy_trim "${value}")"
+  hw_deploy_trim_into value "${value}"
   [[ -n "${value}" ]] || return 1
   if [[ "${value}" == \"* ]]; then
     [[ "${value}" == \"*\" && "${#value}" -ge 2 ]] || return 1
@@ -203,13 +203,13 @@ hw_deploy_environment_value() {
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="$(hw_deploy_trim "${line}")"
+    hw_deploy_trim_into line "${line}"
     [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
-    key_part="$(hw_deploy_trim "${line%%=*}")"
+    hw_deploy_trim_into key_part "${line%%=*}"
     if [[ "${key_part}" == "Environment" ]]; then
-      assignment="$(hw_deploy_trim "${line#*=}")"
+      hw_deploy_trim_into assignment "${line#*=}"
       if [[ "${assignment}" == "${name}="* ]]; then
-        value="$(hw_deploy_trim "${assignment#"${name}="}")"
+        hw_deploy_trim_into value "${assignment#"${name}="}"
       fi
     fi
   done <"${file}"
@@ -223,7 +223,7 @@ hw_deploy_exec_command_ok() {
   local command="${1:-}"
   local privileged=0
 
-  command="$(hw_deploy_trim "${command}")"
+  hw_deploy_trim_into command "${command}"
   [[ -n "${command}" ]] || return 1
   # systemd removes quotes before it interprets a privilege prefix, including
   # a partial quote such as -"+/path".
@@ -292,7 +292,7 @@ hw_deploy_exec_prefixes_ok() {
       continue
     fi
     if [[ "${char}" == ";" || -z "${char}" ]]; then
-      command="$(hw_deploy_trim "${piece}")"
+      hw_deploy_trim_into command "${piece}"
       hw_deploy_exec_command_ok "${command}" || return 1
       piece=""
       if [[ -z "${char}" ]]; then
@@ -402,7 +402,7 @@ hw_deploy_logrotate_stanza_ok() {
   local -a segments=()
 
   [[ "${line}" == *"{" ]] || return 1
-  paths_text="$(hw_deploy_trim "${line%\{}")"
+  hw_deploy_trim_into paths_text "${line%\{}"
   [[ -n "${paths_text}" ]] || return 1
   read -r -a paths <<<"${paths_text}"
   ((${#paths[@]} > 0)) || return 1
@@ -1204,7 +1204,7 @@ hw_deploy_only_exec_start() {
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "${line}" || "${line}" == \#* ]] && continue
     [[ "${line}" == *=* ]] || continue
-    key="$(hw_deploy_trim "${line%%=*}")"
+    hw_deploy_trim_into key "${line%%=*}"
     if [[ "${key}" == "ExecStart" ]]; then
       exec_start_count=$((exec_start_count + 1))
       continue
@@ -1515,10 +1515,10 @@ hw_deploy_root_unit_env_ok() {
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="$(hw_deploy_trim "${line}")"
+    hw_deploy_trim_into line "${line}"
     [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
-    key="$(hw_deploy_trim "${line%%=*}")"
-    raw="$(hw_deploy_trim "${line#*=}")"
+    hw_deploy_trim_into key "${line%%=*}"
+    hw_deploy_trim_into raw "${line#*=}"
     value="${raw}"
     if [[ "${value}" == \"*\" && "${#value}" -ge 2 ]]; then
       value="${value:1:${#value}-2}"
@@ -1617,7 +1617,7 @@ hw_deploy_stage_name_ok() {
 hw_deploy_stdio_path_ok() {
   local value="${1:-}"
 
-  value="$(hw_deploy_trim "${value}")"
+  hw_deploy_trim_into value "${value}"
   case "${value}" in
     "" | inherit | null | tty | journal | kmsg | journal+console | kmsg+console | socket)
       return 0
@@ -1638,7 +1638,7 @@ hw_deploy_sudoers_nopasswd_ok() {
 
   [[ -n "${helper}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="$(hw_deploy_trim "${line}")"
+    hw_deploy_trim_into line "${line}"
     # Match the generated root/no-argument grant only. A listing line that
     # also names another command, or that requires a password for this helper,
     # must not count as the unattended deploy grant.
@@ -1680,12 +1680,24 @@ hw_deploy_tree_symlink_free() {
   [[ -z "${found}" ]]
 }
 
+# hw_deploy_trim_into <varname> <text> — store text without leading or trailing
+# whitespace. Hot unit parsers call this instead of hw_deploy_trim, because a
+# command substitution forks a subshell for every line.
+hw_deploy_trim_into() {
+  local -n _hw_trim_out="$1"
+  local _hw_trim_text="${2:-}"
+
+  _hw_trim_text="${_hw_trim_text#"${_hw_trim_text%%[![:space:]]*}"}"
+  _hw_trim_text="${_hw_trim_text%"${_hw_trim_text##*[![:space:]]}"}"
+  _hw_trim_out="${_hw_trim_text}"
+}
+
 # hw_deploy_trim <text> — print text without leading or trailing whitespace.
 hw_deploy_trim() {
-  local value="${1:-}"
-  value="${value#"${value%%[![:space:]]*}"}"
-  value="${value%"${value##*[![:space:]]}"}"
-  printf '%s\n' "${value}"
+  local _hw_trim_printed=""
+
+  hw_deploy_trim_into _hw_trim_printed "${1:-}"
+  printf '%s\n' "${_hw_trim_printed}"
 }
 
 # hw_deploy_unit_assignment <file> <key> [section] — last assignment of key.
@@ -1702,7 +1714,7 @@ hw_deploy_unit_assignment() {
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="$(hw_deploy_trim "${line}")"
+    hw_deploy_trim_into line "${line}"
     [[ -z "${line}" || "${line}" == \#* ]] && continue
     if [[ "${line}" == *\\ ]]; then
       return 1
@@ -1715,9 +1727,9 @@ hw_deploy_unit_assignment() {
       continue
     fi
     [[ "${line}" == *=* ]] || continue
-    key_part="$(hw_deploy_trim "${line%%=*}")"
+    hw_deploy_trim_into key_part "${line%%=*}"
     if [[ "${key_part}" == "${key}" ]]; then
-      value="$(hw_deploy_trim "${line#*=}")"
+      hw_deploy_trim_into value "${line#*=}"
     fi
   done <"${file}"
   printf '%s\n' "${value}"
@@ -1737,7 +1749,7 @@ hw_deploy_unit_assignments() {
 
   [[ -f "${file}" && ! -L "${file}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="$(hw_deploy_trim "${line}")"
+    hw_deploy_trim_into line "${line}"
     [[ -z "${line}" || "${line}" == \#* ]] && continue
     if [[ "${line}" == *\\ ]]; then
       return 1
@@ -1750,9 +1762,9 @@ hw_deploy_unit_assignments() {
       continue
     fi
     [[ "${line}" == *=* ]] || continue
-    key_part="$(hw_deploy_trim "${line%%=*}")"
+    hw_deploy_trim_into key_part "${line%%=*}"
     if [[ "${key_part}" == "${key}" ]]; then
-      value="$(hw_deploy_trim "${line#*=}")"
+      hw_deploy_trim_into value "${line#*=}"
       if [[ -n "${joined}" ]]; then
         joined+=" ${value}"
       else
@@ -1850,13 +1862,13 @@ hw_deploy_unit_keys_ok() {
       ;;
   esac
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="$(hw_deploy_trim "${line}")"
+    hw_deploy_trim_into line "${line}"
     [[ -z "${line}" || "${line}" == \#* || "${line}" == \[*] ]] && continue
     [[ "${line}" == *=* ]] || return 1
-    key="$(hw_deploy_trim "${line%%=*}")"
+    hw_deploy_trim_into key "${line%%=*}"
     [[ "${allowed}" == *" ${key} "* ]] || return 1
     if [[ "${dest}" == "/etc/systemd/system/home-warden-nginx.socket" && "${key}" == "ListenStream" ]]; then
-      value="$(hw_deploy_trim "${line#*=}")"
+      hw_deploy_trim_into value "${line#*=}"
       [[ "${value}" == "0.0.0.0:80" || "${value}" == "0.0.0.0:443" ]] || return 1
     fi
   done <"${file}"
@@ -1869,9 +1881,9 @@ hw_deploy_unit_path_tokens() {
   local rest=""
   local token=""
 
-  value="$(hw_deploy_trim "${value}")"
+  hw_deploy_trim_into value "${value}"
   while [[ -n "${value}" ]]; do
-    value="$(hw_deploy_trim "${value}")"
+    hw_deploy_trim_into value "${value}"
     [[ -n "${value}" ]] || break
     if [[ "${value}" == \"* ]]; then
       rest="${value:1}"
@@ -1922,8 +1934,8 @@ hw_deploy_unit_privilege_ok() {
       continue
     fi
     [[ "${line}" == *=* ]] || continue
-    key="$(hw_deploy_trim "${line%%=*}")"
-    value="$(hw_deploy_trim "${line#*=}")"
+    hw_deploy_trim_into key "${line%%=*}"
+    hw_deploy_trim_into value "${line#*=}"
     case "${key}" in
       ExecStart | ExecStartPre | ExecStartPost | ExecReload | ExecStop | ExecStopPost | ExecCondition)
         # systemd decodes C escapes before it reads a privilege prefix, so
@@ -2024,10 +2036,10 @@ hw_deploy_unit_sandbox_ok() {
     -n "${client_pki_store}" ]] || return 1
   hw_deploy_abs_path_ok "${client_pki_store}" || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="$(hw_deploy_trim "${line}")"
+    hw_deploy_trim_into line "${line}"
     [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
-    key="$(hw_deploy_trim "${line%%=*}")"
-    value="$(hw_deploy_trim "${line#*=}")"
+    hw_deploy_trim_into key "${line%%=*}"
+    hw_deploy_trim_into value "${line#*=}"
     case "${key}" in
       CapabilityBoundingSet)
         value="${value//\"/}"

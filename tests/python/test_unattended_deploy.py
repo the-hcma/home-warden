@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import shlex
 import shutil
 import stat
 import subprocess
@@ -510,6 +511,14 @@ def test_root_reload_unit_allows_only_exec_start(tmp_path: Path) -> None:
     assigned = bash(f'hw_deploy_unit_assignment "{spaced_user}" User')
     assert assigned.returncode == 0
     assert assigned.stdout.strip() == "root"
+    trimmed = bash('hw_deploy_trim_into out "  User = root  "; printf "%s\\n" "${out}"')
+    assert trimmed.returncode == 0
+    assert trimmed.stdout == "User = root\n"
+    named_value = bash('value="  User = root  "; hw_deploy_trim_into value "${value}"; printf "%s\\n" "${value}"')
+    assert named_value.returncode == 0
+    assert named_value.stdout == "User = root\n"
+    printed = bash('hw_deploy_trim "  User = root  "')
+    assert printed.stdout == trimmed.stdout
     pre = _write(
         tmp_path / "reload-pre.service",
         "[Service]\nExecStartPre=/bin/true\n"
@@ -2325,6 +2334,217 @@ def test_thaw_fails_when_immutable_flags_cannot_be_read(tmp_path: Path) -> None:
         text=True,
     )
     assert result.returncode == 2
+
+
+def _confirm_running(
+    tmp_path: Path,
+    states: list[str],
+    restarts: list[str],
+    *,
+    uid: str = "42 42",
+    invocation: str = "inv-now",
+    stamped_invocation: str = "",
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("# report_nginx_not_staying_up")
+    end = helper.index("\n# write_nginx_activation_stamp")
+    sleep_log = tmp_path / "sleeps"
+    phase_index = tmp_path / "phase-index"
+    count_index = tmp_path / "count-index"
+    stamp = tmp_path / "nginx-activation"
+    phase_index.write_text("0\n")
+    count_index.write_text("0\n")
+    if stamped_invocation:
+        stamp.write_text(f"commit=abc\ninvocation={stamped_invocation}\n")
+    quoted_states = " ".join(shlex.quote(state) for state in states)
+    quoted_restarts = " ".join(shlex.quote(restart) for restart in restarts)
+    runner = tmp_path / "confirm-running"
+    runner.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "plan_service_user=svc\n"
+        "plan_service_group=svc\n"
+        "plan_scratch_dir=/tmp/scratch\n"
+        f"nginx_activation_file={shlex.quote(str(stamp))}\n"
+        f"phase_list=({quoted_states})\n"
+        f"count_list=({quoted_restarts})\n"
+        "_next_listed() {\n"
+        '  local _list_name="$1"\n'
+        '  local _index_file="$2"\n'
+        "  local _i=0\n"
+        "  local _n=0\n"
+        "  local _pick=0\n"
+        '  local -n _list="$_list_name"\n'
+        '  _i="$(tr -d \'[:space:]\' < "$_index_file")"\n'
+        '  _n="${#_list[@]}"\n'
+        '  _pick="${_i}"\n'
+        "  if ((_pick >= _n)); then\n"
+        "    _pick=$((_n - 1))\n"
+        "  fi\n"
+        '  printf \'%s\\n\' "$((_i + 1))" >"$_index_file"\n'
+        "  printf '%s\\n' \"${_list[_pick]}\"\n"
+        "}\n"
+        "confirm_clock=0\n"
+        "sleep() {\n"
+        f"  printf '%s\\n' \"$1\" >> {shlex.quote(str(sleep_log))}\n"
+        "  confirm_clock=$((confirm_clock + 1))\n"
+        "}\n"
+        "id() { printf '%s\\n' 42; }\n"
+        "getent() { printf '%s\\n' 'svc:x:42:'; }\n"
+        f"ps() {{ printf '%s\\n' {shlex.quote(uid)}; }}\n"
+        "hw_deploy_plan_get() {\n"
+        '  local key="${2:-}"\n'
+        '  local line=""\n'
+        '  while IFS= read -r line || [[ -n "${line}" ]]; do\n'
+        '    if [[ "${line}" == "${key}="* ]]; then\n'
+        "      printf '%s\\n' \"${line#*=}\"\n"
+        "      return 0\n"
+        "    fi\n"
+        '  done <"$1"\n'
+        "  return 1\n"
+        "}\n"
+        "write_nginx_activation_stamp() { printf '%s\\n' \"${1:-}\" >> "
+        f"{shlex.quote(str(tmp_path / 'stamp-invocation'))}; }}\n"
+        "journalctl() { return 0; }\n"
+        "systemctl() {\n"
+        '  if [[ "$1" == "--no-pager" ]]; then\n'
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == "is-active" ]]; then\n'
+        f"    _next_listed phase_list {shlex.quote(str(phase_index))}\n"
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == "show" && "$2" == "--property=NRestarts" ]]; then\n'
+        f"    _next_listed count_list {shlex.quote(str(count_index))}\n"
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == "show" && "$2" == "--property=MainPID" ]]; then\n'
+        "    printf '%s\\n' 99\n"
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == "show" && "$2" == "--property=InvocationID" ]]; then\n'
+        f"    printf '%s\\n' {shlex.quote(invocation)}\n"
+        "    return 0\n"
+        "  fi\n"
+        "  return 0\n"
+        "}\n"
+        f"{helper[start:end].replace('SECONDS', 'confirm_clock')}\n"
+        'confirm_seconds="${confirm_clock}"\n'
+        "confirm_running\n"
+        "printf 'elapsed=%s\\n' \"$((confirm_clock - confirm_seconds))\"\n"
+    )
+    runner.chmod(0o755)
+    result = subprocess.run([str(runner)], capture_output=True, text=True, timeout=5)
+    sleeps = sleep_log.read_text().splitlines() if sleep_log.is_file() else []
+    return result, sleeps
+
+
+def test_apply_units_does_not_reload_systemd_on_every_enable() -> None:
+    helper = HELPER_SOURCE.read_text()
+    start = helper.index("apply_web_ui_unit() {")
+    end = helper.index("\nconfirm_running() {")
+    block = helper[start:end]
+    apply_block = helper[start : helper.index("\n# report_nginx_not_staying_up")]
+    assert apply_block.count("systemctl daemon-reload") == 3
+    disable_at = apply_block.index("systemctl disable --now home-warden-declared-dns.path")
+    reload_after_disable = apply_block.index("systemctl daemon-reload", disable_at)
+    web_apply_at = apply_block.rindex("apply_web_ui_unit")
+    assert disable_at < reload_after_disable < web_apply_at
+    assert web_apply_at < apply_block.rindex("systemctl daemon-reload")
+    assert apply_block.rstrip().endswith("exit 1\n  fi\n}")
+    for line in block.splitlines():
+        stripped = line.strip()
+        if (
+            stripped.startswith("systemctl enable")
+            or stripped.startswith("systemctl disable")
+            or stripped.startswith("systemctl mask")
+        ):
+            assert stripped.endswith("--no-reload") or " --no-reload " in stripped, stripped
+
+
+def test_apply_units_restarts_the_web_ui_after_an_unfinished_apply() -> None:
+    helper = HELPER_SOURCE.read_text()
+    assert "web_ui_files_changed=1" in helper
+    assert "((resume_pending_activation))" in helper
+    assert 'cmp -s -- "${tmp}" "${dest}"' in helper
+    assert 'cmp -s -- "${copy_tmp}" "${dest}"' in helper
+
+
+def test_confirm_running_accepts_an_already_active_nginx_without_sleeping(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], invocation="inv-now", stamped_invocation="inv-now")
+    assert result.returncode == 0, result.stderr
+    assert "home-warden-nginx.service is up" in result.stdout
+    assert sleeps == []
+    assert (tmp_path / "stamp-invocation").read_text() == "inv-now\n"
+
+
+def test_confirm_running_waits_for_a_new_invocation_to_stay_up(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], invocation="inv-new")
+    assert result.returncode == 0, result.stderr
+    assert "home-warden-nginx.service is up" in result.stdout
+    assert sleeps
+    assert set(sleeps) == {"0.2"}
+    elapsed = int(result.stdout.strip().splitlines()[-1].removeprefix("elapsed="))
+    assert elapsed >= 10
+    assert (tmp_path / "stamp-invocation").read_text() == "inv-new\n"
+
+
+def test_confirm_running_polls_while_nginx_is_activating_and_then_accepts_it(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(
+        tmp_path,
+        ["activating", "active"],
+        ["0"],
+        invocation="inv-now",
+        stamped_invocation="inv-now",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "home-warden-nginx.service is up" in result.stdout
+    assert sleeps == ["0.2"]
+
+
+def test_confirm_running_fails_at_once_when_nginx_is_inactive(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["inactive"], ["0"])
+    assert result.returncode == 1
+    assert "is not staying up" in result.stderr
+    assert "state=inactive" in result.stderr
+    assert sleeps == []
+
+
+def test_confirm_running_fails_at_once_when_nginx_restarts(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["active"], ["0", "1"])
+    assert result.returncode == 1
+    assert "restarts 0->1" in result.stderr
+    assert sleeps == []
+
+
+def test_confirm_running_fails_at_once_when_the_confirmed_master_uid_is_wrong(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(
+        tmp_path,
+        ["active"],
+        ["0"],
+        uid="7 7",
+        invocation="inv-now",
+        stamped_invocation="inv-now",
+    )
+    assert result.returncode == 1
+    assert "nginx master runs as 7:7, expected 42:42" in result.stderr
+    assert sleeps == []
+
+
+def test_confirm_running_fails_when_a_new_master_never_drops_to_the_service_account(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], uid="7 7")
+    assert result.returncode == 1
+    assert "nginx master runs as 7:7, expected 42:42" in result.stderr
+    assert sleeps
+    assert set(sleeps) == {"0.2"}
+
+
+def test_confirm_running_stops_polling_when_the_budget_runs_out(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["activating"], ["0"])
+    assert result.returncode == 1
+    assert "state=activating" in result.stderr
+    assert sleeps
+    assert set(sleeps) == {"0.2"}
 
 
 def test_pdns_missing_checker_diagnostic_goes_to_stderr(tmp_path: Path) -> None:

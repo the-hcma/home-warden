@@ -51,8 +51,8 @@
 #                       if that file exists
 #   DECLARED_DNS_ACTIVATE  1 (default) enable --now the declared-dns path+timer after
 #                       install; 0 installs the units but leaves them inactive (cutover
-#                       replacement until stage 5d — avoids a dual-writer window during
-#                       setup-service's confirm_running wait; see docs/host-migration.md)
+#                       replacement until stage 5d — avoids a dual-writer window while
+#                       setup-service is applying; see docs/host-migration.md)
 #   HOME_WARDEN_PKI_STORE  Client CA store (default: <repo>/conf/pki) — enables
 #                       the daily CRL refresh timer (docs/client-pki.md, #160)
 #                       once the store has a CA; skipped otherwise
