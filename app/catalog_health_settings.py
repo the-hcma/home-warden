@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import os
 import subprocess
+from enum import StrEnum
 from pathlib import Path
 
 from app.infra_alert_config import load_infra_alert_to
@@ -243,11 +244,31 @@ def heal_alert_to() -> str | None:
     return _env_file_value(Path.home() / ".config" / "home-warden-catalog-heal.env", "CATALOG_HEAL_ALERT_TO")
 
 
-def _env_file_value(path: Path, key: str) -> str | None:
-    """The value of `key` in a systemd-style EnvironmentFile, or None when absent/unreadable.
+class _EnvFileState(StrEnum):
+    """States of systemd's EnvironmentFile parser (`parse_env_file_internal` in systemd v257)."""
 
-    Later assignments win, matching systemd's EnvironmentFile parsing. Whitespace around `=` is
-    allowed (`KEY = value`), as in systemd's env-file parser.
+    COMMENT = "comment"
+    COMMENT_ESCAPE = "comment_escape"
+    DOUBLE_QUOTE = "double_quote"
+    DOUBLE_QUOTE_ESCAPE = "double_quote_escape"
+    KEY = "key"
+    PRE_KEY = "pre_key"
+    PRE_VALUE = "pre_value"
+    SINGLE_QUOTE = "single_quote"
+    VALUE = "value"
+    VALUE_ESCAPE = "value_escape"
+
+
+# Characters systemd unescapes inside double quotes (`SHELL_NEED_ESCAPE` in systemd v257).
+_SHELL_NEED_ESCAPE = '"\\`$'
+
+
+def _env_file_value(path: Path, key: str) -> str | None:
+    """The value of `key` in a systemd EnvironmentFile, or None when absent or unreadable.
+
+    Later assignments win. Whitespace around `=` is allowed. Quoting matches systemd v257: a
+    single-quoted value is literal, a double-quoted value drops a backslash only before `"`, `\\`,
+    a backtick or `$`, and an escaped newline is discarded. A blank value is None.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -255,18 +276,137 @@ def _env_file_value(path: Path, key: str) -> str | None:
         # An unreadable or non-UTF-8 file is the same as missing: the caller falls back to no
         # recipient rather than aborting the job that only needs the address optionally.
         return None
+    return _systemd_env_file_value(text, key)
+
+
+def _systemd_env_file_value(text: str, key: str) -> str | None:
+    """The last assignment of `key`, parsed the way systemd v257 reads an EnvironmentFile."""
+    comment = "#;"
+    newline = "\n\r"
+    whitespace = " \t\n\r"
+    state = _EnvFileState.PRE_KEY
+    key_chars: list[str] = []
+    value_chars: list[str] | None = None
+    last_key_ws: int | None = None
+    last_value_ws: int | None = None
     found: str | None = None
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        name, _, raw_value = stripped.partition("=")
-        if name.strip() != key:
-            continue
-        value = raw_value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        found = value or None
+
+    def finish(chomp_value: bool) -> None:
+        nonlocal found, key_chars, value_chars, last_key_ws, last_value_ws
+        name = "".join(key_chars)
+        if last_key_ws is not None:
+            name = name[:last_key_ws]
+        if name == key:
+            if value_chars is None:
+                found = None
+            else:
+                value = "".join(value_chars)
+                if chomp_value and last_value_ws is not None:
+                    value = value[:last_value_ws]
+                found = value or None
+        key_chars = []
+        value_chars = None
+        last_key_ws = None
+        last_value_ws = None
+
+    def append_value(char: str, *, escaped: bool = False) -> None:
+        nonlocal value_chars, last_value_ws
+        if value_chars is None:
+            value_chars = []
+        # An escaped character is significant, including whitespace. systemd does not treat it as
+        # the trailing whitespace an unquoted value would otherwise drop.
+        if escaped or char not in whitespace:
+            last_value_ws = None
+        elif last_value_ws is None:
+            last_value_ws = len(value_chars)
+        value_chars.append(char)
+
+    for char in text:
+        if state is _EnvFileState.PRE_KEY:
+            if char in comment:
+                state = _EnvFileState.COMMENT
+            elif char not in whitespace:
+                state = _EnvFileState.KEY
+                last_key_ws = None
+                key_chars.append(char)
+        elif state is _EnvFileState.KEY:
+            if char in newline:
+                state = _EnvFileState.PRE_KEY
+                key_chars = []
+                last_key_ws = None
+            elif char == "=":
+                state = _EnvFileState.PRE_VALUE
+                last_value_ws = None
+            else:
+                if char not in whitespace:
+                    last_key_ws = None
+                elif last_key_ws is None:
+                    last_key_ws = len(key_chars)
+                key_chars.append(char)
+        elif state is _EnvFileState.PRE_VALUE:
+            if char in newline:
+                state = _EnvFileState.PRE_KEY
+                finish(chomp_value=False)
+            elif char == "'":
+                state = _EnvFileState.SINGLE_QUOTE
+            elif char == '"':
+                state = _EnvFileState.DOUBLE_QUOTE
+            elif char == "\\":
+                state = _EnvFileState.VALUE_ESCAPE
+            elif char not in whitespace:
+                state = _EnvFileState.VALUE
+                append_value(char)
+        elif state is _EnvFileState.VALUE:
+            if char in newline:
+                state = _EnvFileState.PRE_KEY
+                finish(chomp_value=True)
+            elif char == "\\":
+                state = _EnvFileState.VALUE_ESCAPE
+                last_value_ws = None
+            else:
+                append_value(char)
+        elif state is _EnvFileState.VALUE_ESCAPE:
+            state = _EnvFileState.VALUE
+            if char not in newline:
+                append_value(char, escaped=True)
+        elif state is _EnvFileState.SINGLE_QUOTE:
+            if char == "'":
+                state = _EnvFileState.PRE_VALUE
+            else:
+                append_value(char)
+        elif state is _EnvFileState.DOUBLE_QUOTE:
+            if char == '"':
+                state = _EnvFileState.PRE_VALUE
+            elif char == "\\":
+                state = _EnvFileState.DOUBLE_QUOTE_ESCAPE
+            else:
+                append_value(char)
+        elif state is _EnvFileState.DOUBLE_QUOTE_ESCAPE:
+            state = _EnvFileState.DOUBLE_QUOTE
+            if char in _SHELL_NEED_ESCAPE:
+                append_value(char, escaped=True)
+            elif char != "\n":
+                append_value("\\", escaped=True)
+                append_value(char, escaped=True)
+        elif state is _EnvFileState.COMMENT:
+            if char == "\\":
+                state = _EnvFileState.COMMENT_ESCAPE
+            elif char in newline:
+                state = _EnvFileState.PRE_KEY
+        elif char in newline:
+            state = _EnvFileState.PRE_KEY
+        else:
+            state = _EnvFileState.COMMENT
+
+    if state in {
+        _EnvFileState.DOUBLE_QUOTE,
+        _EnvFileState.DOUBLE_QUOTE_ESCAPE,
+        _EnvFileState.PRE_VALUE,
+        _EnvFileState.SINGLE_QUOTE,
+        _EnvFileState.VALUE,
+        _EnvFileState.VALUE_ESCAPE,
+    }:
+        finish(chomp_value=state is _EnvFileState.VALUE)
     return found
 
 

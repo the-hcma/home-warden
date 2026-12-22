@@ -77,6 +77,23 @@ def test_the_timer_env_file_supplies_the_override_without_loading_the_rest(
     assert infra_alert_to() == "saved@example.com"
 
 
+def test_the_timer_env_file_decodes_systemd_quotes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_dir = tmp_path / "xdg" / "home-warden"
+    config_dir.mkdir(parents=True)
+    save_infra_alert_to("saved@example.com", config_dir / "config.toml")
+    env_file = tmp_path / ".config" / "home-warden-infra-health.env"
+    env_file.parent.mkdir()
+    env_file.write_text('INFRA_HEALTH_ALERT_TO="\\"ops team\\"@example.com"\n')
+    monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    assert infra_alert_to() == '"ops team"@example.com'
+    env_file.write_text('INFRA_HEALTH_ALERT_TO="ops\\n@example.com"\n')
+    assert infra_alert_to() == "ops\\n@example.com"
+    env_file.write_text("INFRA_HEALTH_ALERT_TO='\"ops team\"@example.com'\n")
+    assert infra_alert_to() == '"ops team"@example.com'
+
+
 def test_saving_the_recipient_keeps_smtp_and_other_config(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
     config.write_text('fqdn = "warden.example.com"\nadmin_users = ["example-operator"]\n')
