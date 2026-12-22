@@ -40,6 +40,25 @@ def test_infra_health_settings_routes_require_session(method: str, path: str, pa
     assert response.status_code == 401
 
 
+def test_get_effective_recipient_uses_the_loaded_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
+    config = tmp_path / "config.toml"
+    save_infra_alert_to("ops@example.com", config)
+    client = make_client()
+    with (
+        patch("app.api.infra_health_settings_routes.enforce_host_guard", return_value=True),
+        patch("app.infra_alert_config.config_path", return_value=config),
+        patch("app.catalog_health_settings.load_infra_alert_to", return_value="later@example.com"),
+    ):
+        response = client.get("/settings/infra-health")
+    assert response.status_code == 200
+    assert response.json() == {
+        "alert_to": "ops@example.com",
+        "effective_alert_to": "ops@example.com",
+        "environment_overrides": False,
+    }
+
+
 def test_get_reports_no_recipient_when_nothing_is_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("INFRA_HEALTH_ALERT_TO", raising=False)
     client = make_client()

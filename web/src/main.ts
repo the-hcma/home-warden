@@ -3477,6 +3477,21 @@ function mountDynamicDnsCard(isDisposed: () => boolean): HTMLElement {
   }
 }
 
+function infraHealthAlertLead(environmentOverrides: boolean | null): string {
+  const stopMailing =
+    environmentOverrides === null
+      ? "Leave the field blank to stop mailing when INFRA_HEALTH_ALERT_TO is not set. " +
+        "While that variable is set, clearing this field does not stop email; remove the variable instead."
+      : environmentOverrides
+        ? "INFRA_HEALTH_ALERT_TO overrides this field, so clearing it does not stop email. " +
+          "Remove that variable to change who is mailed."
+        : "Leave the field blank to stop mailing.";
+  return (
+    "The scheduled infrastructure check emails this address when a probe fails, and again when it recovers. " +
+    `Delivery uses the SMTP settings above. ${stopMailing} The check still reports the failure.`
+  );
+}
+
 function mountInfraHealthAlertCard(isDisposed: () => boolean): HTMLElement {
   const card = document.createElement("section");
   const heading = document.createElement("h2");
@@ -3490,9 +3505,7 @@ function mountInfraHealthAlertCard(isDisposed: () => boolean): HTMLElement {
   styleSection(card);
   heading.textContent = "Infrastructure alerts";
   lead.classList.add("message");
-  lead.textContent =
-    "The scheduled infrastructure check emails this address when a probe fails, and again when it recovers. " +
-    "Delivery uses the SMTP settings above. Leave the field blank to stop mailing; the check still reports the failure.";
+  lead.textContent = infraHealthAlertLead(null);
   form.noValidate = true;
   saveButton.type = "submit";
   saveButton.textContent = "Save alert recipient";
@@ -3514,6 +3527,7 @@ function mountInfraHealthAlertCard(isDisposed: () => boolean): HTMLElement {
 
   function show(settings: InfraHealthSettingsOut, message: string): void {
     recipientInput.value = settings.alert_to;
+    lead.textContent = infraHealthAlertLead(settings.environment_overrides);
     status.classList.remove("error-banner");
     status.classList.add("message");
     if (settings.environment_overrides) {
