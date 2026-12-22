@@ -2342,7 +2342,9 @@ def _confirm_running(
     restarts: list[str],
     *,
     uid: str = "42 42",
-    budget: str = "10",
+    budget: str = "30",
+    invocation: str = "inv-now",
+    stamped_invocation: str = "",
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     helper = HELPER_SOURCE.read_text()
     start = helper.index("# report_nginx_not_staying_up")
@@ -2350,8 +2352,11 @@ def _confirm_running(
     sleep_log = tmp_path / "sleeps"
     phase_index = tmp_path / "phase-index"
     count_index = tmp_path / "count-index"
+    stamp = tmp_path / "nginx-activation"
     phase_index.write_text("0\n")
     count_index.write_text("0\n")
+    if stamped_invocation:
+        stamp.write_text(f"commit=abc\ninvocation={stamped_invocation}\n")
     quoted_states = " ".join(shlex.quote(state) for state in states)
     quoted_restarts = " ".join(shlex.quote(restart) for restart in restarts)
     runner = tmp_path / "confirm-running"
@@ -2361,6 +2366,7 @@ def _confirm_running(
         "plan_service_user=svc\n"
         "plan_service_group=svc\n"
         "plan_scratch_dir=/tmp/scratch\n"
+        f"nginx_activation_file={shlex.quote(str(stamp))}\n"
         f"export CONFIRM_RUNNING_BUDGET_SEC={shlex.quote(budget)}\n"
         f"phase_list=({quoted_states})\n"
         f"count_list=({quoted_restarts})\n"
@@ -2387,6 +2393,17 @@ def _confirm_running(
         "id() { printf '%s\\n' 42; }\n"
         "getent() { printf '%s\\n' 'svc:x:42:'; }\n"
         f"ps() {{ printf '%s\\n' {shlex.quote(uid)}; }}\n"
+        "hw_deploy_plan_get() {\n"
+        '  local key="${2:-}"\n'
+        '  local line=""\n'
+        '  while IFS= read -r line || [[ -n "${line}" ]]; do\n'
+        '    if [[ "${line}" == "${key}="* ]]; then\n'
+        "      printf '%s\\n' \"${line#*=}\"\n"
+        "      return 0\n"
+        "    fi\n"
+        '  done <"$1"\n'
+        "  return 1\n"
+        "}\n"
         "write_nginx_activation_stamp() { printf '%s\\n' stamped; }\n"
         "journalctl() { return 0; }\n"
         "systemctl() {\n"
@@ -2403,6 +2420,10 @@ def _confirm_running(
         "  fi\n"
         '  if [[ "$1" == "show" && "$2" == "--property=MainPID" ]]; then\n'
         "    printf '%s\\n' 99\n"
+        "    return 0\n"
+        "  fi\n"
+        '  if [[ "$1" == "show" && "$2" == "--property=InvocationID" ]]; then\n'
+        f"    printf '%s\\n' {shlex.quote(invocation)}\n"
         "    return 0\n"
         "  fi\n"
         "  return 0\n"
@@ -2432,15 +2453,36 @@ def test_apply_units_does_not_reload_systemd_on_every_enable() -> None:
             assert stripped.endswith("--no-reload") or " --no-reload " in stripped, stripped
 
 
+def test_apply_units_restarts_the_web_ui_after_an_unfinished_apply() -> None:
+    helper = HELPER_SOURCE.read_text()
+    assert "web_ui_files_changed=1" in helper
+    assert "((resume_pending_activation))" in helper
+    assert 'cmp -s -- "${tmp}" "${dest}"' in helper
+    assert 'cmp -s -- "${copy_tmp}" "${dest}"' in helper
+
+
 def test_confirm_running_accepts_an_already_active_nginx_without_sleeping(tmp_path: Path) -> None:
-    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"])
+    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], invocation="inv-now", stamped_invocation="inv-now")
     assert result.returncode == 0, result.stderr
     assert "home-warden-nginx.service is up" in result.stdout
     assert sleeps == []
 
 
+def test_confirm_running_waits_for_a_new_invocation_to_stay_up(tmp_path: Path) -> None:
+    result, sleeps = _confirm_running(tmp_path, ["active"], ["0"], invocation="inv-new")
+    assert result.returncode == 0, result.stderr
+    assert "home-warden-nginx.service is up" in result.stdout
+    assert sleeps == ["0.2"] * 10
+
+
 def test_confirm_running_polls_while_nginx_is_activating_and_then_accepts_it(tmp_path: Path) -> None:
-    result, sleeps = _confirm_running(tmp_path, ["activating", "active"], ["0"])
+    result, sleeps = _confirm_running(
+        tmp_path,
+        ["activating", "active"],
+        ["0"],
+        invocation="inv-now",
+        stamped_invocation="inv-now",
+    )
     assert result.returncode == 0, result.stderr
     assert "home-warden-nginx.service is up" in result.stdout
     assert sleeps == ["0.2"]

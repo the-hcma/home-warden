@@ -2841,7 +2841,9 @@ apply_units() {
   fi
   if flag web_ui_enabled; then
     systemctl enable home-warden.service --no-reload
-    if ((web_ui_files_changed)) || flag on_deploy_changed ||
+    # A retry after a failed apply can see the new unit already installed.
+    # Restart then too, or the previous process keeps the old unit and environment.
+    if ((web_ui_files_changed)) || ((resume_pending_activation)) || flag on_deploy_changed ||
       ! systemctl is-active --quiet home-warden.service; then
       systemctl restart home-warden.service
     fi
@@ -2895,25 +2897,34 @@ report_nginx_not_staying_up() {
   exit 1
 }
 
-# confirm_running — accept nginx as soon as it is active as the service account.
-# A unit that is still activating or reloading is polled every 0.2s until it is
-# active or CONFIRM_RUNNING_BUDGET_SEC (default 10, at most 90) runs out. An
-# already-active unit returns on the first check. An inactive, failed, or
-# restarted unit fails at once.
+# confirm_running — accept nginx once it is active as the service account.
+# The process named by the last activation stamp has already stayed up, so that
+# invocation returns on the first check. Any other invocation is Type=simple:
+# systemd reports active before nginx has finished loading, and a crash is
+# restarted after RestartSec=5. Poll every 0.2s until that new invocation has
+# stayed up for 10 seconds, or until CONFIRM_RUNNING_BUDGET_SEC (default 30,
+# at most 90) runs out. An inactive, failed, or restarted unit fails at once.
 confirm_running() {
   local expected_ids=""
   local initial_restarts=""
+  local invocation=""
   local main_pid=""
   local restarts=""
   local running_ids=""
+  local settle_started=-1
+  local stamped_invocation=""
   local start_seconds=0
   local state=""
-  local -r budget_seconds="${CONFIRM_RUNNING_BUDGET_SEC:-10}"
+  local -r budget_seconds="${CONFIRM_RUNNING_BUDGET_SEC:-30}"
   local -r poll_interval_seconds="0.2"
+  local -r settle_seconds=10
 
   if [[ ! "${budget_seconds}" =~ ^[0-9]+$ ]] || ((budget_seconds < 1 || budget_seconds > 90)); then
     echo "setup-service-apply: CONFIRM_RUNNING_BUDGET_SEC must be a whole number from 1 to 90" >&2
     exit 2
+  fi
+  if [[ -f "${nginx_activation_file}" && ! -L "${nginx_activation_file}" ]]; then
+    stamped_invocation="$(hw_deploy_plan_get "${nginx_activation_file}" invocation || true)"
   fi
   initial_restarts="$(systemctl show --property=NRestarts --value home-warden-nginx.service 2>/dev/null || echo 0)"
   expected_ids="$(id -u "${plan_service_user}"):$(getent group "${plan_service_group}" | cut -d: -f3)"
@@ -2925,7 +2936,9 @@ confirm_running() {
       report_nginx_not_staying_up "${state}" "${initial_restarts}" "${restarts}"
     fi
     case "${state}" in
-      activating | reloading) ;;
+      activating | reloading)
+        settle_started=-1
+        ;;
       active)
         main_pid="$(systemctl show --property=MainPID --value home-warden-nginx.service 2>/dev/null || true)"
         running_ids=""
@@ -2933,13 +2946,25 @@ confirm_running() {
           running_ids="$(ps -o uid=,gid= -p "${main_pid}" 2>/dev/null | awk '{ print $1 ":" $2 }' || true)"
         fi
         if [[ "${running_ids}" == "${expected_ids}" ]]; then
-          write_nginx_activation_stamp
-          echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
-          return 0
-        fi
-        if [[ -n "${running_ids}" ]]; then
+          invocation="$(systemctl show --property=InvocationID --value home-warden-nginx.service 2>/dev/null || true)"
+          if [[ -n "${stamped_invocation}" && "${invocation}" == "${stamped_invocation}" ]]; then
+            write_nginx_activation_stamp
+            echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
+            return 0
+          fi
+          if ((settle_started < 0)); then
+            settle_started="${SECONDS}"
+          fi
+          if ((SECONDS - settle_started >= settle_seconds)); then
+            write_nginx_activation_stamp
+            echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
+            return 0
+          fi
+        elif [[ -n "${running_ids}" ]]; then
           echo "setup-service-apply: nginx master runs as ${running_ids}, expected ${expected_ids}" >&2
           exit 1
+        else
+          settle_started=-1
         fi
         ;;
       *)

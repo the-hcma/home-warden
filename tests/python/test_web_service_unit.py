@@ -316,7 +316,9 @@ def test_setup_service_installs_and_starts_the_unit_only_when_the_web_ui_is_enab
     enable = (
         r"if flag web_ui_enabled; then\n"
         r"\s+systemctl enable home-warden\.service --no-reload\n"
-        r"\s+if \(\(web_ui_files_changed\)\) \|\| flag on_deploy_changed \|\|\n"
+        r"\s+# A retry after a failed apply can see the new unit already installed\.\n"
+        r"\s+# Restart then too, or the previous process keeps the old unit and environment\.\n"
+        r"\s+if \(\(web_ui_files_changed\)\) \|\| \(\(resume_pending_activation\)\) \|\| flag on_deploy_changed \|\|\n"
         r"\s+! systemctl is-active --quiet home-warden\.service; then\n"
         r"\s+systemctl restart home-warden\.service"
     )
