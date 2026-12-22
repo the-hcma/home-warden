@@ -29,10 +29,7 @@ def test_confirm_running_fails_when_replacements_keep_restarting_the_settle(tmp_
     assert result.returncode == 1
     assert "is not staying up" in result.stderr
     assert sleeps
-    # The sleep stub advances SECONDS by 1, and the shell clock can add another
-    # second while the loop runs, so the overall stop lands near 40 polls.
-    assert len(sleeps) >= 30
-    assert len(sleeps) < 50
+    assert len(sleeps) == 40
 
 
 def test_confirm_running_finishes_the_settle_after_activation_uses_the_budget(tmp_path: Path) -> None:
@@ -161,9 +158,10 @@ def _confirm_running(
         '  printf \'%s\\n\' "$((_i + 1))" >"${phase_index}"\n'
         "  printf '%s\\n' \"${phase_list[_pick]}\"\n"
         "}\n"
+        "confirm_clock=0\n"
         "sleep() {\n"
         f"  printf '%s\\n' \"$1\" >> {shlex.quote(str(sleep_log))}\n"
-        "  SECONDS=$((SECONDS + 1))\n"
+        "  confirm_clock=$((confirm_clock + 1))\n"
         "}\n"
         "id() { printf '%s\\n' 42; }\n"
         "getent() { printf '%s\\n' 'svc:x:42:'; }\n"
@@ -210,10 +208,10 @@ def _confirm_running(
         "  fi\n"
         "  return 0\n"
         "}\n"
-        f"{helper[start:end]}\n"
-        'confirm_seconds="${SECONDS}"\n'
+        f"{helper[start:end].replace('SECONDS', 'confirm_clock')}\n"
+        'confirm_seconds="${confirm_clock}"\n'
         "confirm_running\n"
-        "printf 'elapsed=%s\\n' \"$((SECONDS - confirm_seconds))\"\n"
+        "printf 'elapsed=%s\\n' \"$((confirm_clock - confirm_seconds))\"\n"
     )
     runner.chmod(0o755)
     result = subprocess.run([str(runner)], capture_output=True, text=True, timeout=5)

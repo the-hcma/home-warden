@@ -2871,7 +2871,9 @@ apply_web_ui_unit() {
     if ((web_restart_needed)); then
       systemctl restart home-warden.service
       invocation_id="$(systemctl show --property=InvocationID --value home-warden.service 2>/dev/null || true)"
-      write_web_activation_stamp "${invocation_id}"
+      if ! write_web_activation_stamp "${invocation_id}"; then
+        return 1
+      fi
     fi
   elif systemctl is-enabled --quiet home-warden.service 2>/dev/null ||
     systemctl is-active --quiet home-warden.service 2>/dev/null; then
@@ -2886,6 +2888,7 @@ apply_units() {
   local invocation_id=""
   local on_deploy_changed=0
   local running_commit=""
+  local web_stamp_failed=0
 
   if systemctl list-unit-files nginx.service >/dev/null 2>&1; then
     systemctl disable --now nginx.service --no-reload 2>/dev/null || true
@@ -2942,7 +2945,13 @@ apply_units() {
   if flag client_pki_crl_enabled; then
     systemctl enable --now home-warden-client-pki-crl.timer --no-reload
   fi
-  apply_web_ui_unit
+  # disable --no-reload leaves the previous target graph loaded. Reload before
+  # the web and nginx steps so a start of paths.target or timers.target cannot
+  # bring a stopped declared-DNS writer back during the rest of this apply.
+  systemctl daemon-reload
+  if ! apply_web_ui_unit; then
+    web_stamp_failed=1
+  fi
 
   if flag on_deploy_changed; then
     on_deploy_changed=1
@@ -2974,6 +2983,9 @@ apply_units() {
     systemctl start home-warden-nginx.service
   fi
   systemctl daemon-reload
+  if ((web_stamp_failed)); then
+    exit 1
+  fi
 }
 
 # report_nginx_not_staying_up <state> <initial-restarts> <restarts> — print the
@@ -3058,6 +3070,11 @@ confirm_running() {
             settle_started="${SECONDS}"
           fi
           if ((SECONDS - settle_started >= settle_seconds)); then
+            # An observation at the overall limit may still succeed. A later
+            # poll must not accept the invocation after that limit.
+            if ((SECONDS - start_seconds > overall_seconds)); then
+              report_nginx_not_staying_up "${state}" "${initial_restarts}" "${restarts}"
+            fi
             write_nginx_activation_stamp "${invocation}"
             echo "setup-service-apply: home-warden-nginx.service is up (${plan_scratch_dir})"
             return 0
@@ -3138,7 +3155,7 @@ write_web_activation_stamp() {
   if [[ -z "${commit}" || -z "${expected_invocation}" || "${expected_invocation}" == "0" ||
     "${invocation}" != "${expected_invocation}" ]]; then
     echo "setup-service-apply: could not record the web UI activation stamp" >&2
-    exit 1
+    return 1
   fi
   install -d -o root -g root -m 755 "$(dirname "${web_activation_file}")"
   tmp="$(mktemp)"

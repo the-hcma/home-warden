@@ -2384,9 +2384,10 @@ def _confirm_running(
         '  printf \'%s\\n\' "$((_i + 1))" >"$_index_file"\n'
         "  printf '%s\\n' \"${_list[_pick]}\"\n"
         "}\n"
+        "confirm_clock=0\n"
         "sleep() {\n"
         f"  printf '%s\\n' \"$1\" >> {shlex.quote(str(sleep_log))}\n"
-        "  SECONDS=$((SECONDS + 1))\n"
+        "  confirm_clock=$((confirm_clock + 1))\n"
         "}\n"
         "id() { printf '%s\\n' 42; }\n"
         "getent() { printf '%s\\n' 'svc:x:42:'; }\n"
@@ -2427,10 +2428,10 @@ def _confirm_running(
         "  fi\n"
         "  return 0\n"
         "}\n"
-        f"{helper[start:end]}\n"
-        'confirm_seconds="${SECONDS}"\n'
+        f"{helper[start:end].replace('SECONDS', 'confirm_clock')}\n"
+        'confirm_seconds="${confirm_clock}"\n'
         "confirm_running\n"
-        "printf 'elapsed=%s\\n' \"$((SECONDS - confirm_seconds))\"\n"
+        "printf 'elapsed=%s\\n' \"$((confirm_clock - confirm_seconds))\"\n"
     )
     runner.chmod(0o755)
     result = subprocess.run([str(runner)], capture_output=True, text=True, timeout=5)
@@ -2444,8 +2445,13 @@ def test_apply_units_does_not_reload_systemd_on_every_enable() -> None:
     end = helper.index("\nconfirm_running() {")
     block = helper[start:end]
     apply_block = helper[start : helper.index("\n# report_nginx_not_staying_up")]
-    assert apply_block.count("systemctl daemon-reload") == 2
-    assert apply_block.rstrip().endswith("systemctl daemon-reload\n}")
+    assert apply_block.count("systemctl daemon-reload") == 3
+    disable_at = apply_block.index("systemctl disable --now home-warden-declared-dns.path")
+    reload_after_disable = apply_block.index("systemctl daemon-reload", disable_at)
+    web_apply_at = apply_block.rindex("apply_web_ui_unit")
+    assert disable_at < reload_after_disable < web_apply_at
+    assert web_apply_at < apply_block.rindex("systemctl daemon-reload")
+    assert apply_block.rstrip().endswith("exit 1\n  fi\n}")
     for line in block.splitlines():
         stripped = line.strip()
         if (
