@@ -279,6 +279,31 @@ def test_raid_scrub_in_progress_skips_even_when_a_mismatch_is_counted(
     assert "scrub is running" in result.detail
 
 
+def test_raid_scrub_on_one_array_does_not_hide_another_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mdstat = tmp_path / "mdstat"
+    mdstat.write_text(
+        "md0 : active raid1\n      [==>..................]  check = 12.3%\nmd1 : active raid1\n",
+        encoding="utf-8",
+    )
+    sys_block = tmp_path / "sys"
+    for name, count in (("md0", "0"), ("md1", "3")):
+        counter = sys_block / name / "md" / "mismatch_cnt"
+        counter.parent.mkdir(parents=True)
+        counter.write_text(f"{count}\n", encoding="utf-8")
+    real_path = Path
+    monkeypatch.setattr(
+        "app.wardenette_raid.Path",
+        lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
+    )
+    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
+    result = run_checks(load_checks(path))[0]
+    assert result.status == "fail"
+    assert "md1 mismatch_cnt=3" in result.detail
+    assert "md0" not in result.detail
+
+
 def test_raid_scrub_in_progress_is_a_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mdstat = tmp_path / "mdstat"
     mdstat.write_text(
@@ -375,6 +400,24 @@ def test_checks_valid_fails_a_malformed_list(tmp_path: Path) -> None:
     result = check_lists(tmp_path)[0]
     assert result.status == "fail"
     assert "alpha/checks.yml" in result.detail
+
+
+def test_checks_valid_fails_a_dangling_home_wardenette_directory(tmp_path: Path) -> None:
+    host = tmp_path / "hosts" / "alpha"
+    host.mkdir(parents=True)
+    (host / "home-wardenette").symlink_to(tmp_path / "missing-wardenette")
+    result = check_lists(tmp_path)[0]
+    assert result.status == "fail"
+    assert "home-wardenette is not a directory" in result.detail
+
+
+def test_checks_valid_fails_a_dangling_host_directory(tmp_path: Path) -> None:
+    hosts = tmp_path / "hosts"
+    hosts.mkdir()
+    (hosts / "alpha").symlink_to(tmp_path / "missing-host")
+    result = check_lists(tmp_path)[0]
+    assert result.status == "fail"
+    assert "not a directory" in result.detail
 
 
 def test_checks_valid_fails_a_dangling_check_list(tmp_path: Path) -> None:

@@ -901,10 +901,11 @@ def _finish(
     # The unreadable-config placeholder is not a real name list, so it must not mark the job adopted.
     if config.enabled and config.names and config.names != ("(unreadable-config)",):
         adopted = True
-    # A failed pass that recorded no name result keeps flap and peer history, but does not republish the previous
-    # A/AAAA statuses as this check's result. An unreadable config does the same: the publish result is cleared.
+    # A pass that recorded no name result keeps flap and peer history, but does not republish the previous
+    # A/AAAA statuses as this check's result. A disabled pass does the same, so turning the job back on inside
+    # the flap window still sees the updates that already happened. An unreadable config keeps that history too.
     reused = False
-    if not names and previous is not None and config.enabled and previous.names:
+    if not names and previous is not None and previous.names:
         names = _history_only(previous.names, config)
         reused = True
     state = _state(

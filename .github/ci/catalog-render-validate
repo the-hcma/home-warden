@@ -132,18 +132,6 @@ cat >"${fixture_json}" <<EOF
         "crl": "${work_dir}/mtls/ca.crl",
         "allow_cn": ["ci-render-validate-test-client"]
       }
-    },
-    {
-      "name": "home-warden",
-      "server_name": "warden.example.com",
-      "kind": "proxy",
-      "upstream": {"scheme": "http", "host": "127.0.0.1", "port": 8090, "path": "/"},
-      "forward_client_cert": true,
-      "client_cert": {
-        "mode": "optional",
-        "ca_bundle": "${work_dir}/mtls/ca.pem",
-        "crl": "${work_dir}/mtls/ca.crl"
-      }
     }
   ],
   "streams": [
@@ -152,6 +140,16 @@ cat >"${fixture_json}" <<EOF
 }
 EOF
 mkdir -p "${work_dir}/static-root"
+
+# The report vhost is generated from config.toml, not written into the catalog. A catalog file cannot set report_vhost.
+config_home="${work_dir}/xdg"
+mkdir -p "${config_home}/home-warden"
+cat >"${config_home}/home-warden/config.toml" <<EOF
+fqdn = "warden.example.com"
+wardenette_client_ca = "${work_dir}/mtls/ca.pem"
+wardenette_client_crl = "${work_dir}/mtls/ca.crl"
+EOF
+export XDG_CONFIG_HOME="${config_home}"
 
 rendered="${work_dir}/catalog.conf"
 uv run render-catalog \

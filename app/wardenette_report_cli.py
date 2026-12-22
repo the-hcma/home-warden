@@ -181,13 +181,16 @@ def _post_https(
 ) -> None:
     last_error: OSError | None = None
     for family, socktype, proto, _canon, sockaddr in _resolve(host, port, deadline):
-        remaining = _remaining(deadline)
-        raw = socket.socket(family, socktype, proto)
+        raw: socket.socket | None = None
         try:
-            raw.settimeout(remaining)
+            raw = socket.socket(family, socktype, proto)
+            raw.settimeout(_remaining(deadline))
             raw.connect(sockaddr)
+            # Connect may have used most of the deadline. The handshake gets only what is left.
+            raw.settimeout(_remaining(deadline))
         except OSError as exc:
-            raw.close()
+            if raw is not None:
+                raw.close()
             last_error = exc
             continue
         try:
@@ -206,8 +209,7 @@ def _post_https(
     raise _SendError("the report was not sent: the report host did not resolve")
 
 
-def _read_status(tls: ssl.SSLSocket, deadline: float) -> int:
-    buf = b""
+def _read_line(tls: ssl.SSLSocket, deadline: float, buf: bytes) -> tuple[bytes, bytes]:
     while b"\r\n" not in buf:
         tls.settimeout(_remaining(deadline))
         chunk = tls.recv(1024)
@@ -216,11 +218,21 @@ def _read_status(tls: ssl.SSLSocket, deadline: float) -> int:
         buf += chunk
         if len(buf) > _MAX_STATUS_LINE:
             raise _SendError("the report was not sent: the status line is too long")
-    line = buf.split(b"\r\n", 1)[0].decode("ascii", "replace")
-    parts = line.split(" ")
-    if len(parts) < 2 or not parts[1].isdigit():
-        raise _SendError(f"the report was not sent: unreadable status line {line!r}")
-    return int(parts[1])
+    line, rest = buf.split(b"\r\n", 1)
+    return line, rest
+
+
+def _read_status(tls: ssl.SSLSocket, deadline: float) -> int:
+    buf = b""
+    while True:
+        line, buf = _read_line(tls, deadline, buf)
+        status = _status_code(line)
+        while True:
+            header, buf = _read_line(tls, deadline, buf)
+            if not header:
+                break
+        if status >= 200:
+            return status
 
 
 def _regular_file(path: Path) -> bool:
@@ -264,6 +276,17 @@ def _resolve(host: str, port: int, deadline: float) -> list[tuple]:
     if not found:
         raise _SendError("the report was not sent: the report host did not resolve")
     return found
+
+
+def _status_code(line: bytes) -> int:
+    text = line.decode("ascii", "replace")
+    parts = text.split(" ")
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+        raise _SendError(f"the report was not sent: unreadable status line {text!r}")
+    status = int(parts[1])
+    if status < 100 or status > 599:
+        raise _SendError(f"the report was not sent: unreadable status line {text!r}")
+    return status
 
 
 def _write_request(tls: ssl.SSLSocket, host: str, port: int, path: str, body: bytes, deadline: float) -> None:

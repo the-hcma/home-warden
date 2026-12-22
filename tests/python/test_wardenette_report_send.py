@@ -16,7 +16,100 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from app.wardenette_report_cli import _post, _SendError
+from app.wardenette_report_cli import _post, _resolve, _SendError
+
+
+def test_an_informational_status_is_not_the_report_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ca_cert, ca_key = _ca()
+    server_cert, server_key = _issued(ca_cert, ca_key, "localhost", server=True)
+    client_cert, client_key = _issued(ca_cert, ca_key, "wardenette-alpha")
+    ca_path = tmp_path / "ca.pem"
+    cert_path = tmp_path / "client.pem"
+    key_path = tmp_path / "client.key"
+    server_cert_path = tmp_path / "server.pem"
+    server_key_path = tmp_path / "server.key"
+    ca_path.write_bytes(ca_cert)
+    cert_path.write_bytes(client_cert)
+    key_path.write_bytes(client_key)
+    server_cert_path.write_bytes(server_cert)
+    server_key_path.write_bytes(server_key)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = int(listener.getsockname()[1])
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(server_cert_path), str(server_key_path))
+
+    def serve() -> None:
+        conn, _addr = listener.accept()
+        try:
+            with context.wrap_socket(conn, server_side=True) as tls:
+                tls.recv(4096)
+                tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n")
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_URL", f"https://localhost:{port}/report")
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_CERT", str(cert_path))
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_KEY", str(key_path))
+    monkeypatch.setenv("HOME_WARDENETTE_REPORT_CA", str(ca_path))
+    try:
+        _post(b"{}")
+    finally:
+        thread.join(timeout=5)
+        listener.close()
+
+
+def test_an_unusable_address_family_tries_the_next_address(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ca_cert, ca_key = _ca()
+    server_cert, server_key = _issued(ca_cert, ca_key, "localhost", server=True)
+    client_cert, client_key = _issued(ca_cert, ca_key, "wardenette-alpha")
+    ca_path = tmp_path / "ca.pem"
+    cert_path = tmp_path / "client.pem"
+    key_path = tmp_path / "client.key"
+    server_cert_path = tmp_path / "server.pem"
+    server_key_path = tmp_path / "server.key"
+    ca_path.write_bytes(ca_cert)
+    cert_path.write_bytes(client_cert)
+    key_path.write_bytes(client_key)
+    server_cert_path.write_bytes(server_cert)
+    server_key_path.write_bytes(server_key)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(server_cert_path), str(server_key_path))
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def resolve(host: str, port: int, deadline: float) -> list[tuple]:
+        found = _resolve(host, port, deadline)
+        return [(99999, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)), *found]
+
+    monkeypatch.setattr("app.wardenette_report_cli._resolve", resolve)
+    try:
+        port = int(server.server_address[1])
+        monkeypatch.setenv("HOME_WARDENETTE_REPORT_URL", f"https://localhost:{port}/report")
+        monkeypatch.setenv("HOME_WARDENETTE_REPORT_CERT", str(cert_path))
+        monkeypatch.setenv("HOME_WARDENETTE_REPORT_KEY", str(key_path))
+        monkeypatch.setenv("HOME_WARDENETTE_REPORT_CA", str(ca_path))
+        _post(b"{}")
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
 
 
 def test_a_broken_http_response_is_a_send_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

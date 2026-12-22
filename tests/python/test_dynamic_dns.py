@@ -1174,6 +1174,36 @@ def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> 
     assert alerts and "injected config error" in alerts[0]
 
 
+def test_a_disabled_pass_keeps_flap_history(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    recent = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    previous = _state(
+        adopted=True,
+        names=(
+            DynamicDnsNameResult(
+                a="updated",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                changes=(recent,),
+            ),
+        ),
+    )
+    path.write_text("{}")
+    with patch("app.dynamic_dns.load_dynamic_dns_state", return_value=previous):
+        state = run_dynamic_dns(
+            _config(enabled=False),
+            cf_headers=None,
+            timeout=1,
+            max_retries=0,
+            state_path=path,
+        )
+    assert state.adopted is True
+    assert state.enabled is False
+    assert state.names[0].changes == (recent,)
+    assert state.names[0].a == "" and state.names[0].aaaa == ""
+
+
 def test_a_failed_pass_drops_a_peer_clock_the_settings_no_longer_publish(tmp_path: Path) -> None:
     from app.dynamic_dns import _finish
 

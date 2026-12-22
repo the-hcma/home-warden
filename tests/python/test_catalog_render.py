@@ -457,6 +457,8 @@ def test_forward_client_cert_directives(tmp_path: Path) -> None:
     assert "proxy_set_header X-SSL-Client-DN $ssl_client_s_dn;" in rendered
     assert "proxy_set_header X-Warden-Proxy-Token '';" in rendered
     assert "wardenette-proxy-token" not in rendered
+    assert "if ($ssl_server_name !~* '^svc\\.example\\.com$')" in rendered
+    assert "return 421;" in rendered
     _parse_ok(rendered, tmp_path)
 
 
@@ -485,6 +487,7 @@ def test_report_token_is_included_only_on_the_home_warden_report_vhost(tmp_path:
     bare_rendered = render_catalog({"services": [bare]}, RenderContext(certs_live_dir=tmp_path))
     assert "wardenette-proxy-token" not in bare_rendered
     assert "$ssl_client_verify" not in bare_rendered
+    assert "return 421;" not in bare_rendered
     wrong_port = _proxy_service(
         name="home-warden",
         server_name="warden.example.com",
@@ -494,9 +497,13 @@ def test_report_token_is_included_only_on_the_home_warden_report_vhost(tmp_path:
     )
     wrong_port_rendered = render_catalog({"services": [wrong_port]}, RenderContext(certs_live_dir=tmp_path))
     assert "wardenette-proxy-token" not in wrong_port_rendered
-    files_block = rendered.split("server_name files.example.com;")[1].split("server_name ")[0]
+    assert "return 421;" in wrong_port_rendered
+    # `$ssl_server_name` contains the text `server_name `, so split on the directive line.
+    files_block = rendered.split("server_name files.example.com;")[1].split("\n        server_name ")[0]
     report_block = rendered.split("server_name home-warden.example.com;")[1]
-    assert "return 421;" not in files_block
+    assert "if ($ssl_server_name !~* '^files\\.example\\.com$')" in files_block
+    assert "return 421;" in files_block
+    assert "wardenette-proxy-token" not in files_block
     assert "if ($ssl_server_name !~* '^home-warden\\.example\\.com$')" in report_block
     assert "return 421;" in report_block
     hand_authored = _proxy_service(
@@ -508,7 +515,8 @@ def test_report_token_is_included_only_on_the_home_warden_report_vhost(tmp_path:
     )
     hand_rendered = render_catalog({"services": [hand_authored]}, RenderContext(certs_live_dir=tmp_path))
     assert "wardenette-proxy-token" not in hand_rendered
-    assert "return 421;" not in hand_rendered
+    assert "if ($ssl_server_name !~* '^warden\\.example\\.com$')" in hand_rendered
+    assert "return 421;" in hand_rendered
     _parse_ok(rendered, tmp_path)
     _parse_ok(hand_rendered, tmp_path)
     _parse_ok(bare_rendered, tmp_path)
@@ -523,6 +531,7 @@ def test_client_cert_headers_are_cleared_when_not_forwarded(tmp_path: Path) -> N
     assert "proxy_set_header X-Warden-Proxy-Token '';" in rendered
     assert "wardenette-proxy-token" not in rendered
     assert "$ssl_client_verify" not in rendered
+    assert "return 421;" not in rendered
     _parse_ok(rendered, tmp_path)
 
 

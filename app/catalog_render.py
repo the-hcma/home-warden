@@ -391,7 +391,7 @@ def _escape_map_pattern(value: str) -> str:
 def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
     del ctx  # unused for now; kept for a consistent per-kind signature
     directives: list[dict] = []
-    if forwards_report_token(service):
+    if service.get("forward_client_cert"):
         # $ssl_client_verify is the TLS handshake. DNS names ignore case, and $ssl_server_name keeps the client's.
         directives.append(
             _directive(
