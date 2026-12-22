@@ -72,6 +72,11 @@ def test_main_trusts_forwarded_headers_only_from_the_backend_loopback_peer(
         captured["app"] = app
         captured.update(kwargs)
 
+    async def recorder(scope: dict[str, object], receive: object, send: object) -> None:
+        del receive, send
+        captured["client"] = scope.get("client")
+
+    monkeypatch.setattr(serve, "create_app", lambda: recorder)
     monkeypatch.setattr(serve.uvicorn, "run", _fake_run)
     monkeypatch.setattr("sys.argv", ["home-warden-server"])
     monkeypatch.delenv("HOME_WARDEN_LISTEN_HOST", raising=False)
@@ -83,6 +88,37 @@ def test_main_trusts_forwarded_headers_only_from_the_backend_loopback_peer(
     assert captured["proxy_headers"] is False
     assert isinstance(captured["app"], serve._RecordTcpPeer)
     assert BACKEND_LOOPBACK_HOST == "127.0.0.1"
+
+    async def drive(peer: tuple[str, int]) -> object:
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: object) -> None:
+            del message
+
+        await captured["app"](  # type: ignore[operator]
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/",
+                "raw_path": b"/",
+                "query_string": b"",
+                "headers": [(b"x-forwarded-for", b"198.51.100.7")],
+                "client": peer,
+                "server": ("127.0.0.1", 8090),
+            },
+            receive,
+            send,
+        )
+        return captured["client"]
+
+    # A peer that is not the backend loopback cannot rewrite the client from X-Forwarded-For.
+    assert asyncio.run(drive(("192.0.2.10", 443))) == ("192.0.2.10", 443)
+    rewritten = asyncio.run(drive(("127.0.0.1", 443)))
+    assert isinstance(rewritten, tuple) and rewritten[0] == "198.51.100.7"
 
 
 def test_the_tcp_peer_is_recorded_before_forwarded_headers_rewrite_the_client() -> None:

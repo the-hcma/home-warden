@@ -29,6 +29,23 @@ def forwards_report_token(service: dict) -> bool:
 
 
 def report_sni_pattern(server_name: str) -> str:
-    """Anchored pattern for this vhost's server_name. DNS names are matched without regard to case."""
-    escaped = "".join(f"\\{char}" if char in _REGEX_META else char for char in server_name)
-    return f"^{escaped}$"
+    """Anchored pattern for this vhost's server_name. DNS names are matched without regard to case.
+
+    One trailing root dot is not part of the name. A leading `*.` is nginx's one-label wildcard. Any other `*`,
+    and a regex name, cannot be turned into this guard, so rendering refuses them.
+    """
+    name = server_name[:-1] if server_name.endswith(".") else server_name
+    if not name or name.startswith("~") or name.startswith("."):
+        raise ValueError(f"server_name {server_name!r} cannot be matched against the TLS handshake name")
+    if name.startswith("*."):
+        rest = name[2:]
+        if not rest or "*" in rest:
+            raise ValueError(f"server_name {server_name!r} cannot be matched against the TLS handshake name")
+        return f"^[^.]+\\.{_escape(rest)}$"
+    if "*" in name:
+        raise ValueError(f"server_name {server_name!r} cannot be matched against the TLS handshake name")
+    return f"^{_escape(name)}$"
+
+
+def _escape(name: str) -> str:
+    return "".join(f"\\{char}" if char in _REGEX_META else char for char in name)

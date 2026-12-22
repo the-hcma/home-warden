@@ -111,6 +111,7 @@ class _Target:
     note: str = ""
     peer: bool = False
     peer_key: str = ""
+    peer_probed: bool = False
     source: str = ""
 
 
@@ -145,6 +146,9 @@ class DynamicDnsNameResult:
     peer_key: str = ""
     peer_silent: bool = False
     peer_silent_since: str = ""
+    # True when this check's Cloudflare call accepted a write, even if the result was later reported as failed.
+    a_wrote: bool = False
+    aaaa_wrote: bool = False
 
 
 @dataclass(frozen=True)
@@ -333,6 +337,8 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
                     peer_key=_json_str(item, "peer_key"),
                     peer_silent=item.get("peer_silent") is True,
                     peer_silent_since=_json_str(item, "peer_silent_since"),
+                    a_wrote=item.get("a_wrote") is True,
+                    aaaa_wrote=item.get("aaaa_wrote") is True,
                 )
             )
     enabled = bool(data.get("enabled"))
@@ -1402,7 +1408,12 @@ def _sync_name(
     if target.wants_aaaa and found.ipv6_error:
         details = [text for text in (a_trouble, found.ipv6_error) if text]
         return DynamicDnsNameResult(
-            a=a_status, aaaa="failed", detail="; ".join(details), name=name, peer_key=target.peer_key
+            a=a_status,
+            aaaa="failed",
+            detail="; ".join(details),
+            name=name,
+            peer_key=target.peer_key,
+            a_wrote=bool(a_result is not None and a_result.wrote),
         )
     if not target.ipv6:
         if target.peer and target.wants_aaaa:
@@ -1419,9 +1430,10 @@ def _sync_name(
             aaaa="skipped",
             detail=detail,
             name=name,
-            peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
+            peer_checked=_peer_seen(target),
             peer_key=target.peer_key,
-            peer_silent=bool(target.peer and target.wants_aaaa and not target.fault),
+            peer_silent=_peer_seen(target),
+            a_wrote=bool(a_result is not None and a_result.wrote),
         )
     aaaa_result = sync_dns_address_set(
         name,
@@ -1445,8 +1457,10 @@ def _sync_name(
         name=name,
         ipv6=target.ipv6,
         ipv6_source=target.source,
-        peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
+        peer_checked=_peer_seen(target),
         peer_key=target.peer_key,
+        a_wrote=bool(a_result is not None and a_result.wrote),
+        aaaa_wrote=aaaa_result.wrote,
     )
 
 
@@ -1490,6 +1504,7 @@ def _targets(
                     note=result.note,
                     peer=True,
                     peer_key=peer_key,
+                    peer_probed=_peer_probed(result),
                     source=source,
                 )
             )
@@ -1505,6 +1520,20 @@ def _targets(
                 )
             )
     return tuple(targets)
+
+
+def _peer_probed(result: PeerResult) -> bool:
+    """True when this result came from a probe, including a stub that only says the peer did not answer."""
+    if result.probed or result.address:
+        return True
+    if result.failed:
+        return False
+    note = result.note
+    return not ("no stable global IPv6 prefix" in note or "not known yet" in note or "was not probed" in note)
+
+
+def _peer_seen(target: _Target) -> bool:
+    return bool(target.peer and target.wants_aaaa and target.peer_probed and not target.fault)
 
 
 def _trouble(status: str, detail: str) -> str | None:
@@ -1524,9 +1553,9 @@ def _unchanged_result(target: _Target) -> DynamicDnsNameResult:
         name=target.name,
         ipv6=target.ipv6,
         ipv6_source=target.source,
-        peer_checked=bool(target.peer and target.wants_aaaa and not target.fault),
+        peer_checked=_peer_seen(target),
         peer_key=target.peer_key,
-        peer_silent=bool(target.peer and target.wants_aaaa and not target.ipv6 and not target.fault),
+        peer_silent=bool(_peer_seen(target) and not target.ipv6),
     )
 
 
@@ -1557,9 +1586,9 @@ def _with_watch_history(
         old = prior.get(item.name)
         changes = list(old.changes) if old is not None else []
         # Each family update is its own record change, so an A and an AAAA update in one run count as two.
-        if count_updates and item.a == "updated":
+        if count_updates and (item.a == "updated" or item.a_wrote):
             changes.append(checked_at)
-        if count_updates and item.aaaa == "updated":
+        if count_updates and (item.aaaa == "updated" or item.aaaa_wrote):
             changes.append(checked_at)
         if now is not None:
             kept_changes: list[str] = []
@@ -1624,6 +1653,8 @@ def _write_state(path: Path, state: DynamicDnsState) -> None:
                 "peer_key": item.peer_key,
                 "peer_silent": item.peer_silent,
                 "peer_silent_since": item.peer_silent_since,
+                "a_wrote": item.a_wrote,
+                "aaaa_wrote": item.aaaa_wrote,
             }
             for item in state.names
         ],

@@ -90,6 +90,8 @@ class SyncResult:
     # | "manual" (a restore left something for a human, #190)
     status: str
     detail: str
+    # True once Cloudflare accepted a write in this call, including a write whose read-back later failed.
+    wrote: bool = False
 
 
 def load_catalog(path: Path) -> dict:

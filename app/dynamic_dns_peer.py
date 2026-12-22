@@ -48,6 +48,8 @@ class PeerResult:
     note: str
     # True when the probe could not run at all (a fault on this host), as opposed to a peer that did not answer.
     failed: bool = False
+    # True only when an echo or port probe was attempted. A missing prefix or neighbor is not a silent peer.
+    probed: bool = False
 
 
 def eui64_address(network: ipaddress.IPv6Network, mac: str) -> str:
@@ -174,13 +176,13 @@ def resolve_peer_ipv6(
                 # One address failing to probe must not stop the search for another that answers.
                 errors.append(str(exc))
                 continue
-            return PeerResult(candidate, "")
+            return PeerResult(candidate, "", probed=True)
     except PeerProbeError as exc:
         return PeerResult("", str(exc), failed=True)
     if errors:
-        return PeerResult("", "; ".join(errors), failed=True)
+        return PeerResult("", "; ".join(errors), failed=True, probed=True)
     suffix = f" and accept TCP port {port}" if port else ""
-    return PeerResult("", f"peer {value} did not answer at {', '.join(candidates)}{suffix}")
+    return PeerResult("", f"peer {value} did not answer at {', '.join(candidates)}{suffix}", probed=True)
 
 
 def tcp_port_open(address: str, port: int, timeout: float) -> bool:

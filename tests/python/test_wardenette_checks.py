@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from app.wardenette_check_lists import check_lists
-from app.wardenette_checks import load_checks, run_checks
+from app.wardenette_checks import _cert_file, _disk, load_checks, run_checks
+from app.wardenette_raid import raid_scrub
 
 
 def _write(path: Path, text: str) -> Path:
@@ -53,7 +54,7 @@ def test_disk_fails_below_the_declared_free_space(tmp_path: Path, monkeypatch: p
         tmp_path / "checks.yml",
         f"checks:\n  - id: disk-tmp\n    kind: disk\n    path: {tmp_path}\n    min_free_bytes: 2048\n",
     )
-    result = run_checks(load_checks(path))[0]
+    result = _disk(load_checks(path)[0])
     assert result.status == "fail"
     assert "free of" in result.detail
 
@@ -64,7 +65,7 @@ def test_disk_passes_when_enough_space_is_free(tmp_path: Path, monkeypatch: pyte
         tmp_path / "checks.yml",
         f"checks:\n  - id: disk-tmp\n    kind: disk\n    path: {tmp_path}\n    min_free_percent: 10\n",
     )
-    assert run_checks(load_checks(path))[0].status == "ok"
+    assert _disk(load_checks(path)[0]).status == "ok"
 
 
 def test_file_fresh_fails_when_the_newest_match_is_old(tmp_path: Path) -> None:
@@ -173,7 +174,7 @@ def test_cert_file_fails_inside_the_declared_days(tmp_path: Path) -> None:
         assert argv[0] == "openssl"
         return _proc("notAfter=Jan  1 00:00:00 2020 GMT\n")
 
-    result = run_checks(load_checks(path), now=1_800_000_000.0, runner=runner)[0]
+    result = _cert_file(load_checks(path)[0], 1_800_000_000.0, runner)
     assert result.status == "fail"
     assert "expires in" in result.detail
 
@@ -193,8 +194,7 @@ def test_raid_recovery_is_not_reported_as_a_scrub(tmp_path: Path, monkeypatch: p
         "app.wardenette_raid.Path",
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "ok"
     assert "scrub is running" not in result.detail
 
@@ -211,8 +211,7 @@ def test_raid_scrub_fails_when_an_array_reports_a_mismatch(tmp_path: Path, monke
         "app.wardenette_raid.Path",
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "fail"
     assert "mismatch_cnt=3" in result.detail
 
@@ -229,8 +228,7 @@ def test_raid_missing_array_is_not_cleared_by_another_array(tmp_path: Path, monk
         "app.wardenette_raid.Path",
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "skip"
     assert "could not be read" in result.detail
 
@@ -250,8 +248,7 @@ def test_raid_repair_scrub_in_progress_is_a_skip(tmp_path: Path, monkeypatch: py
         "app.wardenette_raid.Path",
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "skip"
     assert "scrub is running" in result.detail
 
@@ -273,8 +270,7 @@ def test_raid_scrub_in_progress_skips_even_when_a_mismatch_is_counted(
         "app.wardenette_raid.Path",
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "skip"
     assert "scrub is running" in result.detail
 
@@ -292,8 +288,7 @@ def test_raid_named_and_partitionable_arrays_are_checked(tmp_path: Path, monkeyp
         "app.wardenette_raid.Path",
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "fail"
     assert "md_d0 mismatch_cnt=2" in result.detail
     assert "md_home mismatch_cnt=4" in result.detail
@@ -325,8 +320,7 @@ def test_raid_scrub_that_starts_after_the_counter_read_is_a_skip(
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
     monkeypatch.setattr(Path, "read_text", read_text)
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "skip"
     assert "scrub is running" in result.detail
 
@@ -349,8 +343,7 @@ def test_raid_scrub_on_one_array_does_not_hide_another_mismatch(
         "app.wardenette_raid.Path",
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "fail"
     assert "md1 mismatch_cnt=3" in result.detail
     assert "md0" not in result.detail
@@ -371,8 +364,7 @@ def test_raid_scrub_in_progress_is_a_skip(tmp_path: Path, monkeypatch: pytest.Mo
         "app.wardenette_raid.Path",
         lambda value: sys_block if str(value) == "/sys/block" else real_path(value),
     )
-    path = _write(tmp_path / "checks.yml", f"checks:\n  - id: raid\n    kind: raid-scrub\n    path: {mdstat}\n")
-    result = run_checks(load_checks(path))[0]
+    result = raid_scrub("raid", mdstat)
     assert result.status == "skip"
     assert "scrub is running" in result.detail
 

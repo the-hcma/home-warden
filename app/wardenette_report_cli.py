@@ -19,6 +19,7 @@ from app.timefmt import to_utc_iso
 from app.wardenette_checks import clip_detail, load_checks, run_checks
 from app.wardenette_report import (
     MAX_BODY_BYTES,
+    MAX_DETAIL_CHARS,
     MAX_INTERVAL_SECONDS,
     MIN_INTERVAL_SECONDS,
     SCHEMA_VERSION,
@@ -50,8 +51,8 @@ def report(*, dry_run: bool = False) -> int:
             "schema": SCHEMA_VERSION,
             "sent_at": to_utc_iso(datetime.datetime.now(datetime.timezone.utc)),
         }
-        body = json.dumps(payload, sort_keys=True).encode("utf-8")
-        if len(body) > MAX_BODY_BYTES:
+        body = _fit_body(payload)
+        if body is None:
             print("ERROR: the report is larger than the endpoint accepts", flush=True)
             return 2
         if dry_run:
@@ -122,6 +123,37 @@ def _checks_path(host: str) -> Path | None:
         if found is not None:
             return found
     return None
+
+
+def _fit_body(payload: dict[str, object]) -> bytes | None:
+    """Encode the report, shortening details until it fits. Every check id and status stays. None if it cannot fit."""
+    body = json.dumps(payload, sort_keys=True).encode("utf-8")
+    if len(body) <= MAX_BODY_BYTES:
+        return body
+    checks = payload.get("checks")
+    if not isinstance(checks, list):
+        return None
+    low = 0
+    high = MAX_DETAIL_CHARS
+    fitted: bytes | None = None
+    while low <= high:
+        cap = (low + high) // 2
+        trimmed = []
+        for item in checks:
+            if not isinstance(item, dict):
+                return None
+            detail = item.get("detail")
+            text = detail if isinstance(detail, str) else ""
+            trimmed.append({**item, "detail": text[:cap]})
+        candidate = dict(payload)
+        candidate["checks"] = trimmed
+        encoded = json.dumps(candidate, sort_keys=True).encode("utf-8")
+        if len(encoded) <= MAX_BODY_BYTES:
+            fitted = encoded
+            low = cap + 1
+        else:
+            high = cap - 1
+    return fitted
 
 
 def _host() -> str:
@@ -213,11 +245,14 @@ def _post_https(
     deadline: float,
 ) -> None:
     last_error: OSError | None = None
-    for family, socktype, proto, _canon, sockaddr in _resolve(host, port, deadline):
+    addresses = _resolve(host, port, deadline)
+    for index, (family, socktype, proto, _canon, sockaddr) in enumerate(addresses):
         raw: socket.socket | None = None
         try:
             raw = socket.socket(family, socktype, proto)
-            raw.settimeout(_remaining(deadline))
+            # Each address gets a share of what is left, so a blackholed first address cannot use the whole deadline.
+            left = len(addresses) - index
+            raw.settimeout(_remaining(deadline) / left)
             raw.connect(sockaddr)
             # Connect may have used most of the deadline. The handshake gets only what is left.
             raw.settimeout(_remaining(deadline))

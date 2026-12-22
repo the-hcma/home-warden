@@ -20,13 +20,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.wardenette_raid import raid_scrub
+from app.wardenette_fs_bound import run_filesystem_check
 from app.wardenette_report import MAX_CHECKS, MAX_DETAIL_CHARS, ReportedCheck, valid_check_id
 from app.wardenette_yaml import load_yaml
 
 CHECK_KINDS = frozenset({"cert-file", "disk", "file-fresh", "raid-scrub", "unit", "units-failed", "ups"})
 COMMAND_TIMEOUT = 15.0
+FUTURE_SKEW_SEC = 300.0
 SCOPES = frozenset({"system", "user"})
+_FILESYSTEM_KINDS = frozenset({"cert-file", "disk", "file-fresh", "raid-scrub"})
 
 _CHECK_KEYS = {
     "cert-file": frozenset({"days", "id", "kind", "path"}),
@@ -168,6 +170,8 @@ def _file_fresh(spec: CheckSpec, now: float) -> ReportedCheck:
         stat = target.stat()
     except OSError as exc:
         return ReportedCheck(spec.check_id, f"cannot read {target}: {exc.strerror or type(exc).__name__}", "fail")
+    if stat.st_mtime > now + FUTURE_SKEW_SEC:
+        return ReportedCheck(spec.check_id, f"{target.name} is stamped more than five minutes in the future", "fail")
     age = now - stat.st_mtime
     detail = f"{target.name} is {int(age)}s old and {stat.st_size} bytes"
     if age > max_age:
@@ -231,21 +235,14 @@ def _run(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]
 
 def _run_one(spec: CheckSpec, now: float, runner: Callable[..., subprocess.CompletedProcess[str]]) -> ReportedCheck:
     try:
-        if spec.kind == "disk":
-            return _disk(spec)
-        if spec.kind == "file-fresh":
-            return _file_fresh(spec, now)
+        if spec.kind in _FILESYSTEM_KINDS:
+            return run_filesystem_check(spec.check_id, spec.kind, spec.settings, now)
         if spec.kind == "units-failed":
             return _units_failed(spec, runner)
         if spec.kind == "unit":
             return _unit(spec, now, runner)
         if spec.kind == "ups":
             return _ups(spec, runner)
-        if spec.kind == "raid-scrub":
-            del runner
-            return raid_scrub(spec.check_id, Path(_text(spec.settings, "path")))
-        if spec.kind == "cert-file":
-            return _cert_file(spec, now, runner)
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         return ReportedCheck(spec.check_id, f"the check could not run: {exc}", "skip")
     return ReportedCheck(spec.check_id, f"unknown kind {spec.kind}", "skip")
@@ -328,6 +325,8 @@ def _unit(spec: CheckSpec, now: float, runner: Callable[..., subprocess.Complete
         triggered = _systemd_time(stamp)
         if triggered is None:
             return ReportedCheck(spec.check_id, f"{unit} has never triggered", "fail")
+        if triggered > now + FUTURE_SKEW_SEC:
+            return ReportedCheck(spec.check_id, f"{unit} last triggered more than five minutes in the future", "fail")
         age = now - triggered
         detail = f"{unit} last triggered {int(age)}s ago"
         return ReportedCheck(spec.check_id, detail, "fail" if age > max_age else "ok")
