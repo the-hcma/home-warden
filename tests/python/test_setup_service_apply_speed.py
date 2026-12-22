@@ -162,7 +162,7 @@ def _confirm_running(
         "  return 0\n"
         "}\n"
         f"{helper[start:end]}\n"
-        "confirm_seconds=\"${SECONDS}\"\n"
+        'confirm_seconds="${SECONDS}"\n'
         "confirm_running\n"
         "printf 'elapsed=%s\\n' \"$((SECONDS - confirm_seconds))\"\n"
     )
