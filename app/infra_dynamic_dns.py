@@ -59,6 +59,7 @@ from app.infra_dynamic_dns_observe import (
     store_observations,
 )
 from app.infra_probes import InfraResult
+from app.wardenette_report import FUTURE_SKEW_SEC
 
 ROLE_DYNAMIC_DNS = "dynamic-dns"
 
@@ -69,7 +70,6 @@ DEFAULT_PEER_SILENT_SEC = 3600.0
 MIN_DRIFT_GRACE_SEC = 1800.0
 PUBLIC_RESOLVER = "1.1.1.1"
 RESOLVE_TIMEOUT = 5.0
-FUTURE_SKEW_SEC = 300.0
 RESOLVE_WORKERS = 16
 
 # (name, "A" | "AAAA") -> addresses, or None when no resolver could answer.

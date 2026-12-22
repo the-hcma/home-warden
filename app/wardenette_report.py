@@ -39,6 +39,8 @@ LOCK_WAIT_SECONDS = 5.0
 MAX_RECEIVED_AT = 1e11
 # A stored report this far ahead of a new one was stamped by a clock that has since been corrected: it is replaced.
 CLOCK_STEP_SECONDS = 300.0
+# A stamp this far ahead of now is treated as a bad clock, not as fresh.
+FUTURE_SKEW_SEC = 300.0
 
 CLIENT_DN_HEADER = "x-ssl-client-dn"
 CLIENT_VERIFY_HEADER = "x-ssl-client-verify"

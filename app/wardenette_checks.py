@@ -20,13 +20,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.wardenette_fs_bound import run_filesystem_check
-from app.wardenette_report import MAX_CHECKS, MAX_DETAIL_CHARS, ReportedCheck, valid_check_id
+from app.wardenette_fs_bound import COMMAND_TIMEOUT, run_filesystem_check
+from app.wardenette_report import FUTURE_SKEW_SEC, MAX_CHECKS, MAX_DETAIL_CHARS, ReportedCheck, valid_check_id
 from app.wardenette_yaml import load_yaml
 
 CHECK_KINDS = frozenset({"cert-file", "disk", "file-fresh", "raid-scrub", "unit", "units-failed", "ups"})
-COMMAND_TIMEOUT = 15.0
-FUTURE_SKEW_SEC = 300.0
 SCOPES = frozenset({"system", "user"})
 _FILESYSTEM_KINDS = frozenset({"cert-file", "disk", "file-fresh", "raid-scrub"})
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from app.wardenette_report import ReportedCheck
 
-# Same bound as the other local checks. Kept here so this module does not import the check runner.
+# Bound for every local check command, including the filesystem child.
 COMMAND_TIMEOUT = 15.0
 
 
