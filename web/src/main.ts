@@ -37,6 +37,7 @@ type UpstreamConfig = JsonObject & {
 type ServiceEntry = JsonObject & {
   allow_cidrs?: null | string[];
   client_cert?: JsonObject | null;
+  forward_client_cert?: boolean | null;
   forward_client_ip?: boolean | null;
   forward_host_header?: boolean | null;
   gzip?: boolean | null;
@@ -153,6 +154,7 @@ type FormState = {
   clientCertCrl: string;
   clientCertMode: ClientCertMode;
   clientCertVerifyDepth: string;
+  forwardClientCert: boolean;
   forwardClientIp: boolean;
   forwardHostHeader: boolean;
   gzipDisabled: boolean;
@@ -560,6 +562,7 @@ function blankFormState(): FormState {
     clientCertCrl: "",
     clientCertMode: "",
     clientCertVerifyDepth: "",
+    forwardClientCert: false,
     forwardClientIp: false,
     forwardHostHeader: false,
     gzipDisabled: false,
@@ -711,6 +714,14 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
     service.client_cert = null;
   } else {
     delete service.client_cert;
+  }
+
+  if (form.forwardClientCert) {
+    service.forward_client_cert = true;
+  } else if (forUpdate) {
+    service.forward_client_cert = null;
+  } else {
+    delete service.forward_client_cert;
   }
 
   if (form.forwardClientIp) {
@@ -1576,6 +1587,10 @@ function mountCatalogManager(root: HTMLElement): () => void {
 
     appendCheckbox(form, "Forward Host header", state.form.forwardHostHeader, (checked) => {
       state.form.forwardHostHeader = checked;
+      markPreviewStale();
+    });
+    appendCheckbox(form, "Forward client certificate (X-SSL-Client-DN)", state.form.forwardClientCert, (checked) => {
+      state.form.forwardClientCert = checked;
       markPreviewStale();
     });
     appendCheckbox(form, "Forward client IP (X-Forwarded-For)", state.form.forwardClientIp, (checked) => {
@@ -4360,6 +4375,7 @@ function serviceToFormState(service: ServiceEntry): FormState {
           ? mode
           : "off",
     clientCertVerifyDepth: typeof verifyDepth === "number" ? String(verifyDepth) : "",
+    forwardClientCert: service.forward_client_cert === true,
     forwardClientIp: service.forward_client_ip === true,
     forwardHostHeader: service.forward_host_header === true,
     gzipDisabled: service.gzip === false,

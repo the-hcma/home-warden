@@ -38,6 +38,7 @@ from app.home_warden_auth import (
 from app.home_warden_config import load_config
 from app.login_rate_limit import LoginRateLimiter
 from app.security_headers import add_security_headers
+from app.wardenette_report import CLIENT_DN_HEADER, CLIENT_VERIFY_HEADER, identity_from_proxy
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -72,8 +73,8 @@ def create_app(
     # injection above) so tests get isolated state instead of sharing a
     # module-level singleton across cases.
     app.state.login_rate_limiter = login_rate_limiter or LoginRateLimiter()
-    # Who a report comes from: nobody until nginx hands over a verified client certificate subject (#383).
-    app.state.wardenette_identity = wardenette_identity or (lambda request: None)
+    # Who a report comes from: the verified client certificate nginx forwarded, and only from the loopback proxy.
+    app.state.wardenette_identity = wardenette_identity or _wardenette_identity_from_proxy
     app.include_router(auth_router)
     app.include_router(wardenette_router)
     # #68's self-catalog vhost proxies every path on the configured FQDN to
@@ -101,3 +102,12 @@ def create_app(
         return FileResponse(STATIC_DIR / "index.html")
 
     return app
+
+
+def _wardenette_identity_from_proxy(request: Request) -> str | None:
+    peer = request.client.host if request.client is not None else None
+    return identity_from_proxy(
+        dn=request.headers.get(CLIENT_DN_HEADER),
+        peer=peer,
+        verify=request.headers.get(CLIENT_VERIFY_HEADER),
+    )

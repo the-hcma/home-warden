@@ -298,6 +298,7 @@ def validate_service(service: dict) -> dict:
     kind = candidate["kind"]
     name = candidate["name"]
 
+    _optional_bool(candidate, "forward_client_cert")
     _optional_bool(candidate, "forward_client_ip")
     _optional_bool(candidate, "forward_host_header")
     _optional_bool(candidate, "gzip")
@@ -315,6 +316,8 @@ def validate_service(service: dict) -> dict:
         raise CatalogValidationError(f"service {name!r} {problem}")
     if candidate.get("health") is not None and kind != "proxy":
         raise CatalogValidationError(f"service {name!r} field 'health' is only valid for kind 'proxy'")
+    if candidate.get("forward_client_cert") and kind != "proxy":
+        raise CatalogValidationError(f"service {name!r} field 'forward_client_cert' is only valid for kind 'proxy'")
 
     if kind == "proxy":
         _validate_proxy_service(candidate, name)

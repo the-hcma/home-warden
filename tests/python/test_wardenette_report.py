@@ -13,6 +13,7 @@ from app.wardenette_report import (
     MAX_CHECKS,
     MAX_DETAIL_CHARS,
     host_from_client_dn,
+    identity_from_proxy,
     load_reports,
     parse_report,
     save_report,
@@ -61,6 +62,16 @@ def test_host_comes_from_the_certificate_common_name() -> None:
 )
 def test_a_subject_that_is_not_a_wardenette_host_names_nobody(dn: str | None) -> None:
     assert host_from_client_dn(dn) is None
+
+
+def test_identity_from_proxy_requires_loopback_and_a_verified_certificate() -> None:
+    dn = "CN=wardenette-alpha,O=House"
+    assert identity_from_proxy(dn=dn, peer="127.0.0.1", verify="SUCCESS") == "alpha"
+    assert identity_from_proxy(dn=dn, peer="::1", verify="success") == "alpha"
+    assert identity_from_proxy(dn=dn, peer="192.0.2.9", verify="SUCCESS") is None
+    assert identity_from_proxy(dn=dn, peer="127.0.0.1", verify="NONE") is None
+    assert identity_from_proxy(dn=dn, peer="testclient", verify="SUCCESS") is None
+    assert identity_from_proxy(dn="CN=alice", peer="127.0.0.1", verify="SUCCESS") is None
 
 
 def test_a_valid_report_is_parsed_with_the_receive_time() -> None:

@@ -57,6 +57,16 @@ def test_a_header_naming_a_host_is_not_an_identity() -> None:
     assert not _stored().exists()
 
 
+def test_forwarded_headers_from_the_test_client_are_not_an_identity() -> None:
+    resp = _client().post(
+        "/api/v1/wardenette/report",
+        json=_body(),
+        headers={"X-SSL-Client-Verify": "SUCCESS", "X-SSL-Client-DN": "CN=wardenette-alpha"},
+    )
+    assert resp.status_code == 403
+    assert not _stored().exists()
+
+
 def test_the_report_needs_no_web_session_when_the_host_is_identified() -> None:
     resp = _client(_as_alpha).post("/api/v1/wardenette/report", json=_body())
     assert resp.status_code == 204

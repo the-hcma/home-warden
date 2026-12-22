@@ -7,6 +7,7 @@ exactly the merged repository, and apply what changed.
   home-wardenette --apply    one run that also applies what changed: DNS reload, DHCP restart, Postfix reload (what the root
                              timer runs)
   home-wardenette --status   show the gate's state; changes nothing (with --pull: the puller's state)
+  home-wardenette --report   run this host's declared local checks and send the report to home-warden
 
 The change gate: --pull is phase 1, --check phase 2, --apply phase 3.
 

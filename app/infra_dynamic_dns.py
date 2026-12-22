@@ -16,6 +16,10 @@ Checks, each a row with the role `dynamic-dns`:
   three record TTLs, at least 30 minutes, since a record that was missing can stay cached as absent for the zone's
   negative TTL), so a fresh update that is still propagating is not reported. When the resolver cannot be reached the
   row is a skip, not a failure.
+- **peer silence**: a name that follows a peer fails when that peer has not answered for `DYNAMIC_DNS_PEER_SILENT_SEC`
+  (default 1 hour). A shorter silence is not a finding: the job leaves the existing AAAA alone.
+- **flapping**: more than `DYNAMIC_DNS_FLAP_CHANGES` record updates of one name in `DYNAMIC_DNS_FLAP_WINDOW_SEC`
+  (defaults 4 and 1 hour) fails. That is the signature of two publishers alternating addresses.
 
 The first sighting of a mismatch (per name, type and expected address) is kept in a small file
 (`DYNAMIC_DNS_DRIFT_FILE`) that only the scheduled
@@ -51,7 +55,10 @@ from app.infra_probes import InfraResult
 
 ROLE_DYNAMIC_DNS = "dynamic-dns"
 
+DEFAULT_FLAP_CHANGES = 4
+DEFAULT_FLAP_WINDOW_SEC = 3600.0
 DEFAULT_MAX_AGE_SEC = 1200.0
+DEFAULT_PEER_SILENT_SEC = 3600.0
 MIN_DRIFT_GRACE_SEC = 1800.0
 PUBLIC_RESOLVER = "1.1.1.1"
 RESOLVE_TIMEOUT = 5.0
@@ -69,7 +76,7 @@ def dynamic_dns_drift_path() -> Path:
 def _held(reason: str, names: tuple[str, ...] = (), skip: frozenset[str] = frozenset()) -> list[InfraResult]:
     """Skips for the checks that are not run, so their alert state is kept and not mistaken for a recovery."""
     addresses = ["freshness", "last check", "drift clock"]
-    addresses.extend(f"{name} {kind}" for name in names for kind in ("A", "AAAA"))
+    addresses.extend(f"{name} {kind}" for name in names for kind in ("A", "AAAA", "flap", "peer"))
     return [InfraResult(address, reason, ROLE_DYNAMIC_DNS, "skip") for address in addresses if address not in skip]
 
 
@@ -96,8 +103,9 @@ def probe_dynamic_dns(
         state = load_dynamic_dns_state(state_path)
     except DynamicDnsStorageError as exc:
         problems.append(str(exc))
-    if config is not None and not config.enabled:
-        problems = []  # a job that is switched off is not judged by its state file, readable or not
+    adopted = state is not None and (state.adopted or state.enabled)
+    if config is not None and not config.enabled and not adopted:
+        problems = []  # a job that was never adopted is not judged by its state file, readable or not
     if problems:
         # Hold the records of whichever file could still be read, so their alert state is kept.
         # The names of whichever input could still be read: settings first, else the last check's own list.
@@ -116,7 +124,7 @@ def probe_dynamic_dns(
         ]
     assert config is not None  # no problems means both loads ran
     known = tuple(dict.fromkeys(config.names))
-    if not config.enabled and state is None:
+    if not config.enabled and not adopted:
         return [
             InfraResult(
                 "configuration", "dynamic DNS is not enabled on this host (not checked)", ROLE_DYNAMIC_DNS, "skip"
@@ -124,9 +132,16 @@ def probe_dynamic_dns(
             *_held("not checked", known),
         ]
     if not config.enabled:
+        held = known or tuple(dict.fromkeys(item.name for item in state.names)) if state is not None else known
         return [
-            InfraResult("configuration", "dynamic DNS is turned off (not checked)", ROLE_DYNAMIC_DNS, "skip"),
-            *_held("not checked", known),
+            InfraResult(
+                "configuration",
+                "dynamic DNS was switched off after it had been running; "
+                "turn it back on, or delete the state file to retire it",
+                ROLE_DYNAMIC_DNS,
+                "fail",
+            ),
+            *_held("not checked", held),
         ]
     if not config.names:
         return [
@@ -151,6 +166,7 @@ def probe_dynamic_dns(
     ]
     if results[1].status == "ok":
         results.extend(_published(config, state, moment, resolver or _dig_resolver, drift_path, record))
+        results.extend(_peer_and_flap(config, state, moment))
     # Whatever was not run (a stale check, a record the job left alone, a pass that does not record) is held as a skip,
     # which never alerts and keeps a record's alert state instead of reading as a recovery.
     present = {result.address for result in results}
@@ -241,12 +257,69 @@ def _freshness(state: DynamicDnsState, now: float) -> InfraResult:
     return InfraResult("freshness", f"fresh: the last check ran {_ago(max(age, 0.0))} ago", ROLE_DYNAMIC_DNS, "ok")
 
 
+def _flap(item_changes: tuple[str, ...], now: float) -> tuple[str, str]:
+    window = _env_seconds("DYNAMIC_DNS_FLAP_WINDOW_SEC", DEFAULT_FLAP_WINDOW_SEC)
+    limit = int(_env_seconds("DYNAMIC_DNS_FLAP_CHANGES", float(DEFAULT_FLAP_CHANGES)))
+    recent = 0
+    for stamp in item_changes:
+        epoch = _epoch(stamp)
+        if epoch is not None and 0 <= now - epoch <= window:
+            recent += 1
+    if recent > limit:
+        return "fail", f"{recent} record changes in the last {int(window)}s (limit {limit})"
+    return "ok", f"{recent} record change(s) in the last {int(window)}s"
+
+
 def _last_result(state: DynamicDnsState) -> InfraResult:
     if state.ok and not state.alerting:
         return InfraResult("last check", "the last check succeeded", ROLE_DYNAMIC_DNS, "ok")
     return InfraResult(
         "last check", f"the last check failed: {state.error or 'no error text recorded'}", ROLE_DYNAMIC_DNS, "fail"
     )
+
+
+def _peer(config: DynamicDnsConfig, item_name: str, silent: bool, since: str, now: float) -> InfraResult:
+    address = f"{item_name} peer"
+    if not config.options_for(item_name).ipv6_peer:
+        return InfraResult(address, "this name does not follow a peer", ROLE_DYNAMIC_DNS, "skip")
+    if not silent:
+        return InfraResult(address, "the peer answered the last probe", ROLE_DYNAMIC_DNS, "ok")
+    limit = _env_seconds("DYNAMIC_DNS_PEER_SILENT_SEC", DEFAULT_PEER_SILENT_SEC)
+    epoch = _epoch(since) if since else None
+    if epoch is None:
+        return InfraResult(
+            address, "the peer is silent; the silence start is not recorded yet", ROLE_DYNAMIC_DNS, "skip"
+        )
+    age = now - epoch
+    if age > limit:
+        return InfraResult(
+            address,
+            f"the peer has been silent for {_ago(age)} (limit {int(limit)}s); its AAAA is going stale",
+            ROLE_DYNAMIC_DNS,
+            "fail",
+        )
+    return InfraResult(
+        address,
+        f"the peer has been silent for {_ago(max(age, 0.0))}, within the {int(limit)}s limit",
+        ROLE_DYNAMIC_DNS,
+        "ok",
+    )
+
+
+def _peer_and_flap(config: DynamicDnsConfig, state: DynamicDnsState, now: float) -> list[InfraResult]:
+    by_name = {item.name: item for item in state.names}
+    rows: list[InfraResult] = []
+    for name in dict.fromkeys(config.names):
+        item = by_name.get(name)
+        if item is None:
+            missing = "the last check recorded no result for this name"
+            rows.append(InfraResult(f"{name} flap", missing, ROLE_DYNAMIC_DNS, "skip"))
+            rows.append(InfraResult(f"{name} peer", missing, ROLE_DYNAMIC_DNS, "skip"))
+            continue
+        status, detail = _flap(item.changes, now)
+        rows.append(InfraResult(f"{name} flap", detail, ROLE_DYNAMIC_DNS, status))
+        rows.append(_peer(config, name, item.peer_silent, item.peer_silent_since, now))
+    return rows
 
 
 def _published(

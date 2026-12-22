@@ -2,7 +2,7 @@
 
 home-wardenette runs the checks that only a host can see (disk space, failed units, the UPS, whether a job produced fresh output) and reports them to home-warden, which judges them with the other infrastructure checks. The design and the split between local and remote checks is [#383](https://github.com/the-hcma/home-warden/issues/383); the per-host check lists live in the served-config repository (`hosts/<host>/home-wardenette/checks.yml`).
 
-This page covers the **server side**: the endpoint that receives reports, how they are stored and how they are judged. The sender (`home-wardenette --report`) and the nginx forwarding of the client certificate are separate steps.
+This page covers the endpoint that receives reports, how they are stored and judged, and how a host sends them with `home-wardenette --report`.
 
 ## The endpoint
 
@@ -29,7 +29,7 @@ This page covers the **server side**: the endpoint that receives reports, how th
 
 The host is the one named by the **client certificate**: its common name must be `wardenette-<host>`, and a body that names another host is refused. A header, a query or a field in the body never names a host.
 
-The app learns the certificate's subject through `create_app(wardenette_identity=...)`, a function from the request to a host name or `None`. The default names nobody, so **until nginx forwards a verified certificate subject every report is refused with 403**. `host_from_client_dn` turns nginx's `$ssl_client_s_dn` into the host. That forwarding (a catalog option that sets the header from `$ssl_client_s_dn` only when `$ssl_client_verify` is `SUCCESS`, overwriting anything a client sent) is the next step; do not trust a client-supplied header for this.
+The app learns the certificate's subject through `create_app(wardenette_identity=...)`, a function from the request to a host name or `None`. The default reads `X-SSL-Client-Verify` and `X-SSL-Client-DN` only when the TCP peer is loopback and verify is `SUCCESS`, then turns the DN into the host with `host_from_client_dn`. A catalog entry with `forward_client_cert: true` makes nginx overwrite those two headers from `$ssl_client_verify` and `$ssl_client_s_dn`. Every other rendered proxy vhost clears both headers, so a client cannot supply them. The vhost must also request client certificates (`client_cert.mode` `optional` or `required`); otherwise verify stays `NONE` and every report is refused with 403. The backend ignores the headers unless the peer is loopback. The generated web-UI vhost sets `forward_client_cert`. The live vhost still needs `client_cert` before a host can report, and a hand-maintained vhost must overwrite or clear the same two headers.
 
 ## Storage
 
@@ -62,3 +62,11 @@ Writers take a lock on the directory and an older report never replaces a newer 
 | --- | --- | --- |
 | `WARDENETTE_REPORTS_DIR` | `$SCRATCH_DIR/wardenette-reports` | Where the newest report of each host is kept. The web service writes it and `infra-health-check` reads it, so both must see the same path. |
 | `WARDENETTE_GRACE_SEC` | `3600` | How long a newly declared host or check may be missing. |
+
+## Sending a report
+
+`home-wardenette --report` reads `hosts/<host>/home-wardenette/checks.yml` (or `HOME_WARDENETTE_CHECKS`), runs each declared check once, and POSTs the whole set to `HOME_WARDENETTE_REPORT_URL` with the client certificate in `HOME_WARDENETTE_REPORT_CERT` and `HOME_WARDENETTE_REPORT_KEY`. `HOME_WARDENETTE_REPORT_CA` is optional. The URL must be `https`. The send has a 15-second timeout and is not retried. `--dry-run` prints the JSON and sends nothing. A failing check is in the report; a successful send still exits 0. Exit 2 is a configuration error, exit 1 a send failure.
+
+`HOME_WARDENETTE_HOST` names the host (the short hostname otherwise). `HOME_WARDENETTE_REPORT_INTERVAL` is the interval written into the report (default 300). The certificate common name must be `wardenette-<host>`.
+
+Built-in kinds, each with explicit thresholds: `disk` (`path` and `min_free_bytes` or `min_free_percent`), `file-fresh` (`path`, `max_age_sec`, `min_size_bytes`, optional `glob` when `path` is a directory), `unit` (`unit`, `scope`, and `max_age_sec` for a `.timer`), `units-failed` (`scope`, optional `ignore`), `ups` (`name`, `min_charge`), `raid-scrub` (`path` of mdstat), `cert-file` (`path`, `days`). Jobs may be declared beside the checks; `--report` validates them and does not run them. `install-timers` is a later step. `infra-agreement-check` validates every `checks.yml` offline (`checks-valid`).

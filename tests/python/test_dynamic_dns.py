@@ -212,6 +212,19 @@ def test_an_unreadable_state_file_is_an_error_not_a_missing_check(tmp_path: Path
     assert load_dynamic_dns_state(tmp_path / "missing.json") is None
 
 
+def test_an_old_enabled_state_file_counts_as_adopted(tmp_path: Path) -> None:
+    from app.dynamic_dns import load_dynamic_dns_state
+
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps({"checked_at": "2026-12-08T22:00:00Z", "enabled": True, "ok": True, "names": []}),
+        encoding="utf-8",
+    )
+    state = load_dynamic_dns_state(path)
+    assert state is not None
+    assert state.adopted is True
+
+
 def test_discover_addresses_leaves_aaaa_alone_when_only_temporary_ipv6_exists(tmp_path: Path) -> None:
     proc = tmp_path / "if_inet6"
     proc.write_text(_proc(TEMPORARY, 0x01))

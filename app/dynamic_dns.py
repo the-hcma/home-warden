@@ -47,6 +47,8 @@ from app.timefmt import format_timestamp, to_utc_iso
 
 DEFAULT_TTL = 120
 DYNAMIC_DNS_TABLE = "dynamic_dns"
+# Keep two hours of change times so the watcher's one-hour flap window is covered after a missed run.
+HISTORY_KEEP_SEC = 7200.0
 FAMILIES_A = "a"
 FAMILIES_AAAA = "aaaa"
 FAMILIES_BOTH = "both"
@@ -136,6 +138,10 @@ class DynamicDnsNameResult:
     # Added with #377; defaults keep state files written before it readable.
     ipv6: str = ""
     ipv6_source: str = ""
+    # Added with #378: change times and how long a peer has been silent. Defaults keep older state files readable.
+    changes: tuple[str, ...] = ()
+    peer_silent: bool = False
+    peer_silent_since: str = ""
 
 
 @dataclass(frozen=True)
@@ -153,6 +159,9 @@ class DynamicDnsState:
     alerting: bool = False
     pending_recovery: bool = False
     snapshot_key: str = ""
+    # True once the job has run enabled with names. Stays true after a later switch-off so the watcher can tell an
+    # accidental disable from a host that never adopted the job.
+    adopted: bool = False
 
 
 @dataclass(frozen=True)
@@ -316,13 +325,18 @@ def load_dynamic_dns_state(path: Path | None = None) -> DynamicDnsState | None:
                     name=_json_str(item, "name"),
                     ipv6=_json_str(item, "ipv6"),
                     ipv6_source=_json_str(item, "ipv6_source"),
+                    changes=_json_str_tuple(item, "changes"),
+                    peer_silent=item.get("peer_silent") is True,
+                    peer_silent_since=_json_str(item, "peer_silent_since"),
                 )
             )
+    enabled = bool(data.get("enabled"))
     return DynamicDnsState(
+        adopted=data.get("adopted") is True or enabled,
         alert_epoch=_json_float(data, "alert_epoch"),
         alerting=data.get("alerting") is True,
         checked_at=_json_str(data, "checked_at"),
-        enabled=bool(data.get("enabled")),
+        enabled=enabled,
         error=_json_str(data, "error"),
         ipv4=_json_str(data, "ipv4"),
         ipv6=_json_str(data, "ipv6"),
@@ -862,14 +876,22 @@ def _finish(
         # The names this job owns changed since that snapshot was taken (or there was none), so a run that wrote
         # nothing must not let it count as covering a later publish: the next publish takes a fresh snapshot.
         kept_key = ""
+    checked_at = to_utc_iso(datetime.datetime.now(datetime.timezone.utc))
+    adopted = bool(previous.adopted) if previous is not None else False
+    if previous is not None and previous.enabled:
+        adopted = True
+    if config.enabled and config.names:
+        adopted = True
     state = _state(
         config,
+        adopted=adopted,
         alert_epoch=epoch,
         alerting=alerting,
+        checked_at=checked_at,
         ipv4=ipv4,
         ipv6=ipv6,
         ipv6_note=ipv6_note,
-        names=names,
+        names=_with_watch_history(names, previous, checked_at),
         error=error,
         ok=ok,
         pending_recovery=pending_recovery,
@@ -896,6 +918,13 @@ def _json_int(data: dict[str, object], key: str) -> int:
 def _json_str(data: dict[str, object], key: str) -> str:
     value = data.get(key, "")
     return value if isinstance(value, str) else ""
+
+
+def _json_str_tuple(data: dict[str, object], key: str) -> tuple[str, ...]:
+    value = data.get(key, ())
+    if not isinstance(value, list):
+        return ()
+    return tuple(item for item in value if isinstance(item, str) and item)
 
 
 def _names_from(value: object) -> tuple[str, ...]:
@@ -1168,8 +1197,10 @@ def _stable_address(line: str) -> str | None:
 def _state(
     config: DynamicDnsConfig,
     *,
+    adopted: bool,
     alert_epoch: float,
     alerting: bool,
+    checked_at: str,
     ipv4: str,
     ipv6: str,
     ipv6_note: str,
@@ -1180,9 +1211,10 @@ def _state(
     snapshot_key: str,
 ) -> DynamicDnsState:
     return DynamicDnsState(
+        adopted=adopted,
         alert_epoch=alert_epoch,
         alerting=alerting,
-        checked_at=to_utc_iso(datetime.datetime.now(datetime.timezone.utc)),
+        checked_at=checked_at,
         enabled=config.enabled,
         error=error,
         ipv4=ipv4,
@@ -1314,7 +1346,13 @@ def _sync_name(
             detail = _quiet_detail(target)
         else:
             detail = ""
-        return DynamicDnsNameResult(a=a_status, aaaa="skipped", detail=detail, name=name)
+        return DynamicDnsNameResult(
+            a=a_status,
+            aaaa="skipped",
+            detail=detail,
+            name=name,
+            peer_silent=bool(target.peer and target.wants_aaaa and not target.fault),
+        )
     aaaa_result = sync_dns_address_set(
         name,
         service,
@@ -1412,7 +1450,15 @@ def _unchanged_result(target: _Target) -> DynamicDnsNameResult:
         name=target.name,
         ipv6=target.ipv6,
         ipv6_source=target.source,
+        peer_silent=bool(target.peer and target.wants_aaaa and not target.ipv6 and not target.fault),
     )
+
+
+def _epoch_of(text: str) -> float | None:
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def _uses_host_ipv6(targets: tuple[_Target, ...]) -> bool:
@@ -1420,9 +1466,36 @@ def _uses_host_ipv6(targets: tuple[_Target, ...]) -> bool:
     return any(target.wants_aaaa and not target.peer for target in targets)
 
 
+def _with_watch_history(
+    names: tuple[DynamicDnsNameResult, ...], previous: DynamicDnsState | None, checked_at: str
+) -> tuple[DynamicDnsNameResult, ...]:
+    """Carry each name's recent change times and peer-silence start into this check's result."""
+    prior = {item.name: item for item in previous.names} if previous is not None else {}
+    now = _epoch_of(checked_at)
+    kept: list[DynamicDnsNameResult] = []
+    for item in names:
+        old = prior.get(item.name)
+        changes = list(old.changes) if old is not None else []
+        if item.a == "updated" or item.aaaa == "updated":
+            changes.append(checked_at)
+        if now is not None:
+            kept_changes: list[str] = []
+            for stamp in changes:
+                parsed = _epoch_of(stamp)
+                if parsed is not None and now - parsed <= HISTORY_KEEP_SEC:
+                    kept_changes.append(stamp)
+            changes = kept_changes
+        silent_since = ""
+        if item.peer_silent:
+            silent_since = old.peer_silent_since if old is not None and old.peer_silent_since else checked_at
+        kept.append(replace(item, changes=tuple(changes), peer_silent_since=silent_since))
+    return tuple(kept)
+
+
 def _write_state(path: Path, state: DynamicDnsState) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = {
+        "adopted": state.adopted,
         "alert_epoch": state.alert_epoch,
         "alerting": state.alerting,
         "checked_at": state.checked_at,
@@ -1435,10 +1508,13 @@ def _write_state(path: Path, state: DynamicDnsState) -> None:
             {
                 "a": item.a,
                 "aaaa": item.aaaa,
+                "changes": list(item.changes),
                 "detail": item.detail,
                 "ipv6": item.ipv6,
                 "ipv6_source": item.ipv6_source,
                 "name": item.name,
+                "peer_silent": item.peer_silent,
+                "peer_silent_since": item.peer_silent_since,
             }
             for item in state.names
         ],

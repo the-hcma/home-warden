@@ -393,6 +393,16 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
     if service.get("forward_host_header"):
         directives.append(_directive("proxy_set_header", args=["Host", "$host"]))
 
+    if service.get("forward_client_cert"):
+        # Overwrite anything the client sent. The backend trusts these only from loopback, and only when verify is
+        # SUCCESS, so a request that did not present a verified certificate cannot name a reporting host.
+        directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", "$ssl_client_verify"]))
+        directives.append(_directive("proxy_set_header", args=["X-SSL-Client-DN", "$ssl_client_s_dn"]))
+    else:
+        # The backend is loopback-only and would otherwise trust a client-supplied copy of these headers.
+        directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", ""]))
+        directives.append(_directive("proxy_set_header", args=["X-SSL-Client-DN", ""]))
+
     if service.get("forward_client_ip"):
         # $remote_addr is nginx's own TCP peer -- always the real client,
         # since this vhost terminates TLS directly with no proxy in front

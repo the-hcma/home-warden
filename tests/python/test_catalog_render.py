@@ -450,6 +450,23 @@ def test_forward_client_ip_directives(tmp_path: Path) -> None:
     _parse_ok(rendered, tmp_path)
 
 
+def test_forward_client_cert_directives(tmp_path: Path) -> None:
+    catalog = {"services": [_proxy_service(forward_client_cert=True)]}
+    rendered = render_catalog(catalog, RenderContext(certs_live_dir=tmp_path))
+    assert "proxy_set_header X-SSL-Client-Verify $ssl_client_verify;" in rendered
+    assert "proxy_set_header X-SSL-Client-DN $ssl_client_s_dn;" in rendered
+    _parse_ok(rendered, tmp_path)
+
+
+def test_client_cert_headers_are_cleared_when_not_forwarded(tmp_path: Path) -> None:
+    catalog = {"services": [_proxy_service()]}
+    rendered = render_catalog(catalog, RenderContext(certs_live_dir=tmp_path))
+    assert "proxy_set_header X-SSL-Client-Verify '';" in rendered
+    assert "proxy_set_header X-SSL-Client-DN '';" in rendered
+    assert "$ssl_client_verify" not in rendered
+    _parse_ok(rendered, tmp_path)
+
+
 def test_forward_client_ip_omitted_by_default(tmp_path: Path) -> None:
     catalog = {"services": [_proxy_service()]}
     rendered = render_catalog(catalog, RenderContext(certs_live_dir=tmp_path))

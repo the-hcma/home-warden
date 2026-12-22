@@ -274,8 +274,12 @@ def test_stale_check_keeps_record_rows_as_skips(tmp_path: Path) -> None:
     assert {r.address for r in results if r.status == "skip"} == {
         "ny.example.com A",
         "ny.example.com AAAA",
+        "ny.example.com flap",
+        "ny.example.com peer",
         "vpn.example.com A",
         "vpn.example.com AAAA",
+        "vpn.example.com flap",
+        "vpn.example.com peer",
         "drift clock",
     }
 
@@ -550,6 +554,84 @@ def test_a_disabled_job_with_a_corrupt_state_file_is_skipped(tmp_path: Path) -> 
         config_path=_config(tmp_path, enabled=False),
     )
     assert _failures(results) == []
+
+
+def test_a_job_switched_off_after_it_ran_fails(tmp_path: Path) -> None:
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["adopted"] = True
+    state["enabled"] = False
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW,
+        resolver=_answers(GOOD),
+        drift_path=tmp_path / "d",
+        state_path=path,
+        config_path=_config(tmp_path, enabled=False),
+    )
+    assert [r.address for r in results if r.status == "fail"] == ["configuration"]
+    assert "switched off after it had been running" in _failures(results)[0]
+
+
+def test_repeated_changes_fail_the_flap_check(tmp_path: Path) -> None:
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["changes"] = [_iso(age) for age in (100, 200, 300, 400, 500)]
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=_config(tmp_path)
+    )
+    flap = next(r for r in results if r.address == "ny.example.com flap")
+    assert flap.status == "fail"
+    assert "5 record changes" in flap.detail
+    assert next(r for r in results if r.address == "vpn.example.com flap").status == "ok"
+
+
+def test_a_single_recent_change_does_not_flap(tmp_path: Path) -> None:
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["changes"] = [_iso(120)]
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=_config(tmp_path)
+    )
+    assert next(r for r in results if r.address == "ny.example.com flap").status == "ok"
+
+
+def test_a_peer_silent_past_the_limit_fails(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8") + '\n[dynamic_dns.records."ny.example.com"]\nipv6_peer = "192.0.2.32"\n',
+        encoding="utf-8",
+    )
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["peer_silent"] = True
+    state["names"][0]["peer_silent_since"] = _iso(2 * 3600)
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
+    )
+    peer = next(r for r in results if r.address == "ny.example.com peer")
+    assert peer.status == "fail"
+    assert "silent" in peer.detail
+
+
+def test_a_short_peer_silence_is_not_a_finding(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8") + '\n[dynamic_dns.records."ny.example.com"]\nipv6_peer = "192.0.2.32"\n',
+        encoding="utf-8",
+    )
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["peer_silent"] = True
+    state["names"][0]["peer_silent_since"] = _iso(600)
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
+    )
+    assert next(r for r in results if r.address == "ny.example.com peer").status == "ok"
 
 
 def test_current_settings_beat_a_previous_aaaa_result(tmp_path: Path) -> None:
