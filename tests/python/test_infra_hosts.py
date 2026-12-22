@@ -539,6 +539,21 @@ def test_trailing_whitespace_inside_the_push_quotes_is_ignored(tmp_path: Path) -
     assert status == "ok", detail
 
 
+def test_a_mismatched_case_dhcp_option_push_does_not_count(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "openvpn-clients-servers/server-at-site/a-server.conf",
+        "server 198.51.100.0 255.255.255.0\n"
+        'push "dhcp-option dns 192.0.2.10"\n'
+        'push "dhcp-option DNS 192.0.2.20"\n'
+        'push "dhcp-option DOMAIN-SEARCH lan.example.test"\n'
+        'push "dhcp-option DOMAIN-SEARCH example.test"\n',
+    )
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "resolvers" in detail
+
+
 def test_a_pushed_dns_option_is_reported_because_it_overrides_dhcp_option(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _write(
@@ -1422,6 +1437,15 @@ def test_a_classless_route_expression_assignment_is_rejected(tmp_path: Path) -> 
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "expression" in detail
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        "option rfc3442-classless-static-routes code 121 = array of integer 8;\n"
+        "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;\n"
+        "option rfc3442-classless-static-routes=concat(24, 198, 51, 100, 192, 0, 2, 99);\n"
+        "subnet 192.0.2.0 netmask 255.255.255.0 {\n}\n"
+        "host site-0 {\nfixed-address 192.0.2.32;\n}\n"
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "expression" in detail
 
 
 def test_a_classless_route_name_bound_to_another_option_code_fails(tmp_path: Path) -> None:
@@ -1876,6 +1900,17 @@ def test_a_trailing_nginx_backslash_with_spaces_keeps_allow_inside_a_string(tmp_
     )
     status, detail = _results(home)[CHECK_VPN_NETWORKS]
     assert status == "fail" and "198.51.100.0/24" in detail
+
+
+def test_whitespace_after_an_nginx_statement_does_not_leave_it_unfinished(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(
+        home,
+        "nginx/conf/nginx.conf",
+        "server {\n    allow 192.0.2.0/24;\n    allow 198.51.100.0/24;\n    deny all;\n}  \n",
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
 
 
 def test_a_map_lookup_named_deny_is_not_an_access_rule(tmp_path: Path) -> None:
