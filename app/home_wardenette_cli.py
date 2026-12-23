@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess  # nosec B404 -- the argv is the operator's own cron command, never a shell
 import sys
 
 from app.home_wardenette import main as gate_main
 from app.wardenette_report_cli import report
 
+_FORWARDED = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 _GATE_MODES = frozenset({"--apply", "--check", "--pull", "--status"})
 
 
@@ -18,10 +20,21 @@ def heartbeat(path: str, command: list[str]) -> int:
     A cron job wrapped this way proves it ran: pair the file with a `file-fresh` check.
     """
     try:
-        code = subprocess.run(command, check=False).returncode  # nosec B603
+        proc = subprocess.Popen(command)  # nosec B603
     except OSError as exc:
         print(f"ERROR: cannot run {command[0]}: {exc.strerror or type(exc).__name__}", flush=True)
         return 127
+
+    def forward(signum: int, _frame: object) -> None:
+        # A supervisor that signals only this wrapper must stop the job too, not leave it running unobserved.
+        proc.send_signal(signum)
+
+    previous = {sig: signal.signal(sig, forward) for sig in _FORWARDED}
+    try:
+        code = proc.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     if code < 0:
         # Killed by a signal: report it the way a shell does, so cron sees 143 and not 241.
         code = 128 - code

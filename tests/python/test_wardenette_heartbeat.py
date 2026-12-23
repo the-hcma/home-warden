@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
-import subprocess
+import signal
 import sys
 import time
 from contextlib import AbstractContextManager
@@ -20,8 +20,18 @@ from app.wardenette_checks import load_checks, run_checks
 from app.wardenette_report import ReportedCheck
 
 
+def test_heartbeat_forwards_a_termination_signal_and_restores_handlers(tmp_path: Path) -> None:
+    child = mock.Mock()
+    child.wait.side_effect = lambda: (os.kill(os.getpid(), signal.SIGTERM), -15)[1]
+    before = signal.getsignal(signal.SIGTERM)
+    with mock.patch("app.home_wardenette_cli.subprocess.Popen", return_value=child):
+        assert main(["--heartbeat", str(tmp_path / "beat"), "--", "/bin/job"]) == 143
+    child.send_signal.assert_called_once_with(signal.SIGTERM)
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
 def test_heartbeat_missing_command(tmp_path: Path) -> None:
-    with mock.patch("app.home_wardenette_cli.subprocess.run", side_effect=FileNotFoundError(2, "no such file")):
+    with mock.patch("app.home_wardenette_cli.subprocess.Popen", side_effect=FileNotFoundError(2, "no such file")):
         assert main(["--heartbeat", str(tmp_path / "b"), "--", "/nope"]) == 127
 
 
@@ -98,7 +108,7 @@ def test_when_stale_skip_does_not_hide_a_too_small_file(tmp_path: Path) -> None:
 
 
 def _exits(code: int) -> AbstractContextManager[object]:
-    return mock.patch("app.home_wardenette_cli.subprocess.run", return_value=subprocess.CompletedProcess([], code))
+    return mock.patch("app.home_wardenette_cli.subprocess.Popen", return_value=mock.Mock(wait=lambda: code))
 
 
 def _in_process_child(check_id: str, kind: str, settings: dict[str, object], now: float) -> ReportedCheck:
