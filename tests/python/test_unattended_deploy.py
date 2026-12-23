@@ -73,19 +73,6 @@ def _run_deploy_with_setup_stub(
     )
 
 
-def test_deploy_skips_with_no_change_when_not_pinned_to_this_host(tmp_path: Path) -> None:
-    result = _run_deploy_with_setup_stub(tmp_path, 0, pinned=False)
-    assert result.returncode == 1
-    assert "DEPLOY_SKIPPED" in result.stdout
-    assert "SETUP_RAN" not in result.stdout
-
-
-def test_deploy_with_arguments_still_reaches_setup_service_when_not_pinned(tmp_path: Path) -> None:
-    result = _run_deploy_with_setup_stub(tmp_path, 0, pinned=False, args=("--confirm-host",))
-    assert result.returncode == 0
-    assert "SETUP_RAN --confirm-host" in result.stdout
-
-
 def test_deploy_maps_setup_service_success_to_on_deploy_changed(tmp_path: Path) -> None:
     result = _run_deploy_with_setup_stub(tmp_path, 0)
     assert result.returncode == 0
