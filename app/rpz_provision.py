@@ -1133,7 +1133,8 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
     resolved = _resolve(config.rpz_dir)
     roots = {config.recursor_root.absolute(), _resolve(config.recursor_root)} if config.recursor_root else set()
     # Only a route inside the chroot starts at its root: the host directories above the root are then not on the path.
-    inside = [root for root in roots if resolved == root or root in resolved.parents]
+    routes = (config.rpz_dir.absolute(), resolved)  # as configured (maybe through a link) and fully resolved
+    inside = [root for root in roots if any(route == root or root in route.parents for route in routes)]
     for directory in [*(hops or []), *reversed(resolved.parents), resolved]:
         if directory in seen:
             continue

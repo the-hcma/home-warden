@@ -1545,6 +1545,25 @@ def test_a_uid_with_thousands_of_digits_is_not_an_account_and_does_not_crash(tmp
     assert result.status == STATUS_FAIL
 
 
+def test_a_chroot_root_reached_through_a_symlink_still_exempts_the_host_directories_above_the_link(
+    tmp_path: Path,
+) -> None:
+    real = tmp_path / "real" / "jail"
+    (real / "rpz").mkdir(parents=True)
+    above = tmp_path / "above"
+    above.mkdir()
+    link = above / "jail"
+    link.symlink_to(real)
+    above.chmod(0o700)  # a host directory the recursor cannot search, above the link but not on its path
+    config = replace(_config(tmp_path), rpz_dir=link / "rpz", recursor_root=link)
+    host = Host(strict=(above,))
+    files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
+    try:
+        assert _by_name(check(config, files))[CHECK_ZONE_FILES].status == STATUS_OK
+    finally:
+        above.chmod(0o755)
+
+
 def _by_name(results: list[Check]) -> dict[str, Check]:
     return {result.name: result for result in results}
 
