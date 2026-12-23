@@ -1483,6 +1483,31 @@ def test_account_files_that_are_not_text_are_reported_not_a_traceback(tmp_path: 
     assert result.status == STATUS_FAIL and f"cannot read {CHROOT}/etc/passwd" in result.detail
 
 
+def test_a_root_only_reload_command_on_a_host_recursor_is_still_run_and_reported_as_a_failure(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "Permission denied")
+    wrapper = tmp_path / "root-only"
+    inner = host.system()
+
+    def stat_wrapper(path: Path) -> os.stat_result:
+        if Path(path) == wrapper:
+            return os.stat_result((stat.S_IFREG | 0o700, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        return inner.stat(path)
+
+    config = _config(tmp_path, rec_control=(str(wrapper),))
+    result = _by_name(check(config, replace(inner, stat=stat_wrapper)))[CHECK_SOCKET]
+    assert result.status == STATUS_FAIL and host.runs
+
+
+def test_an_rpz_directory_outside_the_chroot_is_still_checked_for_search_permission(tmp_path: Path) -> None:
+    config = _config(tmp_path, recursor_root=tmp_path / "elsewhere")
+    host = Host(strict=(config.rpz_dir,))
+    config.rpz_dir.chmod(0o700)
+    files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
+    result = _by_name(check(config, files))[CHECK_ZONE_FILES]
+    assert result.status != STATUS_OK and "cannot search" in result.detail
+
+
 def _by_name(results: list[Check]) -> dict[str, Check]:
     return {result.name: result for result in results}
 

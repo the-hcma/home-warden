@@ -567,7 +567,7 @@ def _check_socket(config: Config, system: System) -> Check:
             f"the recursor runs in the chroot {config.recursor_root}: its control socket is inside it and reachable "
             f"only through a command that needs root, so a socket group or mode does not help {config.user} "
             f"(rec_control ping as {config.user} failed: {reason}; if that is a wrong command or RPZ_SOCKET_DIR, fix "
-            "it; otherwise keep the fetchers on root or give them one narrow sudoers rule for the fixed reload command)",
+            "it; otherwise keep the fetchers on root or give them one narrow sudoers rule for the reload command)",
         )
     # --apply-recursor-config changes socket-group and socket-mode only: it cannot repair a wrong socket directory.
     repairable = (
@@ -1080,7 +1080,8 @@ def _unknown_recursor(config: Config, system: System) -> str:
         try:
             system.read_text(root / "etc" / name)
         except (OSError, ValueError) as exc:
-            return f"cannot read {root}/etc/{name} to look up recursor user {config.recursor_user} ({getattr(exc, 'strerror', None) or exc})"
+            why = getattr(exc, "strerror", None) or exc
+            return f"cannot read {root}/etc/{name} to look up recursor user {config.recursor_user} ({why})"
     return f"recursor user {config.recursor_user} does not exist in {root}/etc/passwd"
 
 
@@ -1128,12 +1129,12 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
     # of it, and the fully resolved path is the one it ends up in: all of them must be searchable.
     hops = _route_directories(config.rpz_dir.absolute(), system)
     resolved = _resolve(config.rpz_dir)
-    root = _resolve(config.recursor_root) if config.recursor_root is not None else None
+    roots = {config.recursor_root.absolute(), _resolve(config.recursor_root)} if config.recursor_root else set()
     for directory in [*(hops or []), *reversed(resolved.parents), resolved]:
         if directory in seen:
             continue
-        if root is not None and root not in directory.parents:
-            continue  # the chroot root and everything above it are not on the recursor's path: it starts inside it
+        if any(directory == root or directory in root.parents for root in roots):
+            continue  # the chroot root and what is above it are not on the recursor's path: it starts inside the root
         seen.add(directory)
         try:
             st = system.stat(directory)
