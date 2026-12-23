@@ -1317,9 +1317,14 @@ def test_zone_files_are_opened_relative_to_the_verified_directory_descriptor(
 
 
 CHROOT = Path("/srv/recursor-chroot")
-# The chroot's own account database: its `pdns` is uid 996 and a member of a group that the host knows nothing about.
-CHROOT_PASSWD = "root:x:0:0::/root:/bin/sh\npdns:x:996:996::/var/lib/pdns:/usr/sbin/nologin\n"
-CHROOT_GROUP = f"root:x:0:\npdns:x:996:\nrpzread:x:{GID}:pdns\n"
+# The chroot's own account database: its `pdns` is a uid the host knows nothing about (and the runner's own uid and gid
+# are never in play), a member of a group that the host's `pdns` is not in.
+CHROOT_UID = UID + GID + 5000
+CHROOT_PASSWD = "\n".join(
+    ["root:x:0:0::/root:/bin/sh", f"odd:x:{CHROOT_UID}:2000::/:/bin/false"]
+    + [f"pdns:x:{CHROOT_UID + 1}:{CHROOT_UID + 1}::/:/bin/false", ""]
+)
+CHROOT_GROUP = f"root:x:0:\npdns:x:{CHROOT_UID + 1}:\nrpzread:x:{GID}:pdns\n"
 
 
 def _chroot_system(host: Host, passwd: str = CHROOT_PASSWD, group: str = CHROOT_GROUP) -> System:
@@ -1339,27 +1344,33 @@ def test_a_chroot_recursor_is_judged_by_the_chroots_accounts_not_the_hosts(tmp_p
     _write_zone(config, mode=0o640)  # group-readable: the file's group is the test user's gid
     # On the host, `pdns` is a different account that is in no such group, so the host lookup calls the file unreadable.
     assert _by_name(check(replace(config, recursor_root=None), host.system()))[CHECK_ZONE_FILES].status == STATUS_FIX
-    # In the chroot, `pdns` (uid 996) belongs to the group that owns the file.
+    # In the chroot, `pdns` belongs to the group that owns the file.
     result = _by_name(check(config, _chroot_system(host)))[CHECK_ZONE_FILES]
     assert result.status == STATUS_OK, result.detail
     # Take it out of that group and the chroot's own answer is the unreadable one.
-    other = _chroot_system(host, group=f"pdns:x:996:\nrpzread:x:{GID}:\n")
+    other = _chroot_system(host, group=f"pdns:x:{CHROOT_UID + 1}:\nrpzread:x:{GID}:\n")
     assert _by_name(check(config, other))[CHECK_ZONE_FILES].status == STATUS_FIX
 
 
 def test_a_chroot_recursor_user_may_be_a_number_and_a_missing_one_is_named_with_its_file(tmp_path: Path) -> None:
     host = Host()
-    config = _config(tmp_path, recursor_root=CHROOT, recursor_user="996")
+    config = _config(tmp_path, recursor_root=CHROOT, recursor_user=str(CHROOT_UID + 1))
     _write_zone(config, mode=0o640)
     assert _by_name(check(config, _chroot_system(host)))[CHECK_ZONE_FILES].status == STATUS_OK
     # A uid with no entry still counts, by its number alone: it is not in the file's group.
     assert (
-        _by_name(check(replace(config, recursor_user="997"), _chroot_system(host)))[CHECK_ZONE_FILES].status
+        _by_name(check(replace(config, recursor_user=str(CHROOT_UID + 2)), _chroot_system(host)))[
+            CHECK_ZONE_FILES
+        ].status
         == STATUS_FIX
     )
     missing = _by_name(check(replace(config, recursor_user="ghost"), _chroot_system(host)))[CHECK_ZONE_FILES]
     assert missing.status == STATUS_FAIL and f"does not exist in {CHROOT}/etc/passwd" in missing.detail
-    unreadable = _by_name(check(config, host.system()))[CHECK_ZONE_FILES]  # no account files at all under the chroot
+
+    def no_files(path: Path) -> str:
+        raise FileNotFoundError(path)
+
+    unreadable = _by_name(check(config, replace(host.system(), read_text=no_files)))[CHECK_ZONE_FILES]
     assert unreadable.status == STATUS_FAIL and "does not exist" in unreadable.detail
 
 

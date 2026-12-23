@@ -648,7 +648,7 @@ def _chroot_account(config: Config, system: System) -> _Account | None:
         fields = line.split(":")
         if len(fields) < 4 or not (fields[2].isdigit() and fields[3].isdigit()):
             continue
-        if fields[0] == wanted or (wanted.isdigit() and int(fields[2]) == int(wanted)):
+        if (int(fields[2]) == int(wanted)) if wanted.isdigit() else (fields[0] == wanted):
             found = (fields[0], int(fields[2]), int(fields[3]))
             break
     if found is None:
