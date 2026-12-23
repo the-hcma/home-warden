@@ -8,11 +8,28 @@
 # Exit codes follow the on-deploy convention that --refresh maps: 0 changed,
 # 1 no change, 2+ error. setup-service uses POSIX status, so a failure of 1
 # is returned as 2; otherwise --refresh would treat it as no change.
+#
+# A bare run (what --refresh does) on a machine with no home-warden host pin at
+# all (scripts/lib/host-guard), such as a dev laptop, has nothing indicating it
+# should run here, so it reports "no change" and leaves pinning to an operator's
+# explicit `setup-service --confirm-host`. A pin naming another host is a real
+# problem and still reaches setup-service, which refuses it.
 
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
+
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/host-guard
+source "${script_dir}/lib/host-guard"
+
+if (( $# == 0 )) && [[ "${HOME_WARDEN_SKIP_HOST_GUARD:-0}" != "1" ]] &&
+  ! hw_is_pinned; then
+  echo "NOTE: DEPLOY_SKIPPED reason=no-designated-host host=$(hw_current_hostname_short)" \
+    "(home-warden was never pinned here; see scripts/setup-service --confirm-host)"
+  exit 1
+fi
 
 setup_exit=0
 "${script_dir}/setup-service" "$@" || setup_exit=$?
