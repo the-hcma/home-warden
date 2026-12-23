@@ -1588,6 +1588,18 @@ def test_a_symlinked_account_file_in_the_chroot_is_not_followed(tmp_path: Path) 
     assert result[CHECK_ZONE_FILES].status == STATUS_FAIL and "is a symlink" in result[CHECK_ZONE_FILES].detail
 
 
+def test_a_symlinked_etc_in_the_chroot_is_not_followed(tmp_path: Path) -> None:
+    root = tmp_path / "jail"
+    root.mkdir()
+    (tmp_path / "accounts").mkdir()
+    (tmp_path / "accounts" / "passwd").write_text(CHROOT_PASSWD)
+    (tmp_path / "accounts" / "group").write_text(CHROOT_GROUP)
+    (root / "etc").symlink_to(tmp_path / "accounts")
+    config = _config(tmp_path, recursor_root=root)
+    result = _by_name(check(config, replace(Host().system(), read_text=Path.read_text)))
+    assert result[CHECK_ZONE_FILES].status == STATUS_FAIL and "etc is a symlink" in result[CHECK_ZONE_FILES].detail
+
+
 def test_both_spellings_of_a_chroot_root_are_checked_not_exempted(tmp_path: Path) -> None:
     real = tmp_path / "jail"
     (real / "rpz").mkdir(parents=True)

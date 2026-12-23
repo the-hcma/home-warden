@@ -922,14 +922,15 @@ def _provision_zone_files(config: Config, system: System, changes: list[str], no
 
 
 def _read_account_file(system: System, root: Path, name: str) -> str:
-    """Read `<root>/etc/<name>`, refusing a symlink: the host would follow it from `/`, the recursor from its root."""
+    """Read `<root>/etc/<name>`, refusing a symlinked file or `etc`: host and chroot would resolve it differently."""
     path = root / "etc" / name
-    try:
-        linked = stat.S_ISLNK(system.lstat(path).st_mode)
-    except OSError:
-        linked = False  # missing is reported by the read itself
-    if linked:
-        raise OSError(f"{path} is a symlink, which is not followed (the chroot would resolve it differently)")
+    for part in (root / "etc", path):
+        try:
+            linked = stat.S_ISLNK(system.lstat(part).st_mode)
+        except OSError:
+            linked = False  # missing is reported by the read itself
+        if linked:
+            raise OSError(f"{part} is a symlink, which is not followed (the chroot would resolve it differently)")
     return system.read_text(path)
 
 
