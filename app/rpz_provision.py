@@ -43,8 +43,9 @@ Configuration (a command-line option, else the environment, else the default; th
   a `.yml` / `.yaml` file: only reported).
 - `RPZ_PROVISION_HOME` — the served-config checkout the installed-copies check compares against (`--home`).
 - `RPZ_PROVISION_COMPARE` — `;`-separated `INSTALLED=REPO_RELATIVE` pairs compared with the copies under `--home`.
-- `RPZ_PROVISION_EXCEPTIONS` — `;`-separated `CHECK=reason` pairs: a host that cannot be made unprivileged (the arm64
-  chroot recursor) names the checks it cannot satisfy and why; they show as `EXCEPTION` and never fail.
+- `RPZ_PROVISION_EXCEPTIONS` — `;`-separated `CHECK=reason` pairs: a host that cannot be made unprivileged names the
+  checks it cannot satisfy and why; they show as `EXCEPTION` and never fail (a chroot recursor needs none for its
+  control socket: see `RPZ_RECURSOR_ROOT`).
 """
 
 from __future__ import annotations
@@ -250,6 +251,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"rpz-provision: {exc}", file=sys.stderr)
         return 2
     system = system_from_os()
+    if args.apply_recursor_config and config.recursor_root is not None:
+        # Refused before anything changes: a partly provisioned host is worse than a refused request.
+        print(
+            "rpz-provision: --apply-recursor-config is not supported with RPZ_RECURSOR_ROOT (the group name is the "
+            "host's, and the chroot's control socket is set up by hand); run --provision without it",
+            file=sys.stderr,
+        )
+        return 2
     if args.provision:
         if system.euid != system.root_uid:
             print("rpz-provision: --provision must run as root", file=sys.stderr)
@@ -641,8 +650,8 @@ def _chroot_account(config: Config, system: System) -> _Account | None:
     if root is None:
         return None
     try:
-        passwd = system.read_text(root / "etc" / "passwd").splitlines()
-        group = system.read_text(root / "etc" / "group").splitlines()
+        passwd = _read_account_file(system, root, "passwd").splitlines()
+        group = _read_account_file(system, root, "group").splitlines()
     except (OSError, ValueError):  # unreadable, or not text (UnicodeDecodeError is a ValueError)
         return None
     wanted = config.recursor_user
@@ -828,11 +837,13 @@ def _provision_identity(config: Config, system: System, changes: list[str]) -> t
 
 def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) -> list[str]:
     wanted = {"socket-group": config.group, "socket-mode": SOCKET_MODE}
-    if apply and config.recursor_root is not None:
-        # The group name is the host's: the chroot's group database may lack it or map it to another gid.
+    if config.recursor_root is not None:
+        # The group name is the host's: the chroot's group database may lack it or map it to another gid, so the socket
+        # setting is never written here (and a retry with --apply-recursor-config would be refused too).
+        prefix = "unfinished" if apply else "note"
         return [
-            "unfinished: --apply-recursor-config is not supported with RPZ_RECURSOR_ROOT; its control socket is "
-            "reachable only through a root-only wrapper, so set it up by hand"
+            f"{prefix}: --apply-recursor-config is not supported with RPZ_RECURSOR_ROOT; the chroot's control socket "
+            "is reachable only through a root-only wrapper, so set it up by hand"
         ]
     if config.recursor_conf is None:
         prefix = "unfinished" if apply else "note"
@@ -908,6 +919,18 @@ def _provision_zone_files(config: Config, system: System, changes: list[str], no
         finally:
             os.close(fd)
         changes.append(f"made {path} readable")
+
+
+def _read_account_file(system: System, root: Path, name: str) -> str:
+    """Read `<root>/etc/<name>`, refusing a symlink: the host would follow it from `/`, the recursor from its root."""
+    path = root / "etc" / name
+    try:
+        linked = stat.S_ISLNK(system.lstat(path).st_mode)
+    except OSError:
+        linked = False  # missing is reported by the read itself
+    if linked:
+        raise OSError(f"{path} is a symlink, which is not followed (the chroot would resolve it differently)")
+    return system.read_text(path)
 
 
 def _recursor_account(config: Config, system: System) -> Any | None:
@@ -1088,7 +1111,7 @@ def _unknown_recursor(config: Config, system: System) -> str:
         return f"recursor user {config.recursor_user} does not exist"
     for name in ("passwd", "group"):
         try:
-            system.read_text(root / "etc" / name)
+            _read_account_file(system, root, name)
         except (OSError, ValueError) as exc:
             why = getattr(exc, "strerror", None) or exc
             return f"cannot read {root}/etc/{name} to look up recursor user {config.recursor_user} ({why})"
@@ -1146,7 +1169,7 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
     for directory in [*(hops or []), *reversed(resolved.parents), resolved]:
         if directory in seen:
             continue
-        if any(directory in root.parents for root in inside):
+        if directory not in roots and any(directory in root.parents for root in inside):
             continue  # the recursor starts inside the root: what is above it is not on its path, the root itself is
         seen.add(directory)
         try:

@@ -1576,6 +1576,45 @@ def test_apply_recursor_config_is_refused_for_a_chroot_recursor(tmp_path: Path) 
     assert conf.read_text() == "local-address=127.0.0.1\n"
 
 
+def test_a_symlinked_account_file_in_the_chroot_is_not_followed(tmp_path: Path) -> None:
+    root = tmp_path / "jail"
+    (root / "etc").mkdir(parents=True)
+    (tmp_path / "accounts").write_text(CHROOT_PASSWD)
+    (root / "etc" / "passwd").symlink_to(tmp_path / "accounts")
+    (root / "etc" / "group").write_text(CHROOT_GROUP)
+    config = _config(tmp_path, recursor_root=root)
+    host = Host()
+    result = _by_name(check(replace(config, rpz_dir=config.rpz_dir), replace(host.system(), read_text=Path.read_text)))
+    assert result[CHECK_ZONE_FILES].status == STATUS_FAIL and "is a symlink" in result[CHECK_ZONE_FILES].detail
+
+
+def test_both_spellings_of_a_chroot_root_are_checked_not_exempted(tmp_path: Path) -> None:
+    real = tmp_path / "jail"
+    (real / "rpz").mkdir(parents=True)
+    (real / "self").symlink_to(".")
+    real.chmod(0o700)  # admits its owner, not the recursor
+    config = replace(_config(tmp_path), rpz_dir=real / "rpz", recursor_root=real / "self")
+    host = Host(strict=(real,))
+    files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
+    try:
+        result = _by_name(check(config, files))[CHECK_ZONE_FILES]
+        assert result.status != STATUS_OK and "cannot search" in result.detail
+    finally:
+        real.chmod(0o755)
+
+
+def test_apply_recursor_config_is_refused_before_anything_changes_for_a_chroot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = Host(euid=0, root_uid=0)
+    monkeypatch.setattr(rpz_provision, "system_from_os", host.system)
+    monkeypatch.setenv("RPZ_RECURSOR_ROOT", str(CHROOT))
+    monkeypatch.setenv("RPZ_DIR", str(tmp_path))
+    assert main(["--provision", "--apply-recursor-config"]) == 2
+    assert "not supported with RPZ_RECURSOR_ROOT" in capsys.readouterr().err
+    assert host.runs == []
+
+
 def _by_name(results: list[Check]) -> dict[str, Check]:
     return {result.name: result for result in results}
 
