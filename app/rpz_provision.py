@@ -21,8 +21,9 @@ Configuration (a command-line option, else the environment, else the default; th
 `--exception` add to `RPZ_PROVISION_COMPARE` and `RPZ_PROVISION_EXCEPTIONS` instead of replacing them):
 
 - `RPZ_FETCH_USER` / `RPZ_FETCH_GROUP` — the fetcher account (default `rpz-fetch`, group = user).
-- `RPZ_RECURSOR_USER` — the account the recursor runs as (default `pdns`); it must be able to read every zone file. A
-  number is taken as a uid.
+- `RPZ_RECURSOR_USER` — the account the recursor runs as (default `pdns`); it must be able to read every zone file. With
+  `RPZ_RECURSOR_ROOT` a number is taken as a uid (a uid with no passwd entry is judged by its owner and other bits
+  alone, since its groups are unknown); without it the value is an account name.
 - `RPZ_RECURSOR_ROOT` — the root directory of a chroot the recursor runs in (`--recursor-root`; unset: the host). The
   recursor user and its groups are then looked up in `<root>/etc/passwd` and `<root>/etc/group`, not in the host's
   accounts, because the same name or number is usually a different account there. The control socket is also inside
@@ -543,8 +544,8 @@ def _check_socket(config: Config, system: System) -> Check:
         return Check(
             CHECK_SOCKET,
             STATUS_SKIP,
-            f"{blocked}: the reload command needs root, so {config.user} cannot use the control socket; "
-            "keep the fetchers on root or give them one narrow sudoers rule for the fixed reload command",
+            f"{blocked}, so the control socket cannot be tested as {config.user}; if the reload command needs "
+            "root, keep the fetchers on root or give them one narrow sudoers rule for the fixed reload command",
         )
     try:
         done = system.run(argv, uid=user.pw_uid, gid=user.pw_gid, groups=groups, timeout=SOCKET_TIMEOUT_SEC)
@@ -651,8 +652,8 @@ def _chroot_account(config: Config, system: System) -> _Account | None:
             found = (fields[0], int(fields[2]), int(fields[3]))
             break
     if found is None:
-        # A uid with no account entry still decides file access: its group is then only what the number says.
-        return _Account(wanted, int(wanted), int(wanted), frozenset({int(wanted)})) if wanted.isdigit() else None
+        # A uid with no account entry still decides file access, but its groups are unknown: judge it by uid alone.
+        return _Account(wanted, int(wanted), -1, frozenset()) if wanted.isdigit() else None
     name, uid, gid = found
     groups = {gid}
     for line in group:

@@ -1316,7 +1316,7 @@ def test_zone_files_are_opened_relative_to_the_verified_directory_descriptor(
     assert calls and calls[0][0] == "ads.rpz" and calls[0][1] is not None
 
 
-CHROOT = Path("/opt/arm64")
+CHROOT = Path("/srv/recursor-chroot")
 # The chroot's own account database: its `pdns` is uid 996 and a member of a group that the host knows nothing about.
 CHROOT_PASSWD = "root:x:0:0::/root:/bin/sh\npdns:x:996:996::/var/lib/pdns:/usr/sbin/nologin\n"
 CHROOT_GROUP = f"root:x:0:\npdns:x:996:\nrpzread:x:{GID}:pdns\n"
@@ -1359,19 +1359,19 @@ def test_a_chroot_recursor_user_may_be_a_number_and_a_missing_one_is_named_with_
     )
     missing = _by_name(check(replace(config, recursor_user="ghost"), _chroot_system(host)))[CHECK_ZONE_FILES]
     assert missing.status == STATUS_FAIL and f"does not exist in {CHROOT}/etc/passwd" in missing.detail
-    unreadable = _by_name(check(config, host.system()))[CHECK_ZONE_FILES]  # no account files at all under /opt/arm64
+    unreadable = _by_name(check(config, host.system()))[CHECK_ZONE_FILES]  # no account files at all under the chroot
     assert unreadable.status == STATUS_FAIL and "does not exist" in unreadable.detail
 
 
 def test_the_chroot_root_comes_from_the_option_or_the_environment_and_must_be_absolute() -> None:
     parse = build_arg_parser().parse_args
     assert config_from_env(parse([]), {}).recursor_root is None
-    assert config_from_env(parse([]), {"RPZ_RECURSOR_ROOT": "/opt/arm64"}).recursor_root == CHROOT
+    assert config_from_env(parse([]), {"RPZ_RECURSOR_ROOT": "/srv/recursor-chroot"}).recursor_root == CHROOT
     assert config_from_env(
-        parse(["--recursor-root", "/srv/c"]), {"RPZ_RECURSOR_ROOT": "/opt/arm64"}
+        parse(["--recursor-root", "/srv/c"]), {"RPZ_RECURSOR_ROOT": "/srv/recursor-chroot"}
     ).recursor_root == Path("/srv/c")
     with pytest.raises(ValueError, match="RPZ_RECURSOR_ROOT must be an absolute path"):
-        config_from_env(parse([]), {"RPZ_RECURSOR_ROOT": "opt/arm64"})
+        config_from_env(parse([]), {"RPZ_RECURSOR_ROOT": "srv/recursor-chroot"})
 
 
 def test_a_chroot_recursor_control_socket_that_cannot_be_reached_is_a_skip_not_a_fix(tmp_path: Path) -> None:
@@ -1407,6 +1407,13 @@ def test_a_reload_command_the_fetcher_cannot_execute_is_a_skip_and_is_not_run(tm
     result = _by_name(check(config, replace(inner, stat=stat_wrapper)))[CHECK_SOCKET]
     assert result.status == STATUS_SKIP and f"{wrapper} is not executable for rpz-fetch" in result.detail
     assert host.runs == []
+
+
+def test_a_host_reload_command_that_is_missing_or_unrunnable_is_not_hidden_by_the_chroot_rules(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "refused")
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_SOCKET]
+    assert result.status == STATUS_FAIL and "chroot" not in result.detail
 
 
 def _by_name(results: list[Check]) -> dict[str, Check]:
