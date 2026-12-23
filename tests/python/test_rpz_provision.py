@@ -1448,9 +1448,18 @@ def test_only_a_command_kept_for_root_is_skipped_and_a_later_path_entry_still_co
         assert _by_name(check(_config(tmp_path, recursor_root=CHROOT), system))[CHECK_SOCKET].status == STATUS_SKIP
     # No execute bit at all is a broken install, not a root-only command: it is run, and its own error is shown.
     broken = _config(tmp_path, rec_control=(str(tmp_path / "x"),), recursor_root=CHROOT)
-    host.rec_control = subprocess.CompletedProcess([], 1, "", "Permission denied")
+    host.rec_control = PermissionError(13, "Permission denied")
     ran = _by_name(check(broken, system))[CHECK_SOCKET]
-    assert "not executable" not in ran.detail and "Permission denied" in ran.detail
+    assert ran.status == STATUS_FAIL and "not executable" not in ran.detail and "Permission denied" in ran.detail
+    # An empty PATH component is the current directory and comes first, so a runnable command there is what runs.
+    here = tmp_path / "here"
+    here.mkdir()
+    modes[Path("rec_control")] = 0o755  # the candidate for an empty component is the relative name
+    host.rec_control = subprocess.CompletedProcess([], 0, "pong", "")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(here)
+        patch.setenv("PATH", f":{tmp_path / 'old'}")
+        assert _by_name(check(_config(tmp_path, recursor_root=CHROOT), system))[CHECK_SOCKET].status == STATUS_OK
 
 
 def test_a_chroot_root_and_the_directories_above_it_are_not_on_the_recursors_path(tmp_path: Path) -> None:
@@ -1506,6 +1515,34 @@ def test_an_rpz_directory_outside_the_chroot_is_still_checked_for_search_permiss
     files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
     result = _by_name(check(config, files))[CHECK_ZONE_FILES]
     assert result.status != STATUS_OK and "cannot search" in result.detail
+
+
+def test_the_chroot_root_itself_must_be_searchable_and_a_shared_parent_of_an_outside_directory_too(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "jail"
+    (root / "rpz").mkdir(parents=True)
+    config = replace(_config(tmp_path), rpz_dir=root / "rpz", recursor_root=root)
+    root.chmod(0o700)
+    host = Host(strict=(root,))
+    files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
+    result = _by_name(check(config, files))[CHECK_ZONE_FILES]
+    assert result.status != STATUS_OK and f"cannot search {root.resolve()}" in result.detail
+    # An RPZ directory outside the chroot shares its parent with the root: that parent still counts.
+    outside = tmp_path / "shared" / "rpz"
+    outside.mkdir(parents=True)
+    (tmp_path / "shared").chmod(0o700)
+    config = replace(_config(tmp_path), rpz_dir=outside, recursor_root=tmp_path / "shared" / "jail")
+    shared = _by_name(check(config, replace(Host(strict=(tmp_path / "shared",)).system(), read_text=files.read_text)))
+    assert shared[CHECK_ZONE_FILES].status != STATUS_OK
+
+
+def test_a_uid_with_thousands_of_digits_is_not_an_account_and_does_not_crash(tmp_path: Path) -> None:
+    host = Host()
+    passwd = f"pdns:x:{'9' * 4301}:5:::\n"
+    config = _config(tmp_path, recursor_root=CHROOT)
+    result = _by_name(check(config, _chroot_system(host, passwd=passwd)))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL
 
 
 def _by_name(results: list[Check]) -> dict[str, Check]:

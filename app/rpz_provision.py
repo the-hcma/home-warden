@@ -668,7 +668,9 @@ def _command_problem(config: Config, system: System, uid: int, groups: set[int])
     name = config.rec_control[0] if config.rec_control else ""
     if not name:
         return ""
-    candidates = [Path(name)] if "/" in name else [Path(d) / name for d in os.environ.get("PATH", "").split(":") if d]
+    search = os.environ.get("PATH", "")
+    # An empty PATH component is the current directory, and PATH order decides which candidate runs first.
+    candidates = [Path(name)] if "/" in name else [Path(d or ".") / name for d in search.split(":")] if search else []
     problem = ""
     for path in candidates:
         try:
@@ -706,8 +708,8 @@ def _default_scripts() -> tuple[Path, ...]:
 
 
 def _digits(text: str) -> bool:
-    """Only ASCII digits: `str.isdigit` also accepts characters that `int` rejects."""
-    return text.isascii() and text.isdigit()
+    """Only ASCII digits, at most ten: `str.isdigit` also accepts characters `int` rejects, and `int` caps its input."""
+    return text.isascii() and text.isdigit() and len(text) <= 10  # a longer number is no uid and `int` may refuse it
 
 
 def _first_line(text: str) -> str:
@@ -1130,11 +1132,13 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
     hops = _route_directories(config.rpz_dir.absolute(), system)
     resolved = _resolve(config.rpz_dir)
     roots = {config.recursor_root.absolute(), _resolve(config.recursor_root)} if config.recursor_root else set()
+    # Only a route inside the chroot starts at its root: the host directories above the root are then not on the path.
+    inside = [root for root in roots if resolved == root or root in resolved.parents]
     for directory in [*(hops or []), *reversed(resolved.parents), resolved]:
         if directory in seen:
             continue
-        if any(directory == root or directory in root.parents for root in roots):
-            continue  # the chroot root and what is above it are not on the recursor's path: it starts inside the root
+        if any(directory in root.parents for root in inside):
+            continue  # the recursor starts inside the root: what is above it is not on its path, the root itself is
         seen.add(directory)
         try:
             st = system.stat(directory)
