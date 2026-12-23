@@ -19,19 +19,27 @@ def heartbeat(path: str, command: list[str]) -> int:
 
     A cron job wrapped this way proves it ran: pair the file with a `file-fresh` check.
     """
-    try:
-        proc = subprocess.Popen(command)  # nosec B603
-    except OSError as exc:
-        print(f"ERROR: cannot run {command[0]}: {exc.strerror or type(exc).__name__}", flush=True)
-        return 127
+    started: list[subprocess.Popen[bytes]] = []
+    early: list[int] = []
 
     def forward(signum: int, _frame: object) -> None:
         # A supervisor that signals only this wrapper must stop the job too, not leave it running unobserved.
-        proc.send_signal(signum)
+        # A signal that lands before the job exists is held and delivered right after it starts.
+        if started:
+            started[0].send_signal(signum)
+        else:
+            early.append(signum)
 
     previous = {sig: signal.signal(sig, forward) for sig in _FORWARDED}
     try:
-        code = proc.wait()
+        try:
+            started.append(subprocess.Popen(command))  # nosec B603
+        except OSError as exc:
+            print(f"ERROR: cannot run {command[0]}: {exc.strerror or type(exc).__name__}", flush=True)
+            return 127
+        for signum in early:
+            started[0].send_signal(signum)
+        code = started[0].wait()
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

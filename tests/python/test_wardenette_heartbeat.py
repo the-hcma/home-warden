@@ -30,6 +30,18 @@ def test_heartbeat_forwards_a_termination_signal_and_restores_handlers(tmp_path:
     assert signal.getsignal(signal.SIGTERM) == before
 
 
+def test_heartbeat_delivers_a_signal_that_arrives_before_the_job_starts(tmp_path: Path) -> None:
+    child = mock.Mock(wait=lambda: -15)
+
+    def start(*_args: object, **_kwargs: object) -> mock.Mock:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return child
+
+    with mock.patch("app.home_wardenette_cli.subprocess.Popen", side_effect=start):
+        assert main(["--heartbeat", str(tmp_path / "beat"), "--", "/bin/job"]) == 143
+    child.send_signal.assert_called_once_with(signal.SIGTERM)
+
+
 def test_heartbeat_missing_command(tmp_path: Path) -> None:
     with mock.patch("app.home_wardenette_cli.subprocess.Popen", side_effect=FileNotFoundError(2, "no such file")):
         assert main(["--heartbeat", str(tmp_path / "b"), "--", "/nope"]) == 127
