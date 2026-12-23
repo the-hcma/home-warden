@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
+import sys
 import time
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -11,16 +14,28 @@ from unittest import mock
 
 import pytest
 
+from app import wardenette_fs_check
 from app.home_wardenette_cli import main
-from app.wardenette_checks import _file_fresh, load_checks
+from app.wardenette_checks import load_checks, run_checks
+from app.wardenette_report import ReportedCheck
+
+
+def _in_process_child(check_id: str, kind: str, settings: dict[str, object], now: float) -> ReportedCheck:
+    """Stands in for the child process: the same JSON payload through the real child entry point, no subprocess."""
+    payload = json.dumps({"id": check_id, "kind": kind, "now": now, "settings": settings})
+    out = io.StringIO()
+    with mock.patch.object(sys, "stdin", io.StringIO(payload)), mock.patch.object(sys, "stdout", out):
+        wardenette_fs_check.main()
+    data = json.loads(out.getvalue())
+    return ReportedCheck(check_id, data["detail"], data["status"])
 
 
 def _run(tmp_path: Path, target: Path, extra: str = "", min_size: int = 0) -> str:
     checks = tmp_path / "checks.yml"
     head = f"checks:\n  - id: job\n    kind: file-fresh\n    path: {target}\n"
     checks.write_text(head + f"    max_age_sec: 60\n    min_size_bytes: {min_size}\n" + extra)
-    # Straight to the check: run_checks would start a child Python process for a filesystem kind.
-    return _file_fresh(load_checks(checks)[0], time.time()).status
+    with mock.patch("app.wardenette_checks.run_filesystem_check", _in_process_child):
+        return run_checks(load_checks(checks))[0].status
 
 
 def _exits(code: int) -> AbstractContextManager[object]:
