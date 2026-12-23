@@ -7,7 +7,6 @@ The stage validators refuse destinations and names the helper must not install.
 from __future__ import annotations
 
 import os
-import platform
 import pwd
 import shlex
 import shutil
@@ -48,26 +47,43 @@ def test_deploy_entry_runs_setup_service() -> None:
     assert DEPLOY_ENTRY.stat().st_mode & stat.S_IXUSR
 
 
-def _run_deploy_with_setup_stub(tmp_path: Path, setup_exit: int) -> subprocess.CompletedProcess[str]:
+def _run_deploy_with_setup_stub(
+    tmp_path: Path, setup_exit: int, *, pinned: bool = True, args: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess[str]:
     deploy = tmp_path / "deploy"
     deploy.write_text(DEPLOY_ENTRY.read_text())
     deploy.chmod(0o755)
     stub = tmp_path / "setup-service"
-    stub.write_text(f"#!/usr/bin/env bash\nexit {setup_exit}\n")
+    stub.write_text(f'#!/usr/bin/env bash\necho "SETUP_RAN $*"\nexit {setup_exit}\n')
     stub.chmod(0o755)
-    # The deploy entry skips on a host that is not Linux, so pin the platform it sees.
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    uname = bin_dir / "uname"
-    uname.write_text("#!/bin/sh\necho Linux\n")
-    uname.chmod(0o755)
+    (tmp_path / "lib").mkdir()
+    shutil.copy(ROOT / "scripts" / "lib" / "host-guard", tmp_path / "lib" / "host-guard")
+    home = tmp_path / "home"
+    (home / ".config").mkdir(parents=True)
+    if pinned:
+        short_host = subprocess.run(["hostname", "-s"], capture_output=True, text=True, check=True).stdout.strip()
+        (home / ".config" / "home-warden-host").write_text(short_host + "\n")
+    env = {k: v for k, v in os.environ.items() if k != "HOME_WARDEN_SKIP_HOST_GUARD"}
     return subprocess.run(
-        ["bash", str(deploy)],
+        ["bash", str(deploy), *args],
         capture_output=True,
         text=True,
         check=False,
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        env={**env, "HOME": str(home)},
     )
+
+
+def test_deploy_skips_with_no_change_when_not_pinned_to_this_host(tmp_path: Path) -> None:
+    result = _run_deploy_with_setup_stub(tmp_path, 0, pinned=False)
+    assert result.returncode == 1
+    assert "DEPLOY_SKIPPED" in result.stdout
+    assert "SETUP_RAN" not in result.stdout
+
+
+def test_deploy_with_arguments_still_reaches_setup_service_when_not_pinned(tmp_path: Path) -> None:
+    result = _run_deploy_with_setup_stub(tmp_path, 0, pinned=False, args=("--confirm-host",))
+    assert result.returncode == 0
+    assert "SETUP_RAN --confirm-host" in result.stdout
 
 
 def test_deploy_maps_setup_service_success_to_on_deploy_changed(tmp_path: Path) -> None:
@@ -1703,16 +1719,10 @@ def test_start_development_refresh_runs_the_real_deploy_hook(tmp_path: Path) -> 
     assert "Running scripts/deploy to apply any updates..." in output, output
     assert "Running setup-service to apply any updates..." not in output, output
     assert "readonly variable" not in output, output
-    if platform.system() != "Linux":
-        # A dev machine without systemd has nothing to deploy: a skip, not a failed refresh.
-        assert "DEPLOY_SKIPPED" in output, output
-        assert "REFRESH_DEPLOY_FAILED" not in output, output
-        assert result.returncode == 0, output
-        return
-    assert "ERROR: home-warden has no designated host yet." in output, output
-    assert "ERROR: REFRESH_DEPLOY_FAILED" in output, output
-    assert "entry=scripts/deploy exit=2" in output, output
-    assert result.returncode == 1, output
+    # The temporary HOME has no home-warden pin, so nothing says deploy belongs here: a skip, not a failure.
+    assert "DEPLOY_SKIPPED reason=not-designated-host" in output, output
+    assert "REFRESH_DEPLOY_FAILED" not in output, output
+    assert result.returncode == 0, output
 
 
 def test_stdio_paths_accept_journal_destinations_only() -> None:

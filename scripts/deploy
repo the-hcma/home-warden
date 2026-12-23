@@ -9,16 +9,23 @@
 # 1 no change, 2+ error. setup-service uses POSIX status, so a failure of 1
 # is returned as 2; otherwise --refresh would treat it as no change.
 #
-# home-warden runs under systemd on Linux. A dev machine without it (macOS) has
-# nothing to deploy, so it reports "no change" instead of failing the refresh.
+# A bare run (what --refresh does) acts only on the host home-warden was pinned
+# to (scripts/lib/host-guard). Any other machine, such as a dev laptop, has
+# nothing indicating it should run here, so it reports "no change" and leaves
+# the pinning to an operator's explicit `setup-service --confirm-host`.
 
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
-if [[ "$(uname -s)" != "Linux" ]]; then
-  echo "NOTE: DEPLOY_SKIPPED reason=not-linux os=$(uname -s) (home-warden deploys only to a Linux host)"
+# shellcheck source=lib/host-guard
+source "${script_dir}/lib/host-guard"
+
+if (( $# == 0 )) && [[ "${HOME_WARDEN_SKIP_HOST_GUARD:-0}" != "1" ]] &&
+  ! { hw_is_pinned && hw_matches_pinned_host; }; then
+  echo "NOTE: DEPLOY_SKIPPED reason=not-designated-host host=$(hw_current_hostname_short)" \
+    "(home-warden is not pinned to this host; see scripts/setup-service --confirm-host)"
   exit 1
 fi
 
