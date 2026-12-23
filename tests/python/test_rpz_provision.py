@@ -1316,6 +1316,99 @@ def test_zone_files_are_opened_relative_to_the_verified_directory_descriptor(
     assert calls and calls[0][0] == "ads.rpz" and calls[0][1] is not None
 
 
+CHROOT = Path("/opt/arm64")
+# The chroot's own account database: its `pdns` is uid 996 and a member of a group that the host knows nothing about.
+CHROOT_PASSWD = "root:x:0:0::/root:/bin/sh\npdns:x:996:996::/var/lib/pdns:/usr/sbin/nologin\n"
+CHROOT_GROUP = f"root:x:0:\npdns:x:996:\nrpzread:x:{GID}:pdns\n"
+
+
+def _chroot_system(host: Host, passwd: str = CHROOT_PASSWD, group: str = CHROOT_GROUP) -> System:
+    files = {CHROOT / "etc" / "passwd": passwd, CHROOT / "etc" / "group": group}
+
+    def read_text(path: Path) -> str:
+        if path not in files:
+            raise FileNotFoundError(path)
+        return files[path]
+
+    return replace(host.system(), read_text=read_text)
+
+
+def test_a_chroot_recursor_is_judged_by_the_chroots_accounts_not_the_hosts(tmp_path: Path) -> None:
+    host = Host()
+    config = _config(tmp_path, recursor_root=CHROOT)
+    _write_zone(config, mode=0o640)  # group-readable: the file's group is the test user's gid
+    # On the host, `pdns` is a different account that is in no such group, so the host lookup calls the file unreadable.
+    assert _by_name(check(replace(config, recursor_root=None), host.system()))[CHECK_ZONE_FILES].status == STATUS_FIX
+    # In the chroot, `pdns` (uid 996) belongs to the group that owns the file.
+    result = _by_name(check(config, _chroot_system(host)))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_OK, result.detail
+    # Take it out of that group and the chroot's own answer is the unreadable one.
+    other = _chroot_system(host, group=f"pdns:x:996:\nrpzread:x:{GID}:\n")
+    assert _by_name(check(config, other))[CHECK_ZONE_FILES].status == STATUS_FIX
+
+
+def test_a_chroot_recursor_user_may_be_a_number_and_a_missing_one_is_named_with_its_file(tmp_path: Path) -> None:
+    host = Host()
+    config = _config(tmp_path, recursor_root=CHROOT, recursor_user="996")
+    _write_zone(config, mode=0o640)
+    assert _by_name(check(config, _chroot_system(host)))[CHECK_ZONE_FILES].status == STATUS_OK
+    # A uid with no entry still counts, by its number alone: it is not in the file's group.
+    assert (
+        _by_name(check(replace(config, recursor_user="997"), _chroot_system(host)))[CHECK_ZONE_FILES].status
+        == STATUS_FIX
+    )
+    missing = _by_name(check(replace(config, recursor_user="ghost"), _chroot_system(host)))[CHECK_ZONE_FILES]
+    assert missing.status == STATUS_FAIL and f"does not exist in {CHROOT}/etc/passwd" in missing.detail
+    unreadable = _by_name(check(config, host.system()))[CHECK_ZONE_FILES]  # no account files at all under /opt/arm64
+    assert unreadable.status == STATUS_FAIL and "does not exist" in unreadable.detail
+
+
+def test_the_chroot_root_comes_from_the_option_or_the_environment_and_must_be_absolute() -> None:
+    parse = build_arg_parser().parse_args
+    assert config_from_env(parse([]), {}).recursor_root is None
+    assert config_from_env(parse([]), {"RPZ_RECURSOR_ROOT": "/opt/arm64"}).recursor_root == CHROOT
+    assert config_from_env(
+        parse(["--recursor-root", "/srv/c"]), {"RPZ_RECURSOR_ROOT": "/opt/arm64"}
+    ).recursor_root == Path("/srv/c")
+    with pytest.raises(ValueError, match="RPZ_RECURSOR_ROOT must be an absolute path"):
+        config_from_env(parse([]), {"RPZ_RECURSOR_ROOT": "opt/arm64"})
+
+
+def test_a_chroot_recursor_control_socket_that_cannot_be_reached_is_a_skip_not_a_fix(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "Unable to connect to remote\n")
+    conf = tmp_path / "recursor.conf"
+    config = _config(tmp_path, recursor_root=CHROOT, recursor_conf=conf)
+    result = _by_name(check(config, _chroot_system(host)))[CHECK_SOCKET]
+    assert result.status == STATUS_SKIP
+    assert (
+        f"the recursor runs in the chroot {CHROOT}" in result.detail and "Unable to connect to remote" in result.detail
+    )
+    assert "sudoers" in result.detail
+    # A working reload command is still an OK, and the same failure on a host recursor stays a FIX.
+    host.rec_control = subprocess.CompletedProcess([], 0, "pong", "")
+    assert _by_name(check(config, _chroot_system(host)))[CHECK_SOCKET].status == STATUS_OK
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "refused")
+    assert _by_name(check(replace(config, recursor_root=None), host.system()))[CHECK_SOCKET].status == STATUS_FIX
+
+
+def test_a_reload_command_the_fetcher_cannot_execute_is_a_skip_and_is_not_run(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    wrapper = tmp_path / "chroot-exec"
+    wrapper.write_text("#!/bin/sh\n")
+    inner = host.system()
+
+    def stat_wrapper(path: Path) -> os.stat_result:
+        if Path(path) == wrapper:
+            return os.stat_result((stat.S_IFREG | 0o700, 1, 1, 1, 0, 0, 0, 0, 0, 0))  # root's, owner-only
+        return inner.stat(path)
+
+    config = _config(tmp_path, rec_control=(str(wrapper), "/usr/bin/rec_control"))
+    result = _by_name(check(config, replace(inner, stat=stat_wrapper)))[CHECK_SOCKET]
+    assert result.status == STATUS_SKIP and f"{wrapper} is not executable for rpz-fetch" in result.detail
+    assert host.runs == []
+
+
 def _by_name(results: list[Check]) -> dict[str, Check]:
     return {result.name: result for result in results}
 

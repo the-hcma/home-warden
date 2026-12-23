@@ -21,7 +21,15 @@ Configuration (a command-line option, else the environment, else the default; th
 `--exception` add to `RPZ_PROVISION_COMPARE` and `RPZ_PROVISION_EXCEPTIONS` instead of replacing them):
 
 - `RPZ_FETCH_USER` / `RPZ_FETCH_GROUP` — the fetcher account (default `rpz-fetch`, group = user).
-- `RPZ_RECURSOR_USER` — the account the recursor runs as (default `pdns`); it must be able to read every zone file.
+- `RPZ_RECURSOR_USER` — the account the recursor runs as (default `pdns`); it must be able to read every zone file. A
+  number is taken as a uid.
+- `RPZ_RECURSOR_ROOT` — the root directory of a chroot the recursor runs in (`--recursor-root`; unset: the host). The
+  recursor user and its groups are then looked up in `<root>/etc/passwd` and `<root>/etc/group`, not in the host's
+  accounts, because the same name or number is usually a different account there. The control socket is also inside
+  the chroot and `rec_control` is reachable only through a wrapper that needs root, so a failed control-socket check
+  is reported as `SKIP` with that reason, not as `FIX` or `FAIL`: that layout cannot be made unprivileged by a setting.
+  The honest options are to keep the fetchers on root, or to give an unprivileged fetcher one narrow sudoers rule for
+  the fixed reload command (thehcma/home-warden#395); that is a decision for the operator, not for this check.
 - `RPZ_DIR` — the RPZ directory (default: the directory of `RPZ_ADS_PATH` / `RPZ_TIF_PATH`, which must then agree, else
   `/var/lib/pdns-recursor/rpz`).
 - `RPZ_DIR_MODE` — its octal mode, setgid included (default `2755`).
@@ -91,6 +99,7 @@ class Config:
     home_dir: Path | None = None
     rec_control: tuple[str, ...] = ("rec_control",)
     recursor_conf: Path | None = None
+    recursor_root: Path | None = None
     recursor_user: str = DEFAULT_RECURSOR_USER
     socket_dir: str = ""
     user: str = DEFAULT_USER
@@ -108,6 +117,7 @@ class System:
     run: Callable[..., subprocess.CompletedProcess[str]]
     root_uid: int = 0  # the uid that must own the console scripts and that may run --provision (0 on a real host)
     lstat: Callable[[Path], os.stat_result] = os.lstat
+    read_text: Callable[[Path], str] = Path.read_text  # the account files of a chroot (`RPZ_RECURSOR_ROOT`)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -126,6 +136,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--home", help="checkout of the served-config repository, for the installed-copies check")
     parser.add_argument("--user", help="fetcher user (RPZ_FETCH_USER)")
     parser.add_argument("--group", help="fetcher group (RPZ_FETCH_GROUP)")
+    parser.add_argument("--recursor-root", help="chroot the recursor runs in (RPZ_RECURSOR_ROOT)")
     parser.add_argument("--recursor-user", help="recursor user (RPZ_RECURSOR_USER)")
     parser.add_argument("--rpz-dir", help="RPZ directory (RPZ_DIR)")
     parser.add_argument("--dir-mode", help="octal RPZ directory mode, setgid included (RPZ_DIR_MODE)")
@@ -207,6 +218,9 @@ def config_from_env(
         raise ValueError(f"exception names no known check: {', '.join(unknown)} (known: {', '.join(check_names())})")
     home_raw = pick(args.home, "RPZ_PROVISION_HOME")
     conf_raw = pick(args.recursor_conf, "RPZ_RECURSOR_CONF")
+    root_raw = pick(args.recursor_root, "RPZ_RECURSOR_ROOT")
+    if root_raw and not Path(root_raw).is_absolute():
+        raise ValueError(f"RPZ_RECURSOR_ROOT must be an absolute path, got {root_raw!r}")
     return Config(
         rpz_dir=rpz_dir,
         scripts=scripts,
@@ -218,6 +232,7 @@ def config_from_env(
         home_dir=Path(home_raw) if home_raw else None,
         rec_control=tuple(shlex.split(pick(args.rec_control, "RPZ_REC_CONTROL", "rec_control"))),
         recursor_conf=Path(conf_raw) if conf_raw else None,
+        recursor_root=Path(root_raw) if root_raw else None,
         recursor_user=pick(args.recursor_user, "RPZ_RECURSOR_USER", DEFAULT_RECURSOR_USER),
         socket_dir=pick(args.socket_dir, "RPZ_SOCKET_DIR"),
         user=user,
@@ -293,6 +308,16 @@ def system_from_os() -> System:
 
 _MAX_LINK_DEPTH = 8
 _NOLOGIN = "/usr/sbin/nologin"
+
+
+@dataclass(frozen=True)
+class _Account:
+    """The recursor's account as its own root sees it (see `_chroot_account`)."""
+
+    pw_name: str
+    pw_uid: int
+    pw_gid: int
+    groups: frozenset[int]
 
 
 @dataclass(frozen=True)
@@ -513,6 +538,14 @@ def _check_socket(config: Config, system: System) -> Check:
         argv.append(f"--socket-dir={config.socket_dir}")
     argv.append("ping")
     groups = system.getgrouplist(config.user, user.pw_gid)
+    blocked = _command_problem(config, system, user.pw_uid, set(groups))
+    if blocked:
+        return Check(
+            CHECK_SOCKET,
+            STATUS_SKIP,
+            f"{blocked}: the reload command needs root, so {config.user} cannot use the control socket; "
+            "keep the fetchers on root or give them one narrow sudoers rule for the fixed reload command",
+        )
     try:
         done = system.run(argv, uid=user.pw_uid, gid=user.pw_gid, groups=groups, timeout=SOCKET_TIMEOUT_SEC)
     except FileNotFoundError:
@@ -524,6 +557,15 @@ def _check_socket(config: Config, system: System) -> Check:
     if done.returncode == 0:
         return Check(CHECK_SOCKET, STATUS_OK, f"rec_control ping as {config.user} answered")
     reason = _first_line(done.stderr or done.stdout) or f"exit {done.returncode}"
+    if config.recursor_root is not None:
+        return Check(
+            CHECK_SOCKET,
+            STATUS_SKIP,
+            f"the recursor runs in the chroot {config.recursor_root}: its control socket is inside it and reachable "
+            f"only through a command that needs root, so no socket group or mode lets {config.user} use it "
+            f"(rec_control ping as {config.user} failed: {reason}); keep the fetchers on root or give them one "
+            "narrow sudoers rule for the fixed reload command",
+        )
     # --apply-recursor-config changes socket-group and socket-mode only: it cannot repair a wrong socket directory.
     repairable = (
         config.recursor_conf is not None
@@ -539,9 +581,11 @@ def _check_socket(config: Config, system: System) -> Check:
 
 
 def _check_zone_files(config: Config, system: System) -> Check:
-    recursor = _lookup(system.getpwnam, config.recursor_user)
+    recursor = _recursor_account(config, system)
     if recursor is None:
-        return Check(CHECK_ZONE_FILES, STATUS_FAIL, f"recursor user {config.recursor_user} does not exist")
+        return Check(
+            CHECK_ZONE_FILES, STATUS_FAIL, f"recursor user {config.recursor_user} does not exist{_where(config)}"
+        )
     view = _zone_view(config, system, recursor)
     if view is None:
         return Check(CHECK_ZONE_FILES, STATUS_FIX, f"{config.rpz_dir} cannot be listed")
@@ -587,6 +631,56 @@ def _check_zone_files(config: Config, system: System) -> Check:
     return Check(CHECK_ZONE_FILES, STATUS_OK, f"{config.recursor_user} can read every zone file in {config.rpz_dir}")
 
 
+def _chroot_account(config: Config, system: System) -> _Account | None:
+    """Look the recursor user up in the account files of `RPZ_RECURSOR_ROOT` (a number is a uid); None when absent."""
+    root = config.recursor_root
+    if root is None:
+        return None
+    try:
+        passwd = system.read_text(root / "etc" / "passwd").splitlines()
+        group = system.read_text(root / "etc" / "group").splitlines()
+    except OSError:
+        return None
+    wanted = config.recursor_user
+    found: tuple[str, int, int] | None = None
+    for line in passwd:
+        fields = line.split(":")
+        if len(fields) < 4 or not (fields[2].isdigit() and fields[3].isdigit()):
+            continue
+        if fields[0] == wanted or (wanted.isdigit() and int(fields[2]) == int(wanted)):
+            found = (fields[0], int(fields[2]), int(fields[3]))
+            break
+    if found is None:
+        # A uid with no account entry still decides file access: its group is then only what the number says.
+        return _Account(wanted, int(wanted), int(wanted), frozenset({int(wanted)})) if wanted.isdigit() else None
+    name, uid, gid = found
+    groups = {gid}
+    for line in group:
+        fields = line.split(":")
+        if len(fields) >= 4 and fields[2].isdigit() and name in fields[3].split(","):
+            groups.add(int(fields[2]))
+    return _Account(name, uid, gid, frozenset(groups))
+
+
+def _command_problem(config: Config, system: System, uid: int, groups: set[int]) -> str:
+    """Why the fetcher cannot even start the reload command (not executable for it), or an empty string."""
+    name = config.rec_control[0] if config.rec_control else ""
+    if not name:
+        return ""
+    candidates = [Path(name)] if "/" in name else [Path(d) / name for d in os.environ.get("PATH", "").split(":") if d]
+    for path in candidates:
+        try:
+            st = system.stat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and not _allows(
+            st, uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
+        ):
+            return f"{path} is not executable for {config.user}"
+        return ""
+    return ""
+
+
 def _conf_settings(text: str) -> dict[str, str]:
     settings: dict[str, str] = {}
     for raw in text.splitlines():
@@ -625,7 +719,7 @@ def _mode_admits(config: Config, system: System, recursor: Any) -> bool:
     if user is None or group is None:
         return True
     expected = os.stat_result((stat.S_IFDIR | config.dir_mode, 0, 0, 1, user.pw_uid, group.gr_gid, 0, 0, 0, 0))
-    groups = set(system.getgrouplist(config.recursor_user, recursor.pw_gid))
+    groups = _recursor_groups(config, system, recursor)
     return _allows(
         expected, recursor.pw_uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
     )
@@ -751,9 +845,12 @@ def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) ->
 
 
 def _provision_zone_files(config: Config, system: System, changes: list[str], notes: list[str], dir_fd: int) -> None:
-    recursor = _lookup(system.getpwnam, config.recursor_user)
+    recursor = _recursor_account(config, system)
     if recursor is None:
-        notes.append(f"unfinished: recursor user {config.recursor_user} does not exist, so zone access was not checked")
+        notes.append(
+            f"unfinished: recursor user {config.recursor_user} does not exist{_where(config)}, "
+            "so zone access was not checked"
+        )
         return
     view = _zone_view(config, system, recursor)
     if view is None or view.denied:
@@ -792,6 +889,20 @@ def _provision_zone_files(config: Config, system: System, changes: list[str], no
         finally:
             os.close(fd)
         changes.append(f"made {path} readable")
+
+
+def _recursor_account(config: Config, system: System) -> Any | None:
+    """The recursor's account: from the chroot's files when `RPZ_RECURSOR_ROOT` is set, else from the host."""
+    if config.recursor_root is not None:
+        return _chroot_account(config, system)
+    return _lookup(system.getpwnam, config.recursor_user)
+
+
+def _recursor_groups(config: Config, system: System, recursor: Any) -> set[int]:
+    groups = getattr(recursor, "groups", None)
+    if groups is not None:
+        return set(groups)
+    return set(system.getgrouplist(config.recursor_user, recursor.pw_gid))
 
 
 def _resolve(path: Path) -> Path:
@@ -986,9 +1097,13 @@ def _write_atomic(path: Path, text: str) -> None:
         raise
 
 
+def _where(config: Config) -> str:
+    return f" in {config.recursor_root}/etc/passwd" if config.recursor_root is not None else ""
+
+
 def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | None:
     """What the recursor can reach in the RPZ directory; None when the directory cannot be listed."""
-    groups = set(system.getgrouplist(config.recursor_user, recursor.pw_gid))
+    groups = _recursor_groups(config, system, recursor)
     blocked = ""
     seen: set[Path] = set()
     # The recursor reaches the directory by the path it is configured with, which may be a symlink, through every hop
