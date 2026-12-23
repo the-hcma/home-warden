@@ -29,6 +29,8 @@ Configuration (a command-line option, else the environment, else the default; th
   accounts, because the same name or number is usually a different account there. The control socket is also inside
   the chroot and `rec_control` is reachable only through a wrapper that needs root, so a failed control-socket check
   is reported as `SKIP` with that reason, not as `FIX` or `FAIL`: that layout cannot be made unprivileged by a setting.
+  Likewise, on any host, a reload command with execute bits set but none for the fetcher (a command kept for root) is a
+  `SKIP` and is not run; a missing command, or a file with no execute bit at all, stays a `FAIL`.
   The honest options are to keep the fetchers on root, or to give an unprivileged fetcher one narrow sudoers rule for
   the fixed reload command (thehcma/home-warden#395); that is a decision for the operator, not for this check.
 - `RPZ_DIR` — the RPZ directory (default: the directory of `RPZ_ADS_PATH` / `RPZ_TIF_PATH`, which must then agree, else
@@ -584,9 +586,7 @@ def _check_socket(config: Config, system: System) -> Check:
 def _check_zone_files(config: Config, system: System) -> Check:
     recursor = _recursor_account(config, system)
     if recursor is None:
-        return Check(
-            CHECK_ZONE_FILES, STATUS_FAIL, f"recursor user {config.recursor_user} does not exist{_where(config)}"
-        )
+        return Check(CHECK_ZONE_FILES, STATUS_FAIL, _unknown_recursor(config, system))
     view = _zone_view(config, system, recursor)
     if view is None:
         return Check(CHECK_ZONE_FILES, STATUS_FIX, f"{config.rpz_dir} cannot be listed")
@@ -646,19 +646,19 @@ def _chroot_account(config: Config, system: System) -> _Account | None:
     found: tuple[str, int, int] | None = None
     for line in passwd:
         fields = line.split(":")
-        if len(fields) < 4 or not (fields[2].isdigit() and fields[3].isdigit()):
+        if len(fields) < 4 or not (_digits(fields[2]) and _digits(fields[3])):
             continue
-        if (int(fields[2]) == int(wanted)) if wanted.isdigit() else (fields[0] == wanted):
+        if (int(fields[2]) == int(wanted)) if _digits(wanted) else (fields[0] == wanted):
             found = (fields[0], int(fields[2]), int(fields[3]))
             break
     if found is None:
         # A uid with no account entry still decides file access, but its groups are unknown: judge it by uid alone.
-        return _Account(wanted, int(wanted), -1, frozenset()) if wanted.isdigit() else None
+        return _Account(wanted, int(wanted), -1, frozenset()) if _digits(wanted) else None
     name, uid, gid = found
     groups = {gid}
     for line in group:
         fields = line.split(":")
-        if len(fields) >= 4 and fields[2].isdigit() and name in fields[3].split(","):
+        if len(fields) >= 4 and _digits(fields[2]) and name in fields[3].split(","):
             groups.add(int(fields[2]))
     return _Account(name, uid, gid, frozenset(groups))
 
@@ -703,6 +703,11 @@ def _conf_settings(text: str) -> dict[str, str]:
 def _default_scripts() -> tuple[Path, ...]:
     bin_dir = Path(sys.executable).parent
     return (bin_dir / "rpz-ads-fetch", bin_dir / "rpz-tif-fetch")
+
+
+def _digits(text: str) -> bool:
+    """Only ASCII digits: `str.isdigit` also accepts characters that `int` rejects."""
+    return text.isascii() and text.isdigit()
 
 
 def _first_line(text: str) -> str:
@@ -854,10 +859,7 @@ def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) ->
 def _provision_zone_files(config: Config, system: System, changes: list[str], notes: list[str], dir_fd: int) -> None:
     recursor = _recursor_account(config, system)
     if recursor is None:
-        notes.append(
-            f"unfinished: recursor user {config.recursor_user} does not exist{_where(config)}, "
-            "so zone access was not checked"
-        )
+        notes.append(f"unfinished: {_unknown_recursor(config, system)}, so zone access was not checked")
         return
     view = _zone_view(config, system, recursor)
     if view is None or view.denied:
@@ -1069,6 +1071,21 @@ def _sticky_protects(system: System, child: Path, user: Any) -> bool:
     return not (user is not None and child_st.st_uid == user.pw_uid)
 
 
+def _unknown_recursor(config: Config, system: System) -> str:
+    """Why `_recursor_account` found no account: no such user, or (in a chroot) account files that cannot be read."""
+    root = config.recursor_root
+    if root is None:
+        return f"recursor user {config.recursor_user} does not exist"
+    for name in ("passwd", "group"):
+        try:
+            system.read_text(root / "etc" / name)
+        except OSError as exc:
+            return (
+                f"cannot read {root}/etc/{name} to look up recursor user {config.recursor_user} ({exc.strerror or exc})"
+            )
+    return f"recursor user {config.recursor_user} does not exist in {root}/etc/passwd"
+
+
 def _updated_conf(text: str, wanted: dict[str, str]) -> str:
     """`text` with each wanted key set once: the first line is rewritten, later duplicates (which would win) dropped."""
     written: set[str] = set()
@@ -1102,10 +1119,6 @@ def _write_atomic(path: Path, text: str) -> None:
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise
-
-
-def _where(config: Config) -> str:
-    return f" in {config.recursor_root}/etc/passwd" if config.recursor_root is not None else ""
 
 
 def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | None:

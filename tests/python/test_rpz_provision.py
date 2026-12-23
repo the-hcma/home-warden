@@ -1371,7 +1371,9 @@ def test_a_chroot_recursor_user_may_be_a_number_and_a_missing_one_is_named_with_
         raise FileNotFoundError(path)
 
     unreadable = _by_name(check(config, replace(host.system(), read_text=no_files)))[CHECK_ZONE_FILES]
-    assert unreadable.status == STATUS_FAIL and "does not exist" in unreadable.detail
+    assert unreadable.status == STATUS_FAIL and f"cannot read {CHROOT}/etc/passwd" in unreadable.detail
+    odd = replace(config, recursor_user="\u00b2")  # a superscript two: not a number, so a name nobody has
+    assert _by_name(check(odd, _chroot_system(host)))[CHECK_ZONE_FILES].status == STATUS_FAIL
 
 
 def test_the_chroot_root_comes_from_the_option_or_the_environment_and_must_be_absolute() -> None:
