@@ -7,6 +7,7 @@ The stage validators refuse destinations and names the helper must not install.
 from __future__ import annotations
 
 import os
+import platform
 import pwd
 import shlex
 import shutil
@@ -1702,6 +1703,12 @@ def test_start_development_refresh_runs_the_real_deploy_hook(tmp_path: Path) -> 
     assert "Running scripts/deploy to apply any updates..." in output, output
     assert "Running setup-service to apply any updates..." not in output, output
     assert "readonly variable" not in output, output
+    if platform.system() != "Linux":
+        # A dev machine without systemd has nothing to deploy: a skip, not a failed refresh.
+        assert "DEPLOY_SKIPPED" in output, output
+        assert "REFRESH_DEPLOY_FAILED" not in output, output
+        assert result.returncode == 0, output
+        return
     assert "ERROR: home-warden has no designated host yet." in output, output
     assert "ERROR: REFRESH_DEPLOY_FAILED" in output, output
     assert "entry=scripts/deploy exit=2" in output, output
