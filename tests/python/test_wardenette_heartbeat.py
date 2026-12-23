@@ -1,0 +1,95 @@
+"""The cron heartbeat wrapper and the file-fresh `when_stale` option (#382)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from contextlib import AbstractContextManager
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from app.home_wardenette_cli import main
+from app.wardenette_checks import load_checks, run_checks
+
+
+def _run(tmp_path: Path, target: Path, extra: str = "", min_size: int = 0) -> str:
+    checks = tmp_path / "checks.yml"
+    head = f"checks:\n  - id: job\n    kind: file-fresh\n    path: {target}\n"
+    checks.write_text(head + f"    max_age_sec: 60\n    min_size_bytes: {min_size}\n" + extra)
+    return run_checks(load_checks(checks))[0].status
+
+
+def _exits(code: int) -> AbstractContextManager[object]:
+    return mock.patch("app.home_wardenette_cli.subprocess.run", return_value=subprocess.CompletedProcess([], code))
+
+
+def test_heartbeat_touches_file_on_success(tmp_path: Path) -> None:
+    beat = tmp_path / "beat"
+    with _exits(0):
+        assert main(["--heartbeat", str(beat), "--", "/bin/job"]) == 0
+    assert beat.exists()
+
+
+def test_heartbeat_not_touched_on_failure_and_code_passes_through(tmp_path: Path) -> None:
+    beat = tmp_path / "beat"
+    with _exits(7):
+        assert main(["--heartbeat", str(beat), "--", "/bin/job"]) == 7
+    assert not beat.exists()
+
+
+def test_heartbeat_refreshes_an_old_file(tmp_path: Path) -> None:
+    beat = tmp_path / "beat"
+    beat.write_text("")
+    os.utime(beat, (1, 1))
+    with _exits(0):
+        assert main(["--heartbeat", str(beat), "--", "/bin/job"]) == 0
+    assert time.time() - beat.stat().st_mtime < 60
+
+
+@pytest.mark.parametrize("argv", [["--heartbeat"], ["--heartbeat", "x"], ["--heartbeat", "x", "--"]])
+def test_heartbeat_usage_errors(argv: list[str]) -> None:
+    assert main(argv) == 2
+
+
+def test_heartbeat_missing_command(tmp_path: Path) -> None:
+    with mock.patch("app.home_wardenette_cli.subprocess.run", side_effect=FileNotFoundError(2, "no such file")):
+        assert main(["--heartbeat", str(tmp_path / "b"), "--", "/nope"]) == 127
+
+
+def test_heartbeat_write_failure_returns_2(tmp_path: Path) -> None:
+    with _exits(0):
+        assert main(["--heartbeat", str(tmp_path / "missing" / "b"), "--", "/bin/job"]) == 2
+
+
+def test_stale_file_fails_by_default_and_skips_when_asked(tmp_path: Path) -> None:
+    target = tmp_path / "f"
+    target.write_text("x")
+    os.utime(target, (1, 1))
+    assert _run(tmp_path, target) == "fail"
+    assert _run(tmp_path, target, "    when_stale: skip\n") == "skip"
+
+
+def test_when_stale_skip_does_not_hide_a_missing_file(tmp_path: Path) -> None:
+    assert _run(tmp_path, tmp_path / "gone", "    when_stale: skip\n") == "fail"
+
+
+def test_when_stale_rejects_other_values(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="when_stale"):
+        _run(tmp_path, tmp_path / "f", "    when_stale: ok\n")
+
+
+def test_when_stale_skip_does_not_hide_a_too_small_file(tmp_path: Path) -> None:
+    target = tmp_path / "f"
+    target.write_text("")
+    os.utime(target, (1, 1))
+    assert _run(tmp_path, target, "    when_stale: skip\n", min_size=1) == "fail"
+
+
+def test_heartbeat_reports_a_signal_death_as_a_shell_does(tmp_path: Path) -> None:
+    beat = tmp_path / "beat"
+    with _exits(-15):
+        assert main(["--heartbeat", str(beat), "--", "/bin/job"]) == 143
+    assert not beat.exists()
