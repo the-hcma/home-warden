@@ -17,7 +17,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
-if [[ "${HOME_WARDEN_DEPLOY_FORCE:-0}" != "1" && "$(uname -s)" != "Linux" ]]; then
+if [[ "$(uname -s)" != "Linux" ]]; then
   echo "NOTE: DEPLOY_SKIPPED reason=not-linux os=$(uname -s) (home-warden deploys only to a Linux host)"
   exit 1
 fi
