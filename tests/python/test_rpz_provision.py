@@ -1357,13 +1357,9 @@ def test_a_chroot_recursor_user_may_be_a_number_and_a_missing_one_is_named_with_
     config = _config(tmp_path, recursor_root=CHROOT, recursor_user=str(CHROOT_UID + 1))
     _write_zone(config, mode=0o640)
     assert _by_name(check(config, _chroot_system(host)))[CHECK_ZONE_FILES].status == STATUS_OK
-    # A uid with no entry still counts, by its number alone: it is not in the file's group.
-    assert (
-        _by_name(check(replace(config, recursor_user=str(CHROOT_UID + 2)), _chroot_system(host)))[
-            CHECK_ZONE_FILES
-        ].status
-        == STATUS_FIX
-    )
+    # A uid with no entry has unknown groups, which can change the answer: it is not guessed at.
+    unknown = replace(config, recursor_user=str(CHROOT_UID + 2))
+    assert _by_name(check(unknown, _chroot_system(host)))[CHECK_ZONE_FILES].status == STATUS_FAIL
     missing = _by_name(check(replace(config, recursor_user="ghost"), _chroot_system(host)))[CHECK_ZONE_FILES]
     assert missing.status == STATUS_FAIL and f"does not exist in {CHROOT}/etc/passwd" in missing.detail
 
@@ -1562,6 +1558,22 @@ def test_a_chroot_root_reached_through_a_symlink_still_exempts_the_host_director
         assert _by_name(check(config, files))[CHECK_ZONE_FILES].status == STATUS_OK
     finally:
         above.chmod(0o755)
+
+
+def test_a_wrapper_that_cannot_find_what_it_wraps_is_a_failure_even_in_a_chroot(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    host.rec_control = subprocess.CompletedProcess([], 127, "", "/missing/rec_control: No such file or directory")
+    result = _by_name(check(_config(tmp_path, recursor_root=CHROOT), _chroot_system(host)))[CHECK_SOCKET]
+    assert result.status == STATUS_FAIL and "No such file" in result.detail
+
+
+def test_apply_recursor_config_is_refused_for_a_chroot_recursor(tmp_path: Path) -> None:
+    conf = tmp_path / "recursor.conf"
+    conf.write_text("local-address=127.0.0.1\n")
+    config = _config(tmp_path, recursor_root=CHROOT, recursor_conf=conf)
+    lines = provision(config, Host(euid=0, root_uid=0).system(), apply_recursor_config=True)
+    assert any("--apply-recursor-config is not supported with RPZ_RECURSOR_ROOT" in line for line in lines)
+    assert conf.read_text() == "local-address=127.0.0.1\n"
 
 
 def _by_name(results: list[Check]) -> dict[str, Check]:

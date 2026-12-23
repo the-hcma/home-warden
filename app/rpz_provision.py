@@ -22,8 +22,8 @@ Configuration (a command-line option, else the environment, else the default; th
 
 - `RPZ_FETCH_USER` / `RPZ_FETCH_GROUP` — the fetcher account (default `rpz-fetch`, group = user).
 - `RPZ_RECURSOR_USER` — the account the recursor runs as (default `pdns`); it must be able to read every zone file. With
-  `RPZ_RECURSOR_ROOT` a number is taken as a uid (a uid with no passwd entry is judged by its owner and other bits
-  alone, since its groups are unknown); without it the value is an account name.
+  `RPZ_RECURSOR_ROOT` a number is taken as a uid and must have an entry in the chroot's passwd (its groups come from
+  there); without it the value is an account name.
 - `RPZ_RECURSOR_ROOT` — the root directory of a chroot the recursor runs in (`--recursor-root`; unset: the host). The
   recursor user and its groups are then looked up in `<root>/etc/passwd` and `<root>/etc/group`, not in the host's
   accounts, because the same name or number is usually a different account there. The control socket is also inside
@@ -560,6 +560,9 @@ def _check_socket(config: Config, system: System) -> Check:
     if done.returncode == 0:
         return Check(CHECK_SOCKET, STATUS_OK, f"rec_control ping as {config.user} answered")
     reason = _first_line(done.stderr or done.stdout) or f"exit {done.returncode}"
+    if config.recursor_root is not None and done.returncode in (126, 127):
+        # The shell's "cannot execute" / "not found": the command or what it wraps is broken, not root-only.
+        return Check(CHECK_SOCKET, STATUS_FAIL, f"could not run {argv[0]} as {config.user} ({reason})")
     if config.recursor_root is not None:
         return Check(
             CHECK_SOCKET,
@@ -652,8 +655,7 @@ def _chroot_account(config: Config, system: System) -> _Account | None:
             found = (fields[0], int(fields[2]), int(fields[3]))
             break
     if found is None:
-        # A uid with no account entry still decides file access, but its groups are unknown: judge it by uid alone.
-        return _Account(wanted, int(wanted), -1, frozenset()) if _digits(wanted) else None
+        return None  # no entry means unknown groups, and they can change the answer: do not guess
     name, uid, gid = found
     groups = {gid}
     for line in group:
@@ -826,6 +828,12 @@ def _provision_identity(config: Config, system: System, changes: list[str]) -> t
 
 def _provision_recursor_conf(config: Config, apply: bool, changes: list[str]) -> list[str]:
     wanted = {"socket-group": config.group, "socket-mode": SOCKET_MODE}
+    if apply and config.recursor_root is not None:
+        # The group name is the host's: the chroot's group database may lack it or map it to another gid.
+        return [
+            "unfinished: --apply-recursor-config is not supported with RPZ_RECURSOR_ROOT; its control socket is "
+            "reachable only through a root-only wrapper, so set it up by hand"
+        ]
     if config.recursor_conf is None:
         prefix = "unfinished" if apply else "note"
         return [
