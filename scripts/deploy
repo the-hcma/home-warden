@@ -9,10 +9,11 @@
 # 1 no change, 2+ error. setup-service uses POSIX status, so a failure of 1
 # is returned as 2; otherwise --refresh would treat it as no change.
 #
-# A bare run (what --refresh does) acts only on the host home-warden was pinned
-# to (scripts/lib/host-guard). Any other machine, such as a dev laptop, has
-# nothing indicating it should run here, so it reports "no change" and leaves
-# the pinning to an operator's explicit `setup-service --confirm-host`.
+# A bare run (what --refresh does) on a machine with no home-warden host pin at
+# all (scripts/lib/host-guard), such as a dev laptop, has nothing indicating it
+# should run here, so it reports "no change" and leaves pinning to an operator's
+# explicit `setup-service --confirm-host`. A pin naming another host is a real
+# problem and still reaches setup-service, which refuses it.
 
 set -euo pipefail
 
@@ -23,9 +24,9 @@ readonly script_dir
 source "${script_dir}/lib/host-guard"
 
 if (( $# == 0 )) && [[ "${HOME_WARDEN_SKIP_HOST_GUARD:-0}" != "1" ]] &&
-  ! { hw_is_pinned && hw_matches_pinned_host; }; then
-  echo "NOTE: DEPLOY_SKIPPED reason=not-designated-host host=$(hw_current_hostname_short)" \
-    "(home-warden is not pinned to this host; see scripts/setup-service --confirm-host)"
+  ! hw_is_pinned; then
+  echo "NOTE: DEPLOY_SKIPPED reason=no-designated-host host=$(hw_current_hostname_short)" \
+    "(home-warden was never pinned here; see scripts/setup-service --confirm-host)"
   exit 1
 fi
 

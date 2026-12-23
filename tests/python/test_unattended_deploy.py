@@ -1693,6 +1693,7 @@ def test_start_development_refresh_runs_the_real_deploy_hook(tmp_path: Path) -> 
     }
     env.pop("GIT_DIR", None)
     env.pop("GIT_WORK_TREE", None)
+    env.pop("HOME_WARDEN_SKIP_HOST_GUARD", None)
     result = subprocess.run(
         ["bash", str(start_development), "--refresh"],
         cwd=consumer,
@@ -1707,7 +1708,7 @@ def test_start_development_refresh_runs_the_real_deploy_hook(tmp_path: Path) -> 
     assert "Running setup-service to apply any updates..." not in output, output
     assert "readonly variable" not in output, output
     # The temporary HOME has no home-warden pin, so nothing says deploy belongs here: a skip, not a failure.
-    assert "DEPLOY_SKIPPED reason=not-designated-host" in output, output
+    assert "DEPLOY_SKIPPED reason=no-designated-host" in output, output
     assert "REFRESH_DEPLOY_FAILED" not in output, output
     assert result.returncode == 0, output
 
