@@ -54,11 +54,18 @@ def _run_deploy_with_setup_stub(tmp_path: Path, setup_exit: int) -> subprocess.C
     stub = tmp_path / "setup-service"
     stub.write_text(f"#!/usr/bin/env bash\nexit {setup_exit}\n")
     stub.chmod(0o755)
+    # The deploy entry skips on a host that is not Linux, so pin the platform it sees.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uname = bin_dir / "uname"
+    uname.write_text("#!/bin/sh\necho Linux\n")
+    uname.chmod(0o755)
     return subprocess.run(
         ["bash", str(deploy)],
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
     )
 
 
