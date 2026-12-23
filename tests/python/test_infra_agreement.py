@@ -54,6 +54,8 @@ def test_every_check_agrees_when_the_files_agree(tmp_path: Path) -> None:
         "rpz-local-zones-are-well-formed": "skip",
         # and no hosts/*/home-warden/probes.yml
         "probes-valid": "skip",
+        # and no hosts/*/home-wardenette/checks.yml
+        "checks-valid": "skip",
     }
 
 

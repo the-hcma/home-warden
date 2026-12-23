@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import http.client
 import ipaddress
 import json
@@ -23,6 +24,7 @@ from app.dynamic_dns import (
     DynamicDnsState,
     DynamicDnsStorageError,
     DynamicDnsUpdate,
+    NameOptions,
     _alert,
     conflicting_owned_names,
     discover_addresses,
@@ -210,6 +212,32 @@ def test_an_unreadable_state_file_is_an_error_not_a_missing_check(tmp_path: Path
     with pytest.raises(DynamicDnsStorageError, match="not valid JSON"):
         load_dynamic_dns_state(path)
     assert load_dynamic_dns_state(tmp_path / "missing.json") is None
+
+
+def test_an_old_enabled_state_file_counts_as_adopted(tmp_path: Path) -> None:
+    from app.dynamic_dns import load_dynamic_dns_state
+
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps({"checked_at": "2026-12-08T22:00:00Z", "enabled": True, "ok": True, "names": []}),
+        encoding="utf-8",
+    )
+    state = load_dynamic_dns_state(path)
+    assert state is not None
+    assert state.adopted is True
+
+
+def test_an_explicit_unadopted_state_stays_unadopted(tmp_path: Path) -> None:
+    from app.dynamic_dns import load_dynamic_dns_state
+
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps({"adopted": False, "checked_at": "2026-12-08T22:00:00Z", "enabled": True, "ok": True, "names": []}),
+        encoding="utf-8",
+    )
+    state = load_dynamic_dns_state(path)
+    assert state is not None
+    assert state.adopted is False
 
 
 def test_discover_addresses_leaves_aaaa_alone_when_only_temporary_ipv6_exists(tmp_path: Path) -> None:
@@ -1111,7 +1139,22 @@ def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> 
     from app.dynamic_dns import record_config_failure
 
     state_path = tmp_path / "state.json"
-    previous = _state()
+    recent = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    previous = _state(
+        names=(
+            DynamicDnsNameResult(
+                a="unchanged",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                changes=(recent,),
+                peer_checked=True,
+                peer_key="192.0.2.32:0",
+                peer_silent=True,
+                peer_silent_since="2026-12-08T20:00:00Z",
+            ),
+        )
+    )
     state_path.write_text("{}")
     alerts: list[str] = []
     with (
@@ -1120,8 +1163,212 @@ def test_record_config_failure_clears_stale_per_name_results(tmp_path: Path) -> 
     ):
         state = record_config_failure("injected config error", state_path=state_path, alert_to="ops@example.com")
     assert state.ok is False and state.error == "injected config error"
-    assert state.names == ()
+    assert len(state.names) == 1
+    assert state.names[0].name == "apex.example.com"
+    assert state.names[0].a == "" and state.names[0].aaaa == ""
+    assert state.names[0].changes == (recent,)
+    assert state.names[0].peer_checked is False
+    assert state.names[0].peer_silent is True
+    assert state.names[0].peer_silent_since == "2026-12-08T20:00:00Z"
+    assert state.names[0].peer_key == "192.0.2.32:0"
     assert alerts and "injected config error" in alerts[0]
+
+
+def test_a_disabled_pass_keeps_flap_history(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    recent = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    previous = _state(
+        adopted=True,
+        names=(
+            DynamicDnsNameResult(
+                a="updated",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                changes=(recent,),
+            ),
+        ),
+    )
+    path.write_text("{}")
+    with patch("app.dynamic_dns.load_dynamic_dns_state", return_value=previous):
+        state = run_dynamic_dns(
+            _config(enabled=False),
+            cf_headers=None,
+            timeout=1,
+            max_retries=0,
+            state_path=path,
+        )
+    assert state.adopted is True
+    assert state.enabled is False
+    assert state.names[0].changes == (recent,)
+    assert state.names[0].a == "" and state.names[0].aaaa == ""
+
+
+def test_a_disabled_pass_clears_the_peer_silence_clock(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    recent = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    previous = _state(
+        adopted=True,
+        names=(
+            DynamicDnsNameResult(
+                a="unchanged",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                changes=(recent,),
+                peer_checked=True,
+                peer_key="192.0.2.32:0",
+                peer_silent=True,
+                peer_silent_since="2026-12-08T20:00:00Z",
+            ),
+        ),
+    )
+    path.write_text("{}")
+    config = _config(
+        enabled=False,
+        records=(NameOptions(name="apex.example.com", ipv6_peer="192.0.2.32"),),
+    )
+    with patch("app.dynamic_dns.load_dynamic_dns_state", return_value=previous):
+        state = run_dynamic_dns(
+            config,
+            cf_headers=None,
+            timeout=1,
+            max_retries=0,
+            state_path=path,
+        )
+    assert state.names[0].changes == (recent,)
+    assert state.names[0].peer_key == ""
+    assert state.names[0].peer_silent is False
+    assert state.names[0].peer_silent_since == ""
+
+
+def test_a_failed_pass_drops_a_peer_clock_the_settings_no_longer_publish(tmp_path: Path) -> None:
+    from app.dynamic_dns import _finish
+
+    state_path = tmp_path / "state.json"
+    previous = _state(
+        names=(
+            DynamicDnsNameResult(
+                a="unchanged",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                peer_checked=True,
+                peer_key="192.0.2.32:0",
+                peer_silent=True,
+                peer_silent_since="2026-12-08T20:00:00Z",
+            ),
+        )
+    )
+    state = _finish(
+        _config(),
+        previous=previous,
+        resolved_state=state_path,
+        dry_run=False,
+        notify=lambda _message: True,
+        now=datetime.datetime(2026, 12, 8, 22, 0, tzinfo=datetime.timezone.utc).timestamp(),
+        resend_seconds=3600,
+        ipv4="",
+        ipv6="",
+        ipv6_note="",
+        names=(),
+        error="no public address discovered",
+        ok=False,
+        snapshot_key=None,
+    )
+    assert state.names[0].peer_key == ""
+    assert state.names[0].peer_silent is False
+    assert state.names[0].peer_silent_since == ""
+
+
+def test_successive_publisher_runs_record_both_updates_and_the_peer_silence_clock(tmp_path: Path) -> None:
+    from app.dynamic_dns_peer import PeerResult
+
+    proc = tmp_path / "if_inet6"
+    proc.write_text(_proc(STABLE, 0x80))
+    path = tmp_path / "state.json"
+    peer_address = {"value": ""}
+
+    def resolve_peer(peer: str, **_kwargs: object) -> PeerResult:
+        assert peer == "192.0.2.32"
+        if peer_address["value"]:
+            return PeerResult(peer_address["value"], "")
+        return PeerResult("", "peer did not answer")
+
+    def sync(name: str, _service: dict, targets: list[str], *_args: object, **_kwargs: object) -> SyncResult:
+        kind = "AAAA" if ":" in targets[0] else "A"
+        return SyncResult(name, "updated", f"{kind} set")
+
+    config = _config(records=(NameOptions(name="apex.example.com", ipv6_peer="192.0.2.32"),))
+
+    def run() -> DynamicDnsState:
+        return run_dynamic_dns(
+            config,
+            cf_headers={"Authorization": "Bearer t"},
+            timeout=1,
+            max_retries=0,
+            state_path=path,
+            fetch=_agree,
+            proc_if_inet6=proc,
+            resolve_peer=resolve_peer,
+        )
+
+    with patch("app.dynamic_dns.sync_dns_address_set", sync), patch("app.dynamic_dns._snapshot"):
+        silent = run()
+        peer_address["value"] = STABLE
+        answered = run()
+    assert silent.names[0].a == "updated" and silent.names[0].aaaa == "skipped"
+    assert len(silent.names[0].changes) == 1
+    assert silent.names[0].peer_checked and silent.names[0].peer_silent
+    assert silent.names[0].peer_key == "192.0.2.32:0"
+    started = silent.names[0].peer_silent_since
+    assert started
+    assert answered.names[0].a == "updated" and answered.names[0].aaaa == "updated"
+    assert len(answered.names[0].changes) == len(silent.names[0].changes) + 2
+    assert answered.names[0].peer_checked and not answered.names[0].peer_silent
+    assert answered.names[0].peer_silent_since == ""
+
+
+def test_a_run_that_does_not_probe_keeps_the_recorded_peer() -> None:
+    from app.dynamic_dns import _with_watch_history
+
+    previous = DynamicDnsState(
+        checked_at="2026-12-08T20:00:00Z",
+        enabled=True,
+        error="",
+        ipv4="192.0.2.10",
+        ipv6="",
+        ipv6_note="",
+        names=(
+            DynamicDnsNameResult(
+                a="unchanged",
+                aaaa="unchanged",
+                detail="",
+                name="apex.example.com",
+                peer_checked=True,
+                peer_key="192.0.2.32:0",
+                peer_silent=True,
+                peer_silent_since="2026-12-08T20:00:00Z",
+            ),
+        ),
+        ok=True,
+        ttl=120,
+    )
+    current = (
+        DynamicDnsNameResult(
+            a="unchanged", aaaa="skipped", detail="", name="apex.example.com", peer_key="192.0.2.32:0"
+        ),
+    )
+    kept = _with_watch_history(current, previous, "2026-12-08T20:02:00Z")
+    assert kept[0].peer_key == "192.0.2.32:0"
+    assert kept[0].peer_silent is True
+    assert kept[0].peer_silent_since == "2026-12-08T20:00:00Z"
+    assert kept[0].peer_checked is False
+    stopped = (DynamicDnsNameResult(a="unchanged", aaaa="skipped", detail="", name="apex.example.com", peer_key=""),)
+    cleared = _with_watch_history(stopped, previous, "2026-12-08T20:04:00Z")
+    assert cleared[0].peer_key == ""
+    assert cleared[0].peer_silent is False
+    assert cleared[0].peer_silent_since == ""
 
 
 def test_cli_records_a_config_failure_only_when_the_job_was_already_enabled(

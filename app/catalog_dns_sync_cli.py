@@ -44,7 +44,6 @@ import re
 import shlex
 import subprocess
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 from app.catalog_checks import SyncResult, load_catalog, parse_cloudflare_credentials, sync_dns_record
@@ -267,7 +266,7 @@ def main() -> int:
         for r in results:
             print(f"{r.status:14} {r.service:24} {r.detail}", file=sys.stderr)
 
-    print(json.dumps([asdict(r) for r in results], indent=2))
+    print(json.dumps([_result_json(r) for r in results], indent=2))
     if args.old_target:
         try:
             # The whole catalog, not the --service subset: a record of a service we didn't touch isn't a leftover.
@@ -416,7 +415,7 @@ def _declared(args: argparse.Namespace) -> int:
     if args.verbose:
         for r in results:
             print(f"{r.status:14} {r.service:36} {r.detail}", file=sys.stderr)
-    print(json.dumps([asdict(r) for r in results], indent=2))
+    print(json.dumps([_result_json(r) for r in results], indent=2))
     exit_code = 1 if any(r.status in ("failed", "manual") for r in results) else 0
 
     extra = undeclared_records(declared, before)
@@ -644,6 +643,11 @@ def _refuse_owned_names(names: list[str], protected: frozenset[str]) -> int | No
     return 1
 
 
+def _result_json(result: SyncResult) -> dict[str, str]:
+    """The machine-readable fields of one sync result."""
+    return {"detail": result.detail, "service": result.service, "status": result.status}
+
+
 def _restore(args: argparse.Namespace) -> int:
     try:
         snapshot = load_snapshot(args.restore)
@@ -668,7 +672,7 @@ def _restore(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         verify_resolution=not args.no_verify_resolution,
     )
-    print(json.dumps([asdict(r) for r in results], indent=2))
+    print(json.dumps([_result_json(r) for r in results], indent=2))
     return 1 if any(r.status in ("failed", "manual") for r in results) else 0
 
 

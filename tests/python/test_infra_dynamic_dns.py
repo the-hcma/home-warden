@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from app.infra_dynamic_dns import probe_dynamic_dns
+from app.dynamic_dns import FAMILIES_A, DynamicDnsConfig, NameOptions
+from app.infra_dynamic_dns import _peer, probe_dynamic_dns
 
 NOW = datetime.datetime(2026, 12, 16, 20, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
 PEER_V6 = "2001:db8:0:1:ce48:3aff:fe09:efa5"
@@ -274,8 +275,12 @@ def test_stale_check_keeps_record_rows_as_skips(tmp_path: Path) -> None:
     assert {r.address for r in results if r.status == "skip"} == {
         "ny.example.com A",
         "ny.example.com AAAA",
+        "ny.example.com flap",
+        "ny.example.com peer",
         "vpn.example.com A",
         "vpn.example.com AAAA",
+        "vpn.example.com flap",
+        "vpn.example.com peer",
         "drift clock",
     }
 
@@ -539,7 +544,7 @@ def test_a_run_that_failed_before_any_name_does_not_add_a_configuration_alert(tm
     assert next(r for r in results if r.address == "configuration").status == "skip"
 
 
-def test_a_disabled_job_with_a_corrupt_state_file_is_skipped(tmp_path: Path) -> None:
+def test_a_disabled_job_with_a_corrupt_state_file_fails(tmp_path: Path) -> None:
     bad = tmp_path / "state.json"
     bad.write_text("{not json", encoding="utf-8")
     results = probe_dynamic_dns(
@@ -549,7 +554,129 @@ def test_a_disabled_job_with_a_corrupt_state_file_is_skipped(tmp_path: Path) -> 
         state_path=bad,
         config_path=_config(tmp_path, enabled=False),
     )
-    assert _failures(results) == []
+    assert [r.address for r in results if r.status == "fail"] == ["configuration"]
+    assert "unreadable" in _failures(results)[0]
+
+
+def test_a_job_switched_off_after_it_ran_fails(tmp_path: Path) -> None:
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["adopted"] = True
+    state["enabled"] = False
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW,
+        resolver=_answers(GOOD),
+        drift_path=tmp_path / "d",
+        state_path=path,
+        config_path=_config(tmp_path, enabled=False),
+    )
+    assert [r.address for r in results if r.status == "fail"] == ["configuration"]
+    assert "switched off after it had been running" in _failures(results)[0]
+
+
+def test_repeated_changes_fail_the_flap_check(tmp_path: Path) -> None:
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["changes"] = [_iso(age) for age in (100, 200, 300, 400, 500)]
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=_config(tmp_path)
+    )
+    flap = next(r for r in results if r.address == "ny.example.com flap")
+    assert flap.status == "fail"
+    assert "5 record changes" in flap.detail
+    assert next(r for r in results if r.address == "vpn.example.com flap").status == "ok"
+
+
+def test_a_single_recent_change_does_not_flap(tmp_path: Path) -> None:
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["changes"] = [_iso(120)]
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=_config(tmp_path)
+    )
+    assert next(r for r in results if r.address == "ny.example.com flap").status == "ok"
+
+
+def test_a_peer_silent_past_the_limit_fails(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8") + '\n[dynamic_dns.records."ny.example.com"]\nipv6_peer = "192.0.2.32"\n',
+        encoding="utf-8",
+    )
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["peer_checked"] = True
+    state["names"][0]["peer_silent"] = True
+    state["names"][0]["peer_silent_since"] = _iso(2 * 3600)
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
+    )
+    peer = next(r for r in results if r.address == "ny.example.com peer")
+    assert peer.status == "fail"
+    assert "silent" in peer.detail
+
+
+def test_a_changed_peer_skips_until_the_next_probe(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8") + '\n[dynamic_dns.records."ny.example.com"]\nipv6_peer = "192.0.2.32"\n',
+        encoding="utf-8",
+    )
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["peer_checked"] = True
+    state["names"][0]["peer_key"] = "192.0.2.99:4096"
+    state["names"][0]["peer_silent"] = True
+    state["names"][0]["peer_silent_since"] = _iso(2 * 3600)
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
+    )
+    peer = next(r for r in results if r.address == "ny.example.com peer")
+    assert peer.status == "skip"
+    assert "configured peer changed" in peer.detail
+
+
+def test_a_short_peer_silence_is_not_a_finding(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8") + '\n[dynamic_dns.records."ny.example.com"]\nipv6_peer = "192.0.2.32"\n',
+        encoding="utf-8",
+    )
+    state = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    state["names"][0]["peer_checked"] = True
+    state["names"][0]["peer_silent"] = True
+    state["names"][0]["peer_silent_since"] = _iso(600)
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    results = probe_dynamic_dns(
+        now=NOW, resolver=_answers(GOOD), drift_path=tmp_path / "d", state_path=path, config_path=config
+    )
+    assert next(r for r in results if r.address == "ny.example.com peer").status == "ok"
+
+
+def test_a_peer_is_not_judged_when_current_settings_publish_no_peer_aaaa() -> None:
+    silent_since = _iso(2 * 3600)
+    ipv6_off = DynamicDnsConfig(
+        enabled=True,
+        ipv6=False,
+        names=("ny.example.com",),
+        records=(NameOptions(name="ny.example.com", ipv6_peer="192.0.2.32"),),
+    )
+    a_only = DynamicDnsConfig(
+        enabled=True,
+        ipv6=True,
+        names=("ny.example.com",),
+        records=(NameOptions(families=FAMILIES_A, name="ny.example.com", ipv6_peer="192.0.2.32"),),
+    )
+    for config in (ipv6_off, a_only):
+        peer = _peer(config, "ny.example.com", True, True, silent_since, NOW, "192.0.2.32:0")
+        assert peer.status == "skip"
+        assert "does not publish a peer AAAA" in peer.detail
 
 
 def test_current_settings_beat_a_previous_aaaa_result(tmp_path: Path) -> None:

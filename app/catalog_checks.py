@@ -90,6 +90,8 @@ class SyncResult:
     # | "manual" (a restore left something for a human, #190)
     status: str
     detail: str
+    # True once Cloudflare accepted a write in this call, including a write whose read-back later failed.
+    wrote: bool = False
 
 
 def load_catalog(path: Path) -> dict:
@@ -128,6 +130,8 @@ def load_catalog(path: Path) -> dict:
             if service_name in seen_names:
                 raise ValueError(f"{path}: services[{i}].name {service_name!r} is used by an earlier service")
             seen_names.add(service_name)
+        if "report_vhost" in entry:
+            raise ValueError(f"{path}: services[{i}] must not set report_vhost")
         upstream = entry.get("upstream")
         if upstream is not None and not isinstance(upstream, dict):
             raise ValueError(f"{path}: services[{i}].upstream must be an object, got {type(upstream).__name__}")

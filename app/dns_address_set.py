@@ -244,23 +244,27 @@ def sync_dns_address_set(
             data = {"type": record_type, "name": domain, "content": address, **body_extra}
             _cf_request(url, cf_headers, timeout, 1, method="POST", data=data)  # one attempt: a POST is not idempotent
     except Exception as e:
-        return SyncResult(name, "failed", f"Cloudflare write failed part way ({'; '.join(steps)}): {e}")
+        return SyncResult(name, "failed", f"Cloudflare write failed part way ({'; '.join(steps)}): {e}", wrote=True)
 
     try:
         confirm = _cf_request(rec_url, cf_headers, timeout, max_retries)
     except Exception as e:
-        return SyncResult(name, "failed", f"write accepted but read-back failed: {e}")
+        return SyncResult(name, "failed", f"write accepted but read-back failed: {e}", wrote=True)
     if _truncated(confirm):
         return SyncResult(
             name,
             "failed",
             f"write accepted but the listing for {domain} may now be incomplete ({_PER_PAGE} records or more)",
+            wrote=True,
         )
     present = sorted(str(r.get("content")) for r in (confirm.get("result") or []) if r.get("type") == record_type)
     absent = [address for address in wanted if address not in present]
     if absent:
         return SyncResult(
-            name, "failed", f"write accepted but {record_type}={', '.join(absent)} not found on read-back"
+            name,
+            "failed",
+            f"write accepted but {record_type}={', '.join(absent)} not found on read-back",
+            wrote=True,
         )
     if not allow_extra and present != sorted(wanted):
         # An unwanted or duplicate record still published would keep traffic reaching the old host.
@@ -268,6 +272,7 @@ def sync_dns_address_set(
             name,
             "failed",
             f"write accepted but read-back shows {record_type} {', '.join(present)}, not exactly {', '.join(wanted)}",
+            wrote=True,
         )
     wrong_fields = [
         str(r.get("content"))
@@ -281,6 +286,7 @@ def sync_dns_address_set(
             name,
             "failed",
             f"write accepted but the read-back shows a different proxied flag or TTL on {', '.join(wrong_fields)}",
+            wrote=True,
         )
 
     # A record left in place for a human (restore mode) that is still proxied makes Cloudflare answer with its own
@@ -312,14 +318,20 @@ def sync_dns_address_set(
                     f"write accepted and read back but {nameservers[0]} answers {answers}, {problem} "
                     f"(checked {attempts} time(s)); the API has the records, so the nameserver may only be slow: "
                     f"ask it again with `dig +short {domain} {record_type} @{nameservers[0]}`",
+                    wrote=True,
                 )
 
     verb = "updated" if (moves or retag) else "created"
     if leftover:
         return SyncResult(
-            name, "manual", f"{verb} {record_type} {domain} -> {', '.join(wanted)}{left_note}: delete by hand"
+            name,
+            "manual",
+            f"{verb} {record_type} {domain} -> {', '.join(wanted)}{left_note}: delete by hand",
+            wrote=True,
         )
-    return SyncResult(name, verb, f"{verb} {record_type} {domain} -> {', '.join(wanted)} in zone {zone_name}")
+    return SyncResult(
+        name, verb, f"{verb} {record_type} {domain} -> {', '.join(wanted)} in zone {zone_name}", wrote=True
+    )
 
 
 _PER_PAGE = 100

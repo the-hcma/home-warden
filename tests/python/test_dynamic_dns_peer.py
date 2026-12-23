@@ -157,7 +157,7 @@ def test_a_peer_mac_builds_the_address_in_each_stable_prefix_and_the_first_answe
         return address == OTHER_PEER_V6
 
     result = resolve_peer_ipv6(MAC, prefixes=(OTHER_PREFIX, PREFIX), timeout=1, probe=probe)
-    assert result == PeerResult(OTHER_PEER_V6, "")
+    assert result == PeerResult(OTHER_PEER_V6, "", probed=True)
     assert asked == [PEER_V6, OTHER_PEER_V6]
 
 
@@ -166,7 +166,7 @@ def test_a_peer_ipv4_is_resolved_to_its_mac_from_the_neighbor_table(tmp_path: Pa
     result = resolve_peer_ipv6(
         PEER_IPV4, prefixes=(PREFIX,), timeout=1, arp_path=arp, probe=lambda _a, _t: True, nudge=lambda _a: None
     )
-    assert result == PeerResult(PEER_V6, "")
+    assert result == PeerResult(PEER_V6, "", probed=True)
 
 
 def test_an_incomplete_neighbor_entry_is_nudged_and_read_again(tmp_path: Path) -> None:
@@ -1225,7 +1225,7 @@ def test_one_address_failing_to_probe_does_not_stop_the_search_for_another(tmp_p
         return True
 
     found = resolve_peer_ipv6(MAC, prefixes=(PREFIX, OTHER_PREFIX), timeout=1, probe=probe)
-    assert found == PeerResult(OTHER_PEER_V6, "")
+    assert found == PeerResult(OTHER_PEER_V6, "", probed=True)
 
     def all_fail(address: str, _timeout: float) -> bool:
         raise PeerProbeError(f"no route to {address}")

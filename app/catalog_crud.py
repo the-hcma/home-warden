@@ -292,12 +292,15 @@ def validate_service(service: dict) -> dict:
         raise CatalogValidationError(f"service entry must be an object, got {type(service).__name__}")
 
     candidate = copy.deepcopy(service)
+    if "report_vhost" in candidate:
+        raise CatalogValidationError("field 'report_vhost' is set only on the generated web UI vhost")
     candidate["kind"] = _required_string(candidate, "kind")
     candidate["name"] = _required_string(candidate, "name")
     candidate["server_name"] = _required_string(candidate, "server_name")
     kind = candidate["kind"]
     name = candidate["name"]
 
+    _optional_bool(candidate, "forward_client_cert")
     _optional_bool(candidate, "forward_client_ip")
     _optional_bool(candidate, "forward_host_header")
     _optional_bool(candidate, "gzip")
@@ -315,6 +318,8 @@ def validate_service(service: dict) -> dict:
         raise CatalogValidationError(f"service {name!r} {problem}")
     if candidate.get("health") is not None and kind != "proxy":
         raise CatalogValidationError(f"service {name!r} field 'health' is only valid for kind 'proxy'")
+    if candidate.get("forward_client_cert") and kind != "proxy":
+        raise CatalogValidationError(f"service {name!r} field 'forward_client_cert' is only valid for kind 'proxy'")
 
     if kind == "proxy":
         _validate_proxy_service(candidate, name)

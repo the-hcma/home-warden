@@ -39,6 +39,12 @@ LOCK_WAIT_SECONDS = 5.0
 MAX_RECEIVED_AT = 1e11
 # A stored report this far ahead of a new one was stamped by a clock that has since been corrected: it is replaced.
 CLOCK_STEP_SECONDS = 300.0
+# A stamp this far ahead of now is treated as a bad clock, not as fresh.
+FUTURE_SKEW_SEC = 300.0
+
+CLIENT_DN_HEADER = "x-ssl-client-dn"
+CLIENT_VERIFY_HEADER = "x-ssl-client-verify"
+LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
 
 _HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _CHECK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@=+-]*")
@@ -83,6 +89,19 @@ def host_from_client_dn(dn: str | None) -> str | None:
         return None
     match = _CERT_CN.fullmatch(common_names[0])
     return match.group(1) if match else None
+
+
+def identity_from_proxy(*, dn: str | None, peer: str | None, verify: str | None) -> str | None:
+    """The reporting host, only when the TCP peer is loopback and nginx said the client certificate verified.
+
+    A client can send the same headers. The backend is loopback-only and nginx overwrites both headers, so a request
+    that did not come through that proxy, or whose certificate did not verify, names nobody.
+    """
+    if peer not in LOOPBACK_PEERS:
+        return None
+    if (verify or "").strip().upper() != "SUCCESS":
+        return None
+    return host_from_client_dn(dn)
 
 
 def load_reports(directory: Path) -> tuple[dict[str, Report], dict[str, str]]:

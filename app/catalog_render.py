@@ -46,6 +46,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.catalog_report_vhost import WARDENETTE_PROXY_TOKEN_INCLUDE, forwards_report_token, report_sni_pattern
+
 DEFAULT_CLIENT_MAX_BODY_SIZE = "10m"
 DEFAULT_SSL_PROTOCOLS = "TLSv1.2 TLSv1.3"
 
@@ -388,10 +390,34 @@ def _escape_map_pattern(value: str) -> str:
 
 def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
     del ctx  # unused for now; kept for a consistent per-kind signature
-    directives = [_directive("proxy_pass", args=[_upstream_url(service["upstream"])])]
+    directives: list[dict] = []
+    if service.get("forward_client_cert") is True:
+        # $ssl_client_verify is the TLS handshake. DNS names ignore case, and $ssl_server_name keeps the client's.
+        directives.append(
+            _directive(
+                "if",
+                args=["$ssl_server_name", "!~*", report_sni_pattern(str(service["server_name"]))],
+                block=[_directive("return", args=["421"])],
+            )
+        )
+    directives.append(_directive("proxy_pass", args=[_upstream_url(service["upstream"])]))
 
     if service.get("forward_host_header"):
         directives.append(_directive("proxy_set_header", args=["Host", "$host"]))
+
+    # Clear a client-supplied hop token on every proxy vhost. Only the report backend checks this header.
+    directives.append(_directive("proxy_set_header", args=["X-Warden-Proxy-Token", ""]))
+    if service.get("forward_client_cert") is True:
+        # Overwrite anything the client sent. The backend trusts these only from loopback, and only on SUCCESS.
+        directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", "$ssl_client_verify"]))
+        directives.append(_directive("proxy_set_header", args=["X-SSL-Client-DN", "$ssl_client_s_dn"]))
+        if forwards_report_token(service):
+            # After the clear, so the host snippet can set the token. Other client-certificate vhosts do not get it.
+            directives.append(_directive("include", args=[WARDENETTE_PROXY_TOKEN_INCLUDE]))
+    else:
+        # The backend is loopback-only and would otherwise trust a client-supplied copy of these headers.
+        directives.append(_directive("proxy_set_header", args=["X-SSL-Client-Verify", ""]))
+        directives.append(_directive("proxy_set_header", args=["X-SSL-Client-DN", ""]))
 
     if service.get("forward_client_ip"):
         # $remote_addr is nginx's own TCP peer -- always the real client,

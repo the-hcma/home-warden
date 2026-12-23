@@ -33,7 +33,7 @@ import yaml
 
 from app.infra_probes import InfraResult
 from app.timefmt import format_timestamp
-from app.wardenette_report import Report, load_reports, valid_check_id, valid_host
+from app.wardenette_report import FUTURE_SKEW_SEC, Report, load_reports, valid_check_id, valid_host
 
 ROLE_WARDENETTE = "wardenette"
 # Rows that say the inventory behind the others is incomplete: while one fails, rows missing from a run may only be
@@ -41,7 +41,6 @@ ROLE_WARDENETTE = "wardenette"
 INVENTORY_ADDRESSES = ("declarations", "reports")
 LIST_SUFFIX = " checks.yml"
 DEFAULT_GRACE_SECONDS = 3600.0
-FUTURE_SKEW_SECONDS = 300.0
 STALE_INTERVALS = 3
 
 
@@ -200,7 +199,7 @@ def _reporting_row(
             return False, InfraResult(address, "declared, waiting for its first report", ROLE_WARDENETTE, "skip")
         return False, InfraResult(address, "declares checks but has never reported", ROLE_WARDENETTE, "fail")
     age = now - report.received_at
-    if age < -FUTURE_SKEW_SECONDS:
+    if age < -FUTURE_SKEW_SEC:
         return False, InfraResult(address, "the stored report is stamped in the future", ROLE_WARDENETTE, "fail")
     if age > STALE_INTERVALS * report.interval_seconds:
         return False, InfraResult(

@@ -138,6 +138,13 @@ def test_load_catalog_non_list_services_value(tmp_path: Path) -> None:
         load_catalog(path)
 
 
+def test_load_catalog_rejects_the_generated_report_vhost_marker(tmp_path: Path) -> None:
+    path = tmp_path / "services.json"
+    path.write_text('{"services": [{"name": "home-warden", "report_vhost": true}]}')
+    with pytest.raises(ValueError, match="report_vhost"):
+        load_catalog(path)
+
+
 def test_load_catalog_ok(tmp_path: Path) -> None:
     path = tmp_path / "services.json"
     path.write_text('{"services": [{"name": "svc"}]}')
