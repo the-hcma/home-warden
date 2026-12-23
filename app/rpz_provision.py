@@ -669,17 +669,23 @@ def _command_problem(config: Config, system: System, uid: int, groups: set[int])
     if not name:
         return ""
     candidates = [Path(name)] if "/" in name else [Path(d) / name for d in os.environ.get("PATH", "").split(":") if d]
+    problem = ""
     for path in candidates:
         try:
             st = system.stat(path)
         except OSError:
             continue
-        if stat.S_ISREG(st.st_mode) and not _allows(
-            st, uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR
-        ):
-            return f"{path} is not executable for {config.user}"
-        return ""
-    return ""
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if _allows(st, uid, groups, group_bit=stat.S_IXGRP, other_bit=stat.S_IXOTH, owner_bit=stat.S_IXUSR):
+            return (
+                ""  # a later PATH entry is only a fallback when this one cannot be executed, so stop at a runnable one
+            )
+        if st.st_mode & 0o111 and not problem:
+            # Some execute bit is set, just not for the fetcher: a command kept for root. A file with none is a broken
+            # install, which running it reports as a failure.
+            problem = f"{path} is not executable for {config.user}"
+    return problem
 
 
 def _conf_settings(text: str) -> dict[str, str]:

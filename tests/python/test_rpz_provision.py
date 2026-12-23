@@ -1427,6 +1427,29 @@ def test_a_host_reload_command_that_is_missing_or_unrunnable_is_not_hidden_by_th
     assert result.status == STATUS_FAIL and "chroot" not in result.detail
 
 
+def test_only_a_command_kept_for_root_is_skipped_and_a_later_path_entry_still_counts(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    inner = host.system()
+    modes = {tmp_path / "old" / "rec_control": 0o700, tmp_path / "new" / "rec_control": 0o755, tmp_path / "x": 0o600}
+
+    def stat_modes(path: Path) -> os.stat_result:
+        if Path(path) in modes:
+            return os.stat_result((stat.S_IFREG | modes[Path(path)], 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        return inner.stat(path)
+
+    system = replace(inner, stat=stat_modes)
+    path = f"{tmp_path / 'old'}:{tmp_path / 'new'}"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", path)
+        assert _by_name(check(_config(tmp_path), system))[CHECK_SOCKET].status == STATUS_OK
+        patch.setenv("PATH", str(tmp_path / "old"))
+        assert _by_name(check(_config(tmp_path), system))[CHECK_SOCKET].status == STATUS_SKIP
+    # No execute bit at all is a broken install, not a root-only command: run it and report what happens.
+    broken = _config(tmp_path, rec_control=(str(tmp_path / "x"),))
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "Permission denied")
+    assert _by_name(check(broken, system))[CHECK_SOCKET].status == STATUS_FAIL
+
+
 def _by_name(results: list[Check]) -> dict[str, Check]:
     return {result.name: result for result in results}
 
