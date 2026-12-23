@@ -12,14 +12,15 @@ from unittest import mock
 import pytest
 
 from app.home_wardenette_cli import main
-from app.wardenette_checks import load_checks, run_checks
+from app.wardenette_checks import _file_fresh, load_checks
 
 
 def _run(tmp_path: Path, target: Path, extra: str = "", min_size: int = 0) -> str:
     checks = tmp_path / "checks.yml"
     head = f"checks:\n  - id: job\n    kind: file-fresh\n    path: {target}\n"
     checks.write_text(head + f"    max_age_sec: 60\n    min_size_bytes: {min_size}\n" + extra)
-    return run_checks(load_checks(checks))[0].status
+    # Straight to the check: run_checks would start a child Python process for a filesystem kind.
+    return _file_fresh(load_checks(checks)[0], time.time()).status
 
 
 def _exits(code: int) -> AbstractContextManager[object]:
@@ -93,3 +94,11 @@ def test_heartbeat_reports_a_signal_death_as_a_shell_does(tmp_path: Path) -> Non
     with _exits(-15):
         assert main(["--heartbeat", str(beat), "--", "/bin/job"]) == 143
     assert not beat.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs mkfifo")
+def test_heartbeat_on_a_fifo_without_a_reader_fails_instead_of_hanging(tmp_path: Path) -> None:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    with _exits(0):
+        assert main(["--heartbeat", str(fifo), "--", "/bin/job"]) == 2

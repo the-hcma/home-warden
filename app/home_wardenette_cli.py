@@ -27,8 +27,9 @@ def heartbeat(path: str, command: list[str]) -> int:
         code = 128 - code
     if code == 0:
         try:
-            with open(path, "a"):
-                os.utime(path)
+            # O_NONBLOCK: a FIFO without a reader fails (ENXIO, exit 2) instead of hanging the cron job.
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o644))
+            os.utime(path)
         except OSError as exc:
             print(f"ERROR: cannot write heartbeat {path}: {exc.strerror or type(exc).__name__}", flush=True)
             return 2
