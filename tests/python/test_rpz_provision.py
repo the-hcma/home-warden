@@ -1416,8 +1416,8 @@ def test_a_reload_command_the_fetcher_cannot_execute_is_a_skip_and_is_not_run(tm
             return os.stat_result((stat.S_IFREG | 0o700, 1, 1, 1, 0, 0, 0, 0, 0, 0))  # root's, owner-only
         return inner.stat(path)
 
-    config = _config(tmp_path, rec_control=(str(wrapper), "/usr/bin/rec_control"))
-    result = _by_name(check(config, replace(inner, stat=stat_wrapper)))[CHECK_SOCKET]
+    config = _config(tmp_path, rec_control=(str(wrapper), "/usr/bin/rec_control"), recursor_root=CHROOT)
+    result = _by_name(check(config, replace(_chroot_system(host), stat=stat_wrapper)))[CHECK_SOCKET]
     assert result.status == STATUS_SKIP and f"{wrapper} is not executable for rpz-fetch" in result.detail
     assert host.runs == []
 
@@ -1439,17 +1439,48 @@ def test_only_a_command_kept_for_root_is_skipped_and_a_later_path_entry_still_co
             return os.stat_result((stat.S_IFREG | modes[Path(path)], 1, 1, 1, 0, 0, 0, 0, 0, 0))
         return inner.stat(path)
 
-    system = replace(inner, stat=stat_modes)
+    system = replace(_chroot_system(host), stat=stat_modes)
     path = f"{tmp_path / 'old'}:{tmp_path / 'new'}"
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PATH", path)
-        assert _by_name(check(_config(tmp_path), system))[CHECK_SOCKET].status == STATUS_OK
+        assert _by_name(check(_config(tmp_path, recursor_root=CHROOT), system))[CHECK_SOCKET].status == STATUS_OK
         patch.setenv("PATH", str(tmp_path / "old"))
-        assert _by_name(check(_config(tmp_path), system))[CHECK_SOCKET].status == STATUS_SKIP
-    # No execute bit at all is a broken install, not a root-only command: run it and report what happens.
-    broken = _config(tmp_path, rec_control=(str(tmp_path / "x"),))
+        assert _by_name(check(_config(tmp_path, recursor_root=CHROOT), system))[CHECK_SOCKET].status == STATUS_SKIP
+    # No execute bit at all is a broken install, not a root-only command: it is run, and its own error is shown.
+    broken = _config(tmp_path, rec_control=(str(tmp_path / "x"),), recursor_root=CHROOT)
     host.rec_control = subprocess.CompletedProcess([], 1, "", "Permission denied")
-    assert _by_name(check(broken, system))[CHECK_SOCKET].status == STATUS_FAIL
+    ran = _by_name(check(broken, system))[CHECK_SOCKET]
+    assert "not executable" not in ran.detail and "Permission denied" in ran.detail
+
+
+def test_a_chroot_root_and_the_directories_above_it_are_not_on_the_recursors_path(tmp_path: Path) -> None:
+    host = Host(strict=(tmp_path,))
+    root = tmp_path / "chroot"
+    (root / "rpz").mkdir(parents=True)
+    tmp_path.chmod(0o700)  # the host directories above the chroot root: the chrooted recursor never passes through them
+    config = replace(_config(tmp_path), rpz_dir=root / "rpz", recursor_root=root)
+    (root / "etc").mkdir()
+    (root / "etc" / "passwd").write_text(CHROOT_PASSWD)
+    (root / "etc" / "group").write_text(CHROOT_GROUP)
+    (root / "rpz").chmod(0o755)
+    _write_zone(config, mode=0o644)
+    try:
+        system = replace(host.system(), read_text=Path.read_text)
+        assert _by_name(check(config, system))[CHECK_ZONE_FILES].status == STATUS_OK
+        assert _by_name(check(replace(config, recursor_root=None), host.system()))[CHECK_ZONE_FILES].status != STATUS_OK
+    finally:
+        tmp_path.chmod(0o755)
+
+
+def test_account_files_that_are_not_text_are_reported_not_a_traceback(tmp_path: Path) -> None:
+    host = Host()
+    config = _config(tmp_path, recursor_root=CHROOT)
+
+    def binary(path: Path) -> str:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    result = _by_name(check(config, replace(host.system(), read_text=binary)))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and f"cannot read {CHROOT}/etc/passwd" in result.detail
 
 
 def _by_name(results: list[Check]) -> dict[str, Check]:

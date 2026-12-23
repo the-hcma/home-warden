@@ -29,8 +29,8 @@ Configuration (a command-line option, else the environment, else the default; th
   accounts, because the same name or number is usually a different account there. The control socket is also inside
   the chroot and `rec_control` is reachable only through a wrapper that needs root, so a failed control-socket check
   is reported as `SKIP` with that reason, not as `FIX` or `FAIL`: that layout cannot be made unprivileged by a setting.
-  Likewise, on any host, a reload command with execute bits set but none for the fetcher (a command kept for root) is a
-  `SKIP` and is not run; a missing command, or a file with no execute bit at all, stays a `FAIL`.
+  Likewise a reload command with execute bits set but none for the fetcher (a command kept for root) is a `SKIP` and is
+  not run; a missing command, or a file with no execute bit at all, stays a `FAIL`. On a host recursor neither applies.
   The honest options are to keep the fetchers on root, or to give an unprivileged fetcher one narrow sudoers rule for
   the fixed reload command (thehcma/home-warden#395); that is a decision for the operator, not for this check.
 - `RPZ_DIR` — the RPZ directory (default: the directory of `RPZ_ADS_PATH` / `RPZ_TIF_PATH`, which must then agree, else
@@ -541,7 +541,7 @@ def _check_socket(config: Config, system: System) -> Check:
         argv.append(f"--socket-dir={config.socket_dir}")
     argv.append("ping")
     groups = system.getgrouplist(config.user, user.pw_gid)
-    blocked = _command_problem(config, system, user.pw_uid, set(groups))
+    blocked = _command_problem(config, system, user.pw_uid, set(groups)) if config.recursor_root is not None else ""
     if blocked:
         return Check(
             CHECK_SOCKET,
@@ -565,9 +565,9 @@ def _check_socket(config: Config, system: System) -> Check:
             CHECK_SOCKET,
             STATUS_SKIP,
             f"the recursor runs in the chroot {config.recursor_root}: its control socket is inside it and reachable "
-            f"only through a command that needs root, so no socket group or mode lets {config.user} use it "
-            f"(rec_control ping as {config.user} failed: {reason}); keep the fetchers on root or give them one "
-            "narrow sudoers rule for the fixed reload command",
+            f"only through a command that needs root, so a socket group or mode does not help {config.user} "
+            f"(rec_control ping as {config.user} failed: {reason}; if that is a wrong command or RPZ_SOCKET_DIR, fix "
+            "it; otherwise keep the fetchers on root or give them one narrow sudoers rule for the fixed reload command)",
         )
     # --apply-recursor-config changes socket-group and socket-mode only: it cannot repair a wrong socket directory.
     repairable = (
@@ -640,7 +640,7 @@ def _chroot_account(config: Config, system: System) -> _Account | None:
     try:
         passwd = system.read_text(root / "etc" / "passwd").splitlines()
         group = system.read_text(root / "etc" / "group").splitlines()
-    except OSError:
+    except (OSError, ValueError):  # unreadable, or not text (UnicodeDecodeError is a ValueError)
         return None
     wanted = config.recursor_user
     found: tuple[str, int, int] | None = None
@@ -1079,10 +1079,8 @@ def _unknown_recursor(config: Config, system: System) -> str:
     for name in ("passwd", "group"):
         try:
             system.read_text(root / "etc" / name)
-        except OSError as exc:
-            return (
-                f"cannot read {root}/etc/{name} to look up recursor user {config.recursor_user} ({exc.strerror or exc})"
-            )
+        except (OSError, ValueError) as exc:
+            return f"cannot read {root}/etc/{name} to look up recursor user {config.recursor_user} ({getattr(exc, 'strerror', None) or exc})"
     return f"recursor user {config.recursor_user} does not exist in {root}/etc/passwd"
 
 
@@ -1130,9 +1128,12 @@ def _zone_view(config: Config, system: System, recursor: Any) -> _ZoneView | Non
     # of it, and the fully resolved path is the one it ends up in: all of them must be searchable.
     hops = _route_directories(config.rpz_dir.absolute(), system)
     resolved = _resolve(config.rpz_dir)
+    root = _resolve(config.recursor_root) if config.recursor_root is not None else None
     for directory in [*(hops or []), *reversed(resolved.parents), resolved]:
         if directory in seen:
             continue
+        if root is not None and root not in directory.parents:
+            continue  # the chroot root and everything above it are not on the recursor's path: it starts inside it
         seen.add(directory)
         try:
             st = system.stat(directory)
