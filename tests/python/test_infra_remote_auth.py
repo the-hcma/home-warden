@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import http.server
+import socket
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -238,3 +239,88 @@ def test_the_offline_validator_still_rejects_a_login_in_the_url(tmp_path: Path) 
     [result] = _check(tmp_path, entry)
     assert result.status == "fail"
     assert "hunter2" not in result.detail
+
+
+def _endpoints(*ports: int) -> list[tuple]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)) for port in ports]
+
+
+def test_a_name_is_resolved_once_and_the_device_gets_the_declared_host(tmp_path: Path) -> None:
+    hosts: list[str | None] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - the http.server API
+            hosts.append(self.headers.get("Host"))
+            self.send_response(200 if self.headers.get("Authorization") == GOOD else 401)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=_endpoints(server.server_port)) as lookup:
+            result = probe_http(
+                id="http:device",
+                url=f"http://device.example.com:{server.server_port}/ok",
+                expect_status=200,
+                cert_days=None,
+                timeout=2.0,
+                auth_file=_credential(tmp_path),
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.status == "ok"
+    assert hosts == [f"device.example.com:{server.server_port}"]
+    assert lookup.call_count == 1
+
+
+def test_the_next_checked_address_is_tried_when_the_first_refuses(tmp_path: Path, device: _Device) -> None:
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    refused_port = closed.getsockname()[1]
+    closed.close()
+    with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=_endpoints(refused_port, device.port)):
+        result = probe_http(
+            id="http:device",
+            url=f"http://device.example.com:{device.port}/ok",
+            expect_status=200,
+            cert_days=None,
+            timeout=2.0,
+            auth_file=_credential(tmp_path),
+        )
+    assert result.status == "ok"
+    assert device.seen == [GOOD]
+
+
+def test_the_login_is_sent_over_https_too(tmp_path: Path) -> None:
+    sent: list[dict] = []
+
+    class Connection:
+        sock = None
+
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def request(self, method, path, headers) -> None:
+            sent.append(headers)
+
+        def getresponse(self):
+            return type("Response", (), {"status": 200, "getheader": lambda self, name: None})()
+
+        def close(self) -> None:
+            pass
+
+    with patch("app.infra_remote.http.client.HTTPSConnection", Connection):
+        result = probe_http(
+            id="http:device",
+            url="https://device.example.com/ok",
+            expect_status=200,
+            cert_days=None,
+            timeout=2.0,
+            auth_file=_credential(tmp_path),
+        )
+    assert result.status == "ok"
+    assert [headers["Authorization"] for headers in sent] == [GOOD]

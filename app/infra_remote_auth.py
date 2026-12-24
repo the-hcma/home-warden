@@ -11,6 +11,7 @@ and this module refuses to send it over plain http unless every address of the h
 from __future__ import annotations
 
 import base64
+import http.client
 import ipaddress
 import os
 import socket
@@ -63,16 +64,41 @@ def basic_header(path: str) -> str:
     return "Basic " + base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
-def private_address(host: str, port: int) -> str:
-    """One address of `host` to connect to, when every address it resolves to is private, loopback or link-local."""
+def private_endpoints(host: str, port: int) -> list[tuple]:
+    """Every `getaddrinfo` result for `host`, when all of them are private, loopback or link-local; else an error.
+
+    The results keep their socket addresses whole (an IPv6 link-local one carries its scope), and `PrivateConnection`
+    connects to exactly these, so the name is resolved once and the connection goes where the check looked."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError) as exc:
         raise CredentialError(f"{host} cannot be resolved ({type(exc).__name__})") from exc
-    addresses = [str(info[4][0]).split("%", 1)[0] for info in infos]
-    if not addresses or not all(_is_private(address) for address in addresses):
+    if not infos or not all(_is_private(str(info[4][0])) for info in infos):
         raise CredentialError(f"{host} is not a private address, so the login is not sent over http")
-    return addresses[0]
+    return list(infos)
+
+
+class PrivateConnection(http.client.HTTPConnection):
+    """A plain http connection that tries only the already checked addresses, in order, until one accepts."""
+
+    def __init__(self, host: str, port: int, timeout: float, endpoints: list[tuple]) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._endpoints = endpoints
+
+    def connect(self) -> None:
+        last: OSError | None = None
+        for family, socktype, proto, _canonical, sockaddr in self._endpoints:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.settimeout(self.timeout)
+                sock.connect(sockaddr)
+            except OSError as exc:
+                last = exc
+                sock.close()
+                continue
+            self.sock = sock
+            return
+        raise last or OSError("no address to connect to")
 
 
 def validate_auth(auth: object, scheme: str, hostname: str) -> str | None:

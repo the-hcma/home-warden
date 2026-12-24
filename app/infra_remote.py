@@ -51,7 +51,7 @@ import yaml
 from app.catalog_checks import DIG_UNAVAILABLE, _resolve_via_authoritative_ns, _unverified
 from app.infra_agreement import AgreementResult
 from app.infra_probes import InfraResult
-from app.infra_remote_auth import CredentialError, basic_header, private_address, validate_auth
+from app.infra_remote_auth import CredentialError, PrivateConnection, basic_header, private_endpoints, validate_auth
 
 CHECK_PROBES = "probes-valid"
 DEFAULT_CERT_DAYS = 14
@@ -481,7 +481,9 @@ def _fetch(
     final status, the final URL and, for https, the verified certificate of the very connection that answered.
 
     `authorization` is sent on every hop, and every hop has passed the same-host, same-service test below, so it never
-    reaches another host. Over plain http it is sent only to a private address, connected to by that address."""
+    reaches another host. Over plain http it is sent only when every address of the host is private, and the
+    connection goes to those addresses.
+    """
     for _hop in range(MAX_REDIRECTS + 1):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -493,18 +495,17 @@ def _fetch(
                 parts.hostname, port, timeout=timeout, context=ssl.create_default_context()
             )
         else:
-            target_host = parts.hostname
-            if authorization is not None:
+            if authorization is None:
+                connection = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
+            else:
                 try:
-                    target_host = private_address(parts.hostname, port)
+                    endpoints = private_endpoints(parts.hostname, port)
                 except CredentialError as exc:
                     raise _FetchError(str(exc)) from exc
-            connection = http.client.HTTPConnection(target_host, port, timeout=timeout)
+                connection = PrivateConnection(parts.hostname, port, timeout, endpoints)
         headers = {"User-Agent": "home-warden-infra-probe"}
         if authorization is not None:
             headers["Authorization"] = authorization
-            if parts.scheme == "http":
-                headers["Host"] = parts.netloc.rsplit("@", 1)[-1]
         try:
             connection.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), headers=headers)
             # Read the certificate before the response: a `Connection: close` response drops the socket from the
