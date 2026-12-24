@@ -51,7 +51,15 @@ import yaml
 from app.catalog_checks import DIG_UNAVAILABLE, _resolve_via_authoritative_ns, _unverified
 from app.infra_agreement import AgreementResult
 from app.infra_probes import InfraResult
-from app.infra_remote_auth import CredentialError, PrivateConnection, basic_header, private_endpoints, validate_auth
+from app.infra_remote_auth import (
+    CredentialError,
+    PrivateConnection,
+    basic_header,
+    private_endpoints,
+    read_login,
+    validate_auth,
+)
+from app.infra_remote_digest import DigestError, answer, parse_challenge
 
 CHECK_PROBES = "probes-valid"
 DEFAULT_CERT_DAYS = 14
@@ -130,21 +138,26 @@ def probe_http(
     timeout: float,
     now: float | None = None,
     auth_file: str | None = None,
+    auth_scheme: str = "basic",
 ) -> InfraResult:
     shown = _shown(url)
     authorization = None
+    digest_login = None
     if auth_file is not None:
         try:
-            authorization = basic_header(auth_file)
+            if auth_scheme == "digest":
+                digest_login = read_login(auth_file)
+            else:
+                authorization = basic_header(auth_file)
         except CredentialError as exc:
             return InfraResult(id, f"{shown}: credential file {auth_file} {exc}", ROLE_REMOTE, "fail")
     started = time.monotonic()
     try:
-        status, final_url, cert = _fetch(url, expect_status, timeout, authorization)
+        status, final_url, cert = _fetch(url, expect_status, timeout, authorization, digest_login)
     except _FetchError as exc:
         return InfraResult(id, f"{shown}: {exc}", ROLE_REMOTE, "fail")
     elapsed = time.monotonic() - started
-    if authorization and status in (401, 403):
+    if auth_file and status in (401, 403):
         # A refused login is never a pass, whatever status the entry expects.
         return InfraResult(id, f"{shown} answered {status}; the login was refused", ROLE_REMOTE, "fail")
     if status != expect_status:
@@ -371,15 +384,23 @@ def _build_http(probe_id: str, entry: dict, timeout: float):
     if days is not None and (isinstance(days, bool) or not isinstance(days, int) or days < 0):
         return "`cert_days` must be a number of days, or null to skip the certificate"
     auth_file = None
+    auth_scheme = "basic"
     if "auth" in entry:
         reason = validate_auth(entry["auth"], parts.scheme, parts.hostname)
         if reason is not None:
             return reason
         if status in (401, 403):
             return "`expect_status` cannot be 401 or 403 with `auth`: a refused login would pass"
-        auth_file = entry["auth"]["basic_file"]
+        auth_scheme = "digest" if "digest_file" in entry["auth"] else "basic"
+        auth_file = entry["auth"][f"{auth_scheme}_file"]
     return lambda: probe_http(
-        id=probe_id, url=str(url), expect_status=status, cert_days=days, timeout=timeout, auth_file=auth_file
+        id=probe_id,
+        url=str(url),
+        expect_status=status,
+        cert_days=days,
+        timeout=timeout,
+        auth_file=auth_file,
+        auth_scheme=auth_scheme,
     )
 
 
@@ -479,60 +500,82 @@ def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
 
 
 def _fetch(
-    url: str, expect_status: int, timeout: float, authorization: str | None = None
+    url: str,
+    expect_status: int,
+    timeout: float,
+    authorization: str | None = None,
+    digest_login: tuple[str, str] | None = None,
 ) -> tuple[int, str, dict | None]:
     """GET `url`, following redirects (at most `MAX_REDIRECTS`) unless the status is the one expected, and return the
     final status, the final URL and, for https, the verified certificate of the very connection that answered.
 
-    `authorization` is sent on every hop, and every hop has passed the same-host, same-service test below, so it never
-    reaches another host. Over plain http it is sent only when every address of the host is private, and the
-    connection goes to those addresses.
-    """
+    `authorization` (basic) is sent on every hop, and every hop has passed the same-host, same-service test below, so
+    it never reaches another host. With `digest_login` a hop is first asked without a credential, and a 401 with a
+    digest challenge is answered once on that same hop, with a hash and not the password. Over plain http a login is
+    sent only when every address of the host is private, and the connection goes to those addresses."""
+    credentialed = authorization is not None or digest_login is not None
     for _hop in range(MAX_REDIRECTS + 1):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise _FetchError("redirected to an address that is not http or https")
-        connection: http.client.HTTPConnection
         port = _effective_port(parts)  # explicit, because an IPv6 host with no port is misread by http.client
-        if parts.scheme == "https":
-            connection = http.client.HTTPSConnection(
-                parts.hostname, port, timeout=timeout, context=ssl.create_default_context()
-            )
-        else:
-            if authorization is None:
-                connection = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
-            else:
-                try:
-                    endpoints = private_endpoints(parts.hostname, port)
-                except CredentialError as exc:
-                    raise _FetchError(str(exc)) from exc
-                connection = PrivateConnection(parts.hostname, port, timeout, endpoints)
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         headers = {"User-Agent": "home-warden-infra-probe"}
         if authorization is not None:
             headers["Authorization"] = authorization
-        try:
-            connection.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), headers=headers)
-            # Read the certificate before the response: a `Connection: close` response drops the socket from the
-            # connection as soon as it is read.
-            sock = connection.sock
-            cert = sock.getpeercert() if parts.scheme == "https" and isinstance(sock, ssl.SSLSocket) else None
-            response = connection.getresponse()
-            status, location = response.status, response.getheader("Location")
-        except (OSError, http.client.HTTPException, ValueError) as exc:
-            raise _FetchError(_describe(exc)) from exc
-        finally:
-            connection.close()
+        status, location, cert, challenge = _request(parts, port, target, headers, timeout, credentialed)
+        if status == 401 and digest_login is not None:
+            parsed = parse_challenge(challenge)
+            if parsed is None:
+                raise _FetchError("answered 401 without a digest challenge")
+            try:
+                headers["Authorization"] = answer(digest_login[0], digest_login[1], "GET", target, parsed)
+            except DigestError as exc:
+                raise _FetchError(f"the device {exc}") from exc
+            status, location, cert, _challenge = _request(parts, port, target, headers, timeout, credentialed)
         if status in _REDIRECTS and location and status != expect_status:
-            target = urllib.parse.urljoin(url, location)
+            moved_to = urllib.parse.urljoin(url, location)
             # A redirect is followed only within the declared host, so an endpoint cannot send the probe to another
             # service the host can reach.
-            moved = urllib.parse.urlsplit(target)
+            moved = urllib.parse.urlsplit(moved_to)
             if (moved.hostname or "").lower() != (parts.hostname or "").lower() or not _same_service(parts, moved):
                 raise _FetchError("redirected to another host or port")
-            url = target
+            url = moved_to
             continue
         return status, url, cert
     raise _FetchError(f"more than {MAX_REDIRECTS} redirects")
+
+
+def _request(
+    parts: urllib.parse.SplitResult, port: int, target: str, headers: dict[str, str], timeout: float, credentialed: bool
+) -> tuple[int, str | None, dict | None, str | None]:
+    """One GET on a fresh connection: `(status, Location, certificate, WWW-Authenticate)`."""
+    assert parts.hostname is not None
+    connection: http.client.HTTPConnection
+    if parts.scheme == "https":
+        connection = http.client.HTTPSConnection(
+            parts.hostname, port, timeout=timeout, context=ssl.create_default_context()
+        )
+    elif not credentialed:
+        connection = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
+    else:
+        try:
+            endpoints = private_endpoints(parts.hostname, port)
+        except CredentialError as exc:
+            raise _FetchError(str(exc)) from exc
+        connection = PrivateConnection(parts.hostname, port, timeout, endpoints)
+    try:
+        connection.request("GET", target, headers=headers)
+        # Read the certificate before the response: a `Connection: close` response drops the socket from the
+        # connection as soon as it is read.
+        sock = connection.sock
+        cert = sock.getpeercert() if parts.scheme == "https" and isinstance(sock, ssl.SSLSocket) else None
+        response = connection.getresponse()
+        return response.status, response.getheader("Location"), cert, response.getheader("WWW-Authenticate")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise _FetchError(_describe(exc)) from exc
+    finally:
+        connection.close()
 
 
 def _is_ipv6(value: str) -> bool:

@@ -28,7 +28,13 @@ class CredentialError(Exception):
 
 
 def basic_header(path: str) -> str:
-    """The `Authorization` value for the credential file at `path`, or a `CredentialError` saying why not."""
+    """The HTTP basic `Authorization` value for the credential file at `path`, or a `CredentialError`."""
+    user, password = read_login(path)
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+
+
+def read_login(path: str) -> tuple[str, str]:
+    """`(user, password)` from the credential file at `path`, or a `CredentialError` saying why not."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(path, flags)
@@ -62,10 +68,10 @@ def basic_header(path: str) -> str:
         raise CredentialError("is empty")
     if "\n" in text or "\r" in text:
         raise CredentialError("must hold one line, user:password")
-    user, separator, _password = text.partition(":")
+    user, separator, password = text.partition(":")
     if not separator or not user:
         raise CredentialError("must hold one line, user:password")
-    return "Basic " + base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return user, password
 
 
 def private_endpoints(host: str, port: int) -> list[tuple]:
@@ -117,9 +123,10 @@ class PrivateConnection(http.client.HTTPConnection):
 
 def validate_auth(auth: object, scheme: str, hostname: str) -> str | None:
     """Why an `auth` setting is not acceptable, or None. Offline: nothing is read or resolved."""
-    if not isinstance(auth, dict) or set(auth) != {"basic_file"}:
-        return "`auth` must be a mapping with only `basic_file` (the credential is read from the probing host)"
-    path = auth["basic_file"]
+    if not isinstance(auth, dict) or len(auth) != 1 or not set(auth) <= {"basic_file", "digest_file"}:
+        return "`auth` must be a mapping with only `basic_file` or `digest_file` (the login stays on the probing host)"
+    (kind,) = auth
+    path = auth[kind]
     if (
         not isinstance(path, str)
         or not path
@@ -129,7 +136,7 @@ def validate_auth(auth: object, scheme: str, hostname: str) -> str | None:
         or os.path.normpath(path) != path
         or path.startswith("//")
     ):
-        return "`auth.basic_file` must be an absolute path in plain form (no `..`, `.`, doubled or trailing slash)"
+        return f"`auth.{kind}` must be an absolute path in plain form (no `..`, `.`, doubled or trailing slash)"
     if scheme == "http" and _is_literal(hostname) and not _is_private(hostname):
         return "a login is sent over http only to a private address, use https for this one"
     return None
