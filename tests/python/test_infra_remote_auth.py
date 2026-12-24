@@ -425,3 +425,15 @@ def test_the_login_goes_on_both_hops_of_an_upgrade_to_https_on_the_same_host(tmp
         )
     assert result.status == "ok"
     assert sent == [("http", GOOD), ("https", GOOD)]
+
+
+def test_a_declared_probe_reads_its_login_from_the_named_file(tmp_path: Path, device: _Device) -> None:
+    login = _credential(tmp_path)
+    path = tmp_path / "hosts" / "probe-host" / "home-warden" / "probes.yml"
+    path.parent.mkdir(parents=True)
+    entry = f'{{id: http:device, kind: http, url: "{device.url}/ok", cert_days: null, auth: {{basic_file: {login}}}}}'
+    path.write_text(f"probes:\n  - {entry}\n")
+    results = infra_remote.probe_remote(home_dir=tmp_path, timeout=2.0, host="probe-host")
+    assert [(r.address, r.status) for r in results] == [("probes.yml", "ok"), ("http:device", "ok")]
+    assert device.seen == [GOOD]
+    assert all(SECRET not in r.detail for r in results)
