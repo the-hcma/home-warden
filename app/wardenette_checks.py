@@ -31,7 +31,7 @@ _FILESYSTEM_KINDS = frozenset({"cert-file", "disk", "file-fresh", "raid-scrub"})
 _CHECK_KEYS = {
     "cert-file": frozenset({"days", "id", "kind", "path"}),
     "disk": frozenset({"id", "kind", "min_free_bytes", "min_free_percent", "path"}),
-    "file-fresh": frozenset({"glob", "id", "kind", "max_age_sec", "min_size_bytes", "path"}),
+    "file-fresh": frozenset({"glob", "id", "kind", "max_age_sec", "min_size_bytes", "path", "when_stale"}),
     "raid-scrub": frozenset({"id", "kind", "path"}),
     "unit": frozenset({"id", "kind", "max_age_sec", "scope", "unit"}),
     "units-failed": frozenset({"id", "ignore", "kind", "scope"}),
@@ -172,10 +172,10 @@ def _file_fresh(spec: CheckSpec, now: float) -> ReportedCheck:
         return ReportedCheck(spec.check_id, f"{target.name} is stamped more than five minutes in the future", "fail")
     age = now - stat.st_mtime
     detail = f"{target.name} is {int(age)}s old and {stat.st_size} bytes"
-    if age > max_age:
-        return ReportedCheck(spec.check_id, detail, "fail")
     if stat.st_size < min_size:
         return ReportedCheck(spec.check_id, detail, "fail")
+    if age > max_age:
+        return ReportedCheck(spec.check_id, detail, "skip" if spec.settings.get("when_stale") == "skip" else "fail")
     return ReportedCheck(spec.check_id, detail, "ok")
 
 
@@ -437,6 +437,8 @@ def _validate_settings(check_id: str, kind: str, settings: dict[str, object]) ->
             _text(settings, "path")
             _positive(settings, "max_age_sec")
             _bytes(settings, "min_size_bytes")
+            if "when_stale" in settings and settings["when_stale"] not in ("fail", "skip"):
+                raise ValueError("when_stale must be fail or skip")
             if "glob" in settings:
                 pattern = _text(settings, "glob")
                 if pattern.startswith("/") or ".." in Path(pattern).parts:
