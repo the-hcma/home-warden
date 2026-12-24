@@ -160,8 +160,8 @@ def test_a_path_that_nginx_would_read_as_a_regex_or_named_location_is_refused_by
     from app.catalog_public_paths import public_path_locations
 
     for bad in ("~^/", "@x", "/a b", "/a/../b", "//x", "/"):
-        service = {"name": "x", "public_paths": [bad], "upstream": {"host": "h", "port": 1}}
-        with pytest.raises(ValueError):
+        service = _service(public_paths=[bad])
+        with pytest.raises(ValueError, match="public_paths entry"):
             public_path_locations(service, None, lambda *a, **k: {}, lambda *a, **k: [])
 
 
