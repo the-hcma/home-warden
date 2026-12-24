@@ -48,7 +48,9 @@ def _render(tmp_path: Path, **overrides: object) -> str:
 
 def test_each_path_is_its_own_location_and_everything_else_is_404(tmp_path: Path) -> None:
     locations = _server_locations(_render(tmp_path), tmp_path)
-    assert [args for args, _ in locations] == [["=", "/ts2021"], ["=", "/key"], ["/derp/"], ["/"]]
+    assert [args for args, _ in locations] == [["=", "/ts2021"], ["=", "/key"], ["=", "/derp"], ["/derp/"], ["/"]]
+    slashless = dict((tuple(args), block) for args, block in locations)[("=", "/derp")]
+    assert [(d["directive"], d["args"]) for d in slashless] == [("return", ["404"])]
     catch_all = locations[-1][1]
     assert [d["directive"] for d in catch_all] == ["return"]
     assert catch_all[0]["args"] == ["404"]
@@ -56,7 +58,7 @@ def test_each_path_is_its_own_location_and_everything_else_is_404(tmp_path: Path
 
 def test_a_listed_location_proxies_without_rewriting_the_request_path(tmp_path: Path) -> None:
     locations = _server_locations(_render(tmp_path), tmp_path)
-    for args, block in locations[:-1]:
+    for args, block in [loc for loc in locations[:-1] if loc[0] != ["=", "/derp"]]:
         by_name = {d["directive"]: d["args"] for d in block}
         assert by_name["proxy_pass"] == ["http://127.0.0.1:8080"], args
         assert by_name["proxy_http_version"] == ["1.1"]
@@ -65,7 +67,9 @@ def test_a_listed_location_proxies_without_rewriting_the_request_path(tmp_path: 
 
 
 def test_the_token_header_is_still_cleared_in_every_listed_location(tmp_path: Path) -> None:
-    for _, block in _server_locations(_render(tmp_path), tmp_path)[:-1]:
+    for args, block in _server_locations(_render(tmp_path), tmp_path)[:-1]:
+        if args == ["=", "/derp"]:
+            continue
         cleared = [d["args"] for d in block if d["directive"] == "proxy_set_header"]
         assert ["X-Warden-Proxy-Token", ""] in cleared
 
@@ -121,3 +125,22 @@ def test_public_paths_need_a_proxy_service_and_a_plain_upstream_path() -> None:
 
 def test_a_valid_entry_passes_validation() -> None:
     assert validate_service(_service())["public_paths"] == ["/ts2021", "/key", "/derp/"]
+
+
+@pytest.mark.parametrize("paths", [[], None])
+def test_the_renderer_refuses_an_empty_list_instead_of_exposing_the_whole_backend(
+    tmp_path: Path, paths: object
+) -> None:
+    service = _service()
+    service["public_paths"] = paths
+    if paths is None:
+        # an explicit null is the same as no field: the vhost renders as an ordinary proxy
+        assert [
+            a
+            for a, _ in _server_locations(
+                render_catalog({"services": [service]}, RenderContext(certs_live_dir=tmp_path)), tmp_path
+            )
+        ] == [["/"]]
+        return
+    with pytest.raises(ValueError, match="non-empty list"):
+        render_catalog({"services": [service]}, RenderContext(certs_live_dir=tmp_path))

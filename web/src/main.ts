@@ -45,6 +45,7 @@ type ServiceEntry = JsonObject & {
   kind: ServiceKind;
   managed_by?: ManagedBy | null;
   name: string;
+  public_paths?: null | string[];
   server_name: string;
   static?: null | StaticConfig;
   upstream?: null | UpstreamConfig;
@@ -663,6 +664,12 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
       service.health = null;
     } else {
       delete service.health;
+    }
+    // Likewise public_paths belongs to a proxy service only; the editor has no control for it, so it is cleared here.
+    if (forUpdate) {
+      service.public_paths = null;
+    } else {
+      delete service.public_paths;
     }
     const staticConfig: StaticConfig = {
       ...(service.static ?? {}),

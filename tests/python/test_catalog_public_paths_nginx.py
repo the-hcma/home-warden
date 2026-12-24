@@ -167,6 +167,15 @@ def test_only_the_listed_paths_reach_the_backend(tmp_path: Path) -> None:
         assert seen == ["/key", "/ts2021", "/derp/probe"]
 
         seen.clear()
-        for refused in ("/", "/api/v1/node", "/key/extra", "/ts2021/x", "/admin", "/metrics", "/key/../api/v1/node"):
+        for refused in (
+            "/",
+            "/api/v1/node",
+            "/key/extra",
+            "/ts2021/x",
+            "/derp",
+            "/admin",
+            "/metrics",
+            "/key/../api/v1/node",
+        ):
             assert _get(port, refused) == 404, refused
         assert seen == [], "an unlisted path reached the backend"
