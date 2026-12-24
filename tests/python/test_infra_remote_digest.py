@@ -181,3 +181,8 @@ def test_a_digest_challenge_followed_by_a_bare_scheme_is_kept(tail: str) -> None
 
 def test_a_challenge_with_a_parameter_missing_its_equals_sign_is_discarded() -> None:
     assert parse_challenges('Digest realm="r", nonce="n", qop auth') == []
+
+
+def test_an_empty_list_element_does_not_end_a_challenge() -> None:
+    challenges = parse_challenges('Digest realm="r", nonce="n", qop=auth,, stale=false')
+    assert challenges == [{"realm": "r", "nonce": "n", "qop": "auth", "stale": "false"}]
