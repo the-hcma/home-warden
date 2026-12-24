@@ -199,68 +199,42 @@ def test_a_401_without_a_digest_challenge_says_so(tmp_path: Path) -> None:
     assert "answered 401 without a digest challenge" in result.detail
 
 
+def _scripted(script):
+    """A stand-in for one request: `script(path, authorized)` gives `(status, location, challenge)`."""
+
+    def request(parts, port, target, headers, timeout, credentialed):
+        status, location, challenge = script(target, "Authorization" in headers)
+        return status, location, None, challenge
+
+    return patch("app.infra_remote._request", request)
+
+
+def _probe_url(tmp_path: Path) -> infra_remote.InfraResult:
+    return _probe("http://device.example.com", _credential(tmp_path))
+
+
 def test_a_page_that_answers_without_asking_for_a_login_does_not_prove_the_login(tmp_path: Path) -> None:
-    class Open(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802 - the http.server API
-            self.send_response(200)
-            self.end_headers()
-
-        def log_message(self, *args: object) -> None:
-            pass
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), Open)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        result = _probe(f"http://127.0.0.1:{server.server_port}", _credential(tmp_path))
-    finally:
-        server.shutdown()
-        server.server_close()
+    with _scripted(lambda target, authorized: (200, None, None)):
+        result = _probe_url(tmp_path)
     assert result.status == "fail"
     assert "answered 200 without asking for a login, so the login was not checked" in result.detail
 
 
 def test_a_login_answered_on_an_earlier_hop_counts_for_a_later_page_that_does_not_ask(tmp_path: Path) -> None:
-    class Hops(_Device):
-        seen: list[str | None] = []
+    def script(target: str, authorized: bool) -> tuple[int, str | None, str | None]:
+        if target == "/home":
+            return 200, None, None
+        if authorized:
+            return 302, "/home", None
+        return 401, None, f'Digest realm="{REALM}", qop="auth", nonce="abc123nonce"'
 
-        def do_GET(self) -> None:  # noqa: N802 - the http.server API
-            if self.path == "/home":
-                self.send_response(200)
-                self.end_headers()
-            elif self.headers.get("Authorization") and self._valid(self.headers["Authorization"]):
-                self.send_response(302)
-                self.send_header("Location", "/home")
-                self.end_headers()
-            else:
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", f'Digest realm="{REALM}", qop="auth", nonce="abc123nonce"')
-                self.end_headers()
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), Hops)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        result = _probe(f"http://127.0.0.1:{server.server_port}", _credential(tmp_path))
-    finally:
-        server.shutdown()
-        server.server_close()
+    with _scripted(script):
+        result = _probe_url(tmp_path)
     assert result.status == "ok"
 
 
 def test_an_unexpected_status_without_a_challenge_is_reported_as_a_status_mismatch(tmp_path: Path) -> None:
-    class Broken(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802 - the http.server API
-            self.send_response(500)
-            self.end_headers()
-
-        def log_message(self, *args: object) -> None:
-            pass
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), Broken)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        result = _probe(f"http://127.0.0.1:{server.server_port}", _credential(tmp_path))
-    finally:
-        server.shutdown()
-        server.server_close()
+    with _scripted(lambda target, authorized: (500, None, None)):
+        result = _probe_url(tmp_path)
     assert result.status == "fail"
     assert "answered 500, expected 200" in result.detail
