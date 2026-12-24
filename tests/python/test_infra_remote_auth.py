@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import http.server
+import os
 import socket
 import threading
 from collections.abc import Iterator
@@ -324,3 +325,100 @@ def test_the_login_is_sent_over_https_too(tmp_path: Path) -> None:
         )
     assert result.status == "ok"
     assert [headers["Authorization"] for headers in sent] == [GOOD]
+
+
+@pytest.mark.parametrize("mode", [0o620, 0o601])
+def test_a_file_with_any_group_or_other_access_is_refused_with_an_accurate_reason(
+    tmp_path: Path, device: _Device, mode: int
+) -> None:
+    result = _probe(device.url, _credential(tmp_path, mode=mode))
+    assert result.status == "fail"
+    assert "grants access to its group or others" in result.detail
+    assert device.seen == []
+
+
+def test_an_oversized_credential_file_is_refused(tmp_path: Path, device: _Device) -> None:
+    result = _probe(device.url, _credential(tmp_path, "admin:" + "x" * 2000))
+    assert result.status == "fail"
+    assert "is larger than" in result.detail
+
+
+def test_a_credential_file_that_is_not_utf8_is_refused(tmp_path: Path, device: _Device) -> None:
+    path = tmp_path / "login"
+    path.write_bytes(b"admin:\xff\xfe\n")
+    path.chmod(0o600)
+    result = _probe(device.url, str(path))
+    assert result.status == "fail"
+    assert "is not UTF-8 text" in result.detail
+
+
+def test_a_directory_or_a_fifo_is_not_a_credential_file(tmp_path: Path, device: _Device) -> None:
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo, 0o600)
+    for path in (str(tmp_path), str(fifo)):
+        result = _probe(device.url, path)
+        assert result.status == "fail"
+        assert "is not a regular file" in result.detail, path
+    assert device.seen == []
+
+
+def test_a_file_owned_by_another_account_is_refused(tmp_path: Path, device: _Device) -> None:
+    path = _credential(tmp_path)
+    with patch("app.infra_remote_auth.os.geteuid", return_value=os.geteuid() + 1):
+        result = _probe(device.url, path)
+    assert result.status == "fail"
+    assert "not owned by the account that runs the probe" in result.detail
+    assert device.seen == []
+
+
+@pytest.mark.parametrize("address", ["192.0.2.1", "0.0.0.1", "100.64.0.1", "2001:db8::1", "::ffff:8.8.8.8"])
+def test_a_reserved_or_documentation_address_is_not_private(tmp_path: Path, address: str) -> None:
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=[(family, 1, 6, "", (address, 80))]):
+        result = probe_http(
+            id="http:device",
+            url="http://device.example.com/ok",
+            expect_status=200,
+            cert_days=None,
+            timeout=2.0,
+            auth_file=_credential(tmp_path),
+        )
+    assert "not a private address" in result.detail
+
+
+def test_the_login_goes_on_both_hops_of_an_upgrade_to_https_on_the_same_host(tmp_path: Path) -> None:
+    sent: list[tuple[str, str | None]] = []
+
+    def connection(kind: str, status: int, location: str | None):
+        class Fake:
+            sock = None
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def request(self, method, path, headers) -> None:
+                sent.append((kind, headers.get("Authorization")))
+
+            def getresponse(self):
+                return type("Response", (), {"status": status, "getheader": lambda self, name: location})()
+
+            def close(self) -> None:
+                pass
+
+        return Fake
+
+    with (
+        patch("app.infra_remote.PrivateConnection", connection("http", 301, "https://device.example.com/ok")),
+        patch("app.infra_remote.private_endpoints", return_value=[]),
+        patch("app.infra_remote.http.client.HTTPSConnection", connection("https", 200, None)),
+    ):
+        result = probe_http(
+            id="http:device",
+            url="http://device.example.com/ok",
+            expect_status=200,
+            cert_days=None,
+            timeout=2.0,
+            auth_file=_credential(tmp_path),
+        )
+    assert result.status == "ok"
+    assert sent == [("http", GOOD), ("https", GOOD)]

@@ -41,7 +41,7 @@ def basic_header(path: str) -> str:
         if info.st_uid != os.geteuid():
             raise CredentialError("is not owned by the account that runs the probe")
         if info.st_mode & 0o077:
-            raise CredentialError("is readable by its group or others (it must be mode 0600)")
+            raise CredentialError("grants access to its group or others (it must be mode 0600)")
         data = os.read(fd, MAX_CREDENTIAL_BYTES + 1)
     except OSError as exc:
         raise CredentialError(f"cannot be read ({type(exc).__name__})") from exc
@@ -88,13 +88,15 @@ class PrivateConnection(http.client.HTTPConnection):
     def connect(self) -> None:
         last: OSError | None = None
         for family, socktype, proto, _canonical, sockaddr in self._endpoints:
-            sock = socket.socket(family, socktype, proto)
+            sock = None
             try:
+                sock = socket.socket(family, socktype, proto)
                 sock.settimeout(self.timeout)
                 sock.connect(sockaddr)
             except OSError as exc:
                 last = exc
-                sock.close()
+                if sock is not None:
+                    sock.close()
                 continue
             self.sock = sock
             return
@@ -129,8 +131,27 @@ def _is_literal(host: str) -> bool:
 
 
 def _is_private(address: str) -> bool:
+    """Private (RFC 1918, unique local), loopback or link-local, and nothing else (not a documentation or reserved
+    range, which `ipaddress.is_private` also counts)."""
     try:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
-    return ip.is_private or ip.is_loopback or ip.is_link_local
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in network for network in _PRIVATE_NETWORKS if network.version == ip.version)
+
+
+_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(text)
+    for text in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "::1/128",
+        "fe80::/10",
+    )
+)
