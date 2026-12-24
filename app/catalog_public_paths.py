@@ -24,6 +24,12 @@ def public_path_locations(
     paths = service.get("public_paths")
     if not isinstance(paths, list) or not paths:
         raise ValueError(f"public_paths must be a non-empty list (service {service.get('name', '<unnamed>')!r})")
+    name = service.get("name", "<unnamed>")
+    if (service.get("upstream") or {}).get("path", "/") != "/":
+        raise ValueError(f"public_paths needs upstream.path '/' (service {name!r})")
+    exact = [path.rstrip("/") if path.endswith("/") else path for path in paths]
+    if len(set(exact)) != len(exact):
+        raise ValueError(f"public_paths lists a path twice, with or without its slash (service {name!r})")
     locations: list[Directive] = []
     for path in paths:
         if path.endswith("/"):

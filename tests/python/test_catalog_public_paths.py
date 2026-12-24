@@ -87,6 +87,7 @@ def test_a_service_without_public_paths_renders_as_before(tmp_path: Path) -> Non
         [],
         "/key",
         ["/key", "/key"],
+        ["/key", "/key/"],
         ["key"],
         ["/"],
         ["//key"],
@@ -144,3 +145,12 @@ def test_the_renderer_refuses_an_empty_list_instead_of_exposing_the_whole_backen
         return
     with pytest.raises(ValueError, match="non-empty list"):
         render_catalog({"services": [service]}, RenderContext(certs_live_dir=tmp_path))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"public_paths": ["/key", "/key/"]}, {"upstream": {"host": "127.0.0.1", "port": 8080, "path": "/app/"}}],
+)
+def test_the_renderer_itself_refuses_what_the_validator_refuses(tmp_path: Path, overrides: dict) -> None:
+    with pytest.raises(ValueError):
+        render_catalog({"services": [_service(**overrides)]}, RenderContext(certs_live_dir=tmp_path))

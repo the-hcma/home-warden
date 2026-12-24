@@ -358,8 +358,8 @@ def _validate_public_paths(service: dict, kind: str, name: str) -> None:
             )
         if path == "/":
             raise CatalogValidationError(f"service {name!r} public_paths entry '/' would expose every path")
-    if len(set(paths)) != len(paths):
-        raise CatalogValidationError(f"service {name!r} public_paths lists a path twice")
+    if len({path.rstrip("/") for path in paths}) != len(paths):
+        raise CatalogValidationError(f"service {name!r} public_paths lists a path twice, with or without its slash")
     upstream_path = (service.get("upstream") or {}).get("path") if isinstance(service.get("upstream"), dict) else None
     if upstream_path not in (None, "/"):
         raise CatalogValidationError(
