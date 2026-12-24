@@ -25,8 +25,9 @@ Each probe asks one question, with an explicit timeout on every connection it op
 redirect hop and one more for the certificate; a host name is looked up by the system resolver, which has no limit of
 its own here), and changes nothing. The whole pass has a budget: a probe still running when it ends is a failure.
 
-An `http` probe may carry a login (#423): `auth: {basic_file: /absolute/path}` names a mode 0600 file on the probing
-host holding `user:password` (see `app.infra_remote_auth`). The list holds only the path, never the secret, and an
+An `http` probe may carry a login (#423): `auth: {basic_file: /absolute/path}` (HTTP basic) or
+`auth: {digest_file: /absolute/path}` (HTTP digest) names a mode 0600 file on the probing host holding `user:password`
+(see `app.infra_remote_auth` and `app.infra_remote_digest`). The list holds only the path, never the secret, and an
 inline `user:pass@` URL is still refused.
 """
 
@@ -529,10 +530,10 @@ def _fetch(
             if parsed is None:
                 raise _FetchError("answered 401 without a digest challenge")
             try:
-                headers["Authorization"] = answer(digest_login[0], digest_login[1], "GET", target, parsed)
+                answered = {**headers, "Authorization": answer(digest_login[0], digest_login[1], "GET", target, parsed)}
             except DigestError as exc:
                 raise _FetchError(f"the device {exc}") from exc
-            status, location, cert, _challenge = _request(parts, port, target, headers, timeout, credentialed)
+            status, location, cert, _challenge = _request(parts, port, target, answered, timeout, credentialed)
         if status in _REDIRECTS and location and status != expect_status:
             moved_to = urllib.parse.urljoin(url, location)
             # A redirect is followed only within the declared host, so an endpoint cannot send the probe to another
@@ -550,7 +551,8 @@ def _request(
     parts: urllib.parse.SplitResult, port: int, target: str, headers: dict[str, str], timeout: float, credentialed: bool
 ) -> tuple[int, str | None, dict | None, str | None]:
     """One GET on a fresh connection: `(status, Location, certificate, WWW-Authenticate)`."""
-    assert parts.hostname is not None
+    if parts.hostname is None:
+        raise _FetchError("redirected to an address that is not http or https")
     connection: http.client.HTTPConnection
     if parts.scheme == "https":
         connection = http.client.HTTPSConnection(

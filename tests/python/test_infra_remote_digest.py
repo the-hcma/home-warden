@@ -9,6 +9,7 @@ import re
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -230,3 +231,22 @@ def test_the_offline_validator_accepts_digest_file(tmp_path: Path) -> None:
         'probes:\n  - {id: http:phone, kind: http, url: "http://192.168.1.9/user", auth: {digest_file: /etc/p}}\n'
     )
     assert infra_remote.check_probes(tmp_path)[0].status == "ok"
+
+
+def test_a_digest_probe_opens_no_connection_to_a_host_that_is_not_private(tmp_path: Path) -> None:
+    public = [(2, 1, 6, "", ("8.8.8.8", 80))]
+    with (
+        patch("app.infra_remote_auth.socket.getaddrinfo", return_value=public),
+        patch("app.infra_remote.PrivateConnection", side_effect=AssertionError("a connection was opened")),
+    ):
+        result = probe_http(
+            id="http:device",
+            url="http://device.example.com/user",
+            expect_status=200,
+            cert_days=None,
+            timeout=2.0,
+            auth_file=_credential(tmp_path),
+            auth_scheme="digest",
+        )
+    assert result.status == "fail"
+    assert "not a private address" in result.detail

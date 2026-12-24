@@ -1,6 +1,6 @@
 """The credential of an http remote probe, kept on the probing host and never in the served-config repository (#423).
 
-A probe may name `auth: {basic_file: /absolute/path}`. The file holds one line, `user:password`, belongs to the account
+A probe may name `auth: {basic_file: /absolute/path}` or `auth: {digest_file: /absolute/path}`. The file holds one line, `user:password`, belongs to the account
 that runs the probe and is mode 0600 (nothing for the group or others). It is read on every probe, never cached, and
 nothing here puts its contents, or any part of them, in a message: a failure names the file and what is wrong with it.
 
