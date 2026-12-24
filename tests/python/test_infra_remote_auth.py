@@ -140,6 +140,7 @@ def test_a_credential_file_that_is_a_symlink_is_refused(tmp_path: Path, device: 
     link.symlink_to(real)
     result = _probe(device.url, str(link))
     assert result.status == "fail"
+    assert f"credential file {link} is a symbolic link" in result.detail
     assert SECRET not in result.detail
     assert device.seen == []
 
@@ -212,6 +213,8 @@ def test_the_offline_validator_accepts_the_shape(tmp_path: Path) -> None:
     [
         "{basic_file: relative/login}",
         "{basic_file: /etc/../login}",
+        "{basic_file: //etc/phone}",
+        "{basic_file: /etc//phone}",
         '{basic_file: ""}',
         "{basic_file: /etc/home-warden/phone, password: hunter2}",
         '{basic: "admin:hunter2"}',

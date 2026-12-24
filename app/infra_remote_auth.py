@@ -11,6 +11,7 @@ and this module refuses to send it over plain http unless every address of the h
 from __future__ import annotations
 
 import base64
+import errno
 import http.client
 import ipaddress
 import os
@@ -33,6 +34,8 @@ def basic_header(path: str) -> str:
     except FileNotFoundError as exc:
         raise CredentialError("does not exist") from exc
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CredentialError("is a symbolic link, which is not followed") from exc
         raise CredentialError(f"cannot be opened ({type(exc).__name__})") from exc
     try:
         info = os.fstat(fd)
@@ -115,6 +118,7 @@ def validate_auth(auth: object, scheme: str, hostname: str) -> str | None:
         or "\0" in path
         or not os.path.isabs(path)
         or os.path.normpath(path) != path
+        or path.startswith("//")
     ):
         return "`auth.basic_file` must be an absolute path with no `..`, `.` or doubled slash"
     if scheme == "http" and _is_literal(hostname) and not _is_private(hostname):
