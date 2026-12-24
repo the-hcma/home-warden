@@ -178,7 +178,7 @@ def test_a_wrong_password_is_a_refused_login_and_is_not_echoed(
     url, _handler = device
     result = _probe(url, _credential(tmp_path, "Mufasa:not-the-password\n"))
     assert result.status == "fail"
-    assert "answered 401, expected 200; the login was refused" in result.detail
+    assert "answered 401; the login was refused" in result.detail
     assert "not-the-password" not in result.detail
 
 
