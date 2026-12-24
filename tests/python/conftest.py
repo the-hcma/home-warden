@@ -52,6 +52,7 @@ def _no_host_rpz_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         "RPZ_PROVISION_HOME",
         "RPZ_REC_CONTROL",
         "RPZ_RECURSOR_CONF",
+        "RPZ_RECURSOR_ROOT",
         "RPZ_RECURSOR_USER",
         "RPZ_SCRIPTS",
         "RPZ_SOCKET_DIR",

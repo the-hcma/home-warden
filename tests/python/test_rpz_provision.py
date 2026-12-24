@@ -1316,6 +1316,317 @@ def test_zone_files_are_opened_relative_to_the_verified_directory_descriptor(
     assert calls and calls[0][0] == "ads.rpz" and calls[0][1] is not None
 
 
+CHROOT = Path("/srv/recursor-chroot")
+# The chroot's own account database: its `pdns` is a uid the host knows nothing about (and the runner's own uid and gid
+# are never in play), a member of a group that the host's `pdns` is not in.
+CHROOT_UID = UID + GID + 5000
+CHROOT_PASSWD = "\n".join(
+    ["root:x:0:0::/root:/bin/sh", f"odd:x:{CHROOT_UID}:2000::/:/bin/false"]
+    + [f"pdns:x:{CHROOT_UID + 1}:{CHROOT_UID + 1}::/:/bin/false", ""]
+)
+CHROOT_GROUP = f"root:x:0:\npdns:x:{CHROOT_UID + 1}:\nrpzread:x:{GID}:pdns\n"
+
+
+def _chroot_system(host: Host, passwd: str = CHROOT_PASSWD, group: str = CHROOT_GROUP) -> System:
+    files = {CHROOT / "etc" / "passwd": passwd, CHROOT / "etc" / "group": group}
+
+    def read_text(path: Path) -> str:
+        if path not in files:
+            raise FileNotFoundError(path)
+        return files[path]
+
+    return replace(host.system(), read_text=read_text)
+
+
+def test_a_chroot_recursor_is_judged_by_the_chroots_accounts_not_the_hosts(tmp_path: Path) -> None:
+    host = Host()
+    config = _config(tmp_path, recursor_root=CHROOT)
+    _write_zone(config, mode=0o640)  # group-readable: the file's group is the test user's gid
+    # On the host, `pdns` is a different account that is in no such group, so the host lookup calls the file unreadable.
+    assert _by_name(check(replace(config, recursor_root=None), host.system()))[CHECK_ZONE_FILES].status == STATUS_FIX
+    # In the chroot, `pdns` belongs to the group that owns the file.
+    result = _by_name(check(config, _chroot_system(host)))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_OK, result.detail
+    # Take it out of that group and the chroot's own answer is the unreadable one.
+    other = _chroot_system(host, group=f"pdns:x:{CHROOT_UID + 1}:\nrpzread:x:{GID}:\n")
+    assert _by_name(check(config, other))[CHECK_ZONE_FILES].status == STATUS_FIX
+
+
+def test_a_chroot_recursor_user_may_be_a_number_and_a_missing_one_is_named_with_its_file(tmp_path: Path) -> None:
+    host = Host()
+    config = _config(tmp_path, recursor_root=CHROOT, recursor_user=str(CHROOT_UID + 1))
+    _write_zone(config, mode=0o640)
+    assert _by_name(check(config, _chroot_system(host)))[CHECK_ZONE_FILES].status == STATUS_OK
+    # A uid with no entry has unknown groups, which can change the answer: it is not guessed at.
+    unknown = replace(config, recursor_user=str(CHROOT_UID + 2))
+    assert _by_name(check(unknown, _chroot_system(host)))[CHECK_ZONE_FILES].status == STATUS_FAIL
+    missing = _by_name(check(replace(config, recursor_user="ghost"), _chroot_system(host)))[CHECK_ZONE_FILES]
+    assert missing.status == STATUS_FAIL and f"does not exist in {CHROOT}/etc/passwd" in missing.detail
+
+    def no_files(path: Path) -> str:
+        raise FileNotFoundError(path)
+
+    unreadable = _by_name(check(config, replace(host.system(), read_text=no_files)))[CHECK_ZONE_FILES]
+    assert unreadable.status == STATUS_FAIL and f"cannot read {CHROOT}/etc/passwd" in unreadable.detail
+    odd = replace(config, recursor_user="\u00b2")  # a superscript two: not a number, so a name nobody has
+    assert _by_name(check(odd, _chroot_system(host)))[CHECK_ZONE_FILES].status == STATUS_FAIL
+
+
+def test_the_chroot_root_comes_from_the_option_or_the_environment_and_must_be_absolute() -> None:
+    parse = build_arg_parser().parse_args
+    assert config_from_env(parse([]), {}).recursor_root is None
+    assert config_from_env(parse([]), {"RPZ_RECURSOR_ROOT": "/srv/recursor-chroot"}).recursor_root == CHROOT
+    assert config_from_env(
+        parse(["--recursor-root", "/srv/c"]), {"RPZ_RECURSOR_ROOT": "/srv/recursor-chroot"}
+    ).recursor_root == Path("/srv/c")
+    with pytest.raises(ValueError, match="RPZ_RECURSOR_ROOT must be an absolute path"):
+        config_from_env(parse([]), {"RPZ_RECURSOR_ROOT": "srv/recursor-chroot"})
+
+
+def test_a_chroot_recursor_control_socket_that_cannot_be_reached_is_a_skip_not_a_fix(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "Unable to connect to remote\n")
+    conf = tmp_path / "recursor.conf"
+    config = _config(tmp_path, recursor_root=CHROOT, recursor_conf=conf)
+    result = _by_name(check(config, _chroot_system(host)))[CHECK_SOCKET]
+    assert result.status == STATUS_SKIP
+    assert (
+        f"the recursor runs in the chroot {CHROOT}" in result.detail and "Unable to connect to remote" in result.detail
+    )
+    assert "sudoers" in result.detail
+    # A working reload command is still an OK, and the same failure on a host recursor stays a FIX.
+    host.rec_control = subprocess.CompletedProcess([], 0, "pong", "")
+    assert _by_name(check(config, _chroot_system(host)))[CHECK_SOCKET].status == STATUS_OK
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "refused")
+    assert _by_name(check(replace(config, recursor_root=None), host.system()))[CHECK_SOCKET].status == STATUS_FIX
+
+
+def test_a_reload_command_the_fetcher_cannot_execute_is_a_skip_and_is_not_run(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    wrapper = tmp_path / "chroot-exec"
+    wrapper.write_text("#!/bin/sh\n")
+    inner = host.system()
+
+    def stat_wrapper(path: Path) -> os.stat_result:
+        if Path(path) == wrapper:
+            return os.stat_result((stat.S_IFREG | 0o700, 1, 1, 1, 0, 0, 0, 0, 0, 0))  # root's, owner-only
+        return inner.stat(path)
+
+    config = _config(tmp_path, rec_control=(str(wrapper), "/usr/bin/rec_control"), recursor_root=CHROOT)
+    result = _by_name(check(config, replace(_chroot_system(host), stat=stat_wrapper)))[CHECK_SOCKET]
+    assert result.status == STATUS_SKIP and f"{wrapper} is not executable for rpz-fetch" in result.detail
+    assert host.runs == []
+
+
+def test_a_host_reload_command_that_is_missing_or_unrunnable_is_not_hidden_by_the_chroot_rules(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "refused")
+    result = _by_name(check(_config(tmp_path), host.system()))[CHECK_SOCKET]
+    assert result.status == STATUS_FAIL and "chroot" not in result.detail
+
+
+def test_only_a_command_kept_for_root_is_skipped_and_a_later_path_entry_still_counts(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    inner = host.system()
+    modes = {tmp_path / "old" / "rec_control": 0o700, tmp_path / "new" / "rec_control": 0o755, tmp_path / "x": 0o600}
+
+    def stat_modes(path: Path) -> os.stat_result:
+        if Path(path) in modes:
+            return os.stat_result((stat.S_IFREG | modes[Path(path)], 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        return inner.stat(path)
+
+    system = replace(_chroot_system(host), stat=stat_modes)
+    path = f"{tmp_path / 'old'}:{tmp_path / 'new'}"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", path)
+        assert _by_name(check(_config(tmp_path, recursor_root=CHROOT), system))[CHECK_SOCKET].status == STATUS_OK
+        patch.setenv("PATH", str(tmp_path / "old"))
+        assert _by_name(check(_config(tmp_path, recursor_root=CHROOT), system))[CHECK_SOCKET].status == STATUS_SKIP
+    # No execute bit at all is a broken install, not a root-only command: it is run, and its own error is shown.
+    broken = _config(tmp_path, rec_control=(str(tmp_path / "x"),), recursor_root=CHROOT)
+    host.rec_control = PermissionError(13, "Permission denied")
+    ran = _by_name(check(broken, system))[CHECK_SOCKET]
+    assert ran.status == STATUS_FAIL and "not executable" not in ran.detail and "Permission denied" in ran.detail
+    # An empty PATH component is the current directory and comes first, so a runnable command there is what runs.
+    here = tmp_path / "here"
+    here.mkdir()
+    modes[Path("rec_control")] = 0o755  # the candidate for an empty component is the relative name
+    host.rec_control = subprocess.CompletedProcess([], 0, "pong", "")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(here)
+        patch.setenv("PATH", f":{tmp_path / 'old'}")
+        assert _by_name(check(_config(tmp_path, recursor_root=CHROOT), system))[CHECK_SOCKET].status == STATUS_OK
+
+
+def test_a_chroot_root_and_the_directories_above_it_are_not_on_the_recursors_path(tmp_path: Path) -> None:
+    host = Host(strict=(tmp_path,))
+    root = tmp_path / "chroot"
+    (root / "rpz").mkdir(parents=True)
+    tmp_path.chmod(0o700)  # the host directories above the chroot root: the chrooted recursor never passes through them
+    config = replace(_config(tmp_path), rpz_dir=root / "rpz", recursor_root=root)
+    (root / "etc").mkdir()
+    (root / "etc" / "passwd").write_text(CHROOT_PASSWD)
+    (root / "etc" / "group").write_text(CHROOT_GROUP)
+    (root / "rpz").chmod(0o755)
+    _write_zone(config, mode=0o644)
+    try:
+        system = replace(host.system(), read_text=Path.read_text)
+        assert _by_name(check(config, system))[CHECK_ZONE_FILES].status == STATUS_OK
+        assert _by_name(check(replace(config, recursor_root=None), host.system()))[CHECK_ZONE_FILES].status != STATUS_OK
+    finally:
+        tmp_path.chmod(0o755)
+
+
+def test_account_files_that_are_not_text_are_reported_not_a_traceback(tmp_path: Path) -> None:
+    host = Host()
+    config = _config(tmp_path, recursor_root=CHROOT)
+
+    def binary(path: Path) -> str:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    result = _by_name(check(config, replace(host.system(), read_text=binary)))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL and f"cannot read {CHROOT}/etc/passwd" in result.detail
+
+
+def test_a_root_only_reload_command_on_a_host_recursor_is_still_run_and_reported_as_a_failure(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    host.rec_control = subprocess.CompletedProcess([], 1, "", "Permission denied")
+    wrapper = tmp_path / "root-only"
+    inner = host.system()
+
+    def stat_wrapper(path: Path) -> os.stat_result:
+        if Path(path) == wrapper:
+            return os.stat_result((stat.S_IFREG | 0o700, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        return inner.stat(path)
+
+    config = _config(tmp_path, rec_control=(str(wrapper),))
+    result = _by_name(check(config, replace(inner, stat=stat_wrapper)))[CHECK_SOCKET]
+    assert result.status == STATUS_FAIL and host.runs
+
+
+def test_an_rpz_directory_outside_the_chroot_is_still_checked_for_search_permission(tmp_path: Path) -> None:
+    config = _config(tmp_path, recursor_root=tmp_path / "elsewhere")
+    host = Host(strict=(config.rpz_dir,))
+    config.rpz_dir.chmod(0o700)
+    files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
+    result = _by_name(check(config, files))[CHECK_ZONE_FILES]
+    assert result.status != STATUS_OK and "cannot search" in result.detail
+
+
+def test_the_chroot_root_itself_must_be_searchable_and_a_shared_parent_of_an_outside_directory_too(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "jail"
+    (root / "rpz").mkdir(parents=True)
+    config = replace(_config(tmp_path), rpz_dir=root / "rpz", recursor_root=root)
+    root.chmod(0o700)
+    host = Host(strict=(root,))
+    files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
+    result = _by_name(check(config, files))[CHECK_ZONE_FILES]
+    assert result.status != STATUS_OK and f"cannot search {root.resolve()}" in result.detail
+    # An RPZ directory outside the chroot shares its parent with the root: that parent still counts.
+    outside = tmp_path / "shared" / "rpz"
+    outside.mkdir(parents=True)
+    (tmp_path / "shared").chmod(0o700)
+    config = replace(_config(tmp_path), rpz_dir=outside, recursor_root=tmp_path / "shared" / "jail")
+    shared = _by_name(check(config, replace(Host(strict=(tmp_path / "shared",)).system(), read_text=files.read_text)))
+    assert shared[CHECK_ZONE_FILES].status != STATUS_OK
+
+
+def test_a_uid_with_thousands_of_digits_is_not_an_account_and_does_not_crash(tmp_path: Path) -> None:
+    host = Host()
+    passwd = f"pdns:x:{'9' * 4301}:5:::\n"
+    config = _config(tmp_path, recursor_root=CHROOT)
+    result = _by_name(check(config, _chroot_system(host, passwd=passwd)))[CHECK_ZONE_FILES]
+    assert result.status == STATUS_FAIL
+
+
+def test_a_chroot_root_reached_through_a_symlink_still_exempts_the_host_directories_above_the_link(
+    tmp_path: Path,
+) -> None:
+    real = tmp_path / "real" / "jail"
+    (real / "rpz").mkdir(parents=True)
+    above = tmp_path / "above"
+    above.mkdir()
+    link = above / "jail"
+    link.symlink_to(real)
+    above.chmod(0o700)  # a host directory the recursor cannot search, above the link but not on its path
+    config = replace(_config(tmp_path), rpz_dir=link / "rpz", recursor_root=link)
+    host = Host(strict=(above,))
+    files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
+    try:
+        assert _by_name(check(config, files))[CHECK_ZONE_FILES].status == STATUS_OK
+    finally:
+        above.chmod(0o755)
+
+
+def test_a_wrapper_that_cannot_find_what_it_wraps_is_a_failure_even_in_a_chroot(tmp_path: Path) -> None:
+    host = Host(euid=0, root_uid=0)
+    host.rec_control = subprocess.CompletedProcess([], 127, "", "/missing/rec_control: No such file or directory")
+    result = _by_name(check(_config(tmp_path, recursor_root=CHROOT), _chroot_system(host)))[CHECK_SOCKET]
+    assert result.status == STATUS_FAIL and "No such file" in result.detail
+
+
+def test_apply_recursor_config_is_refused_for_a_chroot_recursor(tmp_path: Path) -> None:
+    conf = tmp_path / "recursor.conf"
+    conf.write_text("local-address=127.0.0.1\n")
+    config = _config(tmp_path, recursor_root=CHROOT, recursor_conf=conf)
+    lines = provision(config, Host(euid=0, root_uid=0).system(), apply_recursor_config=True)
+    assert any("--apply-recursor-config is not supported with RPZ_RECURSOR_ROOT" in line for line in lines)
+    assert conf.read_text() == "local-address=127.0.0.1\n"
+
+
+def test_a_symlinked_account_file_in_the_chroot_is_not_followed(tmp_path: Path) -> None:
+    root = tmp_path / "jail"
+    (root / "etc").mkdir(parents=True)
+    (tmp_path / "accounts").write_text(CHROOT_PASSWD)
+    (root / "etc" / "passwd").symlink_to(tmp_path / "accounts")
+    (root / "etc" / "group").write_text(CHROOT_GROUP)
+    config = _config(tmp_path, recursor_root=root)
+    host = Host()
+    result = _by_name(check(replace(config, rpz_dir=config.rpz_dir), replace(host.system(), read_text=Path.read_text)))
+    assert result[CHECK_ZONE_FILES].status == STATUS_FAIL and "is a symlink" in result[CHECK_ZONE_FILES].detail
+
+
+def test_a_symlinked_etc_in_the_chroot_is_not_followed(tmp_path: Path) -> None:
+    root = tmp_path / "jail"
+    root.mkdir()
+    (tmp_path / "accounts").mkdir()
+    (tmp_path / "accounts" / "passwd").write_text(CHROOT_PASSWD)
+    (tmp_path / "accounts" / "group").write_text(CHROOT_GROUP)
+    (root / "etc").symlink_to(tmp_path / "accounts")
+    config = _config(tmp_path, recursor_root=root)
+    result = _by_name(check(config, replace(Host().system(), read_text=Path.read_text)))
+    assert result[CHECK_ZONE_FILES].status == STATUS_FAIL and "etc is a symlink" in result[CHECK_ZONE_FILES].detail
+
+
+def test_both_spellings_of_a_chroot_root_are_checked_not_exempted(tmp_path: Path) -> None:
+    real = tmp_path / "jail"
+    (real / "rpz").mkdir(parents=True)
+    (real / "self").symlink_to(".")
+    real.chmod(0o700)  # admits its owner, not the recursor
+    config = replace(_config(tmp_path), rpz_dir=real / "rpz", recursor_root=real / "self")
+    host = Host(strict=(real,))
+    files = replace(host.system(), read_text=lambda path: CHROOT_PASSWD if path.name == "passwd" else CHROOT_GROUP)
+    try:
+        result = _by_name(check(config, files))[CHECK_ZONE_FILES]
+        assert result.status != STATUS_OK and "cannot search" in result.detail
+    finally:
+        real.chmod(0o755)
+
+
+def test_apply_recursor_config_is_refused_before_anything_changes_for_a_chroot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = Host(euid=0, root_uid=0)
+    monkeypatch.setattr(rpz_provision, "system_from_os", host.system)
+    monkeypatch.setenv("RPZ_RECURSOR_ROOT", str(CHROOT))
+    monkeypatch.setenv("RPZ_DIR", str(tmp_path))
+    assert main(["--provision", "--apply-recursor-config"]) == 2
+    assert "not supported with RPZ_RECURSOR_ROOT" in capsys.readouterr().err
+    assert host.runs == []
+
+
 def _by_name(results: list[Check]) -> dict[str, Check]:
     return {result.name: result for result in results}
 
