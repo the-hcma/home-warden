@@ -61,7 +61,7 @@ def _digest_start(header: str) -> int | None:
         elif char in ", \t":
             boundary = True
         elif boundary:
-            match = re.match(r"(?i)digest\s+", header[index:])
+            match = re.match(r"(?i)digest\s+(?![\s=])", header[index:])
             if match:
                 return index + match.end()
             boundary = False
@@ -78,6 +78,8 @@ def answer(
     digest = _HASHES.get(base)
     if digest is None or tail:
         raise DigestError(f"asks for the digest algorithm {algorithm[:20]}, which is not supported")
+    if not user.isascii():
+        raise DigestError("cannot be answered: the user name is not plain ASCII, which a header cannot carry")
     realm, nonce = challenge.get("realm"), challenge.get("nonce")
     if realm is None or not nonce:
         raise DigestError("sent a digest challenge without a realm and a nonce")

@@ -35,7 +35,7 @@ class _Device(http.server.BaseHTTPRequestHandler):
     qop = 'qop="auth,auth-int", '
     seen: list[str | None]
 
-    def do_GET(self):  # noqa: N802 - the http.server API
+    def do_GET(self) -> None:  # noqa: N802 - the http.server API
         header = self.headers.get("Authorization")
         type(self).seen.append(header)
         if header and self._valid(header):
@@ -60,7 +60,7 @@ class _Device(http.server.BaseHTTPRequestHandler):
         expected = digest(f"{ha1}:abc123nonce:{fields['nc']}:{fields['cnonce']}:auth:{ha2}")
         return fields["username"] == "Mufasa" and fields["response"] == expected and fields["uri"] == self.path
 
-    def log_message(self, *args):
+    def log_message(self, *args: object) -> None:
         pass
 
 
@@ -184,12 +184,12 @@ def test_a_wrong_password_is_a_refused_login_and_is_not_echoed(
 
 def test_a_401_without_a_digest_challenge_says_so(tmp_path: Path) -> None:
     class Plain(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 - the http.server API
+        def do_GET(self) -> None:  # noqa: N802 - the http.server API
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="x"')
             self.end_headers()
 
-        def log_message(self, *args):
+        def log_message(self, *args: object) -> None:
             pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Plain)
@@ -261,11 +261,11 @@ def test_the_word_digest_inside_another_challenges_quoted_realm_is_not_a_challen
 
 def test_a_403_before_any_login_was_asked_for_does_not_blame_the_login(tmp_path: Path) -> None:
     class Forbidden(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 - the http.server API
+        def do_GET(self) -> None:  # noqa: N802 - the http.server API
             self.send_response(403)
             self.end_headers()
 
-        def log_message(self, *args):
+        def log_message(self, *args: object) -> None:
             pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Forbidden)
@@ -278,3 +278,14 @@ def test_a_403_before_any_login_was_asked_for_does_not_blame_the_login(tmp_path:
     assert result.status == "fail"
     assert "answered 403 before asking for a login, so none was sent" in result.detail
     assert "refused" not in result.detail
+
+
+def test_a_parameter_named_digest_before_the_scheme_is_not_the_scheme() -> None:
+    challenge = parse_challenge('Newauth realm="x", digest =ignored, Digest realm="r", nonce="n", qop=auth')
+    assert challenge == {"realm": "r", "nonce": "n", "qop": "auth"}
+
+
+def test_a_user_name_a_header_cannot_carry_is_refused_without_quoting_it() -> None:
+    with pytest.raises(DigestError) as raised:
+        answer("用户", "fake-password", "GET", "/x", {"realm": "r", "nonce": "n", "qop": "auth"})
+    assert "用户" not in str(raised.value) and "fake-password" not in str(raised.value)
