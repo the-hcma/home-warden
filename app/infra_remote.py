@@ -25,7 +25,9 @@ Each probe asks one question, with an explicit timeout on every connection it op
 redirect hop and one more for the certificate; a host name is looked up by the system resolver, which has no limit of
 its own here), and changes nothing. The whole pass has a budget: a probe still running when it ends is a failure.
 
-Credentials are not supported: a probe that needs one waits for a secret store (see #383).
+An `http` probe may carry a login (#423): `auth: {basic_file: /absolute/path}` names a mode 0600 file on the probing
+host holding `user:password` (see `app.infra_remote_auth`). The list holds only the path, never the secret, and an
+inline `user:pass@` URL is still refused.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ import yaml
 from app.catalog_checks import DIG_UNAVAILABLE, _resolve_via_authoritative_ns, _unverified
 from app.infra_agreement import AgreementResult
 from app.infra_probes import InfraResult
+from app.infra_remote_auth import CredentialError, PrivateConnection, basic_header, private_endpoints, validate_auth
 
 CHECK_PROBES = "probes-valid"
 DEFAULT_CERT_DAYS = 14
@@ -119,15 +122,31 @@ def probe_dns(*, id: str, name: str, record_type: str, server: str, tcp: bool, t
 
 
 def probe_http(
-    *, id: str, url: str, expect_status: int, cert_days: int | None, timeout: float, now: float | None = None
+    *,
+    id: str,
+    url: str,
+    expect_status: int,
+    cert_days: int | None,
+    timeout: float,
+    now: float | None = None,
+    auth_file: str | None = None,
 ) -> InfraResult:
     shown = _shown(url)
+    authorization = None
+    if auth_file is not None:
+        try:
+            authorization = basic_header(auth_file)
+        except CredentialError as exc:
+            return InfraResult(id, f"{shown}: credential file {auth_file} {exc}", ROLE_REMOTE, "fail")
     started = time.monotonic()
     try:
-        status, final_url, cert = _fetch(url, expect_status, timeout)
+        status, final_url, cert = _fetch(url, expect_status, timeout, authorization)
     except _FetchError as exc:
         return InfraResult(id, f"{shown}: {exc}", ROLE_REMOTE, "fail")
     elapsed = time.monotonic() - started
+    if authorization and status in (401, 403):
+        # A refused login is never a pass, whatever status the entry expects.
+        return InfraResult(id, f"{shown} answered {status}; the login was refused", ROLE_REMOTE, "fail")
     if status != expect_status:
         return InfraResult(id, f"{shown} answered {status}, expected {expect_status}", ROLE_REMOTE, "fail")
     detail = f"{shown} answered {status} in {elapsed * 1000:.0f} ms"
@@ -344,14 +363,24 @@ def _build_http(probe_id: str, entry: dict, timeout: float):
     if parts is None or parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
         return "needs a `url` that is http or https, with no credentials in it"
     if parts.query or parts.fragment:
-        return "`url` must have no query string or fragment (credentials are not supported, and it is shown in alerts)"
+        return "`url` must have no query string or fragment (it is shown in alerts; a login goes in `auth`)"
     status = entry.get("expect_status", 200)
     if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
         return "`expect_status` must be an HTTP status code"
     days = entry.get("cert_days", DEFAULT_CERT_DAYS)
     if days is not None and (isinstance(days, bool) or not isinstance(days, int) or days < 0):
         return "`cert_days` must be a number of days, or null to skip the certificate"
-    return lambda: probe_http(id=probe_id, url=str(url), expect_status=status, cert_days=days, timeout=timeout)
+    auth_file = None
+    if "auth" in entry:
+        reason = validate_auth(entry["auth"], parts.scheme, parts.hostname)
+        if reason is not None:
+            return reason
+        if status in (401, 403):
+            return "`expect_status` cannot be 401 or 403 with `auth`: a refused login would pass"
+        auth_file = entry["auth"]["basic_file"]
+    return lambda: probe_http(
+        id=probe_id, url=str(url), expect_status=status, cert_days=days, timeout=timeout, auth_file=auth_file
+    )
 
 
 def _build_ping(probe_id: str, entry: dict, timeout: float):
@@ -449,9 +478,16 @@ def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
     return entries, None
 
 
-def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict | None]:
+def _fetch(
+    url: str, expect_status: int, timeout: float, authorization: str | None = None
+) -> tuple[int, str, dict | None]:
     """GET `url`, following redirects (at most `MAX_REDIRECTS`) unless the status is the one expected, and return the
-    final status, the final URL and, for https, the verified certificate of the very connection that answered."""
+    final status, the final URL and, for https, the verified certificate of the very connection that answered.
+
+    `authorization` is sent on every hop, and every hop has passed the same-host, same-service test below, so it never
+    reaches another host. Over plain http it is sent only when every address of the host is private, and the
+    connection goes to those addresses.
+    """
     for _hop in range(MAX_REDIRECTS + 1):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -463,13 +499,19 @@ def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict
                 parts.hostname, port, timeout=timeout, context=ssl.create_default_context()
             )
         else:
-            connection = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
+            if authorization is None:
+                connection = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
+            else:
+                try:
+                    endpoints = private_endpoints(parts.hostname, port)
+                except CredentialError as exc:
+                    raise _FetchError(str(exc)) from exc
+                connection = PrivateConnection(parts.hostname, port, timeout, endpoints)
+        headers = {"User-Agent": "home-warden-infra-probe"}
+        if authorization is not None:
+            headers["Authorization"] = authorization
         try:
-            connection.request(
-                "GET",
-                (parts.path or "/") + (f"?{parts.query}" if parts.query else ""),
-                headers={"User-Agent": "home-warden-infra-probe"},
-            )
+            connection.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), headers=headers)
             # Read the certificate before the response: a `Connection: close` response drops the socket from the
             # connection as soon as it is read.
             sock = connection.sock
@@ -684,7 +726,7 @@ _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _RECORD_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT"})
 _KINDS = {
     "dns": (("name", "server", "tcp", "type"), _build_dns),
-    "http": (("cert_days", "expect_status", "url"), _build_http),
+    "http": (("auth", "cert_days", "expect_status", "url"), _build_http),
     "ping": (("host",), _build_ping),
     "tcp": (("host", "port"), _build_tcp),
     "udp": (("expect_reply", "host", "payload_hex", "port"), _build_udp),
