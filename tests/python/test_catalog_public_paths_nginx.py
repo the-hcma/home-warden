@@ -198,3 +198,6 @@ def test_only_the_listed_paths_reach_the_backend(tmp_path: Path) -> None:
         ):
             assert _get(port, tricky) in (400, 404), tricky  # nginx itself answers 400 to some escapes of the root
         assert seen == [], seen
+        # A name that merely starts with dots is an ordinary path and must not be caught by the refusal.
+        assert _get(port, "/key?a=..") == 200
+        assert _get(port, "/derp/.hidden") == 200
