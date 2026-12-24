@@ -149,6 +149,7 @@ def test_a_digest_challenge_is_found_among_several_schemes() -> None:
         {"realm": "r", "nonce": "n", "algorithm": "SHA-512-256"},
         {"realm": "r", "nonce": "n", "qop": "auth-int"},
         {"realm": "r", "nonce": "n", "userhash": "true"},
+        {"realm": "r", "nonce": "n", "algorithm": "MD5-sess"},
         {"realm": "r"},
         {"nonce": "n"},
     ],

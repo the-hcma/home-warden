@@ -86,6 +86,8 @@ def answer(
     qops = [part.strip().lower() for part in challenge.get("qop", "").split(",") if part.strip()]
     if qops and "auth" not in qops:
         raise DigestError("offers only a quality of protection other than auth, which is not supported")
+    if session and not qops:
+        raise DigestError("asks for a session algorithm without a quality of protection, which is not supported")
 
     def h(text: str) -> str:
         return digest(text.encode("utf-8")).hexdigest()
