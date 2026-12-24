@@ -257,3 +257,24 @@ def test_the_word_digest_inside_another_challenges_quoted_realm_is_not_a_challen
     challenge = parse_challenge('Basic realm="My Digest login, really", Digest realm="r", nonce="n", qop=auth')
     assert challenge == {"realm": "r", "nonce": "n", "qop": "auth"}
     assert parse_challenge('Basic realm="a Digest realm=\\"x\\" b"') is None
+
+
+def test_a_403_before_any_login_was_asked_for_does_not_blame_the_login(tmp_path: Path) -> None:
+    class Forbidden(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - the http.server API
+            self.send_response(403)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Forbidden)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = _probe(f"http://127.0.0.1:{server.server_port}", _credential(tmp_path))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.status == "fail"
+    assert "answered 403 before asking for a login, so none was sent" in result.detail
+    assert "refused" not in result.detail

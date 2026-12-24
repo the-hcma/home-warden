@@ -50,7 +50,7 @@ The credential lives only on the host that runs the probes, never in the served-
 - With `digest_file` the probe first asks without a credential, reads the 401's digest challenge and answers it once on that same request with a hash, so the password itself never crosses. MD5 and SHA-256 with `qop=auth` (or no `qop`), and their `-sess` forms with `qop=auth`, are answered; a challenge that needs anything else (`auth-int` only, a hashed user name, `-sess` without `qop`, another algorithm) fails the row and says what the device asked for. A 401 with no digest challenge says so.
 - The login goes only to the probe's own URL. A redirect is followed only to the same host and port (or the usual http to https upgrade of the same host), so it never reaches another host.
 - Over `https` it is sent as is. Over plain `http` it is sent only when every address the host resolves to is private, loopback or link-local, and the probe connects to those addresses (each connection resolves the name once and tries each address in turn). `probes-valid` also refuses an `http` URL whose literal IP address is public.
-- A row never contains the login: a refused login reads `answered 401, expected 200; the login was refused`. It is not in a log line, an alert mail or the web view either.
+- A row never contains the login: a refused login reads `answered 401; the login was refused`. It is not in a log line, an alert mail or the web view either.
 
 ## Checking the file offline
 

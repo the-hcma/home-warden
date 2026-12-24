@@ -526,6 +526,8 @@ def _fetch(
         if authorization is not None:
             headers["Authorization"] = authorization
         status, location, cert, challenge = _request(parts, port, target, headers, timeout, credentialed)
+        if status == 403 and digest_login is not None:
+            raise _FetchError("answered 403 before asking for a login, so none was sent")
         if status == 401 and digest_login is not None:
             parsed = parse_challenge(challenge)
             if parsed is None:
