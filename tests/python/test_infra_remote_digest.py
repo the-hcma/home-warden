@@ -141,3 +141,21 @@ def test_when_no_challenge_can_be_answered_the_first_ones_reason_is_given() -> N
     ]
     with pytest.raises(DigestError, match="SHA-512-256"):
         answer_any("u", "p", "GET", "/x", challenges)
+
+
+def test_a_parameter_name_may_be_any_http_token() -> None:
+    value = (
+        'Digest foo.bar=x, realm="r", nonce="n", algorithm=SHA-512-256, qop="auth", '
+        'Digest realm="r", nonce="n", algorithm=SHA-256, qop="auth"'
+    )
+    challenges = parse_challenges(value)
+    assert [c["algorithm"] for c in challenges] == ["SHA-512-256", "SHA-256"]
+    assert challenges[0]["foo.bar"] == "x"
+    assert answer_any("u", "p", "GET", "/x", challenges, "c") == answer("u", "p", "GET", "/x", challenges[1], "c")
+
+
+def test_a_challenge_on_a_folded_continuation_line_is_found() -> None:
+    value = (
+        'Digest realm="r", nonce="n", algorithm=SHA-512-256, qop="auth",\r\n Digest realm="r", nonce="n", qop="auth"'
+    )
+    assert len(parse_challenges(value)) == 2

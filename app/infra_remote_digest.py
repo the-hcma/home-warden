@@ -13,8 +13,9 @@ import re
 import secrets
 import unicodedata
 
+_FOLD = re.compile(r"\r?\n[ \t]+")
 _SCHEME = re.compile(r"(?i)digest\s+(?![\s=])")
-_PARAM = re.compile(r'\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,"]+))\s*(?:,|$)')
+_PARAM = re.compile(r"""\s*([!#$%&'*+.^_`|~0-9A-Za-z-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,"]+))\s*(?:,|$)""")
 _HASHES = {"MD5": hashlib.md5, "SHA-256": hashlib.sha256}
 
 
@@ -34,6 +35,7 @@ def parse_challenges(header: str | None) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
     if not header:
         return found
+    header = _FOLD.sub(" ", header)  # a folded header line continues the previous one
     start = _digest_start(header, 0)
     while start is not None:
         params: dict[str, str] = {}
