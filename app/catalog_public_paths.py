@@ -11,7 +11,7 @@ Directive = dict[str, Any]
 # nginx matches a location on the normalised path but, with no URI on `proxy_pass`, forwards the raw request line. A raw
 # path with a dot segment or an empty segment (`/admin/../key`, `//key`) would so reach the backend as written, where a
 # backend that routes on the raw string could serve something that was not listed. Such a request is refused up front.
-_UNNORMALISED_PATH = r"^[^?]*((/|%2f)(/|%2f)|(/|%2f)(\.|%2e){1,2}((/|%2f)|$))"
+_UNNORMALISED_PATH = r"^[^?]*((/|%2f)(/|%2f)|(/|%2f)(\.|%2e){1,2}((/|%2f)|\\?|$))"
 
 _PUBLIC_PATH_CHARS = re.compile(r"[A-Za-z0-9._~:@+=/-]+")
 
