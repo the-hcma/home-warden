@@ -250,3 +250,9 @@ def test_a_digest_probe_opens_no_connection_to_a_host_that_is_not_private(tmp_pa
         )
     assert result.status == "fail"
     assert "not a private address" in result.detail
+
+
+def test_the_word_digest_inside_another_challenges_quoted_realm_is_not_a_challenge() -> None:
+    challenge = parse_challenge('Basic realm="My Digest login, really", Digest realm="r", nonce="n", qop=auth')
+    assert challenge == {"realm": "r", "nonce": "n", "qop": "auth"}
+    assert parse_challenge('Basic realm="a Digest realm=\\"x\\" b"') is None

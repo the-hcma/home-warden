@@ -24,10 +24,10 @@ def parse_challenge(header: str | None) -> dict[str, str] | None:
     """The parameters of the first `Digest` challenge in a `WWW-Authenticate` value, or None when there is none."""
     if not header:
         return None
-    match = re.search(r"(?i)(?:^|[\s,])digest\s+", header)
-    if match is None:
+    start = _digest_start(header)
+    if start is None:
         return None
-    rest = header[match.end() :]
+    rest = header[start:]
     params: dict[str, str] = {}
     position = 0
     while position < len(rest):
@@ -38,6 +38,34 @@ def parse_challenge(header: str | None) -> dict[str, str] | None:
         params[found.group(1).lower()] = re.sub(r"\\(.)", r"\1", value)
         position = found.end()
     return params or None
+
+
+def _digest_start(header: str) -> int | None:
+    """Where the parameters of the `Digest` scheme begin: the word `digest` at the start of a challenge, outside any
+    quoted string (a realm may contain the word)."""
+    in_quote = False
+    escaped = False
+    boundary = True
+    for index, char in enumerate(header):
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_quote = False
+            continue
+        if char == '"':
+            in_quote = True
+            boundary = False
+        elif char in ", \t":
+            boundary = True
+        elif boundary:
+            match = re.match(r"(?i)digest\s+", header[index:])
+            if match:
+                return index + match.end()
+            boundary = False
+    return None
 
 
 def answer(

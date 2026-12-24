@@ -1,8 +1,9 @@
 """The credential of an http remote probe, kept on the probing host and never in the served-config repository (#423).
 
-A probe may name `auth: {basic_file: /absolute/path}` or `auth: {digest_file: /absolute/path}`. The file holds one line, `user:password`, belongs to the account
-that runs the probe and is mode 0600 (nothing for the group or others). It is read on every probe, never cached, and
-nothing here puts its contents, or any part of them, in a message: a failure names the file and what is wrong with it.
+A probe may name `auth: {basic_file: /absolute/path}` or `auth: {digest_file: /absolute/path}`. The file holds one
+line, `user:password`, belongs to the account that runs the probe and is mode 0600 (nothing for the group or others).
+It is read on every probe, never cached, and nothing here puts its contents, or any part of them, in a message: a
+failure names the file and what is wrong with it.
 
 The credential goes only to the probe's own URL: the caller follows a redirect only within the declared host and port,
 and this module refuses to send it over plain http unless every address of the host is private, loopback or link-local.
