@@ -239,11 +239,12 @@ def test_the_wrapper_survives_parent_dir_vanishing_between_stat_and_cd(tmp_path:
 
     # Flap dns/ so the settle loop's cd can fail after -d succeeded. The wrapper starts only once dns/ is gone, and
     # external.yml stays absent (dirty, so settle keeps resetting) until the flapper's last step restores it (#403).
+    # It flaps for about three seconds so the wrapper polls while dns/ flaps.
     started = tmp_path / "flapper-started"
     flapper = tmp_path / "flapper"
     flapper.write_text(
         "#!/usr/bin/env bash\n"
-        f"for _ in 1 2 3 4 5 6 7 8; do\n"
+        f"for _ in $(seq 1 30); do\n"
         f"  rm -rf -- {shlex.quote(str(dns))}; touch -- {shlex.quote(str(started))}; sleep 0.05\n"
         f"  mkdir -p -- {shlex.quote(str(dns))}; sleep 0.05\n"
         f"done\n"
