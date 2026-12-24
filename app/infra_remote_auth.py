@@ -120,7 +120,7 @@ def validate_auth(auth: object, scheme: str, hostname: str) -> str | None:
         or os.path.normpath(path) != path
         or path.startswith("//")
     ):
-        return "`auth.basic_file` must be an absolute path with no `..`, `.` or doubled slash"
+        return "`auth.basic_file` must be an absolute path in plain form (no `..`, `.`, doubled or trailing slash)"
     if scheme == "http" and _is_literal(hostname) and not _is_private(hostname):
         return "a login is sent over http only to a private address, use https for this one"
     return None

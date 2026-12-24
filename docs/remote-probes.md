@@ -45,7 +45,7 @@ A device that answers its status page only behind HTTP basic authentication (a p
 The credential lives only on the host that runs the probes, never in the served-config repository, and the list holds only the path.
 
 - The file holds one line, `user:password`, belongs to the account that runs the probe, and is mode `0600`. A missing, empty, malformed, oversized, symlinked or group- or world-readable file fails that probe's row, naming the file and what is wrong with it. The file is read on every probe, so a changed password takes effect on the next pass.
-- The path is absolute, with no `..`, `.` or doubled slash. `auth` takes only `basic_file`: any other key (a literal `password`, say) is refused by `probes-valid`, as is a `user:pass@` URL.
+- The path is absolute and in plain form: no `..`, `.`, doubled or trailing slash. `auth` takes only `basic_file`: any other key (a literal `password`, say) is refused by `probes-valid`, as is a `user:pass@` URL.
 - The login goes only to the probe's own URL. A redirect is followed only to the same host and port (or the usual http to https upgrade of the same host), so it never reaches another host.
 - Over `https` it is sent as is. Over plain `http` it is sent only when every address the host resolves to is private, loopback or link-local, and the probe connects to those addresses (it resolves the name once, and tries each in turn). `probes-valid` also refuses an `http` URL whose literal IP address is public.
 - A row never contains the login: a refused login reads `answered 401, expected 200; the login was refused`. It is not in a log line, an alert mail or the web view either.

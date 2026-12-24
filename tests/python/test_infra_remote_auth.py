@@ -168,7 +168,10 @@ def test_the_login_is_not_sent_to_another_host_a_redirect_names(tmp_path: Path) 
 
 def test_the_login_is_never_sent_in_clear_to_an_address_that_is_not_private(tmp_path: Path, device: _Device) -> None:
     public = [(2, 1, 6, "", ("8.8.8.8", 80))]
-    with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=public):
+    with (
+        patch("app.infra_remote_auth.socket.getaddrinfo", return_value=public),
+        patch("app.infra_remote.PrivateConnection", side_effect=AssertionError("a connection was opened")),
+    ):
         result = probe_http(
             id="http:device",
             url="http://device.example.com/ok",
@@ -185,7 +188,10 @@ def test_the_login_is_never_sent_in_clear_to_an_address_that_is_not_private(tmp_
 
 def test_a_name_with_one_public_address_among_private_ones_is_not_trusted(tmp_path: Path) -> None:
     mixed = [(2, 1, 6, "", ("10.0.0.5", 80)), (2, 1, 6, "", ("8.8.8.8", 80))]
-    with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=mixed):
+    with (
+        patch("app.infra_remote_auth.socket.getaddrinfo", return_value=mixed),
+        patch("app.infra_remote.PrivateConnection", side_effect=AssertionError("a connection was opened")),
+    ):
         result = probe_http(
             id="http:device",
             url="http://device.example.com/ok",
@@ -215,6 +221,7 @@ def test_the_offline_validator_accepts_the_shape(tmp_path: Path) -> None:
         "{basic_file: /etc/../login}",
         "{basic_file: //etc/phone}",
         "{basic_file: /etc//phone}",
+        "{basic_file: /etc/phone/}",
         '{basic_file: ""}',
         "{basic_file: /etc/home-warden/phone, password: hunter2}",
         '{basic: "admin:hunter2"}',
@@ -377,7 +384,10 @@ def test_a_file_owned_by_another_account_is_refused(tmp_path: Path, device: _Dev
 @pytest.mark.parametrize("address", ["192.0.2.1", "0.0.0.1", "100.64.0.1", "2001:db8::1", "::ffff:8.8.8.8"])
 def test_a_reserved_or_documentation_address_is_not_private(tmp_path: Path, address: str) -> None:
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=[(family, 1, 6, "", (address, 80))]):
+    with (
+        patch("app.infra_remote_auth.socket.getaddrinfo", return_value=[(family, 1, 6, "", (address, 80))]),
+        patch("app.infra_remote.PrivateConnection", side_effect=AssertionError("a connection was opened")),
+    ):
         result = probe_http(
             id="http:device",
             url="http://device.example.com/ok",
