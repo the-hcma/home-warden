@@ -237,21 +237,25 @@ def test_the_wrapper_survives_parent_dir_vanishing_between_stat_and_cd(tmp_path:
     stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >{shlex.quote(str(seen))}\nexit 0\n")
     stub.chmod(0o755)
 
-    # Flap dns/ so the settle loop's cd can fail after -d succeeded; then leave it restored.
+    # Flap dns/ so the settle loop's cd can fail after -d succeeded. The wrapper starts only once dns/ is gone, and
+    # external.yml stays absent (dirty, so settle keeps resetting) until the flapper's last step restores it (#403).
+    started = tmp_path / "flapper-started"
     flapper = tmp_path / "flapper"
     flapper.write_text(
         "#!/usr/bin/env bash\n"
         f"for _ in 1 2 3 4 5 6 7 8; do\n"
-        f"  rm -rf -- {shlex.quote(str(dns))}\n"
-        f"  sleep 0.05\n"
-        f"  mkdir -p -- {shlex.quote(str(dns))}\n"
-        f"  git -C {shlex.quote(str(repo))} checkout -- dns/external.yml\n"
-        f"  sleep 0.05\n"
+        f"  rm -rf -- {shlex.quote(str(dns))}; touch -- {shlex.quote(str(started))}; sleep 0.05\n"
+        f"  mkdir -p -- {shlex.quote(str(dns))}; sleep 0.05\n"
         f"done\n"
+        f"git -C {shlex.quote(str(repo))} checkout -- dns/external.yml\n"
     )
     flapper.chmod(0o755)
     flapper_proc = subprocess.Popen([str(flapper)], cwd=tmp_path)
     try:
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert started.exists(), "the flapper never started"
         result = _run_wrapper(
             tmp_path,
             str(target),
