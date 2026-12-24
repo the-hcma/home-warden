@@ -6,7 +6,7 @@ import hashlib
 
 import pytest
 
-from app.infra_remote_digest import DigestError, answer, parse_challenge
+from app.infra_remote_digest import DigestError, answer, answer_any, parse_challenge, parse_challenges
 
 SECRET = "Circle Of Life"
 
@@ -113,3 +113,76 @@ def test_a_utf8_password_is_normalized_before_it_is_hashed_when_the_challenge_sa
     decomposed = answer("u", "cafe\u0301", "GET", "/x", {**base, "charset": "UTF-8"}, "c")
     assert composed == decomposed
     assert answer("u", "caf\u00e9", "GET", "/x", base, "c") != answer("u", "cafe\u0301", "GET", "/x", base, "c")
+
+
+def test_a_realm_the_device_sent_as_utf8_is_hashed_as_the_bytes_it_sent() -> None:
+    # http.client decodes header bytes as ISO-8859-1, so the realm "café" sent as UTF-8 arrives as "cafÃ©".
+    realm = "caf\u00c3\u00a9"
+    header = answer("u", "p", "GET", "/x", {"realm": realm, "nonce": "n"}, "c")
+    ha1 = hashlib.md5(b"u:caf\xc3\xa9:p").hexdigest()
+    ha2 = hashlib.md5(b"GET:/x").hexdigest()
+    assert f'response="{hashlib.md5(f"{ha1}:n:{ha2}".encode()).hexdigest()}"' in header
+
+
+def test_every_digest_challenge_is_listed_and_the_first_one_that_can_be_answered_is_used() -> None:
+    value = (
+        'Digest realm="r", nonce="n", algorithm=SHA-512-256, qop="auth", '
+        'Digest realm="r", nonce="n", algorithm=SHA-256, qop="auth"'
+    )
+    challenges = parse_challenges(value)
+    assert [c["algorithm"] for c in challenges] == ["SHA-512-256", "SHA-256"]
+    assert answer_any("u", "p", "GET", "/x", challenges, "c") == answer("u", "p", "GET", "/x", challenges[1], "c")
+
+
+def test_when_no_challenge_can_be_answered_the_first_ones_reason_is_given() -> None:
+    challenges = [
+        {"realm": "r", "nonce": "n", "algorithm": "SHA-512-256"},
+        {"realm": "r", "nonce": "n", "qop": "auth-int"},
+    ]
+    with pytest.raises(DigestError, match="SHA-512-256"):
+        answer_any("u", "p", "GET", "/x", challenges)
+
+
+def test_a_parameter_name_may_be_any_http_token() -> None:
+    value = (
+        'Digest foo.bar=x, realm="r", nonce="n", algorithm=SHA-512-256, qop="auth", '
+        'Digest realm="r", nonce="n", algorithm=SHA-256, qop="auth"'
+    )
+    challenges = parse_challenges(value)
+    assert [c["algorithm"] for c in challenges] == ["SHA-512-256", "SHA-256"]
+    assert challenges[0]["foo.bar"] == "x"
+    assert answer_any("u", "p", "GET", "/x", challenges, "c") == answer("u", "p", "GET", "/x", challenges[1], "c")
+
+
+def test_a_challenge_on_a_folded_continuation_line_is_found() -> None:
+    value = (
+        'Digest realm="r", nonce="n", algorithm=SHA-512-256, qop="auth",\r\n Digest realm="r", nonce="n", qop="auth"'
+    )
+    assert len(parse_challenges(value)) == 2
+
+
+def test_a_challenge_cut_short_by_a_malformed_parameter_is_discarded() -> None:
+    value = 'Digest realm="r", nonce="n", qop=auth junk, Digest realm="r2", nonce="n2", qop=auth'
+    challenges = parse_challenges(value)
+    assert [c["realm"] for c in challenges] == ["r2"]
+
+
+def test_a_digest_challenge_followed_by_another_scheme_is_kept() -> None:
+    challenges = parse_challenges('Digest realm="r", nonce="n", qop=auth, Basic realm="x"')
+    assert [c["realm"] for c in challenges] == ["r"]
+
+
+@pytest.mark.parametrize("tail", ["Negotiate", 'NTLM, Basic realm="x"', 'Basic realm="x"'])
+def test_a_digest_challenge_followed_by_a_bare_scheme_is_kept(tail: str) -> None:
+    challenges = parse_challenges(f'Digest realm="r", nonce="n", qop=auth, {tail}')
+    assert [c["realm"] for c in challenges] == ["r"]
+    assert challenges[0]["qop"] == "auth"
+
+
+def test_a_challenge_with_a_parameter_missing_its_equals_sign_is_discarded() -> None:
+    assert parse_challenges('Digest realm="r", nonce="n", qop auth') == []
+
+
+def test_an_empty_list_element_does_not_end_a_challenge() -> None:
+    challenges = parse_challenges('Digest realm="r", nonce="n", qop=auth,, stale=false')
+    assert challenges == [{"realm": "r", "nonce": "n", "qop": "auth", "stale": "false"}]

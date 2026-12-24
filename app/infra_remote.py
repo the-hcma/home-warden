@@ -61,7 +61,7 @@ from app.infra_remote_auth import (
     read_login,
     validate_auth,
 )
-from app.infra_remote_digest import DigestError, answer, parse_challenge
+from app.infra_remote_digest import DigestError, answer_any, parse_challenges
 
 CHECK_PROBES = "probes-valid"
 DEFAULT_CERT_DAYS = 14
@@ -516,6 +516,7 @@ def _fetch(
     digest challenge is answered once on that same hop, with a hash and not the password. Over plain http a login is
     sent only when every address of the host is private, and the connection goes to those addresses."""
     credentialed = authorization is not None or digest_login is not None
+    login_checked = False  # a digest login answered on any hop proves the device asks for it
     for _hop in range(MAX_REDIRECTS + 1):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -529,14 +530,16 @@ def _fetch(
         if status == 403 and digest_login is not None:
             raise _FetchError("answered 403 before asking for a login, so none was sent")
         if status == 401 and digest_login is not None:
-            parsed = parse_challenge(challenge)
-            if parsed is None:
+            parsed = parse_challenges(challenge)
+            if not parsed:
                 raise _FetchError("answered 401 without a digest challenge")
             try:
-                answered = {**headers, "Authorization": answer(digest_login[0], digest_login[1], "GET", target, parsed)}
+                reply = answer_any(digest_login[0], digest_login[1], "GET", target, parsed)
             except DigestError as exc:
                 raise _FetchError(f"the device {exc}") from exc
+            answered = {**headers, "Authorization": reply}
             status, location, cert, _challenge = _request(parts, port, target, answered, timeout, credentialed)
+            login_checked = True
         if status in _REDIRECTS and location and status != expect_status:
             moved_to = urllib.parse.urljoin(url, location)
             # A redirect is followed only within the declared host, so an endpoint cannot send the probe to another
@@ -546,6 +549,8 @@ def _fetch(
                 raise _FetchError("redirected to another host or port")
             url = moved_to
             continue
+        if digest_login is not None and not login_checked and status == expect_status:
+            raise _FetchError(f"answered {status} without asking for a login, so the login was not checked")
         return status, url, cert
     raise _FetchError(f"more than {MAX_REDIRECTS} redirects")
 

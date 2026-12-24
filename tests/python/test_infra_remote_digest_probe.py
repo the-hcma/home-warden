@@ -7,7 +7,8 @@ import hashlib
 import http.server
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -197,3 +198,46 @@ def test_a_401_without_a_digest_challenge_says_so(tmp_path: Path) -> None:
         server.server_close()
     assert result.status == "fail"
     assert "answered 401 without a digest challenge" in result.detail
+
+
+def _scripted(script: Callable[[str, bool], tuple[int, str | None, str | None]]) -> AbstractContextManager[object]:
+    """A stand-in for one request: `script(path, authorized)` gives `(status, location, challenge)`."""
+
+    def request(
+        parts: object, port: int, target: str, headers: dict[str, str], timeout: float, credentialed: bool
+    ) -> tuple[int, str | None, None, str | None]:
+        status, location, challenge = script(target, "Authorization" in headers)
+        return status, location, None, challenge
+
+    return patch("app.infra_remote._request", request)
+
+
+def _probe_url(tmp_path: Path) -> infra_remote.InfraResult:
+    return _probe("http://device.example.com", _credential(tmp_path))
+
+
+def test_a_page_that_answers_without_asking_for_a_login_does_not_prove_the_login(tmp_path: Path) -> None:
+    with _scripted(lambda target, authorized: (200, None, None)):
+        result = _probe_url(tmp_path)
+    assert result.status == "fail"
+    assert "answered 200 without asking for a login, so the login was not checked" in result.detail
+
+
+def test_a_login_answered_on_an_earlier_hop_counts_for_a_later_page_that_does_not_ask(tmp_path: Path) -> None:
+    def script(target: str, authorized: bool) -> tuple[int, str | None, str | None]:
+        if target == "/home":
+            return 200, None, None
+        if authorized:
+            return 302, "/home", None
+        return 401, None, f'Digest realm="{REALM}", qop="auth", nonce="abc123nonce"'
+
+    with _scripted(script):
+        result = _probe_url(tmp_path)
+    assert result.status == "ok"
+
+
+def test_an_unexpected_status_without_a_challenge_is_reported_as_a_status_mismatch(tmp_path: Path) -> None:
+    with _scripted(lambda target, authorized: (500, None, None)):
+        result = _probe_url(tmp_path)
+    assert result.status == "fail"
+    assert "answered 500, expected 200" in result.detail
