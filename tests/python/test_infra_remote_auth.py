@@ -289,19 +289,23 @@ def test_a_name_is_resolved_once_and_the_device_gets_the_declared_host(tmp_path:
 
 
 def test_the_next_checked_address_is_tried_when_the_first_refuses(tmp_path: Path, device: _Device) -> None:
-    closed = socket.socket()
-    closed.bind(("127.0.0.1", 0))
-    refused_port = closed.getsockname()[1]
-    closed.close()
-    with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=_endpoints(refused_port, device.port)):
-        result = probe_http(
-            id="http:device",
-            url=f"http://device.example.com:{device.port}/ok",
-            expect_status=200,
-            cert_days=None,
-            timeout=2.0,
-            auth_file=_credential(tmp_path),
-        )
+    # Bound and never listening, and kept open for the whole probe: connecting to it is refused, and nobody can take
+    # the port in between.
+    refusing = socket.socket()
+    refusing.bind(("127.0.0.1", 0))
+    refused_port = refusing.getsockname()[1]
+    try:
+        with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=_endpoints(refused_port, device.port)):
+            result = probe_http(
+                id="http:device",
+                url=f"http://device.example.com:{device.port}/ok",
+                expect_status=200,
+                cert_days=None,
+                timeout=2.0,
+                auth_file=_credential(tmp_path),
+            )
+    finally:
+        refusing.close()
     assert result.status == "ok"
     assert device.seen == [GOOD]
 
