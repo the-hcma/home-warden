@@ -14,6 +14,7 @@ import secrets
 import unicodedata
 
 _FOLD = re.compile(r"\r?\n[ \t]+")
+_ANY_SCHEME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\s+(?![\s=])")  # the start of another scheme's challenge
 _SCHEME = re.compile(r"(?i)digest\s+(?![\s=])")
 _PARAM = re.compile(r"""\s*([!#$%&'*+.^_`|~0-9A-Za-z-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,"]+))\s*(?:,|$)""")
 _HASHES = {"MD5": hashlib.md5, "SHA-256": hashlib.sha256}
@@ -48,9 +49,9 @@ def parse_challenges(header: str | None) -> list[dict[str, str]]:
             params[matched.group(1).lower()] = re.sub(r"\\(.)", r"\1", value)
             position = matched.end()
         rest = header[position:].lstrip(" ,\t")
-        # the scan ends at the end of the header or at the next challenge; anywhere else it stopped inside a
+        # the scan ends at the end of the header or at the next challenge (of any scheme); anywhere else it stopped inside a
         # malformed parameter and what it gathered is a truncated challenge that must not be answered
-        if params and (not rest or _SCHEME.match(rest)):
+        if params and (not rest or _ANY_SCHEME.match(rest)):
             found.append(params)
         start = _digest_start(header, max(position, start))
     return found

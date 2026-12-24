@@ -165,3 +165,8 @@ def test_a_challenge_cut_short_by_a_malformed_parameter_is_discarded() -> None:
     value = 'Digest realm="r", nonce="n", qop=auth junk, Digest realm="r2", nonce="n2", qop=auth'
     challenges = parse_challenges(value)
     assert [c["realm"] for c in challenges] == ["r2"]
+
+
+def test_a_digest_challenge_followed_by_another_scheme_is_kept() -> None:
+    challenges = parse_challenges('Digest realm="r", nonce="n", qop=auth, Basic realm="x"')
+    assert [c["realm"] for c in challenges] == ["r"]
