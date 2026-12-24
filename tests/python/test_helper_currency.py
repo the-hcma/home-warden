@@ -150,11 +150,24 @@ def test_nothing_is_changed_by_the_check(installed: Path) -> None:
     assert before == {p: p.read_bytes() for p in installed.rglob("*") if p.is_file()}
 
 
-def test_the_check_runs_after_the_presence_checks_and_before_any_stage_work() -> None:
-    body = _function("require_unattended_deploy")
-    assert body.index("require_installed_reload_scripts") < body.index("require_current_helpers")
-    assert body.index("require_current_helpers") < body.index("deploy_helper_nopasswd")
-    assert "require_current_helpers" not in _function("install_deploy_helper")
+def test_the_check_runs_under_the_transaction_lock_before_any_stage_work() -> None:
+    main = _function("main")
+    assert "require_current_helpers" not in _function("require_unattended_deploy")
+    assert main.index("acquire_deploy_transaction_lock\n  trap release_deploy_transaction_lock EXIT\n  # --install") < (
+        main.index("require_current_helpers")
+    )
+    assert main.index("require_current_helpers") < main.index("recover_leftover_frozen_deploy")
+    assert main.index("require_current_helpers") < main.index("prepare_scratch")
+    assert "install_sudoers)) && ((!dry_run" in main.replace("!install_sudoers", "install_sudoers")
+
+
+def test_an_unreadable_checkout_file_is_a_comparison_error_not_a_stale_helper(installed: Path, tmp_path: Path) -> None:
+    broken = tmp_path / "scripts-copy"
+    shutil.copytree(SCRIPTS, broken)
+    (broken / "lib" / "timestamp").unlink()
+    result = _run(installed, broken, "require_current_helpers")
+    assert result.returncode == 1
+    assert "could not compare" in result.stderr and "HELPER_STALE" not in result.stderr
 
 
 def test_an_older_preview_helper_is_stale(installed: Path) -> None:

@@ -755,7 +755,6 @@ require_unattended_deploy() {
     fail_missing_unattended_deploy "deploy helper is not installed: ${deploy_helper_dest}"
   fi
   require_installed_reload_scripts
-  require_current_helpers
   # /etc/sudoers.d may be mode 0750, so the operator cannot test the fragment
   # with -f. The sudo -l listing must show the exact NOPASSWD no-argument grant.
   if ! deploy_helper_nopasswd; then
@@ -1754,6 +1753,7 @@ require_current_helpers() {
   local deploy_file=""
   local preview_text=""
   local preview_file=""
+  local rc=0
   local stale=""
 
   # a failed render must stop here, never pass as "current" or be blamed on the install
@@ -1762,12 +1762,22 @@ require_current_helpers() {
     exit 1
   fi
   deploy_file="$(mktemp)" || exit 1
-  preview_file="$(mktemp)" || exit 1
+  preview_file="$(mktemp)" || {
+    rm -f "${deploy_file}"
+    exit 1
+  }
   # the installer writes each through a command substitution and one printf, so compare that form
-  printf '%s\n' "${deploy_text}" >"${deploy_file}"
-  printf '%s\n' "${preview_text}" >"${preview_file}"
-  stale="$(hw_stale_helpers "${installed_host_guard_dir}" "${script_dir}" "${deploy_file}" "${preview_file}" "${preview_helper_dest}")" || true
+  if ! { printf '%s\n' "${deploy_text}" >"${deploy_file}" && printf '%s\n' "${preview_text}" >"${preview_file}"; }; then
+    rm -f "${deploy_file}" "${preview_file}"
+    echo "ERROR: could not write the rendered helpers to compare them with the installed copies" >&2
+    exit 1
+  fi
+  stale="$(hw_stale_helpers "${installed_host_guard_dir}" "${script_dir}" "${deploy_file}" "${preview_file}" "${preview_helper_dest}")" || rc=$?
   rm -f "${deploy_file}" "${preview_file}"
+  if ((rc > 1)); then
+    echo "ERROR: could not compare the installed privileged helpers with the checkout (cmp failed, status ${rc}); nothing was changed" >&2
+    exit 1
+  fi
   if [[ -n "${stale}" ]]; then
     echo "ERROR: HELPER_STALE the installed privileged helper is older than the checkout (${stale//$'\n'/, }); run ./scripts/setup-service --install-sudoers" >&2
     exit 1
@@ -2200,6 +2210,11 @@ main() {
   require_deploy_lock_file
   acquire_deploy_transaction_lock
   trap release_deploy_transaction_lock EXIT
+  # --install-sudoers rewrites the compared files under this lock, so compare while holding it; a run that just
+  # installed them has nothing to compare
+  if ((!install_sudoers)) && ((!dry_run)); then
+    require_current_helpers
+  fi
   acquire_deploy_lock
   recover_leftover_frozen_deploy
   prepare_scratch
