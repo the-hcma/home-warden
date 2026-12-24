@@ -7,7 +7,8 @@ import hashlib
 import http.server
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -199,10 +200,12 @@ def test_a_401_without_a_digest_challenge_says_so(tmp_path: Path) -> None:
     assert "answered 401 without a digest challenge" in result.detail
 
 
-def _scripted(script):
+def _scripted(script: Callable[[str, bool], tuple[int, str | None, str | None]]) -> AbstractContextManager[object]:
     """A stand-in for one request: `script(path, authorized)` gives `(status, location, challenge)`."""
 
-    def request(parts, port, target, headers, timeout, credentialed):
+    def request(
+        parts: object, port: int, target: str, headers: dict[str, str], timeout: float, credentialed: bool
+    ) -> tuple[int, str | None, None, str | None]:
         status, location, challenge = script(target, "Authorization" in headers)
         return status, location, None, challenge
 
