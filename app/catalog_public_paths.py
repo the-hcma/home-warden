@@ -38,6 +38,15 @@ def public_path_problem(path: object) -> str | None:
     return None
 
 
+def nested_prefix_problem(paths: list[str]) -> str | None:
+    """A prefix entry inside another prefix entry (`/a/` and `/a/b/`), which nginx would answer with a redirect."""
+    prefixes = [path for path in paths if path.endswith("/")]
+    for path in prefixes:
+        if any(other != path and path.startswith(other) for other in prefixes):
+            return f"entry {path!r} lies inside another listed prefix; list the outer prefix only"
+    return None
+
+
 def _checked_paths(service: dict) -> list[str]:
     """The `public_paths` entries of `service`, or a ValueError for anything that could widen the vhost."""
     name = service.get("name", "<unnamed>")
@@ -53,19 +62,10 @@ def _checked_paths(service: dict) -> list[str]:
     exact = [path.rstrip("/") if path.endswith("/") else path for path in paths]
     if len(set(exact)) != len(exact):
         raise ValueError(f"public_paths lists a path twice, with or without its slash (service {name!r})")
+    nested = nested_prefix_problem(paths)
+    if nested is not None:
+        raise ValueError(f"public_paths {nested} (service {name!r})")
     return list(paths)
-
-
-def _prefix_locations(
-    path: str, prefixes: list[str], proxy: list[Directive], directive: Callable[..., Directive]
-) -> list[Directive]:
-    """The locations of an entry ending in `/`: the proxied prefix, and an exact 404 for its slashless form."""
-    bare = path.rstrip("/")
-    found = [directive("location", args=[path], block=proxy)]
-    # `/a/b` under a listed `/a/` is already covered by that prefix: an exact 404 for it would shadow it.
-    if not any(other != path and bare.startswith(other) for other in prefixes):
-        found.insert(0, directive("location", args=["=", bare], block=[directive("return", args=["404"])]))
-    return found
 
 
 def public_path_locations(
@@ -83,7 +83,6 @@ def public_path_locations(
     proxy directives; the request path passes through unchanged, which an exact location would otherwise replace.
     """
     paths = _checked_paths(service)
-    prefixes = [path for path in paths if path.endswith("/")]
     locations: list[Directive] = [
         directive(
             "if",
@@ -94,7 +93,9 @@ def public_path_locations(
     for path in paths:
         proxy = proxy_block(service, ctx, pass_uri=False)
         if path.endswith("/"):
-            locations.extend(_prefix_locations(path, prefixes, proxy, directive))
+            bare = path.rstrip("/")
+            locations.append(directive("location", args=["=", bare], block=[directive("return", args=["404"])]))
+            locations.append(directive("location", args=[path], block=proxy))
         else:
             locations.append(directive("location", args=["=", path], block=proxy))
     locations.append(directive("location", args=["/"], block=[directive("return", args=["404"])]))

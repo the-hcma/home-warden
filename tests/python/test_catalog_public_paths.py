@@ -172,11 +172,14 @@ def test_an_explicit_null_upstream_path_is_refused_like_the_renderer_does() -> N
         validate_service(service)
 
 
-def test_a_prefix_under_another_listed_prefix_is_not_shadowed_by_an_exact_404(tmp_path: Path) -> None:
-    args = [a for a, _ in _server_locations(_render(tmp_path, public_paths=["/a/", "/a/b/"]), tmp_path)]
-    assert ["=", "/a/b"] not in args
-    assert ["=", "/a"] in args
-    assert ["/a/b/"] in args
+def test_a_prefix_inside_another_listed_prefix_is_refused_by_both_validator_and_renderer(tmp_path: Path) -> None:
+    # nginx answers `/a/b` with a redirect once `location /a/b/` exists, so the pair cannot work as written.
+    with pytest.raises(CatalogValidationError):
+        validate_service(_service(public_paths=["/a/", "/a/b/"]))
+    with pytest.raises(ValueError):
+        _render(tmp_path, public_paths=["/a/", "/a/b/"])
+    # an exact path under a prefix is fine: the exact location wins
+    validate_service(_service(public_paths=["/a/", "/a/b"]))
 
 
 def test_an_update_without_public_paths_keeps_the_stored_list() -> None:
