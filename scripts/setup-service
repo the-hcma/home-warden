@@ -118,6 +118,9 @@ source "${script_dir}/lib/host-guard"
 # shellcheck source=lib/config-fingerprint
 source "${script_dir}/lib/config-fingerprint"
 # shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/helper-currency
+source "${script_dir}/lib/helper-currency"
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/nginx-pid
 source "${script_dir}/lib/nginx-pid"
 # shellcheck source-path=SCRIPTDIR
@@ -1415,18 +1418,21 @@ expand_unit() {
   rm -f "${tmp}"
 }
 
+# render_preview_helper — the nginx preview helper as the installer writes it, host values filled in.
+render_preview_helper() {
+  sed \
+    -e "s|@@OWNER_HOME@@|${owner_home}|g" \
+    -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
+    -e "s|@@PREVIEW_CONF_PATH_FILE@@|${preview_conf_path_dest}|g" \
+    -e "s|@@RELOAD_SCRIPT@@|${installed_host_guard_dir}/nginx-test-and-reload|g" \
+    "${preview_helper_source}"
+}
+
 install_preview_helper() {
   local rendered
   local tmp
 
-  rendered="$(
-    sed \
-      -e "s|@@OWNER_HOME@@|${owner_home}|g" \
-      -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
-      -e "s|@@PREVIEW_CONF_PATH_FILE@@|${preview_conf_path_dest}|g" \
-      -e "s|@@RELOAD_SCRIPT@@|${installed_host_guard_dir}/nginx-test-and-reload|g" \
-      "${preview_helper_source}"
-  )"
+  rendered="$(render_preview_helper)"
 
   if ((dry_run)); then
     echo "DRY-RUN: would write ${preview_helper_dest}"
@@ -1739,6 +1745,45 @@ require_installed_reload_scripts() {
   done
 }
 
+# require_current_helpers — the installed privileged helper files must be what the checkout would install now.
+# Only --install-sudoers refreshes them, so a stale copy would be used silently (it restarted the web UI on every
+# refresh in #417). Nothing is applied or changed when one differs.
+require_current_helpers() {
+  local deploy_text=""
+  local deploy_file=""
+  local preview_text=""
+  local preview_file=""
+  local rc=0
+  local stale=""
+
+  # a failed render must stop here, never pass as "current" or be blamed on the install
+  if ! deploy_text="$(render_deploy_helper)" || ! preview_text="$(render_preview_helper)"; then
+    echo "ERROR: could not render the privileged helpers to compare them with the installed copies" >&2
+    exit 1
+  fi
+  deploy_file="$(mktemp)" || exit 1
+  preview_file="$(mktemp)" || {
+    rm -f "${deploy_file}"
+    exit 1
+  }
+  # the installer writes each through a command substitution and one printf, so compare that form
+  if ! { printf '%s\n' "${deploy_text}" >"${deploy_file}" && printf '%s\n' "${preview_text}" >"${preview_file}"; }; then
+    rm -f "${deploy_file}" "${preview_file}"
+    echo "ERROR: could not write the rendered helpers to compare them with the installed copies" >&2
+    exit 1
+  fi
+  stale="$(hw_stale_helpers "${installed_host_guard_dir}" "${script_dir}" "${deploy_file}" "${preview_file}" "${preview_helper_dest}")" || rc=$?
+  rm -f "${deploy_file}" "${preview_file}"
+  if ((rc > 1)); then
+    echo "ERROR: could not compare the installed privileged helpers with the checkout (cmp failed, status ${rc}); nothing was changed" >&2
+    exit 1
+  fi
+  if [[ -n "${stale}" ]]; then
+    echo "ERROR: HELPER_STALE the installed privileged helper is older than the checkout (${stale//$'\n'/, }); run ./scripts/setup-service --install-sudoers" >&2
+    exit 1
+  fi
+}
+
 install_deploy_libraries() {
   if ((dry_run)); then
     echo "DRY-RUN: would write ${installed_deploy_stage_lib} and ${installed_nginx_pid_lib}"
@@ -1785,19 +1830,22 @@ install_deploy_lock() {
   fi
 }
 
+# render_deploy_helper — the deploy helper as the installer writes it: the checkout copy with the host values filled in.
+render_deploy_helper() {
+  sed \
+    -e "s|@@OWNER_HOME@@|${owner_home}|g" \
+    -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
+    -e "s|@@DEPLOY_STAGE_LIB@@|${installed_deploy_stage_lib}|g" \
+    -e "s|@@NGINX_PID_LIB@@|${installed_nginx_pid_lib}|g" \
+    -e "s|@@STAGE_PATH_FILE@@|${deploy_stage_path_dest}|g" \
+    "${deploy_helper_source}"
+}
+
 install_deploy_helper() {
   local rendered
   local tmp
 
-  rendered="$(
-    sed \
-      -e "s|@@OWNER_HOME@@|${owner_home}|g" \
-      -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
-      -e "s|@@DEPLOY_STAGE_LIB@@|${installed_deploy_stage_lib}|g" \
-      -e "s|@@NGINX_PID_LIB@@|${installed_nginx_pid_lib}|g" \
-      -e "s|@@STAGE_PATH_FILE@@|${deploy_stage_path_dest}|g" \
-      "${deploy_helper_source}"
-  )"
+  rendered="$(render_deploy_helper)"
 
   if ((dry_run)); then
     echo "DRY-RUN: would write ${deploy_helper_dest}"
@@ -2162,6 +2210,11 @@ main() {
   require_deploy_lock_file
   acquire_deploy_transaction_lock
   trap release_deploy_transaction_lock EXIT
+  # --install-sudoers rewrites the compared files under this lock, so compare while holding it; a run that just
+  # installed them has nothing to compare
+  if ((!install_sudoers)) && ((!dry_run)); then
+    require_current_helpers
+  fi
   acquire_deploy_lock
   recover_leftover_frozen_deploy
   prepare_scratch
