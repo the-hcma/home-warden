@@ -170,3 +170,14 @@ def test_a_challenge_cut_short_by_a_malformed_parameter_is_discarded() -> None:
 def test_a_digest_challenge_followed_by_another_scheme_is_kept() -> None:
     challenges = parse_challenges('Digest realm="r", nonce="n", qop=auth, Basic realm="x"')
     assert [c["realm"] for c in challenges] == ["r"]
+
+
+@pytest.mark.parametrize("tail", ["Negotiate", 'NTLM, Basic realm="x"', 'Basic realm="x"'])
+def test_a_digest_challenge_followed_by_a_bare_scheme_is_kept(tail: str) -> None:
+    challenges = parse_challenges(f'Digest realm="r", nonce="n", qop=auth, {tail}')
+    assert [c["realm"] for c in challenges] == ["r"]
+    assert challenges[0]["qop"] == "auth"
+
+
+def test_a_challenge_with_a_parameter_missing_its_equals_sign_is_discarded() -> None:
+    assert parse_challenges('Digest realm="r", nonce="n", qop auth') == []
