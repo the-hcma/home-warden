@@ -220,6 +220,8 @@ def _build_server_block(service: dict, ctx: RenderContext, *, index: int, is_def
     kind = service.get("kind")
     if kind == "static":
         content_directives = _static_location_directives(service)
+    elif kind == "proxy" and service.get("public_paths"):
+        content_directives = _public_path_locations(service, ctx)
     elif kind == "proxy":
         content_directives = [_directive("location", args=["/"], block=_proxy_location_directives(service, ctx))]
     else:
@@ -388,7 +390,25 @@ def _escape_map_pattern(value: str) -> str:
     return "".join(out)
 
 
-def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
+def _public_path_locations(service: dict, ctx: RenderContext) -> list[dict]:
+    """One location per `public_paths` entry, then a `location /` that answers 404 itself.
+
+    An entry ending in `/` is a prefix (`/derp/`), any other entry is an exact path (`/ts2021`), so a path the
+    backend serves under a prefix is exposed only when the operator wrote the prefix. `proxy_pass` carries no URI
+    here (the validator requires the upstream path to be `/`), so nginx passes the request URI through unchanged,
+    which an exact location would otherwise replace with the upstream path.
+    """
+    locations: list[dict] = []
+    for path in service["public_paths"]:
+        args = [path] if path.endswith("/") else ["=", path]
+        locations.append(
+            _directive("location", args=args, block=_proxy_location_directives(service, ctx, pass_uri=False))
+        )
+    locations.append(_directive("location", args=["/"], block=[_directive("return", args=["404"])]))
+    return locations
+
+
+def _proxy_location_directives(service: dict, ctx: RenderContext, *, pass_uri: bool = True) -> list[dict]:
     del ctx  # unused for now; kept for a consistent per-kind signature
     directives: list[dict] = []
     if service.get("forward_client_cert") is True:
@@ -400,7 +420,10 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
                 block=[_directive("return", args=["421"])],
             )
         )
-    directives.append(_directive("proxy_pass", args=[_upstream_url(service["upstream"])]))
+    upstream_url = _upstream_url(service["upstream"])
+    if not pass_uri:
+        upstream_url = upstream_url.removesuffix("/")
+    directives.append(_directive("proxy_pass", args=[upstream_url]))
 
     if service.get("forward_host_header"):
         directives.append(_directive("proxy_set_header", args=["Host", "$host"]))
@@ -442,6 +465,9 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
                 _directive("proxy_buffering", args=["off"]),
             ]
         )
+        if not pass_uri:
+            # A long-lived upgraded connection (Headscale's /ts2021) idles longer than nginx's 60 s default.
+            directives.append(_directive("proxy_read_timeout", args=["1h"]))
     return directives
 
 

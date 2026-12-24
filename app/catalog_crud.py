@@ -11,6 +11,7 @@ import difflib
 import fcntl
 import json
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Iterator
@@ -306,6 +307,7 @@ def validate_service(service: dict) -> dict:
     _optional_bool(candidate, "gzip")
     _optional_bool(candidate, "websocket")
     _optional_string_list(candidate, "allow_cidrs")
+    _validate_public_paths(candidate, kind, name)
     _optional_object(candidate, "managed_by")
     _validate_managed_by(candidate, f"service {name!r}")
 
@@ -329,6 +331,40 @@ def validate_service(service: dict) -> dict:
         raise CatalogValidationError(f"service {name!r} has unsupported kind {kind!r}")
 
     return candidate
+
+
+_PUBLIC_PATH_CHARS = re.compile(r"[A-Za-z0-9._~:@+=/-]+")
+
+
+def _validate_public_paths(service: dict, kind: str, name: str) -> None:
+    paths = service.get("public_paths")
+    if paths is None:
+        return
+    if kind != "proxy":
+        raise CatalogValidationError(f"service {name!r} field 'public_paths' is only valid for kind 'proxy'")
+    if not isinstance(paths, list) or not paths or not all(isinstance(entry, str) for entry in paths):
+        raise CatalogValidationError(f"service {name!r} field 'public_paths' must be a non-empty list of strings")
+    for path in paths:
+        if (
+            not path.startswith("/")
+            or path.startswith("//")
+            or "//" in path
+            or not _PUBLIC_PATH_CHARS.fullmatch(path)
+            or any(part in {".", ".."} for part in path.split("/"))
+        ):
+            raise CatalogValidationError(
+                f"service {name!r} public_paths entry {path!r} must be an absolute path of letters, digits "
+                "and . _ ~ : @ + = - / with no '..' and no empty segment"
+            )
+        if path == "/":
+            raise CatalogValidationError(f"service {name!r} public_paths entry '/' would expose every path")
+    if len(set(paths)) != len(paths):
+        raise CatalogValidationError(f"service {name!r} public_paths lists a path twice")
+    upstream_path = (service.get("upstream") or {}).get("path") if isinstance(service.get("upstream"), dict) else None
+    if upstream_path not in (None, "/"):
+        raise CatalogValidationError(
+            f"service {name!r} public_paths needs upstream.path '/' (the request path is passed through unchanged)"
+        )
 
 
 def _combine_output(stdout: str, stderr: str) -> str:

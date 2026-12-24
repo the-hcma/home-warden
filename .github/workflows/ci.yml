@@ -191,12 +191,12 @@ jobs:
       - name: Render catalog fixture + nginx -t + Gixy-Next
         run: bash .github/ci/catalog-render-validate
       # The Pytest job has no nginx, so these tests skip there; here they must run.
-      - name: nginx mTLS and report identity end to end
+      - name: nginx mTLS, report identity and public paths end to end
         env:
           HOME_WARDEN_REQUIRE_NGINX: "1"
         run: |
           layout="$REPOSITORY_HELPERS_DIR/scripts/dev/with-tmp-layout"
-          "$layout" uv -- "$layout" pytest -- uv run pytest tests/python/test_client_pki.py tests/python/test_wardenette_nginx.py -v
+          "$layout" uv -- "$layout" pytest -- uv run pytest tests/python/test_client_pki.py tests/python/test_wardenette_nginx.py tests/python/test_catalog_public_paths_nginx.py -v
 
   dns-catalog-validate:
     name: DNS catalog validate

@@ -1,0 +1,123 @@
+"""`public_paths` (#432): a proxy vhost that exposes only the listed paths and answers 404 for the rest itself."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import crossplane
+import pytest
+
+from app.catalog_crud import CatalogValidationError, validate_service
+from app.catalog_render import RenderContext, render_catalog
+
+
+def _service(**overrides: object) -> dict:
+    service: dict = {
+        "name": "mesh",
+        "server_name": "mesh.example.com",
+        "kind": "proxy",
+        "upstream": {"scheme": "http", "host": "127.0.0.1", "port": 8080, "path": "/"},
+        "websocket": True,
+        "public_paths": ["/ts2021", "/key", "/derp/"],
+    }
+    service.update(overrides)
+    return service
+
+
+def _server_locations(rendered: str, tmp_path: Path) -> list[tuple[list[str], list[dict]]]:
+    conf = tmp_path / "nginx.conf"
+    conf.write_text(rendered)
+    parsed = crossplane.parse(str(conf), combine=True)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    found: list[tuple[list[str], list[dict]]] = []
+
+    def walk(directives: list[dict]) -> None:
+        for directive in directives:
+            if directive["directive"] == "location":
+                found.append((directive["args"], directive["block"]))
+            if "block" in directive:
+                walk(directive["block"])
+
+    walk(parsed["config"][0]["parsed"])
+    return found
+
+
+def _render(tmp_path: Path, **overrides: object) -> str:
+    return render_catalog({"services": [_service(**overrides)]}, RenderContext(certs_live_dir=tmp_path))
+
+
+def test_each_path_is_its_own_location_and_everything_else_is_404(tmp_path: Path) -> None:
+    locations = _server_locations(_render(tmp_path), tmp_path)
+    assert [args for args, _ in locations] == [["=", "/ts2021"], ["=", "/key"], ["/derp/"], ["/"]]
+    catch_all = locations[-1][1]
+    assert [d["directive"] for d in catch_all] == ["return"]
+    assert catch_all[0]["args"] == ["404"]
+
+
+def test_a_listed_location_proxies_without_rewriting_the_request_path(tmp_path: Path) -> None:
+    locations = _server_locations(_render(tmp_path), tmp_path)
+    for args, block in locations[:-1]:
+        by_name = {d["directive"]: d["args"] for d in block}
+        assert by_name["proxy_pass"] == ["http://127.0.0.1:8080"], args
+        assert by_name["proxy_http_version"] == ["1.1"]
+        assert by_name["proxy_read_timeout"] == ["1h"]
+        assert by_name["proxy_set_header"] is not None
+
+
+def test_the_token_header_is_still_cleared_in_every_listed_location(tmp_path: Path) -> None:
+    for _, block in _server_locations(_render(tmp_path), tmp_path)[:-1]:
+        cleared = [d["args"] for d in block if d["directive"] == "proxy_set_header"]
+        assert ["X-Warden-Proxy-Token", ""] in cleared
+
+
+def test_a_service_without_public_paths_renders_as_before(tmp_path: Path) -> None:
+    rendered = _render(tmp_path, public_paths=None)
+    locations = _server_locations(rendered, tmp_path)
+    assert [args for args, _ in locations] == [["/"]]
+    assert "proxy_read_timeout" not in rendered
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        [],
+        "/key",
+        ["/key", "/key"],
+        ["key"],
+        ["/"],
+        ["//key"],
+        ["/a//b"],
+        ["/../etc"],
+        ["/a/./b"],
+        ["/key;x"],
+        ["/key x"],
+        ["/key{"],
+        ['/key"'],
+        ["/key?x=1"],
+        ["/key#x"],
+        ["/key\\x"],
+        [1],
+    ],
+)
+def test_malformed_public_paths_are_refused(paths: object) -> None:
+    with pytest.raises(CatalogValidationError):
+        validate_service(_service(public_paths=paths))
+
+
+def test_public_paths_need_a_proxy_service_and_a_plain_upstream_path() -> None:
+    with pytest.raises(CatalogValidationError, match="only valid for kind 'proxy'"):
+        validate_service(
+            {
+                "name": "s",
+                "server_name": "s.example.com",
+                "kind": "static",
+                "static": {"root": "/srv/s"},
+                "public_paths": ["/a"],
+            }
+        )
+    with pytest.raises(CatalogValidationError, match="upstream.path"):
+        validate_service(_service(upstream={"host": "127.0.0.1", "port": 8080, "path": "/app/"}))
+
+
+def test_a_valid_entry_passes_validation() -> None:
+    assert validate_service(_service())["public_paths"] == ["/ts2021", "/key", "/derp/"]
