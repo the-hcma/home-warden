@@ -31,7 +31,7 @@ class _Device:
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802 - the http.server API
+            def do_GET(self) -> None:  # noqa: N802 - the http.server API
                 outer.seen.append(self.headers.get("Authorization"))
                 if self.path == "/away" and other_port is not None:
                     self.send_response(302)
@@ -41,7 +41,7 @@ class _Device:
                 self.send_response(200 if self.headers.get("Authorization") == GOOD else 401)
                 self.end_headers()
 
-            def log_message(self, *args):
+            def log_message(self, *args: object) -> None:
                 pass
 
         self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
@@ -74,9 +74,9 @@ def _credential(tmp_path: Path, text: str = f"admin:{SECRET}\n", mode: int = 0o6
     return str(path)
 
 
-def _probe(url: str, auth_file: str, **kwargs) -> InfraResult:
+def _probe(url: str, auth_file: str) -> InfraResult:
     return probe_http(
-        id="http:device", url=url + "/ok", expect_status=200, cert_days=None, timeout=2.0, auth_file=auth_file, **kwargs
+        id="http:device", url=url + "/ok", expect_status=200, cert_days=None, timeout=2.0, auth_file=auth_file
     )
 
 
@@ -211,12 +211,12 @@ def test_a_name_is_resolved_once_and_the_device_gets_the_declared_host(tmp_path:
     hosts: list[str | None] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 - the http.server API
+        def do_GET(self) -> None:  # noqa: N802 - the http.server API
             hosts.append(self.headers.get("Host"))
             self.send_response(200 if self.headers.get("Authorization") == GOOD else 401)
             self.end_headers()
 
-        def log_message(self, *args):
+        def log_message(self, *args: object) -> None:
             pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
@@ -244,7 +244,7 @@ def test_the_next_checked_address_is_tried_when_the_first_refuses(tmp_path: Path
     real_socket = socket.socket
 
     class RefusingFirst(real_socket):
-        def connect(self, address) -> None:
+        def connect(self, address: tuple) -> None:
             if address[1] == refused_port:
                 raise ConnectionRefusedError
             super().connect(address)
@@ -271,13 +271,13 @@ def test_the_login_is_sent_over_https_too(tmp_path: Path) -> None:
     class Connection:
         sock = None
 
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-        def request(self, method, path, headers) -> None:
+        def request(self, method: str, path: str, headers: dict) -> None:
             sent.append(headers)
 
-        def getresponse(self):
+        def getresponse(self) -> object:
             return type("Response", (), {"status": 200, "getheader": lambda self, name: None})()
 
         def close(self) -> None:
@@ -361,17 +361,17 @@ def test_a_reserved_or_documentation_address_is_not_private(tmp_path: Path, addr
 def test_the_login_goes_on_both_hops_of_an_upgrade_to_https_on_the_same_host(tmp_path: Path) -> None:
     sent: list[tuple[str, str | None]] = []
 
-    def connection(kind: str, status: int, location: str | None):
+    def connection(kind: str, status: int, location: str | None) -> type:
         class Fake:
             sock = None
 
-            def __init__(self, *args, **kwargs) -> None:
+            def __init__(self, *args: object, **kwargs: object) -> None:
                 pass
 
-            def request(self, method, path, headers) -> None:
+            def request(self, method: str, path: str, headers: dict) -> None:
                 sent.append((kind, headers.get("Authorization")))
 
-            def getresponse(self):
+            def getresponse(self) -> object:
                 return type("Response", (), {"status": status, "getheader": lambda self, name: location})()
 
             def close(self) -> None:
@@ -425,13 +425,13 @@ def test_many_unreachable_addresses_share_one_connect_deadline(tmp_path: Path) -
     attempts: list[int] = []
 
     class Slow:
-        def __init__(self, *args) -> None:
+        def __init__(self, *args: object) -> None:
             pass
 
-        def settimeout(self, value) -> None:
+        def settimeout(self, value: object) -> None:
             pass
 
-        def connect(self, sockaddr) -> None:
+        def connect(self, sockaddr: object) -> None:
             attempts.append(1)
             time.sleep(0.2)
             raise ConnectionRefusedError
