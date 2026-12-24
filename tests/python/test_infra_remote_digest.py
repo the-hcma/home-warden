@@ -289,3 +289,16 @@ def test_a_user_name_a_header_cannot_carry_is_refused_without_quoting_it() -> No
     with pytest.raises(DigestError) as raised:
         answer("用户", "fake-password", "GET", "/x", {"realm": "r", "nonce": "n", "qop": "auth"})
     assert "用户" not in str(raised.value) and "fake-password" not in str(raised.value)
+
+
+def test_the_word_digest_as_another_schemes_value_is_not_the_scheme() -> None:
+    challenge = parse_challenge('Newauth hint = Digest , Digest realm="r", nonce="n", qop=auth')
+    assert challenge == {"realm": "r", "nonce": "n", "qop": "auth"}
+
+
+def test_a_utf8_password_is_normalized_before_it_is_hashed_when_the_challenge_says_charset_utf8() -> None:
+    base = {"realm": "r", "nonce": "n", "qop": "auth"}
+    composed = answer("u", "caf\u00e9", "GET", "/x", {**base, "charset": "UTF-8"}, "c")
+    decomposed = answer("u", "cafe\u0301", "GET", "/x", {**base, "charset": "UTF-8"}, "c")
+    assert composed == decomposed
+    assert answer("u", "caf\u00e9", "GET", "/x", base, "c") != answer("u", "cafe\u0301", "GET", "/x", base, "c")

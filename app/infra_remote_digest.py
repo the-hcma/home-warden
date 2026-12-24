@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+import unicodedata
 
 _PARAM = re.compile(r'\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,"]+))\s*(?:,|$)')
 _HASHES = {"MD5": hashlib.md5, "SHA-256": hashlib.sha256}
@@ -41,12 +42,15 @@ def parse_challenge(header: str | None) -> dict[str, str] | None:
 
 
 def _digest_start(header: str) -> int | None:
-    """Where the parameters of the `Digest` scheme begin: the word `digest` at the start of a challenge, outside any
-    quoted string (a realm may contain the word)."""
+    """Where the parameters of the `Digest` scheme begin: the word `digest` where a challenge starts, outside any
+    quoted string and not as the name or the unquoted value of a parameter of another scheme."""
     in_quote = False
     escaped = False
     boundary = True
-    for index, char in enumerate(header):
+    expect_value = False
+    index = 0
+    while index < len(header):
+        char = header[index]
         if in_quote:
             if escaped:
                 escaped = False
@@ -54,17 +58,33 @@ def _digest_start(header: str) -> int | None:
                 escaped = True
             elif char == '"':
                 in_quote = False
+            index += 1
             continue
         if char == '"':
             in_quote = True
             boundary = False
-        elif char in ", \t":
-            boundary = True
-        elif boundary:
-            match = re.match(r"(?i)digest\s+(?![\s=])", header[index:])
-            if match:
-                return index + match.end()
+            expect_value = False
+        elif char == "=":
+            expect_value = True
             boundary = False
+        elif char == ",":
+            boundary = True
+            expect_value = False
+        elif char in " \t":
+            pass
+        elif expect_value:
+            while index < len(header) and header[index] not in ', \t"':
+                index += 1
+            expect_value = False
+            boundary = False
+            continue
+        else:
+            if boundary or index == 0 or header[index - 1] in " \t":
+                match = re.match(r"(?i)digest\s+(?![\s=])", header[index:])
+                if match and boundary:
+                    return index + match.end()
+            boundary = False
+        index += 1
     return None
 
 
@@ -90,6 +110,9 @@ def answer(
         raise DigestError("offers only a quality of protection other than auth, which is not supported")
     if session and not qops:
         raise DigestError("asks for a session algorithm without a quality of protection, which is not supported")
+
+    if challenge.get("charset", "").upper() == "UTF-8":
+        user, password = unicodedata.normalize("NFC", user), unicodedata.normalize("NFC", password)
 
     def h(text: str) -> str:
         return digest(text.encode("utf-8")).hexdigest()
