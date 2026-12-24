@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# scripts/lib/helper-currency — tell whether the root-owned privileged helper files are older than the checkout.
+#
+# Sourced by setup-service only; it is not installed. `--install-sudoers` is the only thing that refreshes the
+# copies under the installed directory, so after the checkout changes one of them a deploy would keep using the
+# old copy without a word. The comparison is against what the installer would write, so the helper (which the
+# installer renders with host values) is compared in its rendered form.
+
+# hw_stale_helpers INSTALLED_DIR SCRIPT_DIR RENDERED_HELPER
+#   INSTALLED_DIR    where the installer puts the helper files (/usr/local/libexec/home-warden)
+#   SCRIPT_DIR       the checkout's scripts directory
+#   RENDERED_HELPER  a file holding the setup-service-apply the installer would write now
+# Prints the installed path of every file that is missing or differs from the checkout, one per line, and returns
+# 1 when there is at least one; prints nothing and returns 0 when every file is current.
+hw_stale_helpers() {
+  local -r installed_dir="$1"
+  local -r source_dir="$2"
+  local -r rendered_helper="$3"
+  local name=""
+  local stale=0
+
+  _hw_helper_differs "${rendered_helper}" "${installed_dir}/setup-service-apply" && stale=1
+  for name in deploy-stage host-guard nginx-pid; do
+    _hw_helper_differs "${source_dir}/lib/${name}" "${installed_dir}/${name}" && stale=1
+  done
+  for name in nginx-test-and-reload pdns-test-and-reload; do
+    _hw_helper_differs "${source_dir}/${name}" "${installed_dir}/${name}" && stale=1
+  done
+  for name in config-fingerprint host-guard nginx-conf-statements nginx-pid service-group timestamp; do
+    _hw_helper_differs "${source_dir}/lib/${name}" "${installed_dir}/lib/${name}" && stale=1
+  done
+  ((stale == 0))
+}
+
+# _hw_helper_differs WANTED INSTALLED — prints INSTALLED and returns 0 when it is not the same bytes as WANTED.
+_hw_helper_differs() {
+  if cmp -s -- "$1" "$2"; then
+    return 1
+  fi
+  printf '%s\n' "$2"
+}

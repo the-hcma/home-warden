@@ -27,7 +27,7 @@ Systemd-managed **nginx** reverse proxy + certbot runner for home services.
 ~/work/ai/repository-helpers/scripts/dev/start-development --worktree <stack-name> --no-interactive
 ```
 
-- **`--refresh`** (first): syncs `main` (marker-aware; this repo is `gh-stack`), prunes merged worktrees and branches, pulls latest `main`, then runs this repository's `scripts/deploy` ([repository-helpers#1026](https://github.com/the-hcma/repository-helpers/issues/1026)). A missing helper or sudoers rule fails that deploy and names `./scripts/setup-service --install-sudoers`.
+- **`--refresh`** (first): syncs `main` (marker-aware; this repo is `gh-stack`), prunes merged worktrees and branches, pulls latest `main`, then runs this repository's `scripts/deploy` ([repository-helpers#1026](https://github.com/the-hcma/repository-helpers/issues/1026)). A missing helper or sudoers rule fails that deploy and names `./scripts/setup-service --install-sudoers`. So does an installed helper that is older than the checkout (`ERROR: HELPER_STALE`, #417): `--install-sudoers` is the only thing that refreshes the root-owned copies under `/usr/local/libexec/home-warden`, so a change to `scripts/setup-service-apply`, `scripts/nginx-test-and-reload`, `scripts/pdns-test-and-reload` or anything under `scripts/lib/` that those copies come from needs one more `./scripts/setup-service --install-sudoers` run on the designated host before the next refresh.
 - **plain / `--worktree`** (second): repeats sync/cleanup, then creates or resumes a worktree under `.worktrees/<stack-name>-wt`.
 - AI agents must always pass **`--no-interactive`** and an explicit **`--worktree`** name.
 - Do not manually create worktrees — `start-development` is the single entry point for new work.
@@ -268,7 +268,7 @@ nginx -t -c "$PWD/nginx/nginx.conf"
 # One-time privileged install (interactive sudo): service account, root-owned deploy helper, sudoers rule.
 ./scripts/setup-service --install-sudoers
 
-# Later deploys need no password. A missing helper or sudoers rule fails fast and names --install-sudoers.
+# Later deploys need no password. A missing helper or sudoers rule fails fast and names --install-sudoers, and so does an installed helper that is older than the checkout.
 ./scripts/setup-service
 ./scripts/deploy
 

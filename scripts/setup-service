@@ -118,6 +118,9 @@ source "${script_dir}/lib/host-guard"
 # shellcheck source=lib/config-fingerprint
 source "${script_dir}/lib/config-fingerprint"
 # shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/helper-currency
+source "${script_dir}/lib/helper-currency"
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/nginx-pid
 source "${script_dir}/lib/nginx-pid"
 # shellcheck source-path=SCRIPTDIR
@@ -752,6 +755,7 @@ require_unattended_deploy() {
     fail_missing_unattended_deploy "deploy helper is not installed: ${deploy_helper_dest}"
   fi
   require_installed_reload_scripts
+  require_current_helpers
   # /etc/sudoers.d may be mode 0750, so the operator cannot test the fragment
   # with -f. The sudo -l listing must show the exact NOPASSWD no-argument grant.
   if ! deploy_helper_nopasswd; then
@@ -1739,6 +1743,29 @@ require_installed_reload_scripts() {
   done
 }
 
+# require_current_helpers — the installed privileged helper files must be what the checkout would install now.
+# Only --install-sudoers refreshes them, so a stale copy would be used silently (it restarted the web UI on every
+# refresh in #417). Nothing is applied or changed when one differs.
+require_current_helpers() {
+  local rendered=""
+  local stale=""
+
+  rendered="$(mktemp)" || return 1
+  # the installer writes the rendered text through a command substitution and one printf, so compare that form;
+  # a failed render must not pass as "current"
+  if ! printf '%s\n' "$(render_deploy_helper)" >"${rendered}"; then
+    rm -f "${rendered}"
+    echo "ERROR: could not render the deploy helper to compare it with the installed copy" >&2
+    exit 1
+  fi
+  stale="$(hw_stale_helpers "${installed_host_guard_dir}" "${script_dir}" "${rendered}")" || true
+  rm -f "${rendered}"
+  if [[ -n "${stale}" ]]; then
+    echo "ERROR: HELPER_STALE the installed privileged helper is older than the checkout (${stale//$'\n'/, }); run ./scripts/setup-service --install-sudoers" >&2
+    exit 1
+  fi
+}
+
 install_deploy_libraries() {
   if ((dry_run)); then
     echo "DRY-RUN: would write ${installed_deploy_stage_lib} and ${installed_nginx_pid_lib}"
@@ -1785,19 +1812,22 @@ install_deploy_lock() {
   fi
 }
 
+# render_deploy_helper — the deploy helper as the installer writes it: the checkout copy with the host values filled in.
+render_deploy_helper() {
+  sed \
+    -e "s|@@OWNER_HOME@@|${owner_home}|g" \
+    -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
+    -e "s|@@DEPLOY_STAGE_LIB@@|${installed_deploy_stage_lib}|g" \
+    -e "s|@@NGINX_PID_LIB@@|${installed_nginx_pid_lib}|g" \
+    -e "s|@@STAGE_PATH_FILE@@|${deploy_stage_path_dest}|g" \
+    "${deploy_helper_source}"
+}
+
 install_deploy_helper() {
   local rendered
   local tmp
 
-  rendered="$(
-    sed \
-      -e "s|@@OWNER_HOME@@|${owner_home}|g" \
-      -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
-      -e "s|@@DEPLOY_STAGE_LIB@@|${installed_deploy_stage_lib}|g" \
-      -e "s|@@NGINX_PID_LIB@@|${installed_nginx_pid_lib}|g" \
-      -e "s|@@STAGE_PATH_FILE@@|${deploy_stage_path_dest}|g" \
-      "${deploy_helper_source}"
-  )"
+  rendered="$(render_deploy_helper)"
 
   if ((dry_run)); then
     echo "DRY-RUN: would write ${deploy_helper_dest}"
