@@ -182,6 +182,19 @@ def test_only_the_listed_paths_reach_the_backend(tmp_path: Path) -> None:
 
         # nginx matches on the normalised path but forwards the raw one, so a dot or empty segment is refused up front,
         # even when it normalises onto a listed path.
-        for tricky in ("/admin/../key", "//key", "/key/./", "/%2e%2e/key", "/derp/../key", "/ts2021/.", "/./key"):
+        for tricky in (
+            "/admin/../key",
+            "//key",
+            "/key/./",
+            "/%2e%2e/key",
+            "/derp/../key",
+            "/ts2021/.",
+            "/./key",
+            "/admin%2f..%2fkey",
+            "/admin/..%2fkey",
+            "/admin%2F%2E%2E%2Fkey",
+            "/%2fkey",
+            "/key%2f%2f",
+        ):
             assert _get(port, tricky) in (400, 404), tricky  # nginx itself answers 400 to some escapes of the root
         assert seen == [], seen
