@@ -154,3 +154,26 @@ def test_the_renderer_refuses_an_empty_list_instead_of_exposing_the_whole_backen
 def test_the_renderer_itself_refuses_what_the_validator_refuses(tmp_path: Path, overrides: dict) -> None:
     with pytest.raises(ValueError):
         render_catalog({"services": [_service(**overrides)]}, RenderContext(certs_live_dir=tmp_path))
+
+
+def test_a_path_that_nginx_would_read_as_a_regex_or_named_location_is_refused_by_the_renderer_itself() -> None:
+    from app.catalog_public_paths import public_path_locations
+
+    for bad in ("~^/", "@x", "/a b", "/a/../b", "//x", "/"):
+        service = {"name": "x", "public_paths": [bad], "upstream": {"host": "h", "port": 1}}
+        with pytest.raises(ValueError):
+            public_path_locations(service, None, lambda *a, **k: {}, lambda *a, **k: [])
+
+
+def test_an_explicit_null_upstream_path_is_refused_like_the_renderer_does() -> None:
+    service = _service(public_paths=["/key"])
+    service["upstream"]["path"] = None
+    with pytest.raises(CatalogValidationError):
+        validate_service(service)
+
+
+def test_a_prefix_under_another_listed_prefix_is_not_shadowed_by_an_exact_404(tmp_path: Path) -> None:
+    args = [a for a, _ in _server_locations(_render(tmp_path, public_paths=["/a/", "/a/b/"]), tmp_path)]
+    assert ["=", "/a/b"] not in args
+    assert ["=", "/a"] in args
+    assert ["/a/b/"] in args

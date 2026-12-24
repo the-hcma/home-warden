@@ -11,7 +11,6 @@ import difflib
 import fcntl
 import json
 import os
-import re
 import subprocess
 import tempfile
 from collections.abc import Iterator
@@ -22,6 +21,7 @@ from typing import Literal
 
 from app.catalog_checks import health_problem, load_catalog
 from app.catalog_health_settings import certs_live_dir, services_json_path
+from app.catalog_public_paths import public_path_problem
 from app.catalog_render import RenderContext, render_catalog
 from app.catalog_runtime import parse_managed_by
 from app.home_warden_config import catalog_with_web_ui_service, config_path, load_config
@@ -333,9 +333,6 @@ def validate_service(service: dict) -> dict:
     return candidate
 
 
-_PUBLIC_PATH_CHARS = re.compile(r"[A-Za-z0-9._~:@+=/-]+")
-
-
 def _validate_public_paths(service: dict, kind: str, name: str) -> None:
     paths = service.get("public_paths")
     if paths is None:
@@ -345,23 +342,13 @@ def _validate_public_paths(service: dict, kind: str, name: str) -> None:
     if not isinstance(paths, list) or not paths or not all(isinstance(entry, str) for entry in paths):
         raise CatalogValidationError(f"service {name!r} field 'public_paths' must be a non-empty list of strings")
     for path in paths:
-        if (
-            not path.startswith("/")
-            or path.startswith("//")
-            or "//" in path
-            or not _PUBLIC_PATH_CHARS.fullmatch(path)
-            or any(part in {".", ".."} for part in path.split("/"))
-        ):
-            raise CatalogValidationError(
-                f"service {name!r} public_paths entry {path!r} must be an absolute path of letters, digits "
-                "and . _ ~ : @ + = - / with no '..' and no empty segment"
-            )
-        if path == "/":
-            raise CatalogValidationError(f"service {name!r} public_paths entry '/' would expose every path")
+        problem = public_path_problem(path)
+        if problem is not None:
+            raise CatalogValidationError(f"service {name!r} public_paths entry {path!r} {problem}")
     if len({path.rstrip("/") for path in paths}) != len(paths):
         raise CatalogValidationError(f"service {name!r} public_paths lists a path twice, with or without its slash")
-    upstream_path = (service.get("upstream") or {}).get("path") if isinstance(service.get("upstream"), dict) else None
-    if upstream_path not in (None, "/"):
+    upstream = service.get("upstream")
+    if isinstance(upstream, dict) and "path" in upstream and upstream["path"] != "/":
         raise CatalogValidationError(
             f"service {name!r} public_paths needs upstream.path '/' (the request path is passed through unchanged)"
         )

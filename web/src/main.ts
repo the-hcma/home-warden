@@ -637,6 +637,9 @@ function buildServiceFromForm(form: FormState, base: ServiceEntry | null, forUpd
     } else {
       delete service.static;
     }
+    // The editor never edits public_paths, so a proxy save never sends it: a snapshot opened before another operator
+    // narrowed the list would otherwise restore the older, wider one (the server keeps the stored value when absent).
+    delete service.public_paths;
     service.upstream = {
       ...(service.upstream ?? {}),
       host: form.upstreamHost.trim(),

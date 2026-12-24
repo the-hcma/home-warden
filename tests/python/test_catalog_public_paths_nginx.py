@@ -179,3 +179,8 @@ def test_only_the_listed_paths_reach_the_backend(tmp_path: Path) -> None:
         ):
             assert _get(port, refused) == 404, refused
         assert seen == [], "an unlisted path reached the backend"
+
+        # A listed path reached through dot segments is still the listed path: nginx matches on the normalised URI, so
+        # the backend gets a request for a path that is public. It never gets one for a path that is not.
+        assert _get(port, "/admin/../key") == 200
+        assert len(seen) == 1 and seen[0].endswith("key"), seen

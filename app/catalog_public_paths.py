@@ -2,10 +2,34 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any
 
 Directive = dict[str, Any]
+
+_PUBLIC_PATH_CHARS = re.compile(r"[A-Za-z0-9._~:@+=/-]+")
+
+
+def public_path_problem(path: object) -> str | None:
+    """Why `path` cannot be a `public_paths` entry, or None. The one rule the validator and the renderer share.
+
+    The character set keeps a regex or named-location modifier (`~^/`, `@x`) from being read by nginx as anything but
+    a literal path, and no `.`/`..`/empty segment means nginx's own normalisation cannot move a request onto a path
+    that was not listed.
+    """
+    if not isinstance(path, str):
+        return "must be a string"
+    if (
+        not path.startswith("/")
+        or "//" in path
+        or not _PUBLIC_PATH_CHARS.fullmatch(path)
+        or any(part in {".", ".."} for part in path.split("/"))
+    ):
+        return "must be an absolute path of letters, digits and . _ ~ : @ + = - / with no '..' and no empty segment"
+    if path == "/":
+        return "'/' would expose every path"
+    return None
 
 
 def public_path_locations(
@@ -27,15 +51,21 @@ def public_path_locations(
     name = service.get("name", "<unnamed>")
     if (service.get("upstream") or {}).get("path", "/") != "/":
         raise ValueError(f"public_paths needs upstream.path '/' (service {name!r})")
+    for path in paths:
+        problem = public_path_problem(path)
+        if problem is not None:
+            raise ValueError(f"public_paths entry {path!r} {problem} (service {name!r})")
     exact = [path.rstrip("/") if path.endswith("/") else path for path in paths]
     if len(set(exact)) != len(exact):
         raise ValueError(f"public_paths lists a path twice, with or without its slash (service {name!r})")
+    prefixes = [path for path in paths if path.endswith("/")]
     locations: list[Directive] = []
     for path in paths:
         if path.endswith("/"):
-            locations.append(
-                directive("location", args=["=", path.rstrip("/")], block=[directive("return", args=["404"])])
-            )
+            bare = path.rstrip("/")
+            # `/a/b` under a listed `/a/` is already covered by that prefix: an exact 404 for it would shadow it.
+            if not any(other != path and bare.startswith(other) for other in prefixes):
+                locations.append(directive("location", args=["=", bare], block=[directive("return", args=["404"])]))
             locations.append(directive("location", args=[path], block=proxy_block(service, ctx, pass_uri=False)))
         else:
             locations.append(directive("location", args=["=", path], block=proxy_block(service, ctx, pass_uri=False)))
