@@ -217,3 +217,30 @@ def test_a_page_that_answers_without_asking_for_a_login_does_not_prove_the_login
         server.server_close()
     assert result.status == "fail"
     assert "answered 200 without asking for a login, so the login was not checked" in result.detail
+
+
+def test_a_login_answered_on_an_earlier_hop_counts_for_a_later_page_that_does_not_ask(tmp_path: Path) -> None:
+    class Hops(_Device):
+        seen: list[str | None] = []
+
+        def do_GET(self) -> None:  # noqa: N802 - the http.server API
+            if self.path == "/home":
+                self.send_response(200)
+                self.end_headers()
+            elif self.headers.get("Authorization") and self._valid(self.headers["Authorization"]):
+                self.send_response(302)
+                self.send_header("Location", "/home")
+                self.end_headers()
+            else:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", f'Digest realm="{REALM}", qop="auth", nonce="abc123nonce"')
+                self.end_headers()
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Hops)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = _probe(f"http://127.0.0.1:{server.server_port}", _credential(tmp_path))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.status == "ok"
