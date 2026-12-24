@@ -159,3 +159,9 @@ def test_a_challenge_on_a_folded_continuation_line_is_found() -> None:
         'Digest realm="r", nonce="n", algorithm=SHA-512-256, qop="auth",\r\n Digest realm="r", nonce="n", qop="auth"'
     )
     assert len(parse_challenges(value)) == 2
+
+
+def test_a_challenge_cut_short_by_a_malformed_parameter_is_discarded() -> None:
+    value = 'Digest realm="r", nonce="n", qop=auth junk, Digest realm="r2", nonce="n2", qop=auth'
+    challenges = parse_challenges(value)
+    assert [c["realm"] for c in challenges] == ["r2"]
