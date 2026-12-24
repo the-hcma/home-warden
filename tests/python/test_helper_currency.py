@@ -35,6 +35,8 @@ def _install(installed: Path, script_dir: Path) -> None:
         shutil.copy(script_dir / "lib" / name, installed / "lib" / name)
     rendered = _run(installed, script_dir, "render_deploy_helper")
     (installed / "setup-service-apply").write_text(rendered.stdout.rstrip("\n") + "\n")
+    preview = _run(installed, script_dir, "render_preview_helper")
+    (installed.parent / "preview-helper").write_text(preview.stdout.rstrip("\n") + "\n")
 
 
 def _run(installed: Path, script_dir: Path, command: str) -> subprocess.CompletedProcess[str]:
@@ -46,9 +48,13 @@ installed_deploy_stage_lib="{installed}/deploy-stage"
 installed_nginx_pid_lib="{installed}/nginx-pid"
 deploy_stage_path_dest=/usr/local/etc/home-warden-deploy-stage
 deploy_helper_source="{script_dir}/setup-service-apply"
+preview_helper_source="{script_dir}/nginx-test-candidate"
+preview_helper_dest="{installed.parent}/preview-helper"
+preview_conf_path_dest=/usr/local/etc/home-warden-preview-conf-path
 installed_host_guard_dir="{installed}"
 script_dir="{script_dir}"
 {_function("render_deploy_helper")}
+{_function("render_preview_helper")}
 {_function("require_current_helpers")}
 {command}
 """
@@ -138,3 +144,18 @@ def test_the_check_runs_after_the_presence_checks_and_before_any_stage_work() ->
     assert body.index("require_installed_reload_scripts") < body.index("require_current_helpers")
     assert body.index("require_current_helpers") < body.index("deploy_helper_nopasswd")
     assert "require_current_helpers" not in _function("install_deploy_helper")
+
+
+def test_an_older_preview_helper_is_stale(installed: Path) -> None:
+    preview = installed.parent / "preview-helper"
+    preview.write_text(preview.read_text() + "# older\n")
+    result = _run(installed, SCRIPTS, "require_current_helpers")
+    assert result.returncode == 1 and str(preview) in result.stderr
+
+
+def test_a_failed_render_is_reported_as_such_not_as_a_stale_helper(installed: Path, tmp_path: Path) -> None:
+    broken = tmp_path / "no-scripts"
+    broken.mkdir()
+    result = _run(installed, broken, "require_current_helpers")
+    assert result.returncode == 1
+    assert "could not render" in result.stderr and "HELPER_STALE" not in result.stderr

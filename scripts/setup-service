@@ -1419,18 +1419,21 @@ expand_unit() {
   rm -f "${tmp}"
 }
 
+# render_preview_helper — the nginx preview helper as the installer writes it, host values filled in.
+render_preview_helper() {
+  sed \
+    -e "s|@@OWNER_HOME@@|${owner_home}|g" \
+    -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
+    -e "s|@@PREVIEW_CONF_PATH_FILE@@|${preview_conf_path_dest}|g" \
+    -e "s|@@RELOAD_SCRIPT@@|${installed_host_guard_dir}/nginx-test-and-reload|g" \
+    "${preview_helper_source}"
+}
+
 install_preview_helper() {
   local rendered
   local tmp
 
-  rendered="$(
-    sed \
-      -e "s|@@OWNER_HOME@@|${owner_home}|g" \
-      -e "s|@@HOST_GUARD_LIB@@|${installed_host_guard}|g" \
-      -e "s|@@PREVIEW_CONF_PATH_FILE@@|${preview_conf_path_dest}|g" \
-      -e "s|@@RELOAD_SCRIPT@@|${installed_host_guard_dir}/nginx-test-and-reload|g" \
-      "${preview_helper_source}"
-  )"
+  rendered="$(render_preview_helper)"
 
   if ((dry_run)); then
     echo "DRY-RUN: would write ${preview_helper_dest}"
@@ -1747,19 +1750,24 @@ require_installed_reload_scripts() {
 # Only --install-sudoers refreshes them, so a stale copy would be used silently (it restarted the web UI on every
 # refresh in #417). Nothing is applied or changed when one differs.
 require_current_helpers() {
-  local rendered=""
+  local deploy_text=""
+  local deploy_file=""
+  local preview_text=""
+  local preview_file=""
   local stale=""
 
-  rendered="$(mktemp)" || return 1
-  # the installer writes the rendered text through a command substitution and one printf, so compare that form;
-  # a failed render must not pass as "current"
-  if ! printf '%s\n' "$(render_deploy_helper)" >"${rendered}"; then
-    rm -f "${rendered}"
-    echo "ERROR: could not render the deploy helper to compare it with the installed copy" >&2
+  # a failed render must stop here, never pass as "current" or be blamed on the install
+  if ! deploy_text="$(render_deploy_helper)" || ! preview_text="$(render_preview_helper)"; then
+    echo "ERROR: could not render the privileged helpers to compare them with the installed copies" >&2
     exit 1
   fi
-  stale="$(hw_stale_helpers "${installed_host_guard_dir}" "${script_dir}" "${rendered}")" || true
-  rm -f "${rendered}"
+  deploy_file="$(mktemp)" || exit 1
+  preview_file="$(mktemp)" || exit 1
+  # the installer writes each through a command substitution and one printf, so compare that form
+  printf '%s\n' "${deploy_text}" >"${deploy_file}"
+  printf '%s\n' "${preview_text}" >"${preview_file}"
+  stale="$(hw_stale_helpers "${installed_host_guard_dir}" "${script_dir}" "${deploy_file}" "${preview_file}" "${preview_helper_dest}")" || true
+  rm -f "${deploy_file}" "${preview_file}"
   if [[ -n "${stale}" ]]; then
     echo "ERROR: HELPER_STALE the installed privileged helper is older than the checkout (${stale//$'\n'/, }); run ./scripts/setup-service --install-sudoers" >&2
     exit 1
