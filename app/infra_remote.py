@@ -549,7 +549,7 @@ def _fetch(
                 raise _FetchError("redirected to another host or port")
             url = moved_to
             continue
-        if digest_login is not None and not login_checked:
+        if digest_login is not None and not login_checked and status == expect_status:
             raise _FetchError(f"answered {status} without asking for a login, so the login was not checked")
         return status, url, cert
     raise _FetchError(f"more than {MAX_REDIRECTS} redirects")

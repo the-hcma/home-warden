@@ -244,3 +244,23 @@ def test_a_login_answered_on_an_earlier_hop_counts_for_a_later_page_that_does_no
         server.shutdown()
         server.server_close()
     assert result.status == "ok"
+
+
+def test_an_unexpected_status_without_a_challenge_is_reported_as_a_status_mismatch(tmp_path: Path) -> None:
+    class Broken(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - the http.server API
+            self.send_response(500)
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Broken)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = _probe(f"http://127.0.0.1:{server.server_port}", _credential(tmp_path))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.status == "fail"
+    assert "answered 500, expected 200" in result.detail
