@@ -8,6 +8,11 @@ from typing import Any
 
 Directive = dict[str, Any]
 
+# nginx matches a location on the normalised path but, with no URI on `proxy_pass`, forwards the raw request line. A raw
+# path with a dot segment or an empty segment (`/admin/../key`, `//key`) would so reach the backend as written, where a
+# backend that routes on the raw string could serve something that was not listed. Such a request is refused up front.
+_UNNORMALISED_PATH = r"^[^?]*(//|/(\.|%2e){1,2}(/|$))"
+
 _PUBLIC_PATH_CHARS = re.compile(r"[A-Za-z0-9._~:@+=/-]+")
 
 
@@ -59,7 +64,13 @@ def public_path_locations(
     if len(set(exact)) != len(exact):
         raise ValueError(f"public_paths lists a path twice, with or without its slash (service {name!r})")
     prefixes = [path for path in paths if path.endswith("/")]
-    locations: list[Directive] = []
+    locations: list[Directive] = [
+        directive(
+            "if",
+            args=["$request_uri", "~*", _UNNORMALISED_PATH],
+            block=[directive("return", args=["404"])],
+        )
+    ]
     for path in paths:
         if path.endswith("/"):
             bare = path.rstrip("/")

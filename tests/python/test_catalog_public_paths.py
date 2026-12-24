@@ -177,3 +177,13 @@ def test_a_prefix_under_another_listed_prefix_is_not_shadowed_by_an_exact_404(tm
     assert ["=", "/a/b"] not in args
     assert ["=", "/a"] in args
     assert ["/a/b/"] in args
+
+
+def test_an_update_without_public_paths_keeps_the_stored_list() -> None:
+    # The editor never sends the field, so this merge rule is what keeps a restricted vhost restricted.
+    from app.catalog_crud import update_service
+
+    catalog = {"services": [_service(public_paths=["/key"])]}
+    updated = update_service(catalog, "mesh", {"server_name": "other.example.com"})
+    assert updated["services"][0]["public_paths"] == ["/key"]
+    assert updated["services"][0]["server_name"] == "other.example.com"
