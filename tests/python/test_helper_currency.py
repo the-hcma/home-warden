@@ -12,9 +12,17 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 SETUP_SERVICE = SCRIPTS / "setup-service"
-HELPER_NAMES = ("deploy-stage", "host-guard", "nginx-pid")
-LIB_NAMES = ("config-fingerprint", "host-guard", "nginx-conf-statements", "nginx-pid", "service-group", "timestamp")
-RELOAD_NAMES = ("nginx-test-and-reload", "pdns-test-and-reload")
+
+
+INSTALLER_FUNCTIONS = (
+    "render_deploy_helper",
+    "render_preview_helper",
+    "install_host_guard_library",
+    "install_deploy_libraries",
+    "install_reload_scripts",
+    "install_deploy_helper",
+    "install_preview_helper",
+)
 
 
 def _function(name: str) -> str:
@@ -24,41 +32,49 @@ def _function(name: str) -> str:
     return match.group(0)
 
 
-def _install(installed: Path, script_dir: Path) -> None:
-    """Lay out `installed` the way --install-sudoers does, from `script_dir`."""
-    (installed / "lib").mkdir(parents=True)
-    for name in HELPER_NAMES:
-        shutil.copy(script_dir / "lib" / name, installed / name)
-    for name in RELOAD_NAMES:
-        shutil.copy(script_dir / name, installed / name)
-    for name in LIB_NAMES:
-        shutil.copy(script_dir / "lib" / name, installed / "lib" / name)
-    rendered = _run(installed, script_dir, "render_deploy_helper")
-    (installed / "setup-service-apply").write_text(rendered.stdout.rstrip("\n") + "\n")
-    preview = _run(installed, script_dir, "render_preview_helper")
-    (installed.parent / "preview-helper").write_text(preview.stdout.rstrip("\n") + "\n")
-
-
 def _run(installed: Path, script_dir: Path, command: str) -> subprocess.CompletedProcess[str]:
+    """Run `command` with the installer's own functions loaded and `sudo` replaced by a plain, unprivileged install."""
     script = f"""set -euo pipefail
 source "{SCRIPTS / "lib" / "helper-currency"}"
+dry_run=0
 owner_home=/home/example-operator
+installed_host_guard_dir="{installed}"
 installed_host_guard="{installed}/host-guard"
 installed_deploy_stage_lib="{installed}/deploy-stage"
 installed_nginx_pid_lib="{installed}/nginx-pid"
-deploy_stage_path_dest=/usr/local/etc/home-warden-deploy-stage
+deploy_helper_dest="{installed}/setup-service-apply"
 deploy_helper_source="{script_dir}/setup-service-apply"
+deploy_stage_path_dest=/usr/local/etc/home-warden-deploy-stage
 preview_helper_source="{script_dir}/nginx-test-candidate"
 preview_helper_dest="{installed.parent}/preview-helper"
 preview_conf_path_dest=/usr/local/etc/home-warden-preview-conf-path
-installed_host_guard_dir="{installed}"
 script_dir="{script_dir}"
-{_function("render_deploy_helper")}
-{_function("render_preview_helper")}
+run() {{ "$@"; }}
+sudo() {{
+  local args=()
+  while (($#)); do
+    case "$1" in
+      -o | -g | -m) shift 2 ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  "${{args[@]}}"
+}}
+{"".join(_function(name) for name in INSTALLER_FUNCTIONS)}
 {_function("require_current_helpers")}
 {command}
 """
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+
+def _install(installed: Path, script_dir: Path) -> None:
+    """Lay out `installed` by running the installer's own functions, so no list of names is repeated here."""
+    result = _run(installed, script_dir, "; ".join(INSTALLER_FUNCTIONS[2:]))
+    assert result.returncode == 0, result.stderr
+
+
+def _installed_files(installed: Path) -> list[Path]:
+    return [*sorted(p for p in installed.rglob("*") if p.is_file()), installed.parent / "preview-helper"]
 
 
 @pytest.fixture
@@ -93,21 +109,16 @@ def test_an_older_rendered_helper_is_stale_but_host_values_alone_are_not(install
     assert result.returncode == 1 and f"{installed}/setup-service-apply" in result.stderr
 
 
-def test_every_file_the_installer_writes_for_the_helper_is_compared(installed: Path) -> None:
-    for relative in (
-        "host-guard",
-        "nginx-pid",
-        "nginx-test-and-reload",
-        "pdns-test-and-reload",
-        "lib/timestamp",
-        "lib/service-group",
-    ):
-        path = installed / relative
+def test_every_file_the_installer_writes_is_compared(installed: Path) -> None:
+    files = _installed_files(installed)
+    assert len(files) == 13  # the helper, its libraries, the reload scripts and the preview helper
+    for path in files:
         original = path.read_text()
         path.write_text(original + "# drift\n")
         result = _run(installed, SCRIPTS, "require_current_helpers")
-        assert result.returncode == 1 and str(path) in result.stderr, relative
+        assert result.returncode == 1 and str(path) in result.stderr, path
         path.write_text(original)
+    assert _run(installed, SCRIPTS, "require_current_helpers").returncode == 0
 
 
 def test_a_missing_installed_file_is_stale(installed: Path) -> None:
