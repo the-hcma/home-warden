@@ -17,6 +17,7 @@ import ipaddress
 import os
 import socket
 import stat
+import time
 
 MAX_CREDENTIAL_BYTES = 1024
 MAX_PATH_CHARS = 4096
@@ -87,15 +88,23 @@ class PrivateConnection(http.client.HTTPConnection):
     def __init__(self, host: str, port: int, timeout: float, endpoints: list[tuple]) -> None:
         super().__init__(host, port, timeout=timeout)
         self._endpoints = endpoints
+        self._budget = timeout
 
     def connect(self) -> None:
+        # One deadline for the whole connect, shared by every address, so a name with many unreachable addresses
+        # cannot hold the probe longer than its timeout.
+        deadline = time.monotonic() + self._budget
         last: OSError | None = None
         for family, socktype, proto, _canonical, sockaddr in self._endpoints:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise last or TimeoutError("timed out")
             sock = None
             try:
                 sock = socket.socket(family, socktype, proto)
-                sock.settimeout(self.timeout)
+                sock.settimeout(left)
                 sock.connect(sockaddr)
+                sock.settimeout(self._budget)
             except OSError as exc:
                 last = exc
                 if sock is not None:

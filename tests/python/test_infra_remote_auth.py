@@ -8,6 +8,7 @@ import http.server
 import os
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
@@ -96,7 +97,7 @@ def test_a_probe_with_a_login_passes_when_the_device_accepts_it(tmp_path: Path, 
 def test_a_refused_login_fails_and_says_so_without_echoing_it(tmp_path: Path, device: _Device) -> None:
     result = _probe(device.url, _credential(tmp_path, "admin:wrong-password\n"))
     assert result.status == "fail"
-    assert "answered 401, expected 200; the login was refused" in result.detail
+    assert "answered 401; the login was refused" in result.detail
     assert "wrong-password" not in result.detail
     assert SECRET not in result.detail
 
@@ -289,23 +290,27 @@ def test_a_name_is_resolved_once_and_the_device_gets_the_declared_host(tmp_path:
 
 
 def test_the_next_checked_address_is_tried_when_the_first_refuses(tmp_path: Path, device: _Device) -> None:
-    # Bound and never listening, and kept open for the whole probe: connecting to it is refused, and nobody can take
-    # the port in between.
-    refusing = socket.socket()
-    refusing.bind(("127.0.0.1", 0))
-    refused_port = refusing.getsockname()[1]
-    try:
-        with patch("app.infra_remote_auth.socket.getaddrinfo", return_value=_endpoints(refused_port, device.port)):
-            result = probe_http(
-                id="http:device",
-                url=f"http://device.example.com:{device.port}/ok",
-                expect_status=200,
-                cert_days=None,
-                timeout=2.0,
-                auth_file=_credential(tmp_path),
-            )
-    finally:
-        refusing.close()
+    refused_port = 1
+    real_socket = socket.socket
+
+    class RefusingFirst(real_socket):
+        def connect(self, address) -> None:
+            if address[1] == refused_port:
+                raise ConnectionRefusedError
+            super().connect(address)
+
+    with (
+        patch("app.infra_remote_auth.socket.getaddrinfo", return_value=_endpoints(refused_port, device.port)),
+        patch("app.infra_remote_auth.socket.socket", RefusingFirst),
+    ):
+        result = probe_http(
+            id="http:device",
+            url=f"http://device.example.com:{device.port}/ok",
+            expect_status=200,
+            cert_days=None,
+            timeout=2.0,
+            auth_file=_credential(tmp_path),
+        )
     assert result.status == "ok"
     assert device.seen == [GOOD]
 
@@ -451,3 +456,59 @@ def test_a_declared_probe_reads_its_login_from_the_named_file(tmp_path: Path, de
     assert [(r.address, r.status) for r in results] == [("probes.yml", "ok"), ("http:device", "ok")]
     assert device.seen == [GOOD]
     assert all(SECRET not in r.detail for r in results)
+
+
+def test_a_refused_login_fails_even_when_the_entry_expects_401(tmp_path: Path, device: _Device) -> None:
+    result = probe_http(
+        id="http:device",
+        url=device.url + "/ok",
+        expect_status=401,
+        cert_days=None,
+        timeout=2.0,
+        auth_file=_credential(tmp_path, "admin:wrong\n"),
+    )
+    assert result.status == "fail"
+    assert "the login was refused" in result.detail
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_the_offline_validator_refuses_an_expected_401_or_403_with_a_login(tmp_path: Path, status: int) -> None:
+    url = '"https://phone.example.com"'
+    entry = f"{{id: http:phone, kind: http, url: {url}, expect_status: {status}, auth: {{basic_file: /etc/phone}}}}"
+    [result] = _check(tmp_path, entry)
+    assert result.status == "fail"
+    assert "cannot be 401 or 403" in result.detail
+
+
+def test_many_unreachable_addresses_share_one_connect_deadline(tmp_path: Path) -> None:
+    attempts: list[int] = []
+
+    class Slow:
+        def __init__(self, *args) -> None:
+            pass
+
+        def settimeout(self, value) -> None:
+            pass
+
+        def connect(self, sockaddr) -> None:
+            attempts.append(1)
+            time.sleep(0.2)
+            raise ConnectionRefusedError
+
+        def close(self) -> None:
+            pass
+
+    with (
+        patch("app.infra_remote_auth.socket.getaddrinfo", return_value=_endpoints(*range(1000, 1005))),
+        patch("app.infra_remote_auth.socket.socket", Slow),
+    ):
+        result = probe_http(
+            id="http:device",
+            url="http://device.example.com/ok",
+            expect_status=200,
+            cert_days=None,
+            timeout=0.3,
+            auth_file=_credential(tmp_path),
+        )
+    assert result.status == "fail"
+    assert len(attempts) < 5

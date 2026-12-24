@@ -144,9 +144,11 @@ def probe_http(
     except _FetchError as exc:
         return InfraResult(id, f"{shown}: {exc}", ROLE_REMOTE, "fail")
     elapsed = time.monotonic() - started
+    if authorization and status in (401, 403):
+        # A refused login is never a pass, whatever status the entry expects.
+        return InfraResult(id, f"{shown} answered {status}; the login was refused", ROLE_REMOTE, "fail")
     if status != expect_status:
-        refused = "; the login was refused" if authorization and status in (401, 403) else ""
-        return InfraResult(id, f"{shown} answered {status}, expected {expect_status}{refused}", ROLE_REMOTE, "fail")
+        return InfraResult(id, f"{shown} answered {status}, expected {expect_status}", ROLE_REMOTE, "fail")
     detail = f"{shown} answered {status} in {elapsed * 1000:.0f} ms"
     if urllib.parse.urlsplit(final_url).scheme == "https" and cert_days is not None:
         days = _days_from_certificate(cert, now)
@@ -373,6 +375,8 @@ def _build_http(probe_id: str, entry: dict, timeout: float):
         reason = validate_auth(entry["auth"], parts.scheme, parts.hostname)
         if reason is not None:
             return reason
+        if status in (401, 403):
+            return "`expect_status` cannot be 401 or 403 with `auth`: a refused login would pass"
         auth_file = entry["auth"]["basic_file"]
     return lambda: probe_http(
         id=probe_id, url=str(url), expect_status=status, cert_days=days, timeout=timeout, auth_file=auth_file
