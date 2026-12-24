@@ -219,10 +219,10 @@ def _build_server_block(service: dict, ctx: RenderContext, *, index: int, is_def
     # location); proxy's content is a single `location / { proxy_pass ...; }`.
     # Only the latter needs an explicit wrapping location.
     kind = service.get("kind")
-    if kind == "static":
-        content_directives = _static_location_directives(service)
-    elif kind == "proxy" and service.get("public_paths") is not None:
+    if service.get("public_paths") is not None:  # checked first: public_path_locations refuses any non-proxy kind
         content_directives = public_path_locations(service, ctx, _directive, _proxy_location_directives)
+    elif kind == "static":
+        content_directives = _static_location_directives(service)
     elif kind == "proxy":
         content_directives = [_directive("location", args=["/"], block=_proxy_location_directives(service, ctx))]
     else:

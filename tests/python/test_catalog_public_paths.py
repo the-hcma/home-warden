@@ -190,3 +190,10 @@ def test_an_update_without_public_paths_keeps_the_stored_list() -> None:
     updated = update_service(catalog, "mesh", {"server_name": "other.example.com"})
     assert updated["services"][0]["public_paths"] == ["/key"]
     assert updated["services"][0]["server_name"] == "other.example.com"
+
+
+def test_the_renderer_refuses_public_paths_on_a_static_service(tmp_path: Path) -> None:
+    service = {"name": "site", "server_name": "site.example.com", "kind": "static", "static": {"root": "/srv/site"}}
+    service["public_paths"] = ["/only"]
+    with pytest.raises(ValueError, match="only valid for kind 'proxy'"):
+        render_catalog({"services": [service]}, RenderContext(certs_live_dir=tmp_path))

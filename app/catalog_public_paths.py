@@ -51,6 +51,8 @@ def _checked_paths(service: dict) -> list[str]:
     """The `public_paths` entries of `service`, or a ValueError for anything that could widen the vhost."""
     name = service.get("name", "<unnamed>")
     paths = service.get("public_paths")
+    if service.get("kind") != "proxy":
+        raise ValueError(f"public_paths is only valid for kind 'proxy' (service {name!r})")
     if not isinstance(paths, list) or not paths:
         raise ValueError(f"public_paths must be a non-empty list (service {name!r})")
     if (service.get("upstream") or {}).get("path", "/") != "/":
