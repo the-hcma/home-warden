@@ -1,9 +1,9 @@
 """HTTP digest authentication (RFC 7616, and RFC 2617's form) for a remote probe's login (#423).
 
 The probe asks without a credential first, reads the `WWW-Authenticate: Digest` challenge of the 401, and answers it
-with a hash of the login: the password itself is never sent. Supported are the algorithms MD5, SHA-256 and their `-sess`
-forms, and `qop=auth` (or no `qop`, as RFC 2069 devices answer). A challenge that offers nothing else, such as only
-`auth-int` or `userhash`, is not answered.
+with a hash of the login: the password itself is never sent. Supported are the algorithms MD5 and SHA-256 with
+`qop=auth` (or no `qop`, as RFC 2069 devices answer), and their `-sess` forms with `qop=auth`. A challenge that needs
+anything else, such as only `auth-int`, `userhash` or a `-sess` algorithm without `qop`, is not answered.
 """
 
 from __future__ import annotations

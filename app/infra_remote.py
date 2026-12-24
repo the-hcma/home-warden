@@ -22,8 +22,9 @@ declares nothing. A file that cannot be read or parsed is one failing row, `prob
 malformed is a failing row of its own and does not stop the others.
 
 Each probe asks one question, with an explicit timeout on every connection it opens (an http probe opens one per
-redirect hop, two per hop with a digest login, and one more for the certificate; a host name is looked up by the system resolver, which has no limit of
-its own here), and changes nothing. The whole pass has a budget: a probe still running when it ends is a failure.
+redirect hop, two per hop with a digest login, and reads the certificate from the connection that answered; a host
+name is looked up by the system resolver, which has no limit of its own here), and changes nothing. The whole pass
+has a budget: a probe still running when it ends is a failure.
 
 An `http` probe may carry a login (#423): `auth: {basic_file: /absolute/path}` (HTTP basic) or
 `auth: {digest_file: /absolute/path}` (HTTP digest) names a mode 0600 file on the probing host holding `user:password`
