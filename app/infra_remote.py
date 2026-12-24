@@ -361,7 +361,7 @@ def _build_http(probe_id: str, entry: dict, timeout: float):
     if parts is None or parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
         return "needs a `url` that is http or https, with no credentials in it"
     if parts.query or parts.fragment:
-        return "`url` must have no query string or fragment (credentials are not supported, and it is shown in alerts)"
+        return "`url` must have no query string or fragment (it is shown in alerts; a login goes in `auth`)"
     status = entry.get("expect_status", 200)
     if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
         return "`expect_status` must be an HTTP status code"
