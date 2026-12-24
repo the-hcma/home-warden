@@ -25,7 +25,9 @@ Each probe asks one question, with an explicit timeout on every connection it op
 redirect hop and one more for the certificate; a host name is looked up by the system resolver, which has no limit of
 its own here), and changes nothing. The whole pass has a budget: a probe still running when it ends is a failure.
 
-Credentials are not supported: a probe that needs one waits for a secret store (see #383).
+An `http` probe may carry a login (#423): `auth: {basic_file: /absolute/path}` names a mode 0600 file on the probing
+host holding `user:password` (see `app.infra_remote_auth`). The list holds only the path, never the secret, and an
+inline `user:pass@` URL is still refused.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ import yaml
 from app.catalog_checks import DIG_UNAVAILABLE, _resolve_via_authoritative_ns, _unverified
 from app.infra_agreement import AgreementResult
 from app.infra_probes import InfraResult
+from app.infra_remote_auth import CredentialError, basic_header, private_address, validate_auth
 
 CHECK_PROBES = "probes-valid"
 DEFAULT_CERT_DAYS = 14
@@ -119,17 +122,31 @@ def probe_dns(*, id: str, name: str, record_type: str, server: str, tcp: bool, t
 
 
 def probe_http(
-    *, id: str, url: str, expect_status: int, cert_days: int | None, timeout: float, now: float | None = None
+    *,
+    id: str,
+    url: str,
+    expect_status: int,
+    cert_days: int | None,
+    timeout: float,
+    now: float | None = None,
+    auth_file: str | None = None,
 ) -> InfraResult:
     shown = _shown(url)
+    authorization = None
+    if auth_file is not None:
+        try:
+            authorization = basic_header(auth_file)
+        except CredentialError as exc:
+            return InfraResult(id, f"{shown}: credential file {auth_file} {exc}", ROLE_REMOTE, "fail")
     started = time.monotonic()
     try:
-        status, final_url, cert = _fetch(url, expect_status, timeout)
+        status, final_url, cert = _fetch(url, expect_status, timeout, authorization)
     except _FetchError as exc:
         return InfraResult(id, f"{shown}: {exc}", ROLE_REMOTE, "fail")
     elapsed = time.monotonic() - started
     if status != expect_status:
-        return InfraResult(id, f"{shown} answered {status}, expected {expect_status}", ROLE_REMOTE, "fail")
+        refused = "; the login was refused" if authorization and status in (401, 403) else ""
+        return InfraResult(id, f"{shown} answered {status}, expected {expect_status}{refused}", ROLE_REMOTE, "fail")
     detail = f"{shown} answered {status} in {elapsed * 1000:.0f} ms"
     if urllib.parse.urlsplit(final_url).scheme == "https" and cert_days is not None:
         days = _days_from_certificate(cert, now)
@@ -351,7 +368,15 @@ def _build_http(probe_id: str, entry: dict, timeout: float):
     days = entry.get("cert_days", DEFAULT_CERT_DAYS)
     if days is not None and (isinstance(days, bool) or not isinstance(days, int) or days < 0):
         return "`cert_days` must be a number of days, or null to skip the certificate"
-    return lambda: probe_http(id=probe_id, url=str(url), expect_status=status, cert_days=days, timeout=timeout)
+    auth_file = None
+    if "auth" in entry:
+        reason = validate_auth(entry["auth"], parts.scheme, parts.hostname)
+        if reason is not None:
+            return reason
+        auth_file = entry["auth"]["basic_file"]
+    return lambda: probe_http(
+        id=probe_id, url=str(url), expect_status=status, cert_days=days, timeout=timeout, auth_file=auth_file
+    )
 
 
 def _build_ping(probe_id: str, entry: dict, timeout: float):
@@ -449,9 +474,14 @@ def _entries(raw: str, name: str) -> tuple[list | None, str | None]:
     return entries, None
 
 
-def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict | None]:
+def _fetch(
+    url: str, expect_status: int, timeout: float, authorization: str | None = None
+) -> tuple[int, str, dict | None]:
     """GET `url`, following redirects (at most `MAX_REDIRECTS`) unless the status is the one expected, and return the
-    final status, the final URL and, for https, the verified certificate of the very connection that answered."""
+    final status, the final URL and, for https, the verified certificate of the very connection that answered.
+
+    `authorization` is sent on every hop, and every hop has passed the same-host, same-service test below, so it never
+    reaches another host. Over plain http it is sent only to a private address, connected to by that address."""
     for _hop in range(MAX_REDIRECTS + 1):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -463,13 +493,20 @@ def _fetch(url: str, expect_status: int, timeout: float) -> tuple[int, str, dict
                 parts.hostname, port, timeout=timeout, context=ssl.create_default_context()
             )
         else:
-            connection = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
+            target_host = parts.hostname
+            if authorization is not None:
+                try:
+                    target_host = private_address(parts.hostname, port)
+                except CredentialError as exc:
+                    raise _FetchError(str(exc)) from exc
+            connection = http.client.HTTPConnection(target_host, port, timeout=timeout)
+        headers = {"User-Agent": "home-warden-infra-probe"}
+        if authorization is not None:
+            headers["Authorization"] = authorization
+            if parts.scheme == "http":
+                headers["Host"] = parts.netloc.rsplit("@", 1)[-1]
         try:
-            connection.request(
-                "GET",
-                (parts.path or "/") + (f"?{parts.query}" if parts.query else ""),
-                headers={"User-Agent": "home-warden-infra-probe"},
-            )
+            connection.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), headers=headers)
             # Read the certificate before the response: a `Connection: close` response drops the socket from the
             # connection as soon as it is read.
             sock = connection.sock
@@ -684,7 +721,7 @@ _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _RECORD_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT"})
 _KINDS = {
     "dns": (("name", "server", "tcp", "type"), _build_dns),
-    "http": (("cert_days", "expect_status", "url"), _build_http),
+    "http": (("auth", "cert_days", "expect_status", "url"), _build_http),
     "ping": (("host",), _build_ping),
     "tcp": (("host", "port"), _build_tcp),
     "udp": (("expect_reply", "host", "payload_hex", "port"), _build_udp),
