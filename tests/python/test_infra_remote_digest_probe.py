@@ -197,3 +197,23 @@ def test_a_401_without_a_digest_challenge_says_so(tmp_path: Path) -> None:
         server.server_close()
     assert result.status == "fail"
     assert "answered 401 without a digest challenge" in result.detail
+
+
+def test_a_page_that_answers_without_asking_for_a_login_does_not_prove_the_login(tmp_path: Path) -> None:
+    class Open(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - the http.server API
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Open)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = _probe(f"http://127.0.0.1:{server.server_port}", _credential(tmp_path))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.status == "fail"
+    assert "answered 200 without asking for a login, so the login was not checked" in result.detail

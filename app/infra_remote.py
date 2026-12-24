@@ -61,7 +61,7 @@ from app.infra_remote_auth import (
     read_login,
     validate_auth,
 )
-from app.infra_remote_digest import DigestError, answer, parse_challenge
+from app.infra_remote_digest import DigestError, answer_any, parse_challenges
 
 CHECK_PROBES = "probes-valid"
 DEFAULT_CERT_DAYS = 14
@@ -528,15 +528,18 @@ def _fetch(
         status, location, cert, challenge = _request(parts, port, target, headers, timeout, credentialed)
         if status == 403 and digest_login is not None:
             raise _FetchError("answered 403 before asking for a login, so none was sent")
+        login_sent = False
         if status == 401 and digest_login is not None:
-            parsed = parse_challenge(challenge)
-            if parsed is None:
+            parsed = parse_challenges(challenge)
+            if not parsed:
                 raise _FetchError("answered 401 without a digest challenge")
             try:
-                answered = {**headers, "Authorization": answer(digest_login[0], digest_login[1], "GET", target, parsed)}
+                reply = answer_any(digest_login[0], digest_login[1], "GET", target, parsed)
             except DigestError as exc:
                 raise _FetchError(f"the device {exc}") from exc
+            answered = {**headers, "Authorization": reply}
             status, location, cert, _challenge = _request(parts, port, target, answered, timeout, credentialed)
+            login_sent = True
         if status in _REDIRECTS and location and status != expect_status:
             moved_to = urllib.parse.urljoin(url, location)
             # A redirect is followed only within the declared host, so an endpoint cannot send the probe to another
@@ -546,6 +549,8 @@ def _fetch(
                 raise _FetchError("redirected to another host or port")
             url = moved_to
             continue
+        if digest_login is not None and not login_sent:
+            raise _FetchError(f"answered {status} without asking for a login, so the login was not checked")
         return status, url, cert
     raise _FetchError(f"more than {MAX_REDIRECTS} redirects")
 
