@@ -191,6 +191,8 @@ def test_only_the_listed_paths_reach_the_backend(tmp_path: Path) -> None:
             "/ts2021/.",
             "/./key",
             "/admin%2f..%2fkey",
+            "/derp/..%5cadmin",
+            "/derp/%252e%252e%252fadmin",
             "/admin/..%2fkey",
             "/admin%2F%2E%2E%2Fkey",
             "/%2fkey",
