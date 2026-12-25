@@ -39,6 +39,9 @@ from app.cloudflare_token_verify import MAX_ZONE_PAGES
 
 BACKUP_SUFFIX = ".global-key.bak"
 Cf = Callable[..., dict[str, Any]]
+# What a call can raise that is not an HTTP status: no connection, a timeout, or a reply that is not the JSON shape
+# Cloudflare documents (json.loads, a zone entry without a name, a result that is not a list).
+CALL_FAILURES = (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError)
 DEFAULT_TOKEN_NAME = "home-warden-dns"
 PERMISSIONS = ("Zone Read", "DNS Write")
 ZONE_SCOPE = "com.cloudflare.api.account.zone"
@@ -143,8 +146,8 @@ def migrate(credentials: Path, *, apply: bool, options: MigrateOptions | None = 
         plan = create_plan(headers, call, list(opts.only_zones), opts.token_name, token_admin_headers=admin_headers)
     except urllib.error.HTTPError as exc:
         raise MigrationError(_refusal(exc.code, bootstrap)) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise MigrationError(f"could not reach Cloudflare ({type(exc).__name__}); nothing was changed") from exc
+    except CALL_FAILURES as exc:
+        raise MigrationError(f"could not use Cloudflare's answer ({type(exc).__name__}); nothing was changed") from exc
     lines = [
         f"plan: create token {plan.token_name!r} with {' + '.join(PERMISSIONS)} on {len(plan.zones)} zone(s):",
         *[f"  zone {name}" for name in sorted(plan.zones)],
@@ -158,7 +161,7 @@ def migrate(credentials: Path, *, apply: bool, options: MigrateOptions | None = 
     def discard(reason: str) -> MigrationError:
         try:
             call("DELETE", f"{CF_API_BASE}/user/tokens/{token_id}", admin_headers)
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except CALL_FAILURES:
             return MigrationError(
                 f"{reason}; the new token {token_id} could not be deleted: delete it in the dashboard"
             )
@@ -217,7 +220,7 @@ def _create_token(call: Cf, plan: Plan, admin_headers: dict[str, str], bootstrap
         created = call("POST", f"{CF_API_BASE}/user/tokens", admin_headers, data=body, retries=1)
     except urllib.error.HTTPError as exc:
         raise MigrationError(f"Cloudflare refused to create the token: {_refusal(exc.code, bootstrap)}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except CALL_FAILURES as exc:
         raise MigrationError(
             f"no usable answer to the token create ({type(exc).__name__}); Cloudflare may still have made it: "
             f"check the dashboard (My Profile > API Tokens) for a stray {plan.token_name!r} token"
@@ -301,7 +304,7 @@ def _verify_new_token(call: Cf, token: str, plan: Plan) -> str:
     try:
         status = (call("GET", f"{CF_API_BASE}/user/tokens/verify", headers).get("result") or {}).get("status")
         seen = _zone_names(call, headers)
-    except (urllib.error.URLError, TimeoutError, OSError, MigrationError, KeyError, TypeError, ValueError) as exc:
+    except (*CALL_FAILURES, MigrationError) as exc:
         return f"the new token failed verification ({type(exc).__name__})"
     if status != "active" or not set(plan.zones) <= seen:
         return "the new token is not active or does not see every zone"

@@ -7,8 +7,8 @@ Usage:
 
 Exit: 0 ok, 1 the migration failed, the credentials or bootstrap file is not usable, or the old key still works,
 2 usage error or not the pinned host.
-Refuses to run anywhere but the host pinned by `scripts/setup-service --confirm-host` (with --apply and
---confirm-revoked, which change files).
+Refuses to run anywhere but the host pinned by `scripts/setup-service --confirm-host` (with --apply, which writes
+the credentials file, and --confirm-revoked, which reads the backup holding the old key).
 """
 
 from __future__ import annotations

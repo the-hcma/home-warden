@@ -351,3 +351,27 @@ def test_unparseable_create_response_points_at_a_stray_token(creds: Path) -> Non
     with pytest.raises(ctm.MigrationError, match="stray"):
         _migrate(creds, apply=True, cf=cf)
     assert OLD_KEY in creds.read_text() and not ctm._backup_path(creds).exists()
+
+
+def test_malformed_replies_are_migration_errors_everywhere(creds: Path) -> None:
+    inner = FakeCf()
+
+    def garbled_zones(
+        method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3
+    ) -> dict:
+        if "/zones" in url:
+            return {"result": [{"id": "no-name"}]}
+        return inner(method, url, headers, data, retries)
+
+    with pytest.raises(ctm.MigrationError, match="nothing was changed"):
+        _migrate(creds, apply=False, cf=garbled_zones)
+
+    def bad_delete(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        if method == "DELETE":
+            raise ValueError("not json")
+        if headers.get("Authorization") == f"Bearer {NEW_TOKEN}" and url.endswith("/user/tokens/verify"):
+            return {"result": {"status": "disabled"}}
+        return inner(method, url, headers, data, retries)
+
+    with pytest.raises(ctm.MigrationError, match="could not be deleted"):
+        _migrate(creds, apply=True, cf=bad_delete)
