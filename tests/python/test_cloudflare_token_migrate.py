@@ -7,6 +7,7 @@ import os
 import stat
 import urllib.error
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -38,7 +39,9 @@ class FakeCf:
         self.token_zones = token_zones
         self.key_alive = True
 
-    def __call__(self, method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3):
+    def __call__(
+        self, method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3
+    ) -> dict:
         self.calls.append((method, url.removeprefix(ctm.CF_API_BASE)))
         bearer = headers.get("Authorization") == f"Bearer {NEW_TOKEN}"
         if method == "POST":
@@ -167,9 +170,76 @@ def test_confirm_revoked_deletes_backup_only_when_key_is_dead(creds: Path) -> No
 def test_confirm_revoked_does_not_call_a_5xx_dead(creds: Path) -> None:
     ctm._backup_path(creds).write_text(creds.read_text())
 
-    def flaky(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3):
+    def flaky(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> NoReturn:
         raise _http_error(503)
 
     with pytest.raises(ctm.MigrationError, match="could not tell"):
         ctm.confirm_revoked(creds, cf=flaky)
     assert ctm._backup_path(creds).exists()
+
+
+def test_zone_listing_reads_every_page() -> None:
+    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        page = int(url.rsplit("page=", 1)[1])
+        return {"result": [{"name": f"z{page}.example.com", "id": f"id{page}"}], "result_info": {"total_pages": 3}}
+
+    assert ctm._zone_names(cf, {}) == {"z1.example.com", "z2.example.com", "z3.example.com"}
+
+
+def test_bootstrap_token_is_used_for_token_calls_only(creds: Path, tmp_path: Path) -> None:
+    boot = tmp_path / "boot"
+    boot.write_text("fake-bootstrap-token\n")
+    boot.chmod(0o600)
+    seen: list[tuple[str, str, str]] = []
+    inner = FakeCf()
+
+    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        seen.append((method, url.removeprefix(ctm.CF_API_BASE), "bearer" if "Authorization" in headers else "key"))
+        return inner(method, url, headers, data, retries)
+
+    ctm.migrate(creds, apply=True, cf=cf, bootstrap_token_file=boot)
+    assert ("GET", "/user/tokens/permission_groups", "bearer") in seen
+    assert ("POST", "/user/tokens", "bearer") in seen
+    assert ("GET", "/zones?per_page=50&page=1", "key") in seen
+
+
+def test_bootstrap_token_file_must_be_private_and_single(tmp_path: Path) -> None:
+    boot = tmp_path / "boot"
+    boot.write_text("a b\n")
+    boot.chmod(0o644)
+    with pytest.raises(ctm.MigrationError, match="readable by others"):
+        ctm._bootstrap_headers(boot)
+    boot.chmod(0o600)
+    with pytest.raises(ctm.MigrationError, match="exactly one token"):
+        ctm._bootstrap_headers(boot)
+
+
+def test_refusal_hints_at_bootstrap_token(creds: Path) -> None:
+    def refuse(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> NoReturn:
+        raise _http_error(403)
+
+    with pytest.raises(ctm.MigrationError, match="--bootstrap-token-file"):
+        ctm.migrate(creds, apply=False, cf=refuse)
+
+
+def test_stale_temp_file_with_loose_mode_is_not_reused(creds: Path) -> None:
+    temp = creds.with_name(creds.name + ".new")
+    temp.write_text("stale")
+    temp.chmod(0o644)
+    ctm.migrate(creds, apply=True, cf=FakeCf())
+    assert stat.S_IMODE(creds.stat().st_mode) == 0o600 and not temp.exists()
+
+
+def test_backup_is_removed_when_the_new_file_cannot_be_written(creds: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_open = os.open
+
+    def failing(path: str | Path, flags: int, mode: int = 0o777) -> int:
+        if str(path).endswith(".new"):
+            raise OSError(13, "Permission denied")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(ctm.os, "open", failing)
+    with pytest.raises(ctm.MigrationError, match="could not write"):
+        ctm.migrate(creds, apply=True, cf=FakeCf())
+    assert not ctm._backup_path(creds).exists()
+    assert OLD_KEY in creds.read_text()

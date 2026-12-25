@@ -76,15 +76,17 @@ def confirm_revoked(credentials: Path, *, cf: Cf | None = None, timeout: float =
     raise MigrationError("the old global key STILL WORKS: roll it in the dashboard (My Profile > API Tokens)")
 
 
-def create_plan(headers: dict[str, str], cf: Cf, only_zones: list[str], token_name: str) -> Plan:
-    """Read-only: the zones and permission groups the token would be made from."""
-    zones: dict[str, str] = {}
-    for page in range(1, MAX_ZONE_PAGES + 1):
-        data = cf("GET", f"{CF_API_BASE}/zones?per_page=50&page={page}", headers)
-        for zone in data.get("result") or []:
-            zones[zone["name"]] = zone["id"]
-        if page >= int((data.get("result_info") or {}).get("total_pages") or 1):
-            break
+def create_plan(
+    headers: dict[str, str],
+    cf: Cf,
+    only_zones: list[str],
+    token_name: str,
+    *,
+    token_admin_headers: dict[str, str] | None = None,
+) -> Plan:
+    """Read-only: the zones (listed with `headers`) and permission groups (listed with `token_admin_headers`, else
+    `headers`) the token would be made from."""
+    zones = _zones(cf, headers)
     if only_zones:
         missing = sorted(set(only_zones) - set(zones))
         if missing:
@@ -93,7 +95,9 @@ def create_plan(headers: dict[str, str], cf: Cf, only_zones: list[str], token_na
     if not zones:
         raise MigrationError("the global key sees no zone")
 
-    groups = cf("GET", f"{CF_API_BASE}/user/tokens/permission_groups", headers).get("result") or []
+    groups = (
+        cf("GET", f"{CF_API_BASE}/user/tokens/permission_groups", token_admin_headers or headers).get("result") or []
+    )
     permission_ids: dict[str, str] = {}
     for wanted in PERMISSIONS:
         matches = [g for g in groups if g.get("name") == wanted and ZONE_SCOPE in (g.get("scopes") or [])]
@@ -108,6 +112,7 @@ def migrate(
     *,
     apply: bool,
     cf: Cf | None = None,
+    bootstrap_token_file: Path | None = None,
     only_zones: list[str] | None = None,
     timeout: float = 5.0,
     token_name: str = DEFAULT_TOKEN_NAME,
@@ -129,10 +134,11 @@ def migrate(
     if backup.exists():
         raise MigrationError(f"{backup} already exists: refusing to overwrite it (run --confirm-revoked or move it)")
 
+    admin_headers = _bootstrap_headers(bootstrap_token_file) if bootstrap_token_file else headers
     try:
-        plan = create_plan(headers, call, only_zones or [], token_name)
+        plan = create_plan(headers, call, only_zones or [], token_name, token_admin_headers=admin_headers)
     except urllib.error.HTTPError as exc:
-        raise MigrationError(f"Cloudflare refused the global key: HTTP {exc.code}") from exc
+        raise MigrationError(_refusal(exc.code, bootstrap_token_file is not None)) from exc
     lines = [
         f"plan: create token {plan.token_name!r} with {' + '.join(PERMISSIONS)} on {len(plan.zones)} zone(s):",
         *[f"  zone {name}" for name in sorted(plan.zones)],
@@ -152,9 +158,11 @@ def migrate(
         ],
     }
     try:
-        created = call("POST", f"{CF_API_BASE}/user/tokens", headers, data=body, retries=1)
+        created = call("POST", f"{CF_API_BASE}/user/tokens", admin_headers, data=body, retries=1)
     except urllib.error.HTTPError as exc:
-        raise MigrationError(f"Cloudflare refused to create the token: HTTP {exc.code}") from exc
+        raise MigrationError(
+            f"Cloudflare refused to create the token: {_refusal(exc.code, bootstrap_token_file is not None)}"
+        ) from exc
     result = created.get("result") or {}
     token, token_id = result.get("value"), result.get("id")
     if not token or not token_id:
@@ -162,7 +170,7 @@ def migrate(
 
     def discard(reason: str) -> MigrationError:
         try:
-            call("DELETE", f"{CF_API_BASE}/user/tokens/{token_id}", headers)
+            call("DELETE", f"{CF_API_BASE}/user/tokens/{token_id}", admin_headers)
         except (urllib.error.URLError, TimeoutError, OSError):
             return MigrationError(
                 f"{reason}; the new token {token_id} could not be deleted: delete it in the dashboard"
@@ -172,7 +180,7 @@ def migrate(
     token_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     try:
         status = (call("GET", f"{CF_API_BASE}/user/tokens/verify", token_headers).get("result") or {}).get("status")
-        seen = {z["name"] for z in call("GET", f"{CF_API_BASE}/zones?per_page=50", token_headers).get("result") or []}
+        seen = _zone_names(call, token_headers)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise discard(f"the new token failed verification ({type(exc).__name__})") from exc
     if status != "active" or not set(plan.zones) <= seen:
@@ -195,6 +203,23 @@ def _backup_path(credentials: Path) -> Path:
     return credentials.with_name(credentials.name + BACKUP_SUFFIX)
 
 
+def _bootstrap_headers(path: Path) -> dict[str, str]:
+    """Bearer headers from a file holding one token with `API Tokens Write` (made once in the dashboard), for when
+    Cloudflare does not take the global key on the token endpoints. Mode 0600 and one line, so a token is never read
+    from a file others can read."""
+    try:
+        mode = path.stat().st_mode
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise MigrationError(f"cannot read the bootstrap token file {path}: {exc.strerror}") from exc
+    if mode & 0o077:
+        raise MigrationError(f"{path} is readable by others: chmod 600 it")
+    token = text.strip()
+    if not token or len(text.split()) != 1:
+        raise MigrationError(f"{path} must hold exactly one token")
+    return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+
 def _default_cf(timeout: float) -> Cf:
     def call(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
         return _cf_request(url, headers, timeout, retries, method=method, data=data)
@@ -202,17 +227,33 @@ def _default_cf(timeout: float) -> Cf:
     return call
 
 
+def _refusal(code: int, bootstrap: bool) -> str:
+    hint = (
+        ""
+        if bootstrap
+        else (
+            "; Cloudflare's docs show Bearer tokens on the token endpoints, so the global key may not be accepted: "
+            "make one token with 'API Tokens Write' in the dashboard, put it in a 0600 file and pass "
+            "--bootstrap-token-file"
+        )
+    )
+    return f"HTTP {code}{hint}"
+
+
 def _swap_files(credentials: Path, backup: Path, token: str) -> None:
     """Keep the old file as the backup, then replace the credentials file atomically (same owner, mode 0600)."""
     stat = credentials.stat()
     old = credentials.read_bytes()
-    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(old)
-    os.chown(backup, stat.st_uid, stat.st_gid)
     temp = credentials.with_name(credentials.name + ".new")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    made_backup = False
     try:
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        made_backup = True
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(old)
+        os.chown(backup, stat.st_uid, stat.st_gid)
+        temp.unlink(missing_ok=True)  # a stale one from an earlier run; O_EXCL below never reuses its mode or target
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(
                 "# Scoped Cloudflare API token (Zone:Zone:Read, Zone:DNS:Edit); see conf/cloudflare.ini.example\n"
@@ -222,5 +263,22 @@ def _swap_files(credentials: Path, backup: Path, token: str) -> None:
         os.replace(temp, credentials)
     except OSError:
         temp.unlink(missing_ok=True)
-        backup.unlink(missing_ok=True)
+        if made_backup:
+            backup.unlink(missing_ok=True)
         raise
+
+
+def _zone_names(cf: Cf, headers: dict[str, str]) -> set[str]:
+    return set(_zones(cf, headers))
+
+
+def _zones(cf: Cf, headers: dict[str, str]) -> dict[str, str]:
+    """Every zone the credentials see, name -> id, across all pages (Cloudflare pages at 50)."""
+    zones: dict[str, str] = {}
+    for page in range(1, MAX_ZONE_PAGES + 1):
+        data = cf("GET", f"{CF_API_BASE}/zones?per_page=50&page={page}", headers)
+        for zone in data.get("result") or []:
+            zones[zone["name"]] = zone["id"]
+        if page >= int((data.get("result_info") or {}).get("total_pages") or 1):
+            break
+    return zones

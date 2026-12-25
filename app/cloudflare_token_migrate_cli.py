@@ -24,6 +24,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Replace the Cloudflare global API key with a scoped token (#273).")
     parser.add_argument("--credentials", type=Path, default=cloudflare_credentials_path())
     parser.add_argument("--zone", action="append", default=[], help="Limit the token to this zone (repeatable)")
+    parser.add_argument(
+        "--bootstrap-token-file",
+        type=Path,
+        default=None,
+        help="0600 file with a token holding 'API Tokens Write', if Cloudflare refuses the global key for tokens",
+    )
     parser.add_argument("--token-name", default=DEFAULT_TOKEN_NAME)
     parser.add_argument("--timeout", type=float, default=timeout_seconds())
     action = parser.add_mutually_exclusive_group()
@@ -43,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
             lines = migrate(
                 args.credentials,
                 apply=args.apply,
+                bootstrap_token_file=args.bootstrap_token_file,
                 only_zones=args.zone,
                 timeout=args.timeout,
                 token_name=args.token_name,
