@@ -213,7 +213,7 @@ def test_an_upstream_host_that_could_redirect_proxy_pass_is_refused_by_validator
         render_catalog({"services": [service]}, RenderContext(certs_live_dir=tmp_path))
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "backend.internal", "headscale"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "backend.internal", "backend.example.internal.", "headscale"])
 def test_a_plain_hostname_or_ip_upstream_host_is_accepted(host: str) -> None:
     service = _service()
     service["upstream"]["host"] = host

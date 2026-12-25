@@ -52,7 +52,7 @@ def nested_prefix_problem(paths: list[str]) -> str | None:
 
 
 _MAX_PORT = 2**16 - 1
-_HOSTNAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
+_HOSTNAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?")
 
 
 def upstream_problem(service: dict) -> str | None:
