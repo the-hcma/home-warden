@@ -1,4 +1,4 @@
-"""TEMPORARY (home-warden#273): tests for cloudflare_token_migrate; delete with it. Cloudflare is stubbed."""
+"""TEMPORARY (home-warden#273): apply, backup and file handling of cloudflare_token_migrate; delete with it."""
 # ruff: noqa: F401, F811
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import pytest
 from cloudflare_token_migrate_fakes import GROUPS, NEW_TOKEN, OLD_KEY, FakeCf, _http_error, _migrate, creds
 
 from app import cloudflare_token_migrate as ctm
-from app import cloudflare_token_migrate_cli as cli
 
 
 def test_dry_run_changes_nothing(creds: Path) -> None:
@@ -92,25 +91,6 @@ def test_never_overwrites_a_backup(creds: Path) -> None:
         _migrate(creds, apply=True, cf=FakeCf())
 
 
-def test_unknown_zone_and_missing_permission_group(creds: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(ctm.MigrationError, match="no zone named nope.example"):
-        _migrate(creds, apply=False, cf=FakeCf(), only_zones=["nope.example"])
-    monkeypatch.setattr(ctm, "PERMISSIONS", ("Zone Read", "No Such Group"))
-    with pytest.raises(ctm.MigrationError, match="exactly one zone permission group"):
-        _migrate(creds, apply=False, cf=FakeCf())
-
-
-def test_confirm_revoked_reports_but_keeps_the_backup(creds: Path) -> None:
-    cf = FakeCf()
-    _migrate(creds, apply=True, cf=cf)
-    backup = ctm._backup_path(creds)
-    with pytest.raises(ctm.MigrationError, match="STILL WORKS"):
-        ctm.confirm_revoked(creds, cf=cf)
-    cf.key_alive = False
-    assert "rejected" in ctm.confirm_revoked(creds, cf=cf)
-    assert backup.exists()
-
-
 def test_symlinked_credentials_are_resolved(creds: Path, tmp_path: Path) -> None:
     link_dir = tmp_path / "worktree"
     link_dir.mkdir()
@@ -120,92 +100,6 @@ def test_symlinked_credentials_are_resolved(creds: Path, tmp_path: Path) -> None
     assert not link.is_symlink() or link.resolve() == creds.resolve()
     assert link.is_symlink() and NEW_TOKEN in creds.read_text()
     assert ctm._backup_path(creds).exists()
-
-
-def test_network_errors_become_migration_errors(creds: Path) -> None:
-    def down(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> NoReturn:
-        raise TimeoutError
-
-    with pytest.raises(ctm.MigrationError, match="nothing was changed"):
-        _migrate(creds, apply=False, cf=down)
-
-    inner = FakeCf()
-
-    def drop_post(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
-        if method == "POST":
-            raise TimeoutError
-        return inner(method, url, headers, data, retries)
-
-    with pytest.raises(ctm.MigrationError, match="stray"):
-        _migrate(creds, apply=True, cf=drop_post)
-    assert not ctm._backup_path(creds).exists()
-
-
-def test_partial_zone_inventory_is_rejected() -> None:
-    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
-        return {"result": [], "result_info": {"total_pages": ctm.MAX_ZONE_PAGES + 1}}
-
-    with pytest.raises(ctm.MigrationError, match="more zone pages than the"):
-        ctm._zones(cf, {})
-
-
-def test_confirm_revoked_does_not_call_a_5xx_dead(creds: Path) -> None:
-    ctm._backup_path(creds).write_text(creds.read_text())
-
-    def flaky(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> NoReturn:
-        raise _http_error(503)
-
-    with pytest.raises(ctm.MigrationError, match="could not tell"):
-        ctm.confirm_revoked(creds, cf=flaky)
-    assert ctm._backup_path(creds).exists()
-
-
-def test_zone_listing_reads_every_page() -> None:
-    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
-        page = int(url.rsplit("page=", 1)[1])
-        return {"result": [{"name": f"z{page}.example.com", "id": f"id{page}"}], "result_info": {"total_pages": 3}}
-
-    assert ctm._zone_names(cf, {}) == {"z1.example.com", "z2.example.com", "z3.example.com"}
-
-
-def test_bootstrap_token_is_used_for_token_calls_only(creds: Path, tmp_path: Path) -> None:
-    boot = tmp_path / "boot"
-    boot.write_text("fake-bootstrap-token\n")
-    boot.chmod(0o600)
-    seen: list[tuple[str, str, str]] = []
-    inner = FakeCf()
-
-    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
-        seen.append((method, url.removeprefix(ctm.CF_API_BASE), "bearer" if "Authorization" in headers else "key"))
-        return inner(method, url, headers, data, retries)
-
-    _migrate(creds, apply=True, cf=cf, bootstrap_token_file=boot)
-    assert ("GET", "/user/tokens/permission_groups", "bearer") in seen
-    assert ("POST", "/user/tokens", "bearer") in seen
-    assert ("GET", "/zones?per_page=50&page=1", "key") in seen
-
-
-def test_bootstrap_token_file_must_be_private_and_single(tmp_path: Path) -> None:
-    boot = tmp_path / "boot"
-    boot.write_text("a b\n")
-    boot.chmod(0o644)
-    with pytest.raises(ctm.MigrationError, match="readable by others"):
-        ctm._bootstrap_headers(boot)
-    boot.chmod(0o600)
-    with pytest.raises(ctm.MigrationError, match="exactly one token"):
-        ctm._bootstrap_headers(boot)
-
-
-def test_refusal_hints_at_bootstrap_token(creds: Path) -> None:
-    inner = FakeCf()
-
-    def refuse(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
-        if url.endswith("/permission_groups"):  # a token endpoint: this is where the global key may be refused
-            raise _http_error(403)
-        return inner(method, url, headers, data, retries)
-
-    with pytest.raises(ctm.MigrationError, match="--bootstrap-token-file"):
-        _migrate(creds, apply=False, cf=refuse)
 
 
 def test_stale_temp_file_with_loose_mode_is_not_reused(creds: Path) -> None:
@@ -229,112 +123,3 @@ def test_backup_is_removed_when_the_new_file_cannot_be_written(creds: Path, monk
         _migrate(creds, apply=True, cf=FakeCf())
     assert not ctm._backup_path(creds).exists()
     assert OLD_KEY in creds.read_text()
-
-
-def test_cli_preview_skips_the_host_guard_but_apply_and_confirm_require_it(
-    creds: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    guarded: list[str] = []
-    monkeypatch.setattr(cli, "enforce_host_guard", lambda caller: guarded.append(caller) or False)
-    monkeypatch.setattr(cli, "migrate", lambda *a, **k: ["plan"])
-    assert cli.main(["--credentials", str(creds)]) == 0 and guarded == []
-    assert cli.main(["--credentials", str(creds), "--apply"]) == 2
-    assert cli.main(["--credentials", str(creds), "--confirm-revoked"]) == 2
-    assert guarded == ["cloudflare-token-migrate", "cloudflare-token-migrate"]
-    assert capsys.readouterr().out.strip() == "plan"
-
-
-def test_cli_exit_codes_and_option_mapping(
-    creds: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(cli, "enforce_host_guard", lambda caller: True)
-    seen: dict[str, Any] = {}
-
-    def fake(credentials: Path, *, apply: bool, options: ctm.MigrateOptions) -> list[str]:
-        seen.update(apply=apply, options=options)
-        raise ctm.MigrationError("boom")
-
-    monkeypatch.setattr(cli, "migrate", fake)
-    argv = ["--credentials", str(creds), "--apply", "--zone", "example.com", "--token-name", "t"]
-    assert cli.main(argv) == 1
-    assert (
-        seen["apply"] is True and seen["options"].only_zones == ("example.com",) and seen["options"].token_name == "t"
-    )
-    assert "boom" in capsys.readouterr().err
-
-
-def test_new_token_with_a_malformed_zone_listing_is_deleted(creds: Path) -> None:
-    inner = FakeCf()
-
-    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
-        if headers.get("Authorization") == f"Bearer {NEW_TOKEN}" and "/zones" in url:
-            return {"result": [{"id": "no-name"}]}
-        return inner(method, url, headers, data, retries)
-
-    with pytest.raises(ctm.MigrationError, match="deleted again"):
-        _migrate(creds, apply=True, cf=cf)
-    assert ("DELETE", "/user/tokens/tok-1") in inner.calls
-    assert OLD_KEY in creds.read_text()
-
-
-def test_confirm_revoked_reports_a_damaged_backup(creds: Path) -> None:
-    ctm._backup_path(creds).write_bytes(b"\xff\xfe not utf-8")
-    with pytest.raises(ctm.MigrationError, match="not a readable credentials file"):
-        ctm.confirm_revoked(creds, cf=FakeCf())
-
-
-def test_unparseable_create_response_points_at_a_stray_token(creds: Path) -> None:
-    inner = FakeCf()
-
-    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
-        if method == "POST":
-            raise ValueError("not json")
-        return inner(method, url, headers, data, retries)
-
-    with pytest.raises(ctm.MigrationError, match="stray"):
-        _migrate(creds, apply=True, cf=cf)
-    assert OLD_KEY in creds.read_text() and not ctm._backup_path(creds).exists()
-
-
-def test_malformed_replies_are_migration_errors_everywhere(creds: Path) -> None:
-    inner = FakeCf()
-
-    def garbled_zones(
-        method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3
-    ) -> dict:
-        if "/zones" in url:
-            return {"result": [{"id": "no-name"}]}
-        return inner(method, url, headers, data, retries)
-
-    with pytest.raises(ctm.MigrationError, match="nothing was changed"):
-        _migrate(creds, apply=False, cf=garbled_zones)
-
-    def bad_delete(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
-        if method == "DELETE":
-            raise ValueError("not json")
-        if headers.get("Authorization") == f"Bearer {NEW_TOKEN}" and url.endswith("/user/tokens/verify"):
-            return {"result": {"status": "disabled"}}
-        return inner(method, url, headers, data, retries)
-
-    with pytest.raises(ctm.MigrationError, match="could not be deleted"):
-        _migrate(creds, apply=True, cf=bad_delete)
-
-
-def test_replies_of_the_wrong_shape_and_non_json_confirm(creds: Path) -> None:
-    def shaped_wrong(
-        method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3
-    ) -> dict:
-        return {"result": "a string, not a list", "result_info": ["not", "a", "dict"]}
-
-    with pytest.raises(ctm.MigrationError, match="nothing was changed"):
-        _migrate(creds, apply=False, cf=shaped_wrong)
-
-    ctm._backup_path(creds).write_text(creds.read_text())
-
-    def not_json(
-        method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3
-    ) -> NoReturn:
-        raise ValueError("not json")
-
-    with pytest.raises(ctm.MigrationError, match="could not tell"):
-        ctm.confirm_revoked(creds, cf=not_json)
