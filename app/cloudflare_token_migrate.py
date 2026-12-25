@@ -146,19 +146,9 @@ def migrate(credentials: Path, *, apply: bool, options: MigrateOptions | None = 
     if backup.exists():
         raise MigrationError(f"{backup} already exists: refusing to overwrite it (run --confirm-revoked or move it)")
 
-    if apply and not opts.only_zones and not opts.all_zones:
-        raise MigrationError(
-            "--apply needs --zone (once per zone in use) or --all-zones: without one the token would get DNS Write "
-            "on every zone the global key sees, including any this host does not manage"
-        )
     bootstrap = opts.bootstrap_token_file is not None
     admin_headers = _bootstrap_headers(opts.bootstrap_token_file) if opts.bootstrap_token_file else headers
-    try:
-        plan = create_plan(headers, call, list(opts.only_zones), opts.token_name, token_admin_headers=admin_headers)
-    except urllib.error.HTTPError as exc:
-        raise MigrationError(_refusal(exc.code, bootstrap)) from exc
-    except CALL_FAILURES as exc:
-        raise MigrationError(f"could not use Cloudflare's answer ({type(exc).__name__}); nothing was changed") from exc
+    plan = _plan(apply, opts, call, headers, admin_headers)
     lines = [
         f"plan: create token {plan.token_name!r} with {' + '.join(PERMISSIONS)} on {len(plan.zones)} zone(s):",
         *[f"  zone {name}" for name in sorted(plan.zones)],
@@ -198,6 +188,21 @@ def migrate(credentials: Path, *, apply: bool, options: MigrateOptions | None = 
         "next: sudo scripts/cloudflare-token-verify --unit <each unit>; copy the new file to other hosts;",
         "      then roll the global key in the dashboard and run --confirm-revoked",
     ]
+
+
+def _plan(apply: bool, opts: MigrateOptions, call: Cf, headers: dict[str, str], admin_headers: dict[str, str]) -> Plan:
+    """The plan, after the checks that stop a run before anything is created."""
+    if apply and not opts.only_zones and not opts.all_zones:
+        raise MigrationError(
+            "--apply needs --zone (once per zone in use) or --all-zones: without one the token would get DNS Write "
+            "on every zone the global key sees, including any this host does not manage"
+        )
+    try:
+        return create_plan(headers, call, list(opts.only_zones), opts.token_name, token_admin_headers=admin_headers)
+    except urllib.error.HTTPError as exc:
+        raise MigrationError(_refusal(exc.code, admin_headers is not headers)) from exc
+    except CALL_FAILURES as exc:
+        raise MigrationError(f"could not use Cloudflare's answer ({type(exc).__name__}); nothing was changed") from exc
 
 
 def _backup_path(credentials: Path) -> Path:
@@ -364,6 +369,6 @@ def _zones(cf: Cf, headers: dict[str, str]) -> dict[str, str]:
             break
         if page == MAX_ZONE_PAGES:
             raise MigrationError(
-                f"more zone pages than the {MAX_ZONE_PAGES} this tool reads (a partial list would under-scope the token)"
+                f"more zone pages than the {MAX_ZONE_PAGES} this tool reads (a partial list would under-scope it)"
             )
     return zones
