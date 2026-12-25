@@ -266,3 +266,19 @@ def test_a_file_replaced_just_before_the_swap_is_kept_and_nothing_is_left_behind
         ctm._swap_files(creds, ctm._backup_path(creds), NEW_TOKEN, expected)
     assert creds.read_text() == "# the operator's newer file\n"
     assert not temp.exists() and not ctm._backup_path(creds).exists()
+
+
+def test_a_truncated_reply_while_verifying_the_new_token_deletes_it(creds: Path) -> None:
+    import http.client
+
+    inner = FakeCf()
+
+    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        if url.endswith("/user/tokens/verify") and NEW_TOKEN in headers.get("Authorization", ""):
+            raise http.client.IncompleteRead(b"partial")
+        return inner(method, url, headers, data, retries)
+
+    with pytest.raises(ctm.MigrationError):
+        _migrate(creds, apply=True, cf=cf)
+    assert ("DELETE", "/user/tokens/tok-1") in inner.calls
+    assert OLD_KEY in creds.read_text()

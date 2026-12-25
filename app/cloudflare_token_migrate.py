@@ -22,6 +22,7 @@ The token value is never printed or logged; only its id and name are.
 
 from __future__ import annotations
 
+import http.client
 import os
 import urllib.error
 from collections.abc import Callable
@@ -43,9 +44,19 @@ ZONES_PER_PAGE = 50
 
 BACKUP_SUFFIX = ".global-key.bak"
 Cf = Callable[..., dict[str, Any]]
-# What a call can raise that is not an HTTP status: no connection, a timeout, or a reply that is not the JSON shape
-# Cloudflare documents (json.loads, a zone entry without a name, a result that is not a list).
-CALL_FAILURES = (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, AttributeError)
+# What a call can raise that is not an HTTP status: no connection, a timeout, a truncated reply (IncompleteRead), or a
+# reply that is not the JSON shape Cloudflare documents (json.loads, a zone entry without a name, a result that is not
+# a list).
+CALL_FAILURES = (
+    http.client.HTTPException,
+    urllib.error.URLError,
+    TimeoutError,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+)
 DEFAULT_TOKEN_NAME = "home-warden-dns"
 PERMISSIONS = ("Zone Read", "DNS Write")
 ZONE_SCOPE = "com.cloudflare.api.account.zone"
