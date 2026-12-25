@@ -217,9 +217,9 @@ def _create_token(call: Cf, plan: Plan, admin_headers: dict[str, str], bootstrap
         created = call("POST", f"{CF_API_BASE}/user/tokens", admin_headers, data=body, retries=1)
     except urllib.error.HTTPError as exc:
         raise MigrationError(f"Cloudflare refused to create the token: {_refusal(exc.code, bootstrap)}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise MigrationError(
-            f"no answer to the token create ({type(exc).__name__}); Cloudflare may still have made it: "
+            f"no usable answer to the token create ({type(exc).__name__}); Cloudflare may still have made it: "
             f"check the dashboard (My Profile > API Tokens) for a stray {plan.token_name!r} token"
         ) from exc
     result = created.get("result") or {}

@@ -338,3 +338,16 @@ def test_confirm_revoked_reports_a_damaged_backup(creds: Path) -> None:
     ctm._backup_path(creds).write_bytes(b"\xff\xfe not utf-8")
     with pytest.raises(ctm.MigrationError, match="not a readable credentials file"):
         ctm.confirm_revoked(creds, cf=FakeCf())
+
+
+def test_unparseable_create_response_points_at_a_stray_token(creds: Path) -> None:
+    inner = FakeCf()
+
+    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        if method == "POST":
+            raise ValueError("not json")
+        return inner(method, url, headers, data, retries)
+
+    with pytest.raises(ctm.MigrationError, match="stray"):
+        _migrate(creds, apply=True, cf=cf)
+    assert OLD_KEY in creds.read_text() and not ctm._backup_path(creds).exists()

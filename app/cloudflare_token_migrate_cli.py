@@ -5,7 +5,8 @@ Usage:
   scripts/cloudflare-token-migrate --apply            # create the token, verify it, swap conf/cloudflare.ini
   scripts/cloudflare-token-migrate --confirm-revoked  # after rolling the global key in the dashboard
 
-Exit: 0 ok, 1 the migration failed or the old key still works, 2 usage/config error.
+Exit: 0 ok, 1 the migration failed, the credentials or bootstrap file is not usable, or the old key still works,
+2 usage error or not the pinned host.
 Refuses to run anywhere but the host pinned by `scripts/setup-service --confirm-host` (with --apply and
 --confirm-revoked, which change files).
 """
