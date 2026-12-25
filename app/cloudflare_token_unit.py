@@ -49,9 +49,9 @@ def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
         for path in paths:
             try:
                 values.update(parse_env_file(path.read_text(encoding="utf-8")))
-            except OSError as exc:
+            except (OSError, ValueError) as exc:  # ValueError: not valid UTF-8
                 if not optional:
-                    add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror}")
+                    add("env-file", str(path), STATUS_FAIL, f"unreadable: {getattr(exc, 'strerror', None) or exc}")
                     return None
     env = effective_environment(spec, values)
     if not env.get("HOME"):
