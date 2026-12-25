@@ -375,3 +375,23 @@ def test_malformed_replies_are_migration_errors_everywhere(creds: Path) -> None:
 
     with pytest.raises(ctm.MigrationError, match="could not be deleted"):
         _migrate(creds, apply=True, cf=bad_delete)
+
+
+def test_replies_of_the_wrong_shape_and_non_json_confirm(creds: Path) -> None:
+    def shaped_wrong(
+        method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3
+    ) -> dict:
+        return {"result": "a string, not a list", "result_info": ["not", "a", "dict"]}
+
+    with pytest.raises(ctm.MigrationError, match="nothing was changed"):
+        _migrate(creds, apply=False, cf=shaped_wrong)
+
+    ctm._backup_path(creds).write_text(creds.read_text())
+
+    def not_json(
+        method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3
+    ) -> NoReturn:
+        raise ValueError("not json")
+
+    with pytest.raises(ctm.MigrationError, match="could not tell"):
+        ctm.confirm_revoked(creds, cf=not_json)

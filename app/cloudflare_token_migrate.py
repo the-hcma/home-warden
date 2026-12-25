@@ -41,7 +41,7 @@ BACKUP_SUFFIX = ".global-key.bak"
 Cf = Callable[..., dict[str, Any]]
 # What a call can raise that is not an HTTP status: no connection, a timeout, or a reply that is not the JSON shape
 # Cloudflare documents (json.loads, a zone entry without a name, a result that is not a list).
-CALL_FAILURES = (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError)
+CALL_FAILURES = (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, AttributeError)
 DEFAULT_TOKEN_NAME = "home-warden-dns"
 PERMISSIONS = ("Zone Read", "DNS Write")
 ZONE_SCOPE = "com.cloudflare.api.account.zone"
@@ -92,8 +92,8 @@ def confirm_revoked(credentials: Path, *, cf: Cf | None = None, timeout: float =
                 f"Delete {backup} when you are satisfied"
             )
         raise MigrationError(f"could not tell whether the old key is dead: HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise MigrationError(f"could not reach Cloudflare: {type(exc).__name__}") from exc
+    except CALL_FAILURES as exc:
+        raise MigrationError(f"could not tell whether the old key is dead: {type(exc).__name__}") from exc
     raise MigrationError("the old global key STILL WORKS: roll it in the dashboard (My Profile > API Tokens)")
 
 
