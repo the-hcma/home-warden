@@ -89,7 +89,7 @@ def parse_unit(name: str, text: str) -> UnitSpec:
         if not line or line[0] in "#;[" or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        _apply(spec, key, value.strip())
+        _apply(spec, key.strip(), value.strip())  # systemd allows spaces around the =
     return spec
 
 

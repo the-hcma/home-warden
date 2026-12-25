@@ -289,3 +289,8 @@ def test_cli_refuses_to_run_without_root(monkeypatch: pytest.MonkeyPatch, capsys
     monkeypatch.setattr(cli, "verify_units", lambda *a, **k: called.append(1) or [])
     assert cli.main(["--unit", "u.service"]) == 2
     assert not called and "run as root" in capsys.readouterr().err
+
+
+def test_spaces_around_equals_are_allowed() -> None:
+    spec = ctu.parse_unit("u", "[Service]\nUser = owner\nWorkingDirectory = /srv/x\nEnvironment = A=1\n")
+    assert (spec.user, spec.working_directory, spec.environment) == ("owner", "/srv/x", {"A": "1"})
