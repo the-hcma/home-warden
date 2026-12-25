@@ -42,6 +42,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _usage_problem(args: argparse.Namespace) -> str:
+    """Why the arguments cannot be run, or an empty string."""
+    if args.dns_only and not args.dns_target:
+        return "--dns-only needs --dns-target"
+    if args.dns_target and args.dns_declared:
+        return "use --dns-target or --dns-declared, not both"
+    return ""
+
+
+def _timeout(args: argparse.Namespace) -> float:
+    """The Cloudflare timeout in seconds, or NaN when the flag or CATALOG_HEALTH_TIMEOUT_SEC is not a number."""
+    try:
+        return args.timeout if args.timeout is not None else timeout_seconds()
+    except ValueError:
+        return float("nan")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if os.geteuid() != 0:
@@ -50,18 +67,12 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.dns_only and not args.dns_target:
-        print("cloudflare-token-verify: --dns-only needs --dns-target", file=sys.stderr)
-        return 2
-    try:
-        timeout = args.timeout if args.timeout is not None else timeout_seconds()
-    except ValueError:
-        timeout = float("nan")
-    if not math.isfinite(timeout) or timeout <= 0:
-        print("cloudflare-token-verify: the timeout must be a positive number of seconds", file=sys.stderr)
-        return 2
-    if args.dns_target and args.dns_declared:
-        print("cloudflare-token-verify: use --dns-target or --dns-declared, not both", file=sys.stderr)
+    problem = _usage_problem(args)
+    timeout = _timeout(args)
+    if not problem and (not math.isfinite(timeout) or timeout <= 0):
+        problem = "the timeout must be a positive number of seconds"
+    if problem:
+        print(f"cloudflare-token-verify: {problem}", file=sys.stderr)
         return 2
     options = VerifyOptions(
         catalog_path=args.catalog,
