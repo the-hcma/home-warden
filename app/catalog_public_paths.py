@@ -12,10 +12,11 @@ Directive = dict[str, Any]
 # nginx matches a location on the normalised path but, with no URI on `proxy_pass`, forwards the raw request line. A raw
 # path with a dot segment or an empty segment (`/admin/../key`, `//key`, `/derp/..;/x`) would so reach the backend as
 # written, where a backend that routes on the raw string could serve something that was not listed. Such a request is
-# refused up front. So is a backslash or any percent escape in the path (`/derp/..\admin`, `/derp/%252e%252e%252fadmin`,
-# `/%6bey`): nginx decodes an escape to match a location but forwards it as written, and a backend that treats a
-# backslash as a separator or decodes twice would otherwise leave the allowlist. Escapes in the query string stay.
-_UNNORMALISED_PATH = r"^[^?]*(\x5c|%|(/|%2f)(/|%2f)|(/|%2f)(\.|%2e){1,2}(/|%2f|\?|;|%3b|$))"
+# refused up front. So is a backslash, a `#` or any percent escape in the path (`/derp/..\admin`, `/key#extra`,
+# `/derp/%252e%252e%252fadmin`, `/%6bey`): nginx decodes an escape or stops at a `#` to match a location but forwards
+# the path as written, and a backend that treats a backslash as a separator, reads the `#` as a fragment or decodes
+# twice would otherwise leave the allowlist. Escapes in the query string stay.
+_UNNORMALISED_PATH = r"^[^?]*(\x5c|%|#|(/|%2f)(/|%2f)|(/|%2f)(\.|%2e){1,2}(/|%2f|\?|;|%3b|$))"
 
 _PUBLIC_PATH_CHARS = re.compile(r"[A-Za-z0-9._~:@+=/-]+")
 
@@ -113,8 +114,8 @@ def public_path_locations(
 ) -> list[Directive]:
     """The server-level directives of a vhost that exposes only some paths (`public_paths`, #432).
 
-    A request whose raw path has a dot or empty segment, a backslash or a percent escape is refused first. Then one
-    location per entry: an entry ending in `/` is a prefix (`/derp/`, with an exact `location = /derp` answering 404
+    A request whose raw path has a dot or empty segment, a backslash, a `#` or a percent escape is refused first.
+    Then one location per entry: an entry ending in `/` is a prefix (`/derp/`, with an exact `location = /derp` answering 404
     because nginx would otherwise redirect it), any other entry is an exact path (`/ts2021`). Last comes a `location /`
     that answers 404 itself. An empty or missing list is an error here, never an unrestricted vhost.
     `proxy_block(service, ctx, pass_uri=False)` builds the proxy directives; the request path passes through unchanged,
