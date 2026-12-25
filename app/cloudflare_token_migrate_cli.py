@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 from app.catalog_health_settings import cloudflare_credentials_path, enforce_host_guard, timeout_seconds
-from app.cloudflare_token_migrate import DEFAULT_TOKEN_NAME, MigrationError, confirm_revoked, migrate
+from app.cloudflare_token_migrate import DEFAULT_TOKEN_NAME, MigrateOptions, MigrationError, confirm_revoked, migrate
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -34,7 +34,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=float, default=timeout_seconds())
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--apply", action="store_true", help="Create the token and swap the file (default: preview)")
-    action.add_argument("--confirm-revoked", action="store_true", help="Check the old key is dead; delete the backup")
+    action.add_argument(
+        "--confirm-revoked", action="store_true", help="Check the old key is rejected (never deletes the backup)"
+    )
     return parser
 
 
@@ -46,14 +48,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.confirm_revoked:
             lines = [confirm_revoked(args.credentials, timeout=args.timeout)]
         else:
-            lines = migrate(
-                args.credentials,
-                apply=args.apply,
+            options = MigrateOptions(
                 bootstrap_token_file=args.bootstrap_token_file,
-                only_zones=args.zone,
+                only_zones=tuple(args.zone),
                 timeout=args.timeout,
                 token_name=args.token_name,
             )
+            lines = migrate(args.credentials, apply=args.apply, options=options)
     except MigrationError as exc:
         print(f"cloudflare-token-migrate: {exc}", file=sys.stderr)
         return 1

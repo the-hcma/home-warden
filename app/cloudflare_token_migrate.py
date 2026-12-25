@@ -27,6 +27,7 @@ import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.catalog_checks import (
     CF_API_BASE,
@@ -34,11 +35,11 @@ from app.catalog_checks import (
     cloudflare_credential_kind,
     parse_cloudflare_credentials,
 )
+from app.cloudflare_token_verify import MAX_ZONE_PAGES
 
 BACKUP_SUFFIX = ".global-key.bak"
-Cf = Callable[..., dict]
+Cf = Callable[..., dict[str, Any]]
 DEFAULT_TOKEN_NAME = "home-warden-dns"
-MAX_ZONE_PAGES = 20
 PERMISSIONS = ("Zone Read", "DNS Write")
 ZONE_SCOPE = "com.cloudflare.api.account.zone"
 
@@ -54,9 +55,19 @@ class Plan:
     zones: dict[str, str]  # name -> id
 
 
+@dataclass(frozen=True)
+class MigrateOptions:
+    bootstrap_token_file: Path | None = None
+    cf: Cf | None = None
+    only_zones: tuple[str, ...] = ()
+    timeout: float = 5.0
+    token_name: str = DEFAULT_TOKEN_NAME
+
+
 def confirm_revoked(credentials: Path, *, cf: Cf | None = None, timeout: float = 5.0) -> str:
-    """Ask Cloudflare whether the old global key (kept in the backup) still authenticates, and delete the backup once
-    it does not. Returns a one-line report; raises MigrationError when the key still works or cannot be judged."""
+    """Ask Cloudflare whether the old global key (kept in the backup) is still accepted. Returns a one-line report
+    when it is rejected (the backup is left for the operator to delete); raises MigrationError when the key still
+    works or cannot be judged."""
     call = cf or _default_cf(timeout)
     credentials = credentials.resolve()
     backup = _backup_path(credentials)
@@ -111,41 +122,24 @@ def create_plan(
     return Plan(permission_ids=permission_ids, token_name=token_name, zones=zones)
 
 
-def migrate(
-    credentials: Path,
-    *,
-    apply: bool,
-    cf: Cf | None = None,
-    bootstrap_token_file: Path | None = None,
-    only_zones: list[str] | None = None,
-    timeout: float = 5.0,
-    token_name: str = DEFAULT_TOKEN_NAME,
-) -> list[str]:
+def migrate(credentials: Path, *, apply: bool, options: MigrateOptions | None = None) -> list[str]:
     """Preview (or with `apply`, perform) the migration; returns the report lines. Raises MigrationError."""
-    call = cf or _default_cf(timeout)
+    opts = options or MigrateOptions()
+    call = opts.cf or _default_cf(opts.timeout)
     # Follow a symlink (a linked worktree's conf/cloudflare.ini points at the primary clone's file): the real file is
     # the one the units read, and os.replace would otherwise swap the link itself.
     credentials = credentials.resolve()
-    try:
-        kind = cloudflare_credential_kind(credentials)
-        headers = parse_cloudflare_credentials(credentials)
-    except ValueError as exc:
-        raise MigrationError(str(exc)) from exc
-    if kind is None or headers is None:
-        raise MigrationError(f"{credentials} does not exist")
-    if kind == "token":
-        raise MigrationError(f"{credentials} already holds a scoped token alone: nothing to migrate")
-    if kind == "mixed":
-        raise MigrationError(f"{credentials} holds a token next to the global key: remove one by hand first")
+    headers = _global_key_headers(credentials)
     backup = _backup_path(credentials)
     if backup.exists():
         raise MigrationError(f"{backup} already exists: refusing to overwrite it (run --confirm-revoked or move it)")
 
-    admin_headers = _bootstrap_headers(bootstrap_token_file) if bootstrap_token_file else headers
+    bootstrap = opts.bootstrap_token_file is not None
+    admin_headers = _bootstrap_headers(opts.bootstrap_token_file) if opts.bootstrap_token_file else headers
     try:
-        plan = create_plan(headers, call, only_zones or [], token_name, token_admin_headers=admin_headers)
+        plan = create_plan(headers, call, list(opts.only_zones), opts.token_name, token_admin_headers=admin_headers)
     except urllib.error.HTTPError as exc:
-        raise MigrationError(_refusal(exc.code, bootstrap_token_file is not None)) from exc
+        raise MigrationError(_refusal(exc.code, bootstrap)) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise MigrationError(f"could not reach Cloudflare ({type(exc).__name__}); nothing was changed") from exc
     lines = [
@@ -156,31 +150,7 @@ def migrate(
     if not apply:
         return [*lines, "dry run: nothing was changed; re-run with --apply"]
 
-    body = {
-        "name": plan.token_name,
-        "policies": [
-            {
-                "effect": "allow",
-                "resources": {f"{ZONE_SCOPE}.{zone_id}": "*" for zone_id in plan.zones.values()},
-                "permission_groups": [{"id": plan.permission_ids[name]} for name in PERMISSIONS],
-            }
-        ],
-    }
-    try:
-        created = call("POST", f"{CF_API_BASE}/user/tokens", admin_headers, data=body, retries=1)
-    except urllib.error.HTTPError as exc:
-        raise MigrationError(
-            f"Cloudflare refused to create the token: {_refusal(exc.code, bootstrap_token_file is not None)}"
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise MigrationError(
-            f"no answer to the token create ({type(exc).__name__}); Cloudflare may still have made it: "
-            f"check the dashboard (My Profile > API Tokens) for a stray {plan.token_name!r} token"
-        ) from exc
-    result = created.get("result") or {}
-    token, token_id = result.get("value"), result.get("id")
-    if not token or not token_id:
-        raise MigrationError("Cloudflare created no usable token; check the dashboard for a stray one")
+    token, token_id = _create_token(call, plan, admin_headers, bootstrap)
 
     def discard(reason: str) -> MigrationError:
         try:
@@ -191,15 +161,9 @@ def migrate(
             )
         return MigrationError(f"{reason}; the new token {token_id} was deleted again, nothing changed")
 
-    token_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    try:
-        status = (call("GET", f"{CF_API_BASE}/user/tokens/verify", token_headers).get("result") or {}).get("status")
-        seen = _zone_names(call, token_headers)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise discard(f"the new token failed verification ({type(exc).__name__})") from exc
-    if status != "active" or not set(plan.zones) <= seen:
-        raise discard("the new token is not active or does not see every zone")
-
+    problem = _verify_new_token(call, token, plan)
+    if problem:
+        raise discard(problem)
     try:
         _swap_files(credentials, backup, token)
     except OSError as exc:
@@ -234,11 +198,57 @@ def _bootstrap_headers(path: Path) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
 
+def _create_token(call: Cf, plan: Plan, admin_headers: dict[str, str], bootstrap: bool) -> tuple[str, str]:
+    """The one POST that makes the token (never retried: it is not idempotent); returns (value, id)."""
+    body = {
+        "name": plan.token_name,
+        "policies": [
+            {
+                "effect": "allow",
+                "resources": {f"{ZONE_SCOPE}.{zone_id}": "*" for zone_id in plan.zones.values()},
+                "permission_groups": [{"id": plan.permission_ids[name]} for name in PERMISSIONS],
+            }
+        ],
+    }
+    try:
+        created = call("POST", f"{CF_API_BASE}/user/tokens", admin_headers, data=body, retries=1)
+    except urllib.error.HTTPError as exc:
+        raise MigrationError(f"Cloudflare refused to create the token: {_refusal(exc.code, bootstrap)}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise MigrationError(
+            f"no answer to the token create ({type(exc).__name__}); Cloudflare may still have made it: "
+            f"check the dashboard (My Profile > API Tokens) for a stray {plan.token_name!r} token"
+        ) from exc
+    result = created.get("result") or {}
+    token, token_id = result.get("value"), result.get("id")
+    if not token or not token_id:
+        raise MigrationError("Cloudflare created no usable token; check the dashboard for a stray one")
+    return token, token_id
+
+
 def _default_cf(timeout: float) -> Cf:
-    def call(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+    def call(
+        method: str, url: str, headers: dict[str, str], data: dict[str, Any] | None = None, retries: int = 3
+    ) -> dict[str, Any]:
         return _cf_request(url, headers, timeout, retries, method=method, data=data)
 
     return call
+
+
+def _global_key_headers(credentials: Path) -> dict[str, str]:
+    """The global-key auth headers of a credentials file that holds the global key alone."""
+    try:
+        kind = cloudflare_credential_kind(credentials)
+        headers = parse_cloudflare_credentials(credentials)
+    except ValueError as exc:
+        raise MigrationError(str(exc)) from exc
+    if kind is None or headers is None:
+        raise MigrationError(f"{credentials} does not exist")
+    if kind == "token":
+        raise MigrationError(f"{credentials} already holds a scoped token alone: nothing to migrate")
+    if kind == "mixed":
+        raise MigrationError(f"{credentials} holds a token next to the global key: remove one by hand first")
+    return headers
 
 
 def _refusal(code: int, bootstrap: bool) -> str:
@@ -280,6 +290,19 @@ def _swap_files(credentials: Path, backup: Path, token: str) -> None:
         if made_backup:
             backup.unlink(missing_ok=True)
         raise
+
+
+def _verify_new_token(call: Cf, token: str, plan: Plan) -> str:
+    """Empty when the new token is active and sees every planned zone, else why not."""
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    try:
+        status = (call("GET", f"{CF_API_BASE}/user/tokens/verify", headers).get("result") or {}).get("status")
+        seen = _zone_names(call, headers)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return f"the new token failed verification ({type(exc).__name__})"
+    if status != "active" or not set(plan.zones) <= seen:
+        return "the new token is not active or does not see every zone"
+    return ""
 
 
 def _zone_names(cf: Cf, headers: dict[str, str]) -> set[str]:

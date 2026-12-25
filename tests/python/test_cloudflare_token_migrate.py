@@ -7,7 +7,7 @@ import os
 import stat
 import urllib.error
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
 
@@ -63,6 +63,12 @@ class FakeCf:
         return {"result": [{"name": n, "id": f"id-{n}"} for n in names], "result_info": {"total_pages": 1}}
 
 
+def _migrate(credentials: Path, *, apply: bool, cf: ctm.Cf | None = None, **kwargs: Any) -> list[str]:
+    if "only_zones" in kwargs:
+        kwargs["only_zones"] = tuple(kwargs["only_zones"])
+    return ctm.migrate(credentials, apply=apply, options=ctm.MigrateOptions(cf=cf, **kwargs))
+
+
 @pytest.fixture
 def creds(tmp_path: Path) -> Path:
     path = tmp_path / "cloudflare.ini"
@@ -74,7 +80,7 @@ def creds(tmp_path: Path) -> Path:
 def test_dry_run_changes_nothing(creds: Path) -> None:
     cf = FakeCf()
     before = creds.read_text()
-    lines = ctm.migrate(creds, apply=False, cf=cf)
+    lines = _migrate(creds, apply=False, cf=cf)
     assert creds.read_text() == before
     assert not ctm._backup_path(creds).exists()
     assert all(method == "GET" for method, _ in cf.calls)
@@ -83,7 +89,7 @@ def test_dry_run_changes_nothing(creds: Path) -> None:
 
 def test_apply_swaps_file_and_keeps_backup(creds: Path) -> None:
     cf = FakeCf()
-    lines = ctm.migrate(creds, apply=True, cf=cf, only_zones=["example.com", "example.org"])
+    lines = _migrate(creds, apply=True, cf=cf, only_zones=["example.com", "example.org"])
     body = cf.bodies[0]["policies"][0]
     assert sorted(body["resources"]) == [f"{ctm.ZONE_SCOPE}.id-example.com", f"{ctm.ZONE_SCOPE}.id-example.org"]
     assert [g["id"] for g in body["permission_groups"]] == ["g-read", "g-dns"]  # zone-scoped groups only
@@ -100,7 +106,7 @@ def test_unverified_token_is_deleted_and_file_untouched(creds: Path) -> None:
     cf = FakeCf(token_status="disabled")
     before = creds.read_text()
     with pytest.raises(ctm.MigrationError, match="deleted again"):
-        ctm.migrate(creds, apply=True, cf=cf)
+        _migrate(creds, apply=True, cf=cf)
     assert ("DELETE", "/user/tokens/tok-1") in cf.calls
     assert creds.read_text() == before and not ctm._backup_path(creds).exists()
 
@@ -108,7 +114,7 @@ def test_unverified_token_is_deleted_and_file_untouched(creds: Path) -> None:
 def test_token_missing_a_zone_is_rejected(creds: Path) -> None:
     cf = FakeCf(token_zones=("example.com",))
     with pytest.raises(ctm.MigrationError, match="does not see every zone"):
-        ctm.migrate(creds, apply=True, cf=cf, only_zones=["example.com", "example.org"])
+        _migrate(creds, apply=True, cf=cf, only_zones=["example.com", "example.org"])
     assert creds.read_text().count(OLD_KEY) == 1
 
 
@@ -119,7 +125,7 @@ def test_write_failure_deletes_token(creds: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(ctm, "_swap_files", boom)
     cf = FakeCf()
     with pytest.raises(ctm.MigrationError, match="could not write"):
-        ctm.migrate(creds, apply=True, cf=cf)
+        _migrate(creds, apply=True, cf=cf)
     assert ("DELETE", "/user/tokens/tok-1") in cf.calls
 
 
@@ -137,26 +143,26 @@ def test_write_failure_deletes_token(creds: Path, monkeypatch: pytest.MonkeyPatc
 def test_refuses_files_that_are_not_global_key_only(creds: Path, content: str, message: str) -> None:
     creds.write_text(content)
     with pytest.raises(ctm.MigrationError, match=message):
-        ctm.migrate(creds, apply=True, cf=FakeCf())
+        _migrate(creds, apply=True, cf=FakeCf())
 
 
 def test_never_overwrites_a_backup(creds: Path) -> None:
     ctm._backup_path(creds).write_text("old")
     with pytest.raises(ctm.MigrationError, match="refusing to overwrite"):
-        ctm.migrate(creds, apply=True, cf=FakeCf())
+        _migrate(creds, apply=True, cf=FakeCf())
 
 
 def test_unknown_zone_and_missing_permission_group(creds: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ctm.MigrationError, match="no zone named nope.example"):
-        ctm.migrate(creds, apply=False, cf=FakeCf(), only_zones=["nope.example"])
+        _migrate(creds, apply=False, cf=FakeCf(), only_zones=["nope.example"])
     monkeypatch.setattr(ctm, "PERMISSIONS", ("Zone Read", "No Such Group"))
     with pytest.raises(ctm.MigrationError, match="exactly one zone permission group"):
-        ctm.migrate(creds, apply=False, cf=FakeCf())
+        _migrate(creds, apply=False, cf=FakeCf())
 
 
 def test_confirm_revoked_reports_but_keeps_the_backup(creds: Path) -> None:
     cf = FakeCf()
-    ctm.migrate(creds, apply=True, cf=cf)
+    _migrate(creds, apply=True, cf=cf)
     backup = ctm._backup_path(creds)
     with pytest.raises(ctm.MigrationError, match="STILL WORKS"):
         ctm.confirm_revoked(creds, cf=cf)
@@ -170,7 +176,7 @@ def test_symlinked_credentials_are_resolved(creds: Path, tmp_path: Path) -> None
     link_dir.mkdir()
     link = link_dir / "cloudflare.ini"
     link.symlink_to(creds)
-    ctm.migrate(link, apply=True, cf=FakeCf())
+    _migrate(link, apply=True, cf=FakeCf())
     assert not link.is_symlink() or link.resolve() == creds.resolve()
     assert link.is_symlink() and NEW_TOKEN in creds.read_text()
     assert ctm._backup_path(creds).exists()
@@ -181,7 +187,7 @@ def test_network_errors_become_migration_errors(creds: Path) -> None:
         raise TimeoutError
 
     with pytest.raises(ctm.MigrationError, match="nothing was changed"):
-        ctm.migrate(creds, apply=False, cf=down)
+        _migrate(creds, apply=False, cf=down)
 
     inner = FakeCf()
 
@@ -191,7 +197,7 @@ def test_network_errors_become_migration_errors(creds: Path) -> None:
         return inner(method, url, headers, data, retries)
 
     with pytest.raises(ctm.MigrationError, match="stray"):
-        ctm.migrate(creds, apply=True, cf=drop_post)
+        _migrate(creds, apply=True, cf=drop_post)
     assert not ctm._backup_path(creds).exists()
 
 
@@ -233,7 +239,7 @@ def test_bootstrap_token_is_used_for_token_calls_only(creds: Path, tmp_path: Pat
         seen.append((method, url.removeprefix(ctm.CF_API_BASE), "bearer" if "Authorization" in headers else "key"))
         return inner(method, url, headers, data, retries)
 
-    ctm.migrate(creds, apply=True, cf=cf, bootstrap_token_file=boot)
+    _migrate(creds, apply=True, cf=cf, bootstrap_token_file=boot)
     assert ("GET", "/user/tokens/permission_groups", "bearer") in seen
     assert ("POST", "/user/tokens", "bearer") in seen
     assert ("GET", "/zones?per_page=50&page=1", "key") in seen
@@ -255,14 +261,14 @@ def test_refusal_hints_at_bootstrap_token(creds: Path) -> None:
         raise _http_error(403)
 
     with pytest.raises(ctm.MigrationError, match="--bootstrap-token-file"):
-        ctm.migrate(creds, apply=False, cf=refuse)
+        _migrate(creds, apply=False, cf=refuse)
 
 
 def test_stale_temp_file_with_loose_mode_is_not_reused(creds: Path) -> None:
     temp = creds.with_name(creds.name + ".new")
     temp.write_text("stale")
     temp.chmod(0o644)
-    ctm.migrate(creds, apply=True, cf=FakeCf())
+    _migrate(creds, apply=True, cf=FakeCf())
     assert stat.S_IMODE(creds.stat().st_mode) == 0o600 and not temp.exists()
 
 
@@ -276,6 +282,6 @@ def test_backup_is_removed_when_the_new_file_cannot_be_written(creds: Path, monk
 
     monkeypatch.setattr(ctm.os, "open", failing)
     with pytest.raises(ctm.MigrationError, match="could not write"):
-        ctm.migrate(creds, apply=True, cf=FakeCf())
+        _migrate(creds, apply=True, cf=FakeCf())
     assert not ctm._backup_path(creds).exists()
     assert OLD_KEY in creds.read_text()
