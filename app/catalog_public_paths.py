@@ -11,10 +11,10 @@ Directive = dict[str, Any]
 # nginx matches a location on the normalised path but, with no URI on `proxy_pass`, forwards the raw request line. A raw
 # path with a dot segment or an empty segment (`/admin/../key`, `//key`, `/derp/..;/x`) would so reach the backend as
 # written, where a backend that routes on the raw string could serve something that was not listed. Such a request is
-# refused up front. So is a backslash or an encoded percent sign (`%5c`, `%25`) in the path: a backend that treats a
-# backslash as a separator or decodes the path a second time (`/derp/..\admin`, `/derp/%252e%252e%252fadmin`) would
-# otherwise leave the allowlist.
-_UNNORMALISED_PATH = r"^[^?]*(\x5c|%5c|%25|(/|%2f)(/|%2f)|(/|%2f)(\.|%2e){1,2}(/|%2f|\?|;|%3b|$))"
+# refused up front. So is a backslash or any percent escape in the path (`/derp/..\admin`, `/derp/%252e%252e%252fadmin`,
+# `/%6bey`): nginx decodes an escape to match a location but forwards it as written, and a backend that treats a
+# backslash as a separator or decodes twice would otherwise leave the allowlist. Escapes in the query string stay.
+_UNNORMALISED_PATH = r"^[^?]*(\x5c|%|(/|%2f)(/|%2f)|(/|%2f)(\.|%2e){1,2}(/|%2f|\?|;|%3b|$))"
 
 _PUBLIC_PATH_CHARS = re.compile(r"[A-Za-z0-9._~:@+=/-]+")
 
