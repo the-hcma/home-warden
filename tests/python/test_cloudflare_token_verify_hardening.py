@@ -14,6 +14,7 @@ from cloudflare_token_fakes import FakeRunner, _cf_get, _status, _unit_text, wor
 
 from app import cloudflare_token_unit as ctu
 from app import cloudflare_token_verify as ctv
+from app import cloudflare_token_verify_cli as cli
 from app.cloudflare_token_run import Account, as_account
 
 
@@ -120,3 +121,79 @@ def test_zone_listing_reads_every_page_and_gives_up_after_the_page_limit() -> No
     assert zones == {"a.example.com": "1", "b.example.com": "2"}
     with pytest.raises(RuntimeError, match="more than"):
         ctv._list_zones({}, _pages(pages, total=ctv.MAX_ZONE_PAGES + 1))  # pyright: ignore[reportPrivateUsage]
+
+
+def test_certbot_identifier_object_log_format_is_recognised(tmp_path: Path) -> None:
+    (tmp_path / "a.log").write_text(
+        "dns-01 challenge for Identifier(typ=IdentifierType(dns), value='sub.example.com')\n"
+    )
+    assert ctv.challenge_logged(tmp_path, "sub.example.com")
+    assert not ctv.challenge_logged(tmp_path, "example.com")
+    assert not ctv.challenge_logged(tmp_path, "ub.example.com")
+
+
+def test_catalog_option_adds_to_the_units_own_catalog_and_a_missing_default_is_reported(
+    work: Path, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    heal = str(work / "scripts/catalog-heal")
+    unit = _unit_text(work, exec_start=heal).replace("Environment=PATH=", f"Environment=HOME={home} PATH=")
+    runner = FakeRunner(unit, challenge_for=[])
+    results = ctv.verify_unit("h.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert any(r.check == "domains" and r.status == ctv.STATUS_FAIL and "services.json" in r.subject for r in results)
+
+    (home / ".config" / "home-warden").mkdir(parents=True)
+    (home / ".config" / "home-warden" / "services.json").write_text(
+        '{"services": [{"name": "a", "kind": "proxy", "server_name": "unit.example.com"}]}'
+    )
+    extra = tmp_path / "extra.json"
+    extra.write_text('{"services": [{"name": "b", "kind": "proxy", "server_name": "extra.example.com"}]}')
+    names = ["www.example.com", "lab.example.org", "unit.example.com", "extra.example.com"]
+    results = ctv.verify_unit(
+        "h.service",
+        runner=FakeRunner(unit, challenge_for=names),
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(catalog_path=extra),
+    )
+    assert _status(results, "dns-01", "unit.example.com") == ctv.STATUS_OK
+    assert _status(results, "dns-01", "extra.example.com") == ctv.STATUS_OK
+
+
+def test_quoted_environment_file_path_and_unclosed_quote() -> None:
+    spec = ctu.parse_unit("u", '[Service]\nEnvironmentFile="-/srv/unit.env"\nEnvironmentFile=/srv/b.env\n')
+    assert spec.env_files == ["-/srv/unit.env", "/srv/b.env"]
+    with pytest.raises(ValueError, match="does not close"):
+        ctu.parse_env_file('A="first\\nCLOUDFLARE_CREDENTIALS=/x"\\n')
+
+
+def test_execstart_credentials_override_is_not_mirrored(work: Path) -> None:
+    heal = f"{work}/scripts/catalog-heal --cloudflare-credentials /srv/legacy.ini"
+    results = ctv.verify_unit(
+        "h.service", runner=FakeRunner(_unit_text(work, exec_start=heal), challenge_for=[]), cf_get=_cf_get({})
+    )
+    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
+
+
+def test_dns_only_is_forwarded_and_the_owners_local_bin_is_on_the_path(work: Path) -> None:
+    unit = _unit_text(work).replace("Environment=PATH=/usr/bin:/bin", "Environment=HOME=/home/o PATH=/usr/bin:/bin")
+    runner = FakeRunner(unit, challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit(
+        "u.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(dns_target="203.0.113.10", dns_only=("mail.example.com",)),
+    )
+    run = next(c for c in runner.calls if any(a.endswith("dns-sync") for a in c))
+    assert run[-4:] == ["--target", "203.0.113.10", "--dns-only", "mail.example.com"]
+    assert "--setenv=PATH=/home/o/.local/bin:/usr/bin:/bin" in run
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf"])
+def test_cli_rejects_a_bad_timeout(timeout: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    assert cli.main(["--unit", "u.service", "--timeout", timeout]) == 2
+
+
+def test_cli_dns_only_needs_dns_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    assert cli.main(["--unit", "u.service", "--dns-only", "x.example.com"]) == 2

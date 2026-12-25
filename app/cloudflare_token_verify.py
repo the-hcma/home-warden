@@ -85,6 +85,7 @@ class VerifyOptions:
     catalog_path: Path | None = None
     dns_declared: str = ""
     dns_target: str = ""
+    dns_only: tuple[str, ...] = ()
     extra_domains: tuple[str, ...] = ()
     timeout: float = 5.0
 
@@ -233,6 +234,9 @@ def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], No
     if not spec.user or not spec.working_directory:
         add("unit", unit, STATUS_FAIL, "the unit needs User= and WorkingDirectory= to be mirrored")
         return None
+    if any("--cloudflare-credentials" in line for line in spec.exec_start):
+        add("unit", unit, STATUS_FAIL, "ExecStart= passes --cloudflare-credentials, which this check does not mirror")
+        return None
     if spec.working_directory.startswith("~"):
         add("unit", unit, STATUS_FAIL, "WorkingDirectory=~ is not resolved by this check; name the directory")
         return None
@@ -275,21 +279,22 @@ def _catalog_names(catalog: Path, env: dict[str, str], add: Callable[[str, str, 
     return [name for name in names if isinstance(name, str) and name]
 
 
-def _catalog_to_read(spec: UnitSpec, env: dict[str, str], working_dir: Path, opts: VerifyOptions) -> Path | None:
-    """The catalog whose names `catalog-heal` works on: `--catalog`, else (for a catalog-heal unit) its
-    SERVICES_JSON_PATH (relative to the unit's WorkingDirectory=) or its default under the unit's HOME. A default
-    that does not exist means no catalog, not a failure."""
+def _catalogs_to_read(spec: UnitSpec, env: dict[str, str], working_dir: Path, opts: VerifyOptions) -> list[Path]:
+    """The catalogs whose names `catalog-heal` works on: for a catalog-heal unit its SERVICES_JSON_PATH (relative to
+    the unit's WorkingDirectory=) or its default under the unit's HOME, which it requires (a missing one is then
+    reported as unreadable, not skipped), plus `--catalog` when given."""
+    paths: list[Path] = []
+    if any("catalog-heal" in line for line in spec.exec_start):
+        configured = env.get("SERVICES_JSON_PATH")
+        home = env.get("HOME")
+        if configured:
+            path = Path(configured)
+            paths.append(path if path.is_absolute() else working_dir / path)
+        elif home:
+            paths.append(Path(home) / ".config" / "home-warden" / "services.json")
     if opts.catalog_path is not None:
-        return opts.catalog_path
-    if not any("catalog-heal" in line for line in spec.exec_start):
-        return None
-    configured = env.get("SERVICES_JSON_PATH")
-    if configured:
-        path = Path(configured)
-        return path if path.is_absolute() else working_dir / path
-    home = env.get("HOME")
-    default = Path(home) / ".config" / "home-warden" / "services.json" if home else None
-    return default if default is not None and default.is_file() else None
+        paths.append(opts.catalog_path)
+    return paths
 
 
 def _domains_file_names(
@@ -321,8 +326,7 @@ def _unit_domains(
 ) -> list[str]:
     domains = _domains_file_names(env, working_dir, account, add)
     with as_account(account):
-        catalog = _catalog_to_read(spec, env, working_dir, opts)
-        if catalog is not None:
+        for catalog in _catalogs_to_read(spec, env, working_dir, opts):
             domains.extend(_catalog_names(catalog, env, add))
     domains.extend(opts.extra_domains)
     return list(dict.fromkeys(domains))
@@ -386,11 +390,16 @@ def _verify_dns_sync(
 ) -> None:
     uid, gid = account.uid, account.gid
     mode = (
-        ["--declared", opts.dns_declared, "--require-committed"] if opts.dns_declared else ["--target", opts.dns_target]
+        ["--declared", opts.dns_declared, "--require-committed"]
+        if opts.dns_declared
+        else ["--target", opts.dns_target, *(arg for name in opts.dns_only for arg in ("--dns-only", name))]
     )
+    # dns-sync needs uv, which a per-user install keeps in the owner's ~/.local/bin; the unit's own PATH may not list it
+    home = env.get("HOME")
+    run_env = {**env, "PATH": f"{home}/.local/bin:{env['PATH']}" if home and env.get("PATH") else env.get("PATH", "")}
     unit_name = f"cloudflare-token-verify-dns-{uuid.uuid4().hex[:12]}"
     command = [
-        *_systemd_run_prefix(spec, env, working_dir, uid, gid, unit_name=unit_name, max_runtime=DNS_SYNC_TIMEOUT_S),
+        *_systemd_run_prefix(spec, run_env, working_dir, uid, gid, unit_name=unit_name, max_runtime=DNS_SYNC_TIMEOUT_S),
         str(working_dir / "scripts" / "dns-sync"),
         "--dry-run",
         *mode,
@@ -414,7 +423,12 @@ def _verify_zones(
     try:
         status = (get(f"{CF_API_BASE}/user/tokens/verify", headers).get("result") or {}).get("status")
     except Exception as exc:  # noqa: BLE001  # any transport or HTTP failure is a failed check, never a crash
-        add("token", unit, STATUS_FAIL, f"token verify failed: {_describe(exc)}")
+        add(
+            "token",
+            unit,
+            STATUS_FAIL,
+            f"token verify failed: {_describe(exc)} (only user API tokens are verified here, not account-owned ones)",
+        )
         return []
     if status != "active":
         add("token", unit, STATUS_FAIL, f"token status is {status!r}")

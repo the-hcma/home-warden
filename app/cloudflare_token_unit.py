@@ -82,6 +82,8 @@ def parse_env_file(text: str) -> dict[str, str]:
             continue
         key, _, value = line.partition("=")
         value = value.strip()
+        if value[:1] in ("'", '"') and (len(value) < 2 or value[-1] != value[0]):
+            raise ValueError("a quoted value that does not close on its own line (not supported)")
         if len(value) >= 2 and value[0] == value[-1] == '"':
             value = _DOUBLE_ESCAPE.sub(_double_escape, value[1:-1])
         elif len(value) >= 2 and value[0] == value[-1] == "'":
@@ -90,6 +92,13 @@ def parse_env_file(text: str) -> dict[str, str]:
             value = re.sub(r"\\(.)", r"\1", value)
         values[key.strip()] = value
     return values
+
+
+def _unquote_path(value: str) -> str:
+    """An `EnvironmentFile=` path may be quoted (`"-/srv/x.env"`); the optional `-` sits inside the quotes."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return value
 
 
 def logical_lines(text: str, joiner: str = "") -> list[str]:
@@ -135,7 +144,7 @@ def _apply(spec: UnitSpec, key: str, value: str) -> None:
     elif key == "Environment":
         _apply_environment(spec, value)
     elif key == "EnvironmentFile":
-        _apply_list(spec.env_files, value)
+        _apply_list(spec.env_files, _unquote_path(value))
     elif key == "ExecStart":
         _apply_list(spec.exec_start, value)
 

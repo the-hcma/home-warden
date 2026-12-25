@@ -16,7 +16,9 @@ def challenge_logged(log_dir: Path, domain: str) -> bool:
     """True when a certbot log under `log_dir` records a dns-01 challenge for `domain` (a wildcard is logged under its
     base name)."""
     base = domain.removeprefix("*.")
-    pattern = re.compile(rf"dns-01 challenge for {re.escape(base)}(?!\S)")
+    # certbot logs either the bare name or its Identifier object: Identifier(typ=IdentifierType(dns), value='name')
+    name = re.escape(base)
+    pattern = re.compile(rf"dns-01 challenge for (?:{name}(?!\S)|Identifier\([^\n]*?value='{name}')")
     if not log_dir.is_dir():
         return False
     for path in sorted(log_dir.iterdir()):

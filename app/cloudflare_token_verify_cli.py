@@ -11,6 +11,7 @@ Exit: 0 every check is ok, 1 any check failed or is not proven, 2 usage error or
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import subprocess  # nosec B404 -- fixed argv from this tool, never a shell
 import sys
@@ -31,7 +32,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dns-declared", default="", help="Also run dns-sync --dry-run --declared FILE (as each --unit's account)"
     )
-    parser.add_argument("--timeout", type=float, default=timeout_seconds(), help="Cloudflare request timeout (s)")
+    parser.add_argument(
+        "--dns-only",
+        action="append",
+        default=[],
+        help="With --dns-target: also sync NAME[=IP,...] (a name with no vhost)",
+    )
+    parser.add_argument("--timeout", type=float, default=None, help="Cloudflare request timeout (s)")
     return parser
 
 
@@ -43,6 +50,16 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.dns_only and not args.dns_target:
+        print("cloudflare-token-verify: --dns-only needs --dns-target", file=sys.stderr)
+        return 2
+    try:
+        timeout = args.timeout if args.timeout is not None else timeout_seconds()
+    except ValueError:
+        timeout = float("nan")
+    if not math.isfinite(timeout) or timeout <= 0:
+        print("cloudflare-token-verify: the timeout must be a positive number of seconds", file=sys.stderr)
+        return 2
     if args.dns_target and args.dns_declared:
         print("cloudflare-token-verify: use --dns-target or --dns-declared, not both", file=sys.stderr)
         return 2
@@ -50,8 +67,9 @@ def main(argv: list[str] | None = None) -> int:
         catalog_path=args.catalog,
         dns_declared=args.dns_declared,
         dns_target=args.dns_target,
+        dns_only=tuple(args.dns_only),
         extra_domains=tuple(args.extra_domain),
-        timeout=args.timeout,
+        timeout=timeout,
     )
     results = verify_units(args.unit, runner=_run, options=options)
     for result in results:

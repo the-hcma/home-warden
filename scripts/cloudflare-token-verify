@@ -4,16 +4,22 @@
 #
 # Usage (root, so it can run transient system units as each unit's owner):
 #   sudo ./scripts/cloudflare-token-verify --unit home-warden-certbot.service --unit home-warden-catalog-heal.service
+#
+# Under sudo this runs the owner's already-synced environment (.venv) directly: it neither needs the owner's uv on
+# root's PATH nor syncs, so it cannot leave root-owned files in the owner's .venv or uv cache. Prepare it first, as
+# the owner: `uv sync`.
 
 set -euo pipefail
 
+# No `cd`: a relative --catalog or --dns-declared keeps meaning the caller's directory.
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly repo_dir
-cd "${repo_dir}"
+readonly entry="${repo_dir}/.venv/bin/cloudflare-token-verify"
 
-if ! command -v uv >/dev/null 2>&1; then
-  echo "cloudflare-token-verify: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
-  exit 1
+if [[ ! -x "${entry}" ]]; then
+  echo "cloudflare-token-verify: no environment in ${repo_dir}: run 'uv sync' there as its owner first" >&2
+  exit 2
 fi
 
-exec uv run cloudflare-token-verify "$@"
+export PYTHONDONTWRITEBYTECODE=1
+exec "${entry}" "$@"
