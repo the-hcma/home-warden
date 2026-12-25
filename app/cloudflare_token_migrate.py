@@ -37,6 +37,9 @@ from app.catalog_checks import (
 )
 from app.cloudflare_token_verify import MAX_ZONE_PAGES
 
+SERVER_ERROR = 500
+ZONES_PER_PAGE = 50
+
 BACKUP_SUFFIX = ".global-key.bak"
 Cf = Callable[..., dict[str, Any]]
 # What a call can raise that is not an HTTP status: no connection, a timeout, or a reply that is not the JSON shape
@@ -61,7 +64,9 @@ class Plan:
 @dataclass(frozen=True)
 class MigrateOptions:
     bootstrap_token_file: Path | None = None
+    all_zones: bool = False
     cf: Cf | None = None
+    notify: Callable[[str], None] | None = None
     only_zones: tuple[str, ...] = ()
     timeout: float = 5.0
     token_name: str = DEFAULT_TOKEN_NAME
@@ -136,10 +141,16 @@ def migrate(credentials: Path, *, apply: bool, options: MigrateOptions | None = 
     # the one the units read, and os.replace would otherwise swap the link itself.
     credentials = credentials.resolve()
     headers = _global_key_headers(credentials)
+    original = credentials.read_bytes()  # what authorized this run: the swap refuses to replace anything else
     backup = _backup_path(credentials)
     if backup.exists():
         raise MigrationError(f"{backup} already exists: refusing to overwrite it (run --confirm-revoked or move it)")
 
+    if apply and not opts.only_zones and not opts.all_zones:
+        raise MigrationError(
+            "--apply needs --zone (once per zone in use) or --all-zones: without one the token would get DNS Write "
+            "on every zone the global key sees, including any this host does not manage"
+        )
     bootstrap = opts.bootstrap_token_file is not None
     admin_headers = _bootstrap_headers(opts.bootstrap_token_file) if opts.bootstrap_token_file else headers
     try:
@@ -157,6 +168,10 @@ def migrate(credentials: Path, *, apply: bool, options: MigrateOptions | None = 
         return [*lines, "dry run: nothing was changed; re-run with --apply"]
 
     token, token_id = _create_token(call, plan, admin_headers, bootstrap)
+    if opts.notify:
+        opts.notify(
+            f"created token {token_id}; if this run stops before it finishes, delete that token in the dashboard"
+        )
 
     def discard(reason: str) -> MigrationError:
         try:
@@ -171,7 +186,9 @@ def migrate(credentials: Path, *, apply: bool, options: MigrateOptions | None = 
     if problem:
         raise discard(problem)
     try:
-        _swap_files(credentials, backup, token)
+        _swap_files(credentials, backup, token, original)
+    except FileChanged as exc:
+        raise discard(str(exc)) from exc
     except OSError as exc:
         raise discard(f"could not write the credentials file ({exc.strerror})") from exc
     return [
@@ -216,19 +233,23 @@ def _create_token(call: Cf, plan: Plan, admin_headers: dict[str, str], bootstrap
             }
         ],
     }
+    stray = f"check the dashboard (My Profile > API Tokens) for a stray {plan.token_name!r} token"
     try:
         created = call("POST", f"{CF_API_BASE}/user/tokens", admin_headers, data=body, retries=1)
+        result = created["result"]
+        token, token_id = result["value"], result["id"]
     except urllib.error.HTTPError as exc:
+        if exc.code >= SERVER_ERROR:  # a gateway can fail after the token was made
+            raise MigrationError(
+                f"HTTP {exc.code} to the token create; Cloudflare may still have made it: {stray}"
+            ) from exc
         raise MigrationError(f"Cloudflare refused to create the token: {_refusal(exc.code, bootstrap)}") from exc
     except CALL_FAILURES as exc:
         raise MigrationError(
-            f"no usable answer to the token create ({type(exc).__name__}); Cloudflare may still have made it: "
-            f"check the dashboard (My Profile > API Tokens) for a stray {plan.token_name!r} token"
+            f"no usable answer to the token create ({type(exc).__name__}); Cloudflare may still have made it: {stray}"
         ) from exc
-    result = created.get("result") or {}
-    token, token_id = result.get("value"), result.get("id")
-    if not token or not token_id:
-        raise MigrationError("Cloudflare created no usable token; check the dashboard for a stray one")
+    if not isinstance(token, str) or not isinstance(token_id, str) or not token or not token_id:
+        raise MigrationError(f"Cloudflare created no usable token; {stray}")
     return token, token_id
 
 
@@ -270,12 +291,20 @@ def _refusal(code: int, bootstrap: bool) -> str:
     return f"HTTP {code}{hint}"
 
 
-def _swap_files(credentials: Path, backup: Path, token: str) -> None:
-    """Keep the old file as the backup, then replace the credentials file atomically (same owner, mode 0600)."""
+class FileChanged(Exception):
+    """The credentials file is not the one this run read and planned from."""
+
+
+def _swap_files(credentials: Path, backup: Path, token: str, expected: bytes) -> None:
+    """Keep the old file as the backup, then replace the credentials file atomically (same owner, mode 0600). Only
+    when it still holds what this run read: a newer file put there meanwhile is not overwritten with a token minted
+    from the earlier key."""
     stat = credentials.stat()
     old = credentials.read_bytes()
+    if old != expected:
+        raise FileChanged(f"{credentials} changed while the migration ran; nothing was replaced, run it again")
     temp = credentials.with_name(credentials.name + ".new")
-    made_backup = False
+    made_backup = made_temp = False
     try:
         fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         made_backup = True
@@ -284,6 +313,7 @@ def _swap_files(credentials: Path, backup: Path, token: str) -> None:
         os.chown(backup, stat.st_uid, stat.st_gid)
         temp.unlink(missing_ok=True)  # a stale one from an earlier run; O_EXCL below never reuses its mode or target
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        made_temp = True
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(
                 "# Scoped Cloudflare API token (Zone:Zone:Read, Zone:DNS:Edit); see conf/cloudflare.ini.example\n"
@@ -292,7 +322,8 @@ def _swap_files(credentials: Path, backup: Path, token: str) -> None:
         os.chown(temp, stat.st_uid, stat.st_gid)
         os.replace(temp, credentials)
     except OSError:
-        temp.unlink(missing_ok=True)
+        if made_temp:  # never remove a file another run made
+            temp.unlink(missing_ok=True)
         if made_backup:
             backup.unlink(missing_ok=True)
         raise
@@ -319,12 +350,20 @@ def _zones(cf: Cf, headers: dict[str, str]) -> dict[str, str]:
     """Every zone the credentials see, name -> id, across all pages (Cloudflare pages at 50)."""
     zones: dict[str, str] = {}
     for page in range(1, MAX_ZONE_PAGES + 1):
-        data = cf("GET", f"{CF_API_BASE}/zones?per_page=50&page={page}", headers)
-        for zone in data.get("result") or []:
+        data = cf("GET", f"{CF_API_BASE}/zones?per_page={ZONES_PER_PAGE}&page={page}", headers)
+        listed = data.get("result") or []
+        for zone in listed:
+            if zones.get(zone["name"], zone["id"]) != zone["id"]:
+                raise MigrationError(f"two zones are named {zone['name']}: scope them by hand, this tool cannot")
             zones[zone["name"]] = zone["id"]
-        total = int((data.get("result_info") or {}).get("total_pages") or 1)
-        if page >= total:
+        total = (data.get("result_info") or {}).get("total_pages")
+        if total is None:  # the count is optional: a full page means there may be more
+            if len(listed) < ZONES_PER_PAGE:
+                break
+        elif page >= int(total):
             break
         if page == MAX_ZONE_PAGES:
-            raise MigrationError(f"{total} pages of zones is more than the {MAX_ZONE_PAGES} this tool reads")
+            raise MigrationError(
+                f"more zone pages than the {MAX_ZONE_PAGES} this tool reads (a partial list would under-scope the token)"
+            )
     return zones

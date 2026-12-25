@@ -2,7 +2,8 @@
 
 Usage:
   scripts/cloudflare-token-migrate                    # preview: lists the zones and permissions, changes nothing
-  scripts/cloudflare-token-migrate --apply            # create the token, verify it, swap conf/cloudflare.ini
+  scripts/cloudflare-token-migrate --apply --zone example.com   # create the token, verify it, swap the file
+                                                      # (--zone once per zone in use, or --all-zones)
   scripts/cloudflare-token-migrate --confirm-revoked  # after rolling the global key in the dashboard
 
 Exit: 0 ok, 1 the migration failed, the credentials or bootstrap file is not usable, or the old key still works,
@@ -25,6 +26,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Replace the Cloudflare global API key with a scoped token (#273).")
     parser.add_argument("--credentials", type=Path, default=cloudflare_credentials_path())
     parser.add_argument("--zone", action="append", default=[], help="Limit the token to this zone (repeatable)")
+    parser.add_argument(
+        "--all-zones", action="store_true", help="With --apply and no --zone: grant every zone the global key sees"
+    )
     parser.add_argument(
         "--bootstrap-token-file",
         type=Path,
@@ -50,7 +54,9 @@ def main(argv: list[str] | None = None) -> int:
             lines = [confirm_revoked(args.credentials, timeout=args.timeout)]
         else:
             options = MigrateOptions(
+                all_zones=args.all_zones,
                 bootstrap_token_file=args.bootstrap_token_file,
+                notify=lambda message: print(message, file=sys.stderr),
                 only_zones=tuple(args.zone),
                 timeout=args.timeout,
                 token_name=args.token_name,
