@@ -10,6 +10,7 @@ import subprocess  # nosec B404 -- only the type of the injected runner is used 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from app.cloudflare_token_unit import UnitSpec
 
@@ -47,7 +48,13 @@ ENV_ALLOWED = frozenset(
 )
 
 
-def ids(spec: UnitSpec) -> tuple[int, int]:
+class Account(NamedTuple):
+    uid: int
+    gid: int
+    groups: tuple[int, ...] = ()
+
+
+def ids(spec: UnitSpec) -> Account:
     """The uid and gid the unit runs as; `User=` and `Group=` may be names or numbers. A number with no account entry
     has no primary group to default to, so it needs an explicit `Group=` (KeyError otherwise)."""
     entry: pwd.struct_passwd | None
@@ -68,21 +75,28 @@ def ids(spec: UnitSpec) -> tuple[int, int]:
         gid = entry.pw_gid
     if max(uid, gid) > MAX_ID:
         raise KeyError(f"{spec.user}:{spec.group or gid} (an id beyond {MAX_ID})")
-    return uid, gid
+    groups = tuple(os.getgrouplist(entry.pw_name, gid)) if entry is not None else (gid,)
+    return Account(uid, gid, groups)
 
 
 @contextmanager
-def as_account(uid: int, gid: int) -> Iterator[None]:
-    """Switch the effective ids for the block, so a path the unit's own account chose is read with that account's
-    rights and not root's. The group goes first (it needs privilege) and comes back last."""
-    old_uid, old_gid = os.geteuid(), os.getegid()
-    os.setegid(gid)
-    os.seteuid(uid)
+def as_account(account: Account) -> Iterator[None]:
+    """Switch the effective ids and the supplementary groups for the block, so a path the unit's own account chose
+    is read with that account's rights and not root's. Groups and gid go first (they need privilege) and come back
+    last. Without root there is nothing to switch to, and the block runs as the caller."""
+    old_uid, old_gid, old_groups = os.geteuid(), os.getegid(), os.getgroups()
+    if old_uid != 0:
+        yield
+        return
+    os.setgroups(list(account.groups))
+    os.setegid(account.gid)
+    os.seteuid(account.uid)
     try:
         yield
     finally:
         os.seteuid(old_uid)
         os.setegid(old_gid)
+        os.setgroups(old_groups)
 
 
 def systemd_run_prefix(

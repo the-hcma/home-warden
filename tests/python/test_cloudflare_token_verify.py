@@ -1,86 +1,18 @@
-"""cloudflare_token_verify: every external call (systemctl, systemd-run, Cloudflare) is stubbed (#317)."""
+"""cloudflare_token_verify: unit reading, proof and CLI behaviour (#317)."""
+# ruff: noqa: F401, F811  (the `work` pytest fixture is imported, and each test names it as a parameter)
 
 from __future__ import annotations
 
 import os
-import pwd
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from cloudflare_token_fakes import FAKE_TOKEN, FakeRunner, _cf_get, _status, _unit_text, work
 
 from app import cloudflare_token_unit as ctu
 from app import cloudflare_token_verify as ctv
 from app import cloudflare_token_verify_cli as cli
-
-FAKE_TOKEN = "fake-token-not-a-secret-0123456789abcdef"  # obvious fake, never a real credential
-
-
-def _unit_text(work: Path, extra: str = "", exec_start: str = "") -> str:
-    return f"""# /etc/systemd/system/home-warden-certbot.service
-[Service]
-User=owner
-Group=owner
-WorkingDirectory={work}
-Environment=PATH=/usr/bin:/bin
-Environment="SCRATCH_DIR=/var/scratch" CONF_DIR=/var/conf
-EnvironmentFile=-{work}/unit.env
-ExecStart={exec_start or work / "scripts/cert-renewer"}
-{extra}
-"""
-
-
-class FakeRunner:
-    def __init__(self, unit_text: str, *, challenge_for: list[str], exit_code: int = 0) -> None:
-        self.unit_text = unit_text
-        self.challenge_for = challenge_for
-        self.exit_code = exit_code
-        self.calls: list[list[str]] = []
-
-    def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        self.calls.append(argv)
-        if argv[:2] == ["systemctl", "show"]:
-            return subprocess.CompletedProcess(argv, 0, "no\n", "")
-        if argv[0] == "systemctl":
-            return subprocess.CompletedProcess(argv, 0, self.unit_text, "")
-        scratch = (
-            next(a for a in argv if a.startswith("SCRATCH_DIR=")).split("=", 1)[1] if "/usr/bin/env" in argv else ""
-        )
-        if scratch:
-            log_dir = Path(scratch) / "logs" / "certbot"
-            log_dir.mkdir(parents=True)
-            body = "".join(
-                f"Performing the following challenges:\ndns-01 challenge for {d}\n" for d in self.challenge_for
-            )
-            (log_dir / "letsencrypt.log").write_text(body)
-        return subprocess.CompletedProcess(argv, self.exit_code, "", "")
-
-
-def _cf_get(zones: dict[str, str], *, status: str = "active") -> ctv.CfGet:
-    def get(url: str, headers: dict[str, str]) -> dict:
-        assert headers["Authorization"] == f"Bearer {FAKE_TOKEN}"
-        if url.endswith("/user/tokens/verify"):
-            return {"result": {"status": status}}
-        if "/dns_records" in url:
-            return {"result": []}
-        return {"result": [{"name": n, "id": i} for n, i in zones.items()], "result_info": {"total_pages": 1}}
-
-    return get
-
-
-@pytest.fixture
-def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    (tmp_path / "conf").mkdir()
-    (tmp_path / "conf" / "cloudflare.ini").write_text(f"dns_cloudflare_api_token = {FAKE_TOKEN}\n")
-    (tmp_path / "conf" / "certbot-domains").write_text("# comment\nwww.example.com\n*.lab.example.org\n")
-    monkeypatch.setattr(ctv, "_ids", lambda spec: (os.getuid(), os.getgid()))
-    monkeypatch.setattr(ctv.os, "chown", lambda *a, **k: None)
-    return tmp_path
-
-
-def _status(results: list[ctv.Result], check: str, subject: str) -> str:
-    return next(r.status for r in results if r.check == check and r.subject == subject)
+from app.cloudflare_token_run import Account
 
 
 def test_parse_unit_reads_environment_and_resets() -> None:
@@ -311,7 +243,7 @@ def test_dns_sync_declared_mode_and_unknown_account(work: Path, monkeypatch: pyt
     assert _status(results, "dns-sync", "declared") == ctv.STATUS_OK
     assert runner.calls[-1][-4:] == ["--dry-run", "--declared", "/srv/dns/external.yml", "--require-committed"]
 
-    def unknown(spec: ctu.UnitSpec) -> tuple[int, int]:
+    def unknown(spec: ctu.UnitSpec) -> Account:
         raise KeyError("owner")
 
     monkeypatch.setattr(ctv, "_ids", unknown)
@@ -335,169 +267,3 @@ def test_env_file_that_is_not_utf8_is_reported_or_skipped(work: Path) -> None:
     required = _unit_text(work).replace(f"EnvironmentFile=-{work}/unit.env", f"EnvironmentFile={work}/unit.env")
     results = ctv.verify_unit("u.service", runner=FakeRunner(required, challenge_for=[]), cf_get=_cf_get({}))
     assert [(r.check, r.status) for r in results] == [("env-file", ctv.STATUS_FAIL)]
-
-
-def test_numeric_user_and_group_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.undo()
-    assert ctv._ids(ctu.UnitSpec("u", user="12345", group="23456")) == (12345, 23456)  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(KeyError, match="needs Group="):
-        ctv._ids(ctu.UnitSpec("u", user="4294967000"))  # pyright: ignore[reportPrivateUsage]
-    uid = os.getuid()
-    assert ctv._ids(ctu.UnitSpec("u", user=str(uid)))[0] == uid  # pyright: ignore[reportPrivateUsage]
-
-
-def test_domains_file_that_is_not_utf8_is_a_failed_check(work: Path) -> None:
-    (work / "conf" / "certbot-domains").write_bytes(b"www.example.com\n\xff")
-    runner = FakeRunner(_unit_text(work), challenge_for=[])
-    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
-    assert any(r.check == "domains" and r.status == ctv.STATUS_FAIL for r in results)
-
-
-def test_heal_unit_includes_the_web_ui_fqdn_from_the_units_config(work: Path, tmp_path: Path) -> None:
-    config = tmp_path / "home" / ".config" / "home-warden"
-    config.mkdir(parents=True)
-    (config / "services.json").write_text('{"services": []}')
-    (config / "config.toml").write_text('fqdn = "warden.example.com"\n')
-    unit = _unit_text(work, exec_start=str(work / "scripts/catalog-heal")).replace(
-        "Environment=PATH=", f"Environment=HOME={tmp_path / 'home'} PATH="
-    )
-    names = ["www.example.com", "lab.example.org", "warden.example.com"]
-    results = ctv.verify_unit(
-        "h.service",
-        runner=FakeRunner(unit, challenge_for=names),
-        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
-    )
-    assert _status(results, "dns-01", "warden.example.com") == ctv.STATUS_OK
-
-
-def test_certbot_run_is_bounded_sandboxed_and_stopped_on_timeout(work: Path) -> None:
-    class Timeout(FakeRunner):
-        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-            proc = super().__call__(argv, timeout)
-            return subprocess.CompletedProcess(argv, 124, "", "") if "/usr/bin/env" in argv else proc
-
-    runner = Timeout(_unit_text(work), challenge_for=[])
-    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
-    run = next(c for c in runner.calls if "/usr/bin/env" in c)
-    unit_name = next(a for a in run if a.startswith("--unit=")).split("=", 1)[1]
-    assert "--property=RuntimeMaxSec=1800" in run
-    assert "--property=ProtectSystem=full" in run
-    assert any(a.startswith('--property=ReadWritePaths="-/var/conf" "-') for a in run)
-    assert ["systemctl", "stop", f"{unit_name}.service"] in runner.calls
-    assert _status(results, "dns-01", "www.example.com") == ctv.STATUS_FAIL
-
-
-def test_stale_daemon_reload_and_specifiers_fail_before_anything_runs(work: Path) -> None:
-    class Stale(FakeRunner):
-        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-            if argv[:2] == ["systemctl", "show"]:
-                return subprocess.CompletedProcess(argv, 0, "yes\n", "")
-            return super().__call__(argv, timeout)
-
-    stale = Stale(_unit_text(work), challenge_for=[])
-    results = ctv.verify_unit("u.service", runner=stale, cf_get=_cf_get({}))
-    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
-    assert "daemon-reload" in results[0].detail
-
-    spec = FakeRunner(_unit_text(work, extra="Environment=X=%h/conf"), challenge_for=[])
-    results = ctv.verify_unit("u.service", runner=spec, cf_get=_cf_get({}))
-    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
-    assert "specifiers" in results[0].detail
-
-
-def test_unit_that_cannot_be_stopped_keeps_its_scratch(work: Path) -> None:
-    class Stuck(FakeRunner):
-        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-            proc = super().__call__(argv, timeout)
-            if "/usr/bin/env" in argv:
-                return subprocess.CompletedProcess(argv, 124, "", "")
-            if argv[:2] == ["systemctl", "stop"]:
-                return subprocess.CompletedProcess(argv, 1, "", "")
-            return proc
-
-    runner = Stuck(_unit_text(work), challenge_for=[])
-    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
-    failed = next(r for r in results if r.check == "dns-01" and r.subject == "www.example.com")
-    assert "could not be stopped" in failed.detail
-    kept = Path(failed.detail.rsplit("kept ", 1)[1])
-    assert kept.is_dir()
-    shutil.rmtree(kept)
-
-
-def test_dns_sync_run_is_bounded_and_stopped_on_timeout(work: Path) -> None:
-    class Timeout(FakeRunner):
-        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-            proc = super().__call__(argv, timeout)
-            return subprocess.CompletedProcess(argv, 124, "", "") if any(a.endswith("dns-sync") for a in argv) else proc
-
-    runner = Timeout(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
-    ctv.verify_unit(
-        "u.service",
-        runner=runner,
-        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
-        options=ctv.VerifyOptions(dns_target="203.0.113.10"),
-    )
-    run = next(c for c in runner.calls if any(a.endswith("dns-sync") for a in c))
-    name = next(a for a in run if a.startswith("--unit=")).split("=", 1)[1]
-    assert "--property=RuntimeMaxSec=300" in run
-    assert ["systemctl", "stop", f"{name}.service"] in runner.calls
-
-
-def test_numeric_home_and_double_quoted_escapes() -> None:
-    assert ctu.parse_env_file("A=\"/srv/\\$x\\ny\"\nB='lit\\eral'\n") == {"A": "/srv/$x\\ny", "B": "lit\\eral"}
-    spec = ctu.UnitSpec("u", user=str(os.getuid()))
-    env = ctu.load_environment(spec, lambda *a: None)
-    assert env is not None and env.get("HOME") == pwd.getpwuid(os.getuid()).pw_dir
-
-
-def test_cli_refuses_both_dns_modes(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app import cloudflare_token_verify_cli as cli
-
-    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
-    assert cli.main(["--unit", "u.service", "--dns-target", "203.0.113.10", "--dns-declared", "/x.yml"]) == 2
-
-
-def test_specifier_in_a_comment_is_fine_and_unknown_reload_state_fails(work: Path) -> None:
-    commented = FakeRunner(_unit_text(work, extra="# %h resolves to the home directory"), challenge_for=[])
-    results = ctv.verify_unit("u.service", runner=commented, cf_get=_cf_get({}))
-    assert all("specifiers" not in r.detail for r in results)
-
-    class Unknown(FakeRunner):
-        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-            if argv[:2] == ["systemctl", "show"]:
-                return subprocess.CompletedProcess(argv, 1, "", "")
-            return super().__call__(argv, timeout)
-
-    results = ctv.verify_unit("u.service", runner=Unknown(_unit_text(work), challenge_for=[]), cf_get=_cf_get({}))
-    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
-    assert "could not be established" in results[0].detail
-
-    for spelling in ("UnsetEnvironment=CLOUDFLARE_CREDENTIALS", "UnsetEnvironment = CLOUDFLARE_CREDENTIALS"):
-        unset = FakeRunner(_unit_text(work, extra=spelling), challenge_for=[])
-        results = ctv.verify_unit("u.service", runner=unset, cf_get=_cf_get({}))
-        assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
-
-
-def test_working_directory_tilde_fails(work: Path) -> None:
-    runner = FakeRunner(_unit_text(work).replace(f"WorkingDirectory={work}", "WorkingDirectory=~"), challenge_for=[])
-    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({}))
-    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
-
-
-def test_explicitly_empty_home_is_kept() -> None:
-    spec = ctu.UnitSpec("u", user=str(os.getuid()), environment={"HOME": ""})
-    env = ctu.load_environment(spec, lambda *a: None)
-    assert env is not None and env["HOME"] == ""
-
-
-def test_huge_numeric_ids_and_trailing_comments(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.undo()
-    with pytest.raises(KeyError, match="beyond"):
-        ctv._ids(ctu.UnitSpec("u", user="99999999999", group="1"))  # pyright: ignore[reportPrivateUsage]
-    (work / "conf" / "certbot-domains").write_text("  # note\nwww.example.com # trailing\n")
-    lines: list[str] = []
-    ctv._domains_file_names({}, work, (os.getuid(), os.getgid()), lambda *a: lines.append(a[0]))  # pyright: ignore[reportPrivateUsage]
-    assert not lines
-    assert ctv._domains_file_names({}, work, (os.getuid(), os.getgid()), lambda *a: None) == [  # pyright: ignore[reportPrivateUsage]
-        "www.example.com # trailing"
-    ]

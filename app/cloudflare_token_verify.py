@@ -48,6 +48,7 @@ from app.catalog_checks import (
 )
 from app.cloudflare_token_run import (  # noqa: F401  (ENV_ALLOWED is part of this module's surface)
     ENV_ALLOWED,
+    Account,
     Runner,
     as_account,
     run_bounded,
@@ -132,18 +133,41 @@ def verify_unit(
     if env is None:
         return results
     working_dir = Path(spec.working_directory)
-    headers = _token_headers(env, working_dir, add)
+    account = _account(unit, spec, opts, add)
+    if account is None:
+        return results
+    with as_account(account):  # the credentials path is the unit's own choice: read it with the unit's rights
+        headers = _token_headers(env, working_dir, add)
     if headers is None:
         return results
-
     zone_names = _verify_zones(unit, headers, get, add)
+    _verify_runs(unit, spec, env, working_dir, opts, account, zone_names, runner, add)
+    return results
+
+
+def _account(
+    unit: str, spec: UnitSpec, opts: VerifyOptions, add: Callable[[str, str, str, str], None]
+) -> Account | None:
     try:
-        account = _ids(spec)
+        return _ids(spec)
     except (KeyError, OverflowError) as exc:
         add("dns-01", unit, STATUS_FAIL, f"unknown account or group {exc}")
         if opts.dns_target or opts.dns_declared:
             add("dns-sync", unit, STATUS_FAIL, f"unknown account or group {exc}")
-        return results
+        return None
+
+
+def _verify_runs(
+    unit: str,
+    spec: UnitSpec,
+    env: dict[str, str],
+    working_dir: Path,
+    opts: VerifyOptions,
+    account: Account,
+    zone_names: list[str],
+    runner: Runner,
+    add: Callable[[str, str, str, str], None],
+) -> None:
     domains = _unit_domains(spec, env, working_dir, opts, account, add)
     for domain in domains:
         if _zone_for(domain, zone_names) is None:
@@ -154,7 +178,6 @@ def verify_unit(
         add("dns-01", unit, STATUS_NOT_PROVEN, "no domains to check")
     if opts.dns_target or opts.dns_declared:
         _verify_dns_sync(spec, env, working_dir, opts, account, runner, add)
-    return results
 
 
 def verify_units(units: list[str], *, runner: Runner, options: VerifyOptions | None = None) -> list[Result]:
@@ -287,7 +310,7 @@ def _catalog_to_read(spec: UnitSpec, env: dict[str, str], working_dir: Path, opt
 
 
 def _domains_file_names(
-    env: dict[str, str], working_dir: Path, account: tuple[int, int], add: Callable[[str, str, str, str], None]
+    env: dict[str, str], working_dir: Path, account: Account, add: Callable[[str, str, str, str], None]
 ) -> list[str]:
     """The names `cert-renewer` reads from its domains file: a line is skipped only when it starts with `#` (a
     trailing comment stays part of the name, as it does for the script), the rest is trimmed. The path comes from
@@ -296,7 +319,7 @@ def _domains_file_names(
     if not path.is_absolute():
         path = working_dir / path
     try:
-        with as_account(*account):
+        with as_account(account):
             lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as exc:
         add("domains", str(path), STATUS_FAIL, f"unreadable: {getattr(exc, 'strerror', None) or 'not valid UTF-8'}")
@@ -310,13 +333,13 @@ def _unit_domains(
     env: dict[str, str],
     working_dir: Path,
     opts: VerifyOptions,
-    account: tuple[int, int],
+    account: Account,
     add: Callable[[str, str, str, str], None],
 ) -> list[str]:
     domains = _domains_file_names(env, working_dir, account, add)
-    catalog = _catalog_to_read(spec, env, working_dir, opts)
-    if catalog is not None:
-        with as_account(*account):
+    with as_account(account):
+        catalog = _catalog_to_read(spec, env, working_dir, opts)
+        if catalog is not None:
             domains.extend(_catalog_names(catalog, env, add))
     domains.extend(opts.extra_domains)
     return list(dict.fromkeys(domains))
@@ -327,11 +350,11 @@ def _verify_certbot(
     env: dict[str, str],
     working_dir: Path,
     domains: list[str],
-    account: tuple[int, int],
+    account: Account,
     runner: Runner,
     add: Callable[[str, str, str, str], None],
 ) -> None:
-    uid, gid = account
+    uid, gid = account.uid, account.gid
     # One run per domain, each with its own scratch directory: certbot rotates its log with --max-log-backups 14, so a
     # single run over many domains would delete the first domains' challenge lines before they are read.
     for domain in domains:
@@ -369,11 +392,11 @@ def _verify_dns_sync(
     env: dict[str, str],
     working_dir: Path,
     opts: VerifyOptions,
-    account: tuple[int, int],
+    account: Account,
     runner: Runner,
     add: Callable[[str, str, str, str], None],
 ) -> None:
-    uid, gid = account
+    uid, gid = account.uid, account.gid
     mode = (
         ["--declared", opts.dns_declared, "--require-committed"] if opts.dns_declared else ["--target", opts.dns_target]
     )
