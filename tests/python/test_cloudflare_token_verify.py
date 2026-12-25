@@ -294,3 +294,29 @@ def test_cli_refuses_to_run_without_root(monkeypatch: pytest.MonkeyPatch, capsys
 def test_spaces_around_equals_are_allowed() -> None:
     spec = ctu.parse_unit("u", "[Service]\nUser = owner\nWorkingDirectory = /srv/x\nEnvironment = A=1\n")
     assert (spec.user, spec.working_directory, spec.environment) == ("owner", "/srv/x", {"A": "1"})
+
+
+def test_dns_sync_declared_mode_and_unknown_account(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    results = ctv.verify_unit(
+        "u.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(dns_declared="/srv/dns/external.yml"),
+    )
+    assert _status(results, "dns-sync", "declared") == ctv.STATUS_OK
+    assert runner.calls[-1][-4:] == ["--dry-run", "--declared", "/srv/dns/external.yml", "--require-committed"]
+
+    def unknown(spec: ctu.UnitSpec) -> tuple[int, int]:
+        raise KeyError("owner")
+
+    monkeypatch.setattr(ctv, "_ids", unknown)
+    runner = FakeRunner(_unit_text(work), challenge_for=[])
+    results = ctv.verify_unit(
+        "u.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(dns_target="203.0.113.10"),
+    )
+    assert _status(results, "dns-01", "u.service") == ctv.STATUS_FAIL
+    assert _status(results, "dns-sync", "u.service") == ctv.STATUS_FAIL
