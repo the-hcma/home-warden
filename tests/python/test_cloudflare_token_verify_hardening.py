@@ -224,3 +224,33 @@ def test_credentials_path_is_read_as_the_account(work: Path, monkeypatch: pytest
     ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
     assert seen[:2] == ["enter", "exit"]  # the very first account-scoped read is the credentials file
     assert seen.count("enter") >= 3  # credentials, domains file, and the catalog check
+
+
+def test_as_account_undoes_a_partial_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    def fail(uid: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+    monkeypatch.setattr(os, "getgroups", lambda: [0])
+    monkeypatch.setattr(os, "setgroups", lambda groups: calls.append(("groups", list(groups))))
+    monkeypatch.setattr(os, "setegid", lambda gid: calls.append(("gid", gid)))
+    monkeypatch.setattr(os, "seteuid", fail)
+    with pytest.raises(PermissionError):
+        with as_account(Account(1000, 1001, (1001,))):
+            pytest.fail("the body must not run with a half-switched identity")
+    assert calls == [("groups", [1001]), ("gid", 1001), ("gid", 0), ("groups", [0])]
+
+
+def test_challenge_log_symlinks_and_pipes_are_ignored(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    target = tmp_path / "secret.log"
+    target.write_text("dns-01 challenge for a.example.com\n")
+    (logs / "a.log").symlink_to(target)
+    os.mkfifo(logs / "b.log")
+    assert not ctv.challenge_logged(logs, "a.example.com")
+    (logs / "c.log").write_text("dns-01 challenge for a.example.com\n")
+    assert ctv.challenge_logged(logs, "a.example.com")

@@ -89,14 +89,18 @@ def as_account(account: Account) -> Iterator[None]:
         yield
         return
     os.setgroups(list(account.groups))
-    os.setegid(account.gid)
-    os.seteuid(account.uid)
-    try:
+    try:  # from the first change on, whatever fails part-way is still undone
+        os.setegid(account.gid)
+        os.seteuid(account.uid)
         yield
-    finally:
-        os.seteuid(old_uid)
-        os.setegid(old_gid)
-        os.setgroups(old_groups)
+    finally:  # each restore is attempted even when an earlier one fails
+        try:
+            os.seteuid(old_uid)
+        finally:
+            try:
+                os.setegid(old_gid)
+            finally:
+                os.setgroups(old_groups)
 
 
 def systemd_run_prefix(

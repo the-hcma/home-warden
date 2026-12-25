@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from collections.abc import Callable
@@ -59,6 +60,7 @@ from app.cloudflare_token_unit import STATUS_FAIL, UnitSpec, load_environment, p
 
 CERT_RENEWER_TIMEOUT_S = 1800.0
 DNS_SYNC_TIMEOUT_S = 300.0
+MAX_LOG_BYTES = 16 * 1024 * 1024
 MAX_ZONE_PAGES = 20
 STATUS_NOT_PROVEN = "not-proven"
 STATUS_OK = "ok"
@@ -96,14 +98,28 @@ def challenge_logged(log_dir: Path, domain: str) -> bool:
     if not log_dir.is_dir():
         return False
     for path in sorted(log_dir.iterdir()):
-        if not path.is_file():
-            continue
-        try:
-            if pattern.search(path.read_text(encoding="utf-8", errors="replace")):
-                return True
-        except OSError:
-            continue
+        text = _read_log(path)
+        if text is not None and pattern.search(text):
+            return True
     return False
+
+
+def _read_log(path: Path) -> str | None:
+    """Up to MAX_LOG_BYTES of a regular file, never through a symlink and never blocking on a pipe or device (the
+    unit's account wrote these files, so it chooses what they are)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read(MAX_LOG_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def verify_unit(
@@ -376,7 +392,7 @@ def _verify_certbot(
                 continue
             if proc.returncode != 0:
                 add("dns-01", domain, STATUS_FAIL, f"cert-renewer --dry-run exited {proc.returncode}")
-            elif challenge_logged(scratch / "logs" / "certbot", domain):
+            elif _logged_as(account, scratch / "logs" / "certbot", domain):
                 add("dns-01", domain, STATUS_OK, "a dns-01 challenge ran in this run")
             else:
                 add("dns-01", domain, STATUS_NOT_PROVEN, "clean exit but no dns-01 challenge line for this name")
@@ -385,6 +401,11 @@ def _verify_certbot(
         finally:
             if scratch is not None and not keep_scratch:
                 shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _logged_as(account: Account, log_dir: Path, domain: str) -> bool:
+    with as_account(account):
+        return challenge_logged(log_dir, domain)
 
 
 def _verify_dns_sync(
