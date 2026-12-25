@@ -77,9 +77,8 @@ def parse_env_file(text: str) -> dict[str, str]:
     double quotes the backslash goes only before a quote, backslash, backtick or `$`), an unquoted backslash escaping
     the next character, a line that ends in a backslash continuing."""
     values: dict[str, str] = {}
-    for raw in text.replace("\\\n", "").splitlines():
-        line = raw.strip()
-        if not line or line[0] in "#;" or "=" not in line:
+    for line in logical_lines(text):
+        if "=" not in line:
             continue
         key, _, value = line.partition("=")
         value = value.strip()
@@ -93,13 +92,33 @@ def parse_env_file(text: str) -> dict[str, str]:
     return values
 
 
+def logical_lines(text: str, joiner: str = "") -> list[str]:
+    """The settings lines systemd sees: a comment line (`#` or `;`) is dropped even in the middle of a continued
+    setting and never continues, then a line that ends in a backslash is joined to the next with `joiner`."""
+    lines: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line[:1] in ("#", ";"):
+            continue
+        if line.endswith("\\"):
+            pending += line[:-1] + joiner
+            continue
+        line = pending + line
+        pending = ""
+        if line:
+            lines.append(line)
+    if pending.strip():
+        lines.append(pending.strip())
+    return lines
+
+
 def parse_unit(name: str, text: str) -> UnitSpec:
     """Read the settings a mirror needs out of `systemctl cat` output (the unit file and its drop-ins, in order; an
     empty assignment resets a list, as in systemd; a line that ends in a backslash continues)."""
     spec = UnitSpec(name=name)
-    for raw in text.replace("\\\n", " ").splitlines():
-        line = raw.strip()
-        if not line or line[0] in "#;[" or "=" not in line:
+    for line in logical_lines(text, joiner=" "):
+        if line[0] == "[" or "=" not in line:
             continue
         key, _, value = line.partition("=")
         _apply(spec, key.strip(), value.strip())  # systemd allows spaces around the =

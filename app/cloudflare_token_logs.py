@@ -9,7 +9,7 @@ import re
 import stat
 from pathlib import Path
 
-MAX_LOG_BYTES = 16 * 1024**2
+MAX_LOG_BYTES = 16 << 20  # 16 MiB
 
 
 def challenge_logged(log_dir: Path, domain: str) -> bool:

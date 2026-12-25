@@ -275,3 +275,30 @@ def test_unreadable_credentials_file_is_a_failed_check_and_conf_dir_defaults_to_
     ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
     run = next(c for c in runner.calls if "/usr/bin/env" in c)
     assert any(a.startswith('--property=ReadWritePaths="-/home/o/conf/home-warden" "-') for a in run)
+
+
+def test_comment_lines_neither_continue_nor_swallow_the_next_setting() -> None:
+    text = "[Service]\n# note \\\nEnvironmentFile=/x.env\nEnvironment=A=1 \\\n# inside\n  B=2\nUser=u\n"
+    spec = ctu.parse_unit("u", text)
+    assert spec.env_files == ["/x.env"]
+    assert spec.environment == {"A": "1", "B": "2"}
+    assert spec.user == "u"
+
+
+def _pages(pages: list[list[dict[str, str]]], total: int | None = None) -> ctv.CfGet:
+    def get(url: str, headers: dict[str, str]) -> dict:
+        page = int(url.rsplit("page=", 1)[1])
+        return {
+            "result": pages[min(page, len(pages)) - 1],
+            "result_info": {"total_pages": total if total is not None else len(pages)},
+        }
+
+    return get
+
+
+def test_zone_listing_reads_every_page_and_gives_up_after_the_page_limit() -> None:
+    pages = [[{"name": "a.example.com", "id": "1"}], [{"name": "b.example.com", "id": "2"}]]
+    zones = ctv._list_zones({}, _pages(pages))  # pyright: ignore[reportPrivateUsage]
+    assert zones == {"a.example.com": "1", "b.example.com": "2"}
+    with pytest.raises(RuntimeError, match="more than"):
+        ctv._list_zones({}, _pages(pages, total=ctv.MAX_ZONE_PAGES + 1))  # pyright: ignore[reportPrivateUsage]

@@ -56,7 +56,7 @@ from app.cloudflare_token_run import (  # noqa: F401  (ENV_ALLOWED is part of th
 )
 from app.cloudflare_token_run import ids as _ids
 from app.cloudflare_token_run import systemd_run_prefix as _systemd_run_prefix
-from app.cloudflare_token_unit import STATUS_FAIL, UnitSpec, load_environment, parse_unit
+from app.cloudflare_token_unit import STATUS_FAIL, UnitSpec, load_environment, logical_lines, parse_unit
 
 CERT_RENEWER_TIMEOUT_S = 1800.0
 DNS_SYNC_TIMEOUT_S = 300.0
@@ -222,8 +222,7 @@ def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], No
         why = "changed on disk since the last daemon-reload" if answer == "yes" else "could not be established"
         add("unit", unit, STATUS_FAIL, f"whether the running manager matches the unit files {why} (NeedDaemonReload)")
         return None
-    lines = [ln.strip() for ln in cat.stdout.splitlines() if ln.strip() and ln.strip()[0] not in "#;"]
-    text = "\n".join(lines)
+    text = "\n".join(logical_lines(cat.stdout, joiner=" "))
     if "%" in text.replace("%%", ""):
         add("unit", unit, STATUS_FAIL, "the unit uses systemd specifiers (%x), which this check does not expand")
         return None
