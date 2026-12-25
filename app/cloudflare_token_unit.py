@@ -33,6 +33,22 @@ def effective_environment(spec: UnitSpec, env_file_values: dict[str, str]) -> di
     return merged
 
 
+def _read_env_file(path: Path, optional: bool, values: dict[str, str], add: Add) -> bool:
+    """Merge one environment file into `values`; False after reporting a file that cannot be read. An optional file
+    that is not there is skipped, but one that exists and cannot be parsed the way systemd does fails the check."""
+    try:
+        values.update(parse_env_file(path.read_text(encoding="utf-8")))
+    except OSError as exc:
+        if optional:
+            return True
+        add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror or exc}")
+    except ValueError as exc:  # not valid UTF-8, or syntax not mirrored here
+        add("env-file", str(path), STATUS_FAIL, f"cannot be read the way systemd does: {exc}")
+    else:
+        return True
+    return False
+
+
 def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
     """The unit's effective environment, or None after reporting (through `add`) an env file it could not read. A
     required `EnvironmentFile=` pattern that matches nothing fails; `-` makes a file or pattern optional. HOME falls
@@ -47,14 +63,7 @@ def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
             add("env-file", pattern, STATUS_FAIL, "a required EnvironmentFile= pattern matches no file")
             return None
         for path in paths:
-            try:
-                values.update(parse_env_file(path.read_text(encoding="utf-8")))
-            except OSError as exc:
-                if not optional:  # an optional file that is not there is skipped
-                    add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror or exc}")
-                    return None
-            except ValueError as exc:  # the file exists but is not valid UTF-8 or uses syntax not mirrored here
-                add("env-file", str(path), STATUS_FAIL, f"cannot be read the way systemd does: {exc}")
+            if not _read_env_file(path, optional, values, add):
                 return None
     env = effective_environment(spec, values)
     if "HOME" not in env:
