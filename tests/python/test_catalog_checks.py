@@ -866,6 +866,20 @@ def test_check_upstream_reports_an_unusable_health_block(health_server, health: 
     probe.assert_not_called()
 
 
+@pytest.mark.parametrize(("public_paths", "follows"), [(None, True), (["/key"], False)])
+def test_check_upstream_does_not_follow_a_root_redirect_for_a_public_paths_service(
+    public_paths: list[str] | None, follows: bool
+) -> None:
+    service: dict = {"kind": "proxy", "upstream": {"scheme": "http", "host": "127.0.0.1", "port": 1, "path": "/"}}
+    if public_paths:
+        service["public_paths"] = public_paths
+    with patch("socket.create_connection"), patch.object(catalog_checks, "_http_status", return_value=302) as probe:
+        result = check_upstream("svc", service, 2)
+
+    assert probe.call_args.kwargs["follow_redirects"] is follows
+    assert result.status == "ok"
+
+
 def test_check_upstream_ipv6_host_bracketed() -> None:
     service = {"kind": "proxy", "upstream": {"scheme": "http", "host": "::1", "port": 7990, "path": "/"}}
     with (

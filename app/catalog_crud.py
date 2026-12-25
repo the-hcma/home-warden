@@ -21,6 +21,7 @@ from typing import Literal
 
 from app.catalog_checks import health_problem, load_catalog
 from app.catalog_health_settings import certs_live_dir, services_json_path
+from app.catalog_public_paths import nested_prefix_problem, public_path_problem, upstream_problem
 from app.catalog_render import RenderContext, render_catalog
 from app.catalog_runtime import parse_managed_by
 from app.home_warden_config import catalog_with_web_ui_service, config_path, load_config
@@ -306,6 +307,7 @@ def validate_service(service: dict) -> dict:
     _optional_bool(candidate, "gzip")
     _optional_bool(candidate, "websocket")
     _optional_string_list(candidate, "allow_cidrs")
+    _validate_public_paths(candidate, kind, name)
     _optional_object(candidate, "managed_by")
     _validate_managed_by(candidate, f"service {name!r}")
 
@@ -329,6 +331,33 @@ def validate_service(service: dict) -> dict:
         raise CatalogValidationError(f"service {name!r} has unsupported kind {kind!r}")
 
     return candidate
+
+
+def _validate_public_paths(service: dict, kind: str, name: str) -> None:
+    paths = service.get("public_paths")
+    if paths is None:
+        return
+    if kind != "proxy":
+        raise CatalogValidationError(f"service {name!r} field 'public_paths' is only valid for kind 'proxy'")
+    if not isinstance(paths, list) or not paths or not all(isinstance(entry, str) for entry in paths):
+        raise CatalogValidationError(f"service {name!r} field 'public_paths' must be a non-empty list of strings")
+    for path in paths:
+        problem = public_path_problem(path)
+        if problem is not None:
+            raise CatalogValidationError(f"service {name!r} public_paths entry {path!r} {problem}")
+    if len({path.rstrip("/") for path in paths}) != len(paths):
+        raise CatalogValidationError(f"service {name!r} public_paths lists a path twice, with or without its slash")
+    nested = nested_prefix_problem(paths)
+    if nested is not None:
+        raise CatalogValidationError(f"service {name!r} public_paths {nested}")
+    upstream_issue = upstream_problem(service)
+    if upstream_issue is not None:
+        raise CatalogValidationError(f"service {name!r} public_paths needs a plain upstream: {upstream_issue}")
+    upstream = service.get("upstream")
+    if isinstance(upstream, dict) and "path" in upstream and upstream["path"] != "/":
+        raise CatalogValidationError(
+            f"service {name!r} public_paths needs upstream.path '/' (the request path is passed through unchanged)"
+        )
 
 
 def _combine_output(stdout: str, stderr: str) -> str:

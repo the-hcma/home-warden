@@ -71,7 +71,7 @@ def make_cert(domain: str) -> None:
     )
 
 
-for domain in ("ci-proxy.example.com", "ci-static.example.com", "ci-mtls.example.com", "warden.example.com"):
+for domain in ("ci-proxy.example.com", "ci-static.example.com", "ci-mtls.example.com", "ci-public.example.com", "warden.example.com"):
     make_cert(domain)
 
 ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -112,6 +112,14 @@ cat >"${fixture_json}" <<EOF
       "websocket": true,
       "forward_host_header": true,
       "allow_cidrs": ["10.0.0.0/24"]
+    },
+    {
+      "name": "ci-public",
+      "server_name": "ci-public.example.com",
+      "kind": "proxy",
+      "upstream": {"scheme": "http", "host": "127.0.0.1", "port": 8082, "path": "/"},
+      "websocket": true,
+      "public_paths": ["/ts2021", "/key", "/derp/"]
     },
     {
       "name": "ci-static",

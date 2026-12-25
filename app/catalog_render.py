@@ -46,6 +46,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.catalog_public_paths import public_path_locations
 from app.catalog_report_vhost import WARDENETTE_PROXY_TOKEN_INCLUDE, forwards_report_token, report_sni_pattern
 
 DEFAULT_CLIENT_MAX_BODY_SIZE = "10m"
@@ -218,7 +219,9 @@ def _build_server_block(service: dict, ctx: RenderContext, *, index: int, is_def
     # location); proxy's content is a single `location / { proxy_pass ...; }`.
     # Only the latter needs an explicit wrapping location.
     kind = service.get("kind")
-    if kind == "static":
+    if service.get("public_paths") is not None:  # checked first: public_path_locations refuses any non-proxy kind
+        content_directives = public_path_locations(service, ctx, _directive, _proxy_location_directives)
+    elif kind == "static":
         content_directives = _static_location_directives(service)
     elif kind == "proxy":
         content_directives = [_directive("location", args=["/"], block=_proxy_location_directives(service, ctx))]
@@ -388,7 +391,7 @@ def _escape_map_pattern(value: str) -> str:
     return "".join(out)
 
 
-def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
+def _proxy_location_directives(service: dict, ctx: RenderContext, *, pass_uri: bool = True) -> list[dict]:
     del ctx  # unused for now; kept for a consistent per-kind signature
     directives: list[dict] = []
     if service.get("forward_client_cert") is True:
@@ -400,7 +403,8 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
                 block=[_directive("return", args=["421"])],
             )
         )
-    directives.append(_directive("proxy_pass", args=[_upstream_url(service["upstream"])]))
+    url = _upstream_url(service["upstream"])
+    directives.append(_directive("proxy_pass", args=[url if pass_uri else url.removesuffix("/")]))
 
     if service.get("forward_host_header"):
         directives.append(_directive("proxy_set_header", args=["Host", "$host"]))
@@ -442,6 +446,8 @@ def _proxy_location_directives(service: dict, ctx: RenderContext) -> list[dict]:
                 _directive("proxy_buffering", args=["off"]),
             ]
         )
+        if not pass_uri:  # a long-lived upgraded connection idles longer than nginx's 60 s default
+            directives.append(_directive("proxy_read_timeout", args=["1h"]))
     return directives
 
 
