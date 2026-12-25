@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from app import cloudflare_token_unit as ctu
 from app import cloudflare_token_verify as ctv
 
 FAKE_TOKEN = "fake-token-not-a-secret-0123456789abcdef"  # obvious fake, never a real credential
@@ -79,16 +80,16 @@ def _status(results: list[ctv.Result], check: str, subject: str) -> str:
 
 def test_parse_unit_reads_environment_and_resets() -> None:
     text = '[Service]\nEnvironment=A=1 B=2\nEnvironment=\nEnvironment="C=x y"\nEnvironmentFile=-/e\nUser=u\n'
-    spec = ctv.parse_unit("u.service", text)
+    spec = ctu.parse_unit("u.service", text)
     assert spec.environment == {"C": "x y"}
     assert spec.env_files == ["-/e"]
     assert spec.user == "u"
 
 
 def test_env_file_wins_and_is_not_shell_evaluated() -> None:
-    spec = ctv.UnitSpec("u", environment={"A": "unit", "B": "unit"})
-    values = ctv.parse_env_file("# c\nA='from file'\nB=$HOME;x\n")
-    assert ctv.effective_environment(spec, values) == {"A": "from file", "B": "$HOME;x"}
+    spec = ctu.UnitSpec("u", environment={"A": "unit", "B": "unit"})
+    values = ctu.parse_env_file("# c\nA='from file'\nB=$HOME;x\n")
+    assert ctu.effective_environment(spec, values) == {"A": "from file", "B": "$HOME;x"}
 
 
 def test_challenge_logged_needs_the_exact_name(tmp_path: Path) -> None:
@@ -177,8 +178,7 @@ def test_heal_unit_adds_catalog_names_and_dns_sync(work: Path, tmp_path: Path) -
         "heal.service",
         runner=runner,
         cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
-        catalog_path=catalog,
-        dns_target="203.0.113.10",
+        options=ctv.VerifyOptions(catalog_path=catalog, dns_target="203.0.113.10"),
     )
     assert _status(results, "dns-01", "app.example.com") == ctv.STATUS_OK
     assert _status(results, "dns-sync", "target") == ctv.STATUS_OK
@@ -250,16 +250,16 @@ def test_required_env_pattern_matching_nothing_fails(work: Path) -> None:
 
 
 def test_continued_unit_lines_and_env_file_escapes(work: Path) -> None:
-    spec = ctv.parse_unit("u", "[Service]\nEnvironment=A=1 \\\n  B=2\n")
+    spec = ctu.parse_unit("u", "[Service]\nEnvironment=A=1 \\\n  B=2\n")
     assert spec.environment == {"A": "1", "B": "2"}
-    assert ctv.parse_env_file("P=/etc/home\\ warden/x.ini\nQ='a\\b'\n") == {"P": "/etc/home warden/x.ini", "Q": "a\\b"}
+    assert ctu.parse_env_file("P=/etc/home\\ warden/x.ini\nQ='a\\b'\n") == {"P": "/etc/home warden/x.ini", "Q": "a\\b"}
 
 
 def test_home_defaults_to_the_accounts_home(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class Entry:
         pw_dir = "/home/owner"
 
-    monkeypatch.setattr(ctv.pwd, "getpwnam", lambda name: Entry())
+    monkeypatch.setattr(ctu.pwd, "getpwnam", lambda name: Entry())
     runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
     ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
     assert "--setenv=HOME=/home/owner" in runner.calls[-1]

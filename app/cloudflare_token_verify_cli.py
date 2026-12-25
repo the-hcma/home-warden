@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
+import subprocess  # nosec B404 -- fixed argv from this tool, never a shell
 import sys
 from pathlib import Path
 
 from app.catalog_health_settings import timeout_seconds
-from app.cloudflare_token_verify import STATUS_OK, verify_units
+from app.cloudflare_token_verify import STATUS_OK, VerifyOptions, verify_units
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -39,15 +39,14 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    results = verify_units(
-        args.unit,
-        runner=_run,
-        extra_domains=args.extra_domain,
+    options = VerifyOptions(
         catalog_path=args.catalog,
-        dns_target=args.dns_target,
         dns_declared=args.dns_declared,
+        dns_target=args.dns_target,
+        extra_domains=tuple(args.extra_domain),
         timeout=args.timeout,
     )
+    results = verify_units(args.unit, runner=_run, options=options)
     for result in results:
         print(result.format())
     return 0 if results and all(r.status == STATUS_OK for r in results) else 1
@@ -55,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)  # nosec B603
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(argv, 124, "", "timed out")
     except OSError as exc:

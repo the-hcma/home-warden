@@ -1,0 +1,129 @@
+"""What a systemd unit would run with, read the way systemd reads it (#317): `systemctl cat` text plus the unit's
+`EnvironmentFile=`s. Nothing is evaluated by a shell, because a shell reads quotes, `$` and `;` differently."""
+
+from __future__ import annotations
+
+import glob
+import pwd
+import re
+import shlex
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+Add = Callable[[str, str, str, str], None]
+STATUS_FAIL = "fail"
+
+
+@dataclass
+class UnitSpec:
+    name: str
+    user: str = ""
+    group: str = ""
+    working_directory: str = ""
+    environment: dict[str, str] = field(default_factory=dict)
+    env_files: list[str] = field(default_factory=list)
+    exec_start: list[str] = field(default_factory=list)
+
+
+def effective_environment(spec: UnitSpec, env_file_values: dict[str, str]) -> dict[str, str]:
+    """`Environment=` first, then the env files over it: systemd lets `EnvironmentFile=` win."""
+    merged = dict(spec.environment)
+    merged.update(env_file_values)
+    return merged
+
+
+def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
+    """The unit's effective environment, or None after reporting (through `add`) an env file it could not read. A
+    required `EnvironmentFile=` pattern that matches nothing fails; `-` makes a file or pattern optional. HOME falls
+    back to the account's home, which is what systemd supplies for `User=`."""
+    values: dict[str, str] = {}
+    for env_file in spec.env_files:
+        optional = env_file.startswith("-")
+        pattern = env_file.removeprefix("-")
+        # systemd expands wildcards in EnvironmentFile= (sorted); a pattern that matches nothing is skipped.
+        paths = [Path(m) for m in sorted(glob.glob(pattern))] if glob.has_magic(pattern) else [Path(pattern)]
+        if not paths and not optional:
+            add("env-file", pattern, STATUS_FAIL, "a required EnvironmentFile= pattern matches no file")
+            return None
+        for path in paths:
+            try:
+                values.update(parse_env_file(path.read_text(encoding="utf-8")))
+            except OSError as exc:
+                if not optional:
+                    add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror}")
+                    return None
+    env = effective_environment(spec, values)
+    if not env.get("HOME"):
+        try:
+            env["HOME"] = pwd.getpwnam(spec.user).pw_dir
+        except KeyError:
+            pass
+    return env
+
+
+def parse_env_file(text: str) -> dict[str, str]:
+    """A systemd EnvironmentFile: `KEY=value` lines, `#` and `;` comments, one matching pair of quotes stripped, an
+    unquoted backslash escaping the next character, a line that ends in a backslash continuing."""
+    values: dict[str, str] = {}
+    for raw in text.replace("\\\n", "").splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        else:
+            value = re.sub(r"\\(.)", r"\1", value)
+        values[key.strip()] = value
+    return values
+
+
+def parse_unit(name: str, text: str) -> UnitSpec:
+    """Read the settings a mirror needs out of `systemctl cat` output (the unit file and its drop-ins, in order; an
+    empty assignment resets a list, as in systemd; a line that ends in a backslash continues)."""
+    spec = UnitSpec(name=name)
+    for raw in text.replace("\\\n", " ").splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;[" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        _apply(spec, key, value.strip())
+    return spec
+
+
+def _apply(spec: UnitSpec, key: str, value: str) -> None:
+    if key == "User":
+        spec.user = value
+    elif key == "Group":
+        spec.group = value
+    elif key == "WorkingDirectory":
+        spec.working_directory = value.removeprefix("-")
+    elif key == "Environment":
+        _apply_environment(spec, value)
+    elif key == "EnvironmentFile":
+        _apply_list(spec.env_files, value)
+    elif key == "ExecStart":
+        _apply_list(spec.exec_start, value)
+
+
+def _apply_environment(spec: UnitSpec, value: str) -> None:
+    if not value:
+        spec.environment.clear()
+        return
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return
+    for word in words:
+        name, sep, setting = word.partition("=")
+        if sep:
+            spec.environment[name] = setting
+
+
+def _apply_list(target: list[str], value: str) -> None:
+    if value:
+        target.append(value)
+    else:
+        target.clear()

@@ -28,18 +28,17 @@ retries beyond `_cf_request`'s bounded ones for reads. Needs root (systemd-run),
 
 from __future__ import annotations
 
-import glob
 import grp
 import os
 import pwd
 import re
-import shlex
 import shutil
-import subprocess
+import subprocess  # nosec B404 -- only the type of the injected runner is used here
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.catalog_checks import (
     CF_API_BASE,
@@ -48,6 +47,7 @@ from app.catalog_checks import (
     load_catalog,
     parse_cloudflare_credentials,
 )
+from app.cloudflare_token_unit import STATUS_FAIL, UnitSpec, load_environment, parse_unit
 
 CERT_RENEWER_TIMEOUT_S = 1800.0
 DNS_SYNC_TIMEOUT_S = 300.0
@@ -78,12 +78,11 @@ ENV_ALLOWED = frozenset(
     }
 )
 MAX_ZONE_PAGES = 20
-STATUS_FAIL = "fail"
 STATUS_NOT_PROVEN = "not-proven"
 STATUS_OK = "ok"
 
 Runner = Callable[[list[str], float], "subprocess.CompletedProcess[str]"]
-CfGet = Callable[[str, dict[str, str]], dict]
+CfGet = Callable[[str, dict[str, str]], dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -99,15 +98,13 @@ class Result:
         return f"RESULT unit={self.unit} check={self.check} subject={self.subject} status={self.status} detail={detail}"
 
 
-@dataclass
-class UnitSpec:
-    name: str
-    user: str = ""
-    group: str = ""
-    working_directory: str = ""
-    environment: dict[str, str] = field(default_factory=dict)
-    env_files: list[str] = field(default_factory=list)
-    exec_start: list[str] = field(default_factory=list)
+@dataclass(frozen=True)
+class VerifyOptions:
+    catalog_path: Path | None = None
+    dns_declared: str = ""
+    dns_target: str = ""
+    extra_domains: tuple[str, ...] = ()
+    timeout: float = 5.0
 
 
 def challenge_logged(log_dir: Path, domain: str) -> bool:
@@ -128,167 +125,55 @@ def challenge_logged(log_dir: Path, domain: str) -> bool:
     return False
 
 
-def effective_environment(spec: UnitSpec, env_file_values: dict[str, str]) -> dict[str, str]:
-    """`Environment=` first, then the env files over it: systemd lets `EnvironmentFile=` win."""
-    merged = dict(spec.environment)
-    merged.update(env_file_values)
-    return merged
-
-
-def parse_env_file(text: str) -> dict[str, str]:
-    """A systemd EnvironmentFile: `KEY=value` lines, `#` and `;` comments, one matching pair of quotes stripped. Never
-    shell-evaluated, because a shell reads quotes, `$` and `;` differently."""
-    values: dict[str, str] = {}
-    for raw in text.replace("\\\n", "").splitlines():  # systemd joins a line that ends in a backslash
-        line = raw.strip()
-        if not line or line[0] in "#;" or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        else:
-            value = re.sub(r"\\(.)", r"\1", value)  # unquoted: a backslash escapes the next character
-        values[key.strip()] = value
-    return values
-
-
-def parse_unit(name: str, text: str) -> UnitSpec:
-    """Read the settings a mirror needs out of `systemctl cat` output (the unit file and its drop-ins, in order; an
-    empty assignment resets a list, as in systemd)."""
-    spec = UnitSpec(name=name)
-    for raw in text.replace("\\\n", " ").splitlines():  # a line that ends in a backslash continues
-        line = raw.strip()
-        if not line or line[0] in "#;[" or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        value = value.strip()
-        if key == "User":
-            spec.user = value
-        elif key == "Group":
-            spec.group = value
-        elif key == "WorkingDirectory":
-            spec.working_directory = value.removeprefix("-")
-        elif key == "Environment":
-            if not value:
-                spec.environment.clear()
-                continue
-            try:
-                words = shlex.split(value)
-            except ValueError:
-                continue
-            for word in words:
-                if "=" in word:
-                    k, _, v = word.partition("=")
-                    spec.environment[k] = v
-        elif key == "EnvironmentFile":
-            if not value:
-                spec.env_files.clear()
-            else:
-                spec.env_files.append(value)
-        elif key == "ExecStart":
-            if not value:
-                spec.exec_start.clear()
-            else:
-                spec.exec_start.append(value)
-    return spec
-
-
 def verify_unit(
     unit: str,
     *,
     runner: Runner,
     cf_get: CfGet | None = None,
-    extra_domains: list[str] | None = None,
-    catalog_path: Path | None = None,
-    dns_target: str = "",
-    dns_declared: str = "",
-    timeout: float = 5.0,
+    options: VerifyOptions | None = None,
 ) -> list[Result]:
     """Every check for one unit; see the module docstring. `runner` runs a command with a timeout (systemctl,
     systemd-run); `cf_get(url, headers)` reads Cloudflare."""
+    opts = options or VerifyOptions()
     results: list[Result] = []
 
     def add(check: str, subject: str, status: str, detail: str = "") -> None:
         results.append(Result(unit, check, subject, status, detail))
 
-    def get(url: str, headers: dict[str, str]) -> dict:
+    def get(url: str, headers: dict[str, str]) -> dict[str, Any]:
         if cf_get is not None:
             return cf_get(url, headers)
-        return _cf_request(url, headers, timeout, 3)
+        return _cf_request(url, headers, opts.timeout, 3)
 
-    cat = runner(["systemctl", "cat", unit], 30.0)
-    if cat.returncode != 0:
-        add("unit", unit, STATUS_FAIL, f"systemctl cat exited {cat.returncode}")
+    spec = _read_unit(unit, runner, add)
+    if spec is None:
         return results
-    spec = parse_unit(unit, cat.stdout)
-    if not spec.user or not spec.working_directory:
-        add("unit", unit, STATUS_FAIL, "the unit needs User= and WorkingDirectory= to be mirrored")
+    env = load_environment(spec, add)
+    if env is None:
         return results
-
-    env_values: dict[str, str] = {}
-    for env_file in spec.env_files:
-        optional = env_file.startswith("-")
-        pattern = env_file.removeprefix("-")
-        # systemd expands wildcards in EnvironmentFile= (sorted); a pattern that matches nothing is skipped.
-        paths = [Path(m) for m in sorted(glob.glob(pattern))] if glob.has_magic(pattern) else [Path(pattern)]
-        if not paths and not optional:
-            add("env-file", pattern, STATUS_FAIL, "a required EnvironmentFile= pattern matches no file")
-            return results
-        for path in paths:
-            try:
-                env_values.update(parse_env_file(path.read_text(encoding="utf-8")))
-            except OSError as exc:
-                if not optional:
-                    add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror}")
-                    return results
-    env = effective_environment(spec, env_values)
-    if not env.get("HOME"):
-        try:
-            env["HOME"] = pwd.getpwnam(spec.user).pw_dir  # what systemd supplies for User= when HOME is not set
-        except KeyError:
-            pass
-
     working_dir = Path(spec.working_directory)
-    credentials = Path(env.get("CLOUDFLARE_CREDENTIALS") or "conf/cloudflare.ini")
-    if not credentials.is_absolute():
-        credentials = working_dir / credentials
-    try:
-        kind = cloudflare_credential_kind(credentials)
-    except ValueError as exc:
-        add("credentials", str(credentials), STATUS_FAIL, str(exc))
-        return results
-    if kind != "token":
-        detail = "file is missing" if kind is None else f"file holds {kind}, not a scoped token alone"
-        add("credentials", str(credentials), STATUS_FAIL, detail)
-        return results
-    add("credentials", str(credentials), STATUS_OK, "a scoped token alone")
-
-    headers = parse_cloudflare_credentials(credentials)
+    headers = _token_headers(env, working_dir, add)
     if headers is None:
-        add("credentials", str(credentials), STATUS_FAIL, "file is missing")
         return results
 
     zone_names = _verify_zones(unit, headers, get, add)
-
-    domains = _unit_domains(spec, env, working_dir, extra_domains or [], catalog_path, add)
+    domains = _unit_domains(spec, env, working_dir, opts, add)
     for domain in domains:
         if _zone_for(domain, zone_names) is None:
             add("zone", domain, STATUS_FAIL, "no zone the token can see contains this name")
-
     if domains:
         _verify_certbot(unit, spec, env, working_dir, domains, runner, add)
     else:
         add("dns-01", unit, STATUS_NOT_PROVEN, "no domains to check")
-    if dns_target or dns_declared:
-        _verify_dns_sync(unit, spec, env, working_dir, dns_target, dns_declared, runner, add)
+    if opts.dns_target or opts.dns_declared:
+        _verify_dns_sync(unit, spec, env, working_dir, opts, runner, add)
     return results
 
 
-def verify_units(units: list[str], **kwargs) -> list[Result]:
+def verify_units(units: list[str], *, runner: Runner, options: VerifyOptions | None = None) -> list[Result]:
     out: list[Result] = []
     for unit in units:
-        out.extend(verify_unit(unit, **kwargs))
+        out.extend(verify_unit(unit, runner=runner, options=options))
     return out
 
 
@@ -327,6 +212,18 @@ def _ids(spec: UnitSpec) -> tuple[int, int]:
     return uid, gid
 
 
+def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], None]) -> UnitSpec | None:
+    cat = runner(["systemctl", "cat", unit], 30.0)
+    if cat.returncode != 0:
+        add("unit", unit, STATUS_FAIL, f"systemctl cat exited {cat.returncode}")
+        return None
+    spec = parse_unit(unit, cat.stdout)
+    if not spec.user or not spec.working_directory:
+        add("unit", unit, STATUS_FAIL, "the unit needs User= and WorkingDirectory= to be mirrored")
+        return None
+    return spec
+
+
 def _systemd_run_prefix(spec: UnitSpec, env: dict[str, str], working_dir: Path, uid: int, gid: int) -> list[str]:
     prefix = [
         "systemd-run",
@@ -345,47 +242,78 @@ def _systemd_run_prefix(spec: UnitSpec, env: dict[str, str], working_dir: Path, 
     return prefix
 
 
+def _token_headers(
+    env: dict[str, str], working_dir: Path, add: Callable[[str, str, str, str], None]
+) -> dict[str, str] | None:
+    """The auth headers of the credentials file the unit would use, only when it holds a scoped token alone."""
+    credentials = Path(env.get("CLOUDFLARE_CREDENTIALS") or "conf/cloudflare.ini")
+    if not credentials.is_absolute():
+        credentials = working_dir / credentials
+    try:
+        kind = cloudflare_credential_kind(credentials)
+    except ValueError as exc:
+        add("credentials", str(credentials), STATUS_FAIL, str(exc))
+        return None
+    if kind != "token":
+        detail = "file is missing" if kind is None else f"file holds {kind}, not a scoped token alone"
+        add("credentials", str(credentials), STATUS_FAIL, detail)
+        return None
+    add("credentials", str(credentials), STATUS_OK, "a scoped token alone")
+    return parse_cloudflare_credentials(credentials)
+
+
+def _catalog_names(catalog: Path, add: Callable[[str, str, str, str], None]) -> list[str]:
+    try:
+        services = load_catalog(catalog).get("services", [])
+    except (OSError, ValueError) as exc:
+        add("domains", str(catalog), STATUS_FAIL, f"catalog unreadable: {exc}")
+        return []
+    names = [service.get("server_name") for service in services]
+    return [name for name in names if isinstance(name, str) and name]
+
+
+def _catalog_to_read(spec: UnitSpec, env: dict[str, str], working_dir: Path, opts: VerifyOptions) -> Path | None:
+    """The catalog whose names `catalog-heal` works on: `--catalog`, else (for a catalog-heal unit) its
+    SERVICES_JSON_PATH (relative to the unit's WorkingDirectory=) or its default under the unit's HOME. A default
+    that does not exist means no catalog, not a failure."""
+    if opts.catalog_path is not None:
+        return opts.catalog_path
+    if not any("catalog-heal" in line for line in spec.exec_start):
+        return None
+    configured = env.get("SERVICES_JSON_PATH")
+    if configured:
+        path = Path(configured)
+        return path if path.is_absolute() else working_dir / path
+    home = env.get("HOME")
+    default = Path(home) / ".config" / "home-warden" / "services.json" if home else None
+    return default if default is not None and default.is_file() else None
+
+
+def _domains_file_names(env: dict[str, str], working_dir: Path, add: Callable[[str, str, str, str], None]) -> list[str]:
+    path = Path(env.get("CERTBOT_DOMAINS_FILE") or "conf/certbot-domains")
+    if not path.is_absolute():
+        path = working_dir / path
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        add("domains", str(path), STATUS_FAIL, f"unreadable: {exc.strerror}")
+        return []
+    stripped = (line.split("#", 1)[0].strip() for line in lines)
+    return [line for line in stripped if line]
+
+
 def _unit_domains(
     spec: UnitSpec,
     env: dict[str, str],
     working_dir: Path,
-    extra: list[str],
-    catalog_path: Path | None,
+    opts: VerifyOptions,
     add: Callable[[str, str, str, str], None],
 ) -> list[str]:
-    domains: list[str] = []
-    domains_file = Path(env.get("CERTBOT_DOMAINS_FILE") or "conf/certbot-domains")
-    if not domains_file.is_absolute():
-        domains_file = working_dir / domains_file
-    try:
-        for raw in domains_file.read_text(encoding="utf-8").splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if line:
-                domains.append(line)
-    except OSError as exc:
-        add("domains", str(domains_file), STATUS_FAIL, f"unreadable: {exc.strerror}")
-    heals = any("catalog-heal" in line for line in spec.exec_start)
-    catalog = catalog_path
-    if catalog is None and heals:
-        # catalog-heal's own default is ~/.config/home-warden/services.json (HOME from the unit); a relative value
-        # resolves from the unit's WorkingDirectory=. A default that does not exist means no catalog, not a failure.
-        configured = env.get("SERVICES_JSON_PATH")
-        if configured:
-            catalog = Path(configured)
-            if not catalog.is_absolute():
-                catalog = working_dir / catalog
-        else:
-            default = Path(env.get("HOME", "")) / ".config" / "home-warden" / "services.json"
-            catalog = default if env.get("HOME") and default.is_file() else None
+    domains = _domains_file_names(env, working_dir, add)
+    catalog = _catalog_to_read(spec, env, working_dir, opts)
     if catalog is not None:
-        try:
-            for service in load_catalog(catalog).get("services", []):
-                name = service.get("server_name")
-                if isinstance(name, str) and name:
-                    domains.append(name)
-        except (OSError, ValueError) as exc:
-            add("domains", str(catalog), STATUS_FAIL, f"catalog unreadable: {exc}")
-    domains.extend(extra)
+        domains.extend(_catalog_names(catalog, add))
+    domains.extend(opts.extra_domains)
     return list(dict.fromkeys(domains))
 
 
@@ -410,7 +338,7 @@ def _verify_certbot(
         try:
             os.chown(scratch, uid, gid)
             domains_file = scratch / "certbot-domains"
-            domains_file.write_text("\n".join(domains) + "\n", encoding="utf-8")
+            _write_new(domains_file, "\n".join(domains) + "\n")
             os.chown(domains_file, uid, gid)
             command = _certbot_command(spec, env, working_dir, scratch, domains_file, uid, gid, domain)
             proc = runner(command, CERT_RENEWER_TIMEOUT_S)
@@ -431,8 +359,7 @@ def _verify_dns_sync(
     spec: UnitSpec,
     env: dict[str, str],
     working_dir: Path,
-    target: str,
-    declared: str,
+    opts: VerifyOptions,
     runner: Runner,
     add: Callable[[str, str, str, str], None],
 ) -> None:
@@ -441,7 +368,9 @@ def _verify_dns_sync(
     except KeyError as exc:
         add("dns-sync", unit, STATUS_FAIL, f"unknown account or group {exc}")
         return
-    mode = ["--declared", declared, "--require-committed"] if declared else ["--target", target]
+    mode = (
+        ["--declared", opts.dns_declared, "--require-committed"] if opts.dns_declared else ["--target", opts.dns_target]
+    )
     command = [
         *_systemd_run_prefix(spec, env, working_dir, uid, gid),
         str(working_dir / "scripts" / "dns-sync"),
@@ -449,7 +378,7 @@ def _verify_dns_sync(
         *mode,
     ]
     proc = runner(command, DNS_SYNC_TIMEOUT_S)
-    subject = "declared" if declared else "target"
+    subject = "declared" if opts.dns_declared else "target"
     if proc.returncode == 0:
         add("dns-sync", subject, STATUS_OK, "dns-sync --dry-run passed")
     else:
@@ -463,27 +392,19 @@ def _verify_zones(
     add: Callable[[str, str, str, str], None],
 ) -> list[str]:
     try:
-        verified = get(f"{CF_API_BASE}/user/tokens/verify", headers)
+        status = (get(f"{CF_API_BASE}/user/tokens/verify", headers).get("result") or {}).get("status")
     except Exception as exc:  # noqa: BLE001  # any transport or HTTP failure is a failed check, never a crash
         add("token", unit, STATUS_FAIL, f"token verify failed: {_describe(exc)}")
         return []
-    status = (verified.get("result") or {}).get("status")
     if status != "active":
         add("token", unit, STATUS_FAIL, f"token status is {status!r}")
         return []
     add("token", unit, STATUS_OK, "token is active")
-
-    zones: dict[str, str] = {}
-    for page in range(1, MAX_ZONE_PAGES + 1):
-        try:
-            data = get(f"{CF_API_BASE}/zones?per_page=50&page={page}", headers)
-        except Exception as exc:  # noqa: BLE001  # as above
-            add("zones", unit, STATUS_FAIL, f"zone list failed: {_describe(exc)}")
-            return list(zones)
-        for zone in data.get("result") or []:
-            zones[zone["name"]] = zone["id"]
-        if page >= int((data.get("result_info") or {}).get("total_pages") or 1):
-            break
+    try:
+        zones = _list_zones(headers, get)
+    except Exception as exc:  # noqa: BLE001  # as above
+        add("zones", unit, STATUS_FAIL, f"zone list failed: {_describe(exc)}")
+        return []
     if not zones:
         add("zones", unit, STATUS_FAIL, "the token sees no zone (Zone:Zone:Read on the zones in use is missing)")
         return []
@@ -495,6 +416,25 @@ def _verify_zones(
         else:
             add("dns-read", name, STATUS_OK, "zone and DNS records readable")
     return sorted(zones)
+
+
+def _list_zones(headers: dict[str, str], get: CfGet) -> dict[str, str]:
+    """Every zone the token sees, name -> id, across all pages; more pages than MAX_ZONE_PAGES is an error."""
+    zones: dict[str, str] = {}
+    for page in range(1, MAX_ZONE_PAGES + 1):
+        data = get(f"{CF_API_BASE}/zones?per_page=50&page={page}", headers)
+        for zone in data.get("result") or []:
+            zones[zone["name"]] = zone["id"]
+        if page >= int((data.get("result_info") or {}).get("total_pages") or 1):
+            return zones
+    raise RuntimeError(f"more than {MAX_ZONE_PAGES} pages of zones")
+
+
+def _write_new(path: Path, text: str) -> None:
+    """Create `path` (mode 0600, never an existing file) with `text`."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
 
 def _zone_for(domain: str, zone_names: list[str]) -> str | None:
