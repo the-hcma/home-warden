@@ -51,7 +51,7 @@ class FakeRunner:
         return subprocess.CompletedProcess(argv, self.exit_code, "", "")
 
 
-def _cf_get(zones: dict[str, str], *, status: str = "active"):
+def _cf_get(zones: dict[str, str], *, status: str = "active") -> ctv.CfGet:
     def get(url: str, headers: dict[str, str]) -> dict:
         assert headers["Authorization"] == f"Bearer {FAKE_TOKEN}"
         if url.endswith("/user/tokens/verify"):
@@ -188,3 +188,47 @@ def test_heal_unit_adds_catalog_names_and_dns_sync(work: Path, tmp_path: Path) -
 def test_result_line_is_single_line() -> None:
     line = ctv.Result("u", "c", "s", "ok", "a\nb").format()
     assert "\n" not in line and line.endswith("detail=a b")
+
+
+def test_secret_named_variables_never_reach_the_command_line(work: Path) -> None:
+    (work / "unit.env").write_text("CLOUDFLARE_API_TOKEN=fake-secret\nCERT_PASSWORD=fake-secret2\nHOME_SECRET=x\n")
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert not any("fake-secret" in part or "HOME_SECRET" in part for part in runner.calls[-1])
+
+
+def test_env_file_wildcards_and_continuations(work: Path) -> None:
+    other = work / "other.ini"
+    other.write_text(f"dns_cloudflare_api_token = {FAKE_TOKEN}\n")
+    (work / "conf" / "cloudflare.ini").write_text("dns_cloudflare_email = a@example.com\ndns_cloudflare_api_key = k\n")
+    (work / "a.env").write_text(f"CLOUDFLARE_CREDENTIALS={work}/oth\\\ner.ini\n")
+    unit = _unit_text(work).replace(f"EnvironmentFile=-{work}/unit.env", f"EnvironmentFile=-{work}/*.env")
+    runner = FakeRunner(unit, challenge_for=["www.example.com", "lab.example.org"])
+    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert _status(results, "credentials", str(other)) == ctv.STATUS_OK
+
+
+def test_heal_unit_reads_default_and_relative_catalog(work: Path, tmp_path: Path) -> None:
+    default = tmp_path / "home" / ".config" / "home-warden" / "services.json"
+    default.parent.mkdir(parents=True)
+    default.write_text('{"services": [{"name": "a", "kind": "proxy", "server_name": "app.example.com"}]}')
+    heal = str(work / "scripts/catalog-heal")
+    unit = _unit_text(work, exec_start=heal).replace("Environment=PATH=", f"Environment=HOME={tmp_path / 'home'} PATH=")
+    names = ["www.example.com", "lab.example.org", "app.example.com"]
+    results = ctv.verify_unit(
+        "h.service",
+        runner=FakeRunner(unit, challenge_for=names),
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+    )
+    assert _status(results, "dns-01", "app.example.com") == ctv.STATUS_OK
+
+    (work / "conf" / "services.json").write_text(default.read_text())
+    relative = _unit_text(work, exec_start=heal).replace(
+        "Environment=PATH=", "Environment=SERVICES_JSON_PATH=conf/services.json PATH="
+    )
+    results = ctv.verify_unit(
+        "h.service",
+        runner=FakeRunner(relative, challenge_for=names),
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+    )
+    assert _status(results, "dns-01", "app.example.com") == ctv.STATUS_OK

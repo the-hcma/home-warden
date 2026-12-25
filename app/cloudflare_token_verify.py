@@ -16,10 +16,10 @@ What it does for a unit (read from `systemctl cat`, never sourced through a shel
 - with that token, asks Cloudflare whether the token is active, which zones it sees, and reads the DNS records of each
   (a read per zone, in the unit's own file, not the invoking user's);
 - runs `cert-renewer --dry-run` as a transient *system* unit with the owner's uid and gid, the unit's
-  `WorkingDirectory=` and its environment (only an allowlist of settings, so nothing secret from an env file reaches
-  `ps`), with its own scratch directory, and requires a `dns-01 challenge for <domain>` line in certbot's log for each
-  domain, because a clean exit alone can mean the challenge was skipped (a lineage with no renewal config is skipped,
-  and a staging run may reuse a still-valid authorization);
+  `WorkingDirectory=` and its environment (only an exact allowlist of non-secret settings, so nothing secret from
+  an env file reaches `ps`), with its own scratch directory, and requires a `dns-01 challenge for <domain>` line in
+  certbot's log for each domain, because a clean exit alone can mean the challenge was skipped (a lineage with no
+  renewal config is skipped, and a staging run may reuse a still-valid authorization);
 - optionally runs `dns-sync --dry-run` the same way, in the mode that unit uses (`--target` or `--declared`).
 
 Never prints the token or any credentials file content. Every Cloudflare call has an explicit timeout; there are no
@@ -28,6 +28,7 @@ retries beyond `_cf_request`'s bounded ones for reads. Needs root (systemd-run),
 
 from __future__ import annotations
 
+import glob
 import grp
 import os
 import pwd
@@ -50,17 +51,31 @@ from app.catalog_checks import (
 
 CERT_RENEWER_TIMEOUT_S = 1800.0
 DNS_SYNC_TIMEOUT_S = 300.0
-ENV_ALLOW_PREFIXES = (
-    "CERT",
-    "CLOUDFLARE",
-    "CONF_DIR",
-    "DNS_",
-    "HOME",
-    "PATH",
-    "SCRATCH_DIR",
-    "SERVICE_GROUP",
-    "SERVICES_JSON_PATH",
-    "XDG_",
+ENV_ALLOWED = frozenset(
+    {
+        "CATALOG_HEALTH_MAX_RETRIES",
+        "CATALOG_HEALTH_TIMEOUT_SEC",
+        "CERTBOT",
+        "CERTBOT_CONFIG_DIR",
+        "CERTBOT_ELLIPTIC_CURVE",
+        "CERTBOT_EMAIL",
+        "CERTBOT_KEY_TYPE",
+        "CERTBOT_RSA_KEY_SIZE",
+        "CERTBOT_TIMEOUT_SEC",
+        "CLOUDFLARE_CREDENTIALS",
+        "CONF_DIR",
+        "DECLARED_DNS_FILE",
+        "DNS_CLOUDFLARE_PROPAGATION_SECONDS",
+        "DNS_SYNC_ANSWER_DELAY_S",
+        "DNS_SYNC_ANSWER_TRIES",
+        "DNS_SYNC_TARGET",
+        "HOME",
+        "PATH",
+        "SERVICES_JSON_PATH",
+        "SERVICE_GROUP",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    }
 )
 MAX_ZONE_PAGES = 20
 STATUS_FAIL = "fail"
@@ -124,7 +139,7 @@ def parse_env_file(text: str) -> dict[str, str]:
     """A systemd EnvironmentFile: `KEY=value` lines, `#` and `;` comments, one matching pair of quotes stripped. Never
     shell-evaluated, because a shell reads quotes, `$` and `;` differently."""
     values: dict[str, str] = {}
-    for raw in text.splitlines():
+    for raw in text.replace("\\\n", "").splitlines():  # systemd joins a line that ends in a backslash
         line = raw.strip()
         if not line or line[0] in "#;" or "=" not in line:
             continue
@@ -212,13 +227,16 @@ def verify_unit(
     env_values: dict[str, str] = {}
     for env_file in spec.env_files:
         optional = env_file.startswith("-")
-        path = Path(env_file.removeprefix("-"))
-        try:
-            env_values.update(parse_env_file(path.read_text(encoding="utf-8")))
-        except OSError as exc:
-            if not optional:
-                add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror}")
-                return results
+        pattern = env_file.removeprefix("-")
+        # systemd expands wildcards in EnvironmentFile= (sorted); a pattern that matches nothing is skipped.
+        paths = [Path(m) for m in sorted(glob.glob(pattern))] if glob.has_magic(pattern) else [Path(pattern)]
+        for path in paths:
+            try:
+                env_values.update(parse_env_file(path.read_text(encoding="utf-8")))
+            except OSError as exc:
+                if not optional:
+                    add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror}")
+                    return results
     env = effective_environment(spec, env_values)
 
     working_dir = Path(spec.working_directory)
@@ -302,7 +320,7 @@ def _systemd_run_prefix(spec: UnitSpec, env: dict[str, str], working_dir: Path, 
         f"--working-directory={working_dir}",
     ]
     for key in sorted(env):
-        if key.startswith(ENV_ALLOW_PREFIXES) and key not in ("SCRATCH_DIR", "CERTBOT_DOMAINS_FILE"):
+        if key in ENV_ALLOWED:
             prefix.append(f"--setenv={key}={env[key]}")
     return prefix
 
@@ -328,8 +346,17 @@ def _unit_domains(
         add("domains", str(domains_file), STATUS_FAIL, f"unreadable: {exc.strerror}")
     heals = any("catalog-heal" in line for line in spec.exec_start)
     catalog = catalog_path
-    if catalog is None and heals and env.get("SERVICES_JSON_PATH"):
-        catalog = Path(env["SERVICES_JSON_PATH"])
+    if catalog is None and heals:
+        # catalog-heal's own default is ~/.config/home-warden/services.json (HOME from the unit); a relative value
+        # resolves from the unit's WorkingDirectory=. A default that does not exist means no catalog, not a failure.
+        configured = env.get("SERVICES_JSON_PATH")
+        if configured:
+            catalog = Path(configured)
+            if not catalog.is_absolute():
+                catalog = working_dir / catalog
+        else:
+            default = Path(env.get("HOME", "")) / ".config" / "home-warden" / "services.json"
+            catalog = default if env.get("HOME") and default.is_file() else None
     if catalog is not None:
         try:
             for service in load_catalog(catalog).get("services", []):
