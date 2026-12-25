@@ -50,6 +50,7 @@ def nested_prefix_problem(paths: list[str]) -> str | None:
     return None
 
 
+_MAX_PORT = 2**16 - 1
 _HOSTNAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
 
 
@@ -63,7 +64,7 @@ def upstream_problem(service: dict) -> str | None:
     if upstream.get("scheme", "http") not in ("http", "https"):
         return "upstream.scheme must be http or https"
     port = upstream.get("port")
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= _MAX_PORT:
         return "upstream.port must be an integer from 1 to 65535"
     host = upstream.get("host")
     if not isinstance(host, str) or not host:
