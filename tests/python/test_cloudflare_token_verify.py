@@ -40,6 +40,8 @@ class FakeRunner:
 
     def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         self.calls.append(argv)
+        if argv[:2] == ["systemctl", "show"]:
+            return subprocess.CompletedProcess(argv, 0, "no\n", "")
         if argv[0] == "systemctl":
             return subprocess.CompletedProcess(argv, 0, self.unit_text, "")
         scratch = (
@@ -442,7 +444,7 @@ def test_dns_sync_run_is_bounded_and_stopped_on_timeout(work: Path) -> None:
 
 
 def test_numeric_home_and_double_quoted_escapes() -> None:
-    assert ctu.parse_env_file("A=\"/srv/\\$x\\ny\"\nB='lit\\eral'\n") == {"A": "/srv/$x\ny", "B": "lit\\eral"}
+    assert ctu.parse_env_file("A=\"/srv/\\$x\\ny\"\nB='lit\\eral'\n") == {"A": "/srv/$x\\ny", "B": "lit\\eral"}
     spec = ctu.UnitSpec("u", user=str(os.getuid()))
     env = ctu.load_environment(spec, lambda *a: None)
     assert env is not None and env.get("HOME") == pwd.getpwuid(os.getuid()).pw_dir
@@ -453,3 +455,35 @@ def test_cli_refuses_both_dns_modes(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
     assert cli.main(["--unit", "u.service", "--dns-target", "203.0.113.10", "--dns-declared", "/x.yml"]) == 2
+
+
+def test_specifier_in_a_comment_is_fine_and_unknown_reload_state_fails(work: Path) -> None:
+    commented = FakeRunner(_unit_text(work, extra="# %h resolves to the home directory"), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=commented, cf_get=_cf_get({}))
+    assert all("specifiers" not in r.detail for r in results)
+
+    class Unknown(FakeRunner):
+        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["systemctl", "show"]:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            return super().__call__(argv, timeout)
+
+    results = ctv.verify_unit("u.service", runner=Unknown(_unit_text(work), challenge_for=[]), cf_get=_cf_get({}))
+    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
+    assert "could not be established" in results[0].detail
+
+    unset = FakeRunner(_unit_text(work, extra="UnsetEnvironment=CLOUDFLARE_CREDENTIALS"), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=unset, cf_get=_cf_get({}))
+    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
+
+
+def test_working_directory_tilde_fails(work: Path) -> None:
+    runner = FakeRunner(_unit_text(work).replace(f"WorkingDirectory={work}", "WorkingDirectory=~"), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({}))
+    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
+
+
+def test_explicitly_empty_home_is_kept() -> None:
+    spec = ctu.UnitSpec("u", user=str(os.getuid()), environment={"HOME": ""})
+    env = ctu.load_environment(spec, lambda *a: None)
+    assert env is not None and env["HOME"] == ""

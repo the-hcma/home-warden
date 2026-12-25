@@ -202,20 +202,25 @@ def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], No
         add("unit", unit, STATUS_FAIL, f"systemctl cat exited {cat.returncode}")
         return None
     reload_state = runner(["systemctl", "show", "--property=NeedDaemonReload", "--value", unit], 30.0)
-    if reload_state.returncode == 0 and reload_state.stdout.strip() == "yes":
-        add(
-            "unit",
-            unit,
-            STATUS_FAIL,
-            "unit files changed on disk since the last daemon-reload; the running manager differs",
-        )
+    answer = reload_state.stdout.strip() if reload_state.returncode == 0 else ""
+    if answer != "no":
+        why = "changed on disk since the last daemon-reload" if answer == "yes" else "could not be established"
+        add("unit", unit, STATUS_FAIL, f"whether the running manager matches the unit files {why} (NeedDaemonReload)")
         return None
-    if "%" in cat.stdout.replace("%%", ""):
+    lines = [ln.strip() for ln in cat.stdout.splitlines() if ln.strip() and ln.strip()[0] not in "#;"]
+    text = "\n".join(lines)
+    if "%" in text.replace("%%", ""):
         add("unit", unit, STATUS_FAIL, "the unit uses systemd specifiers (%x), which this check does not expand")
+        return None
+    if re.search(r"^(UnsetEnvironment|PassEnvironment)=", text, re.M):
+        add("unit", unit, STATUS_FAIL, "UnsetEnvironment=/PassEnvironment= change the environment in ways not mirrored")
         return None
     spec = parse_unit(unit, cat.stdout)
     if not spec.user or not spec.working_directory:
         add("unit", unit, STATUS_FAIL, "the unit needs User= and WorkingDirectory= to be mirrored")
+        return None
+    if spec.working_directory.startswith("~"):
+        add("unit", unit, STATUS_FAIL, "WorkingDirectory=~ is not resolved by this check; name the directory")
         return None
     return spec
 
@@ -318,9 +323,10 @@ def _verify_certbot(
     # One run per domain, each with its own scratch directory: certbot rotates its log with --max-log-backups 14, so a
     # single run over many domains would delete the first domains' challenge lines before they are read.
     for domain in domains:
-        scratch = Path(tempfile.mkdtemp(prefix="cloudflare-token-verify-"))
+        scratch: Path | None = None
         keep_scratch = False
         try:
+            scratch = Path(tempfile.mkdtemp(prefix="cloudflare-token-verify-"))
             # Prepare everything while the directory is still root-only (mkdtemp makes it 0700), hand the file over by
             # descriptor, and the directory last: nothing the unit's account can reach is ever followed by path.
             domains_file = scratch / "certbot-domains"
@@ -342,7 +348,7 @@ def _verify_certbot(
         except OSError as exc:
             add("dns-01", domain, STATUS_FAIL, f"could not prepare the run: {exc.strerror}")
         finally:
-            if not keep_scratch:
+            if scratch is not None and not keep_scratch:
                 shutil.rmtree(scratch, ignore_errors=True)
 
 

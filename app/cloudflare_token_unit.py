@@ -54,7 +54,7 @@ def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
                     add("env-file", str(path), STATUS_FAIL, f"unreadable: {getattr(exc, 'strerror', None) or exc}")
                     return None
     env = effective_environment(spec, values)
-    if not env.get("HOME"):
+    if "HOME" not in env:
         try:
             entry = pwd.getpwuid(int(spec.user)) if spec.user.isdecimal() else pwd.getpwnam(spec.user)
             env["HOME"] = entry.pw_dir
@@ -63,19 +63,19 @@ def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
     return env
 
 
-_DOUBLE_ESCAPE = re.compile(r"\\(.)")
-_ESCAPES = {"n": "\n", "t": "\t", "r": "\r"}
+_DOUBLE_ESCAPE = re.compile(r'\\(["\\`$])')
 
 
 def _double_escape(match: re.Match[str]) -> str:
-    """One C-style escape inside a double-quoted value; any other escaped character stands for itself."""
-    return _ESCAPES.get(match.group(1), match.group(1))
+    """Inside double quotes systemd removes the backslash only before a quote, backslash, backtick or `$`; any other
+    backslash stays."""
+    return match.group(1)
 
 
 def parse_env_file(text: str) -> dict[str, str]:
-    """A systemd EnvironmentFile: `KEY=value` lines, `#` and `;` comments, one matching pair of quotes stripped (a
-    double-quoted value also decodes C-style escapes), an unquoted backslash escaping the next character, a line that
-    ends in a backslash continuing."""
+    """A systemd EnvironmentFile: `KEY=value` lines, `#` and `;` comments, one matching pair of quotes stripped (inside
+    double quotes the backslash goes only before a quote, backslash, backtick or `$`), an unquoted backslash escaping
+    the next character, a line that ends in a backslash continuing."""
     values: dict[str, str] = {}
     for raw in text.replace("\\\n", "").splitlines():
         line = raw.strip()
