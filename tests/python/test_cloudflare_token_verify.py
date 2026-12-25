@@ -488,3 +488,16 @@ def test_explicitly_empty_home_is_kept() -> None:
     spec = ctu.UnitSpec("u", user=str(os.getuid()), environment={"HOME": ""})
     env = ctu.load_environment(spec, lambda *a: None)
     assert env is not None and env["HOME"] == ""
+
+
+def test_huge_numeric_ids_and_trailing_comments(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()
+    with pytest.raises(KeyError, match="beyond"):
+        ctv._ids(ctu.UnitSpec("u", user="99999999999", group="1"))  # pyright: ignore[reportPrivateUsage]
+    (work / "conf" / "certbot-domains").write_text("  # note\nwww.example.com # trailing\n")
+    lines: list[str] = []
+    ctv._domains_file_names({}, work, (os.getuid(), os.getgid()), lambda *a: lines.append(a[0]))  # pyright: ignore[reportPrivateUsage]
+    assert not lines
+    assert ctv._domains_file_names({}, work, (os.getuid(), os.getgid()), lambda *a: None) == [  # pyright: ignore[reportPrivateUsage]
+        "www.example.com # trailing"
+    ]

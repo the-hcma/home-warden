@@ -4,9 +4,11 @@ scheduled unit has, a runtime limit systemd itself enforces, and a stop when the
 from __future__ import annotations
 
 import grp
+import os
 import pwd
 import subprocess  # nosec B404 -- only the type of the injected runner is used here
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from app.cloudflare_token_unit import UnitSpec
@@ -14,6 +16,7 @@ from app.cloudflare_token_unit import UnitSpec
 Runner = Callable[[list[str], float], "subprocess.CompletedProcess[str]"]
 STOP_TIMEOUT_S = 60.0
 TIMED_OUT = 124
+MAX_ID = 4294967294  # uid_t and gid_t are 32 bits; the all-ones value means "unset"
 UNIT_NOT_LOADED = 5  # `systemctl stop` of a unit that is already gone
 
 ENV_ALLOWED = frozenset(
@@ -58,10 +61,28 @@ def ids(spec: UnitSpec) -> tuple[int, int]:
         entry = pwd.getpwnam(spec.user)
         uid = entry.pw_uid
     if spec.group:
-        return uid, int(spec.group) if spec.group.isdecimal() else grp.getgrnam(spec.group).gr_gid
-    if entry is None:
+        gid = int(spec.group) if spec.group.isdecimal() else grp.getgrnam(spec.group).gr_gid
+    elif entry is None:
         raise KeyError(f"{spec.user} (a number with no account entry needs Group=)")
-    return uid, entry.pw_gid
+    else:
+        gid = entry.pw_gid
+    if max(uid, gid) > MAX_ID:
+        raise KeyError(f"{spec.user}:{spec.group or gid} (an id beyond {MAX_ID})")
+    return uid, gid
+
+
+@contextmanager
+def as_account(uid: int, gid: int) -> Iterator[None]:
+    """Switch the effective ids for the block, so a path the unit's own account chose is read with that account's
+    rights and not root's. The group goes first (it needs privilege) and comes back last."""
+    old_uid, old_gid = os.geteuid(), os.getegid()
+    os.setegid(gid)
+    os.seteuid(uid)
+    try:
+        yield
+    finally:
+        os.seteuid(old_uid)
+        os.setegid(old_gid)
 
 
 def systemd_run_prefix(
