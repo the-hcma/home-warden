@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Callable
 from typing import Any
@@ -49,6 +50,23 @@ def nested_prefix_problem(paths: list[str]) -> str | None:
     return None
 
 
+_HOSTNAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
+
+
+def upstream_host_problem(service: dict) -> str | None:
+    """Why `upstream.host` could not be a plain hostname or IP address, or None. A host such as `127.0.0.1/admin?` would
+    make `proxy_pass http://<host>:<port>` send a listed path somewhere else, so it is checked here, not trusted."""
+    host = (service.get("upstream") or {}).get("host")
+    if not isinstance(host, str) or not host:
+        return "upstream.host must be a non-empty string"
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        if not _HOSTNAME.fullmatch(host):
+            return f"upstream.host {host!r} must be a hostname or an IP address"
+    return None
+
+
 def _checked_paths(service: dict) -> list[str]:
     """The `public_paths` entries of `service`, or a ValueError for anything that could widen the vhost."""
     name = service.get("name", "<unnamed>")
@@ -59,6 +77,9 @@ def _checked_paths(service: dict) -> list[str]:
         raise ValueError(f"public_paths must be a non-empty list (service {name!r})")
     if (service.get("upstream") or {}).get("path", "/") != "/":
         raise ValueError(f"public_paths needs upstream.path '/' (service {name!r})")
+    host_problem = upstream_host_problem(service)
+    if host_problem is not None:
+        raise ValueError(f"public_paths needs a plain upstream: {host_problem} (service {name!r})")
     for path in paths:
         problem = public_path_problem(path)
         if problem is not None:
@@ -80,11 +101,12 @@ def public_path_locations(
 ) -> list[Directive]:
     """The server-level directives of a vhost that exposes only some paths (`public_paths`, #432).
 
-    A request whose raw path has a dot or empty segment is refused first. Then one location per entry: an entry ending
-    in `/` is a prefix (`/derp/`, with an exact `location = /derp` answering 404 because nginx would otherwise redirect
-    it), any other entry is an exact path (`/ts2021`). Last comes a `location /` that answers 404 itself. An empty or
-    missing list is an error here, never an unrestricted vhost. `proxy_block(service, ctx, pass_uri=False)` builds the
-    proxy directives; the request path passes through unchanged, which an exact location would otherwise replace.
+    A request whose raw path has a dot or empty segment, a backslash or a percent escape is refused first. Then one
+    location per entry: an entry ending in `/` is a prefix (`/derp/`, with an exact `location = /derp` answering 404
+    because nginx would otherwise redirect it), any other entry is an exact path (`/ts2021`). Last comes a `location /`
+    that answers 404 itself. An empty or missing list is an error here, never an unrestricted vhost.
+    `proxy_block(service, ctx, pass_uri=False)` builds the proxy directives; the request path passes through unchanged,
+    which an exact location would otherwise replace.
     """
     paths = _checked_paths(service)
     locations: list[Directive] = [
