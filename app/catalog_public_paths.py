@@ -115,11 +115,11 @@ def public_path_locations(
     """The server-level directives of a vhost that exposes only some paths (`public_paths`, #432).
 
     A request whose raw path has a dot or empty segment, a backslash, a `#` or a percent escape is refused first.
-    Then one location per entry: an entry ending in `/` is a prefix (`/derp/`, with an exact `location = /derp` answering 404
-    because nginx would otherwise redirect it), any other entry is an exact path (`/ts2021`). Last comes a `location /`
-    that answers 404 itself. An empty or missing list is an error here, never an unrestricted vhost.
-    `proxy_block(service, ctx, pass_uri=False)` builds the proxy directives; the request path passes through unchanged,
-    which an exact location would otherwise replace.
+    Then one location per entry: an entry ending in `/` is a prefix (`/derp/`, with an exact `location = /derp`
+    answering 404 because nginx would otherwise redirect it), any other entry is an exact path (`/ts2021`). Last
+    comes a `location /` that answers 404 itself. An empty or missing list is an error here, never an unrestricted
+    vhost. `proxy_block(service, ctx, pass_uri=False)` builds the proxy directives; the request path passes through
+    unchanged, which an exact location would otherwise replace.
     """
     paths = _checked_paths(service)
     locations: list[Directive] = [
