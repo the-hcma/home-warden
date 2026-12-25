@@ -472,9 +472,10 @@ def test_specifier_in_a_comment_is_fine_and_unknown_reload_state_fails(work: Pat
     assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
     assert "could not be established" in results[0].detail
 
-    unset = FakeRunner(_unit_text(work, extra="UnsetEnvironment=CLOUDFLARE_CREDENTIALS"), challenge_for=[])
-    results = ctv.verify_unit("u.service", runner=unset, cf_get=_cf_get({}))
-    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
+    for spelling in ("UnsetEnvironment=CLOUDFLARE_CREDENTIALS", "UnsetEnvironment = CLOUDFLARE_CREDENTIALS"):
+        unset = FakeRunner(_unit_text(work, extra=spelling), challenge_for=[])
+        results = ctv.verify_unit("u.service", runner=unset, cf_get=_cf_get({}))
+        assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
 
 
 def test_working_directory_tilde_fails(work: Path) -> None:

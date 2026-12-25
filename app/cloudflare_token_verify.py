@@ -212,7 +212,7 @@ def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], No
     if "%" in text.replace("%%", ""):
         add("unit", unit, STATUS_FAIL, "the unit uses systemd specifiers (%x), which this check does not expand")
         return None
-    if re.search(r"^(UnsetEnvironment|PassEnvironment)=", text, re.M):
+    if re.search(r"^(UnsetEnvironment|PassEnvironment)\s*=", text, re.M):
         add("unit", unit, STATUS_FAIL, "UnsetEnvironment=/PassEnvironment= change the environment in ways not mirrored")
         return None
     spec = parse_unit(unit, cat.stdout)
