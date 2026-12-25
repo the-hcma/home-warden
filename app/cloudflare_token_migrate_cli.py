@@ -64,10 +64,22 @@ def main(argv: list[str] | None = None) -> int:
             lines = migrate(args.credentials, apply=args.apply, options=options)
     except MigrationError as exc:
         print(f"cloudflare-token-migrate: {exc}", file=sys.stderr)
+        _remind_bootstrap(args)
         return 1
     for line in lines:
         print(line)
+    _remind_bootstrap(args)
     return 0
+
+
+def _remind_bootstrap(args: argparse.Namespace) -> None:
+    """The bootstrap token only exists for this migration: it must not outlive it."""
+    if args.bootstrap_token_file is not None:
+        print(
+            f"reminder: revoke the 'API Tokens Write' token in {args.bootstrap_token_file} in the dashboard after its "
+            "last use, and delete that file",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":

@@ -259,8 +259,12 @@ def test_bootstrap_token_file_must_be_private_and_single(tmp_path: Path) -> None
 
 
 def test_refusal_hints_at_bootstrap_token(creds: Path) -> None:
-    def refuse(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> NoReturn:
-        raise _http_error(403)
+    inner = FakeCf()
+
+    def refuse(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        if url.endswith("/permission_groups"):  # a token endpoint: this is where the global key may be refused
+            raise _http_error(403)
+        return inner(method, url, headers, data, retries)
 
     with pytest.raises(ctm.MigrationError, match="--bootstrap-token-file"):
         _migrate(creds, apply=False, cf=refuse)
@@ -485,3 +489,48 @@ def test_notify_reports_the_token_id_before_the_swap(creds: Path) -> None:
     said: list[str] = []
     _migrate(creds, apply=True, cf=FakeCf(), notify=said.append)
     assert said and "tok-1" in said[0] and NEW_TOKEN not in said[0]
+
+
+def test_a_failed_zone_listing_is_not_blamed_on_the_global_key_for_tokens(creds: Path) -> None:
+    def zones(page: int, bearer: bool) -> dict:
+        raise _http_error(429)
+
+    with pytest.raises(ctm.MigrationError) as info:
+        _migrate(creds, apply=False, cf=OddCf(zones=zones))
+    assert "listing the zones failed (HTTP 429)" in str(info.value)
+    assert "bootstrap" not in str(info.value)
+
+
+def test_a_408_to_the_create_is_a_possible_stray_token(creds: Path) -> None:
+    with pytest.raises(ctm.MigrationError, match="may still have made it"):
+        _migrate(creds, apply=True, cf=OddCf(create_error=408))
+
+
+def test_backup_is_removed_even_when_the_temp_cleanup_fails(creds: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_unlink = Path.unlink
+    temp = creds.with_name(creds.name + ".new")
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == temp and temp.exists():
+            raise PermissionError(13, "denied")
+        real_unlink(self, missing_ok=missing_ok)
+
+    def boom(src: object, dst: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        ctm._swap_files(creds, ctm._backup_path(creds), NEW_TOKEN, creds.read_bytes())
+    assert not ctm._backup_path(creds).exists()
+
+
+def test_cli_reminds_to_retire_the_bootstrap_token(
+    creds: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    boot = tmp_path / "boot.token"
+    boot.write_text("fake-bootstrap-token-not-a-secret\\n")
+    boot.chmod(0o600)
+    monkeypatch.setattr(cli, "migrate", lambda *a, **k: ["ok"])
+    assert cli.main(["--credentials", str(creds), "--bootstrap-token-file", str(boot)]) == 0
+    assert "revoke the 'API Tokens Write' token" in capsys.readouterr().err

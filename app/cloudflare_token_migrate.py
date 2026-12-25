@@ -37,6 +37,7 @@ from app.catalog_checks import (
 )
 from app.cloudflare_token_verify import MAX_ZONE_PAGES
 
+REQUEST_TIMEOUT = 408
 SERVER_ERROR = 500
 ZONES_PER_PAGE = 50
 
@@ -112,7 +113,12 @@ def create_plan(
 ) -> Plan:
     """Read-only: the zones (listed with `headers`) and permission groups (listed with `token_admin_headers`, else
     `headers`) the token would be made from."""
-    zones = _zones(cf, headers)
+    try:
+        zones = _zones(cf, headers)
+    except urllib.error.HTTPError as exc:  # not the token endpoints: a bootstrap token would not help
+        raise MigrationError(
+            f"listing the zones failed (HTTP {exc.code}): check the key, the rate limit or retry"
+        ) from exc
     if only_zones:
         missing = sorted(set(only_zones) - set(zones))
         if missing:
@@ -244,7 +250,7 @@ def _create_token(call: Cf, plan: Plan, admin_headers: dict[str, str], bootstrap
         result = created["result"]
         token, token_id = result["value"], result["id"]
     except urllib.error.HTTPError as exc:
-        if exc.code >= SERVER_ERROR:  # a gateway can fail after the token was made
+        if exc.code >= SERVER_ERROR or exc.code == REQUEST_TIMEOUT:  # a gateway can fail after the token was made
             raise MigrationError(
                 f"HTTP {exc.code} to the token create; Cloudflare may still have made it: {stray}"
             ) from exc
@@ -327,10 +333,12 @@ def _swap_files(credentials: Path, backup: Path, token: str, expected: bytes) ->
         os.chown(temp, stat.st_uid, stat.st_gid)
         os.replace(temp, credentials)
     except OSError:
-        if made_temp:  # never remove a file another run made
-            temp.unlink(missing_ok=True)
-        if made_backup:
-            backup.unlink(missing_ok=True)
+        try:
+            if made_temp:  # never remove a file another run made
+                temp.unlink(missing_ok=True)
+        finally:
+            if made_backup:  # tried even when the temp cleanup failed, or a later run is blocked by it
+                backup.unlink(missing_ok=True)
         raise
 
 
