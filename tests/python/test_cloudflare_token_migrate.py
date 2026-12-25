@@ -154,17 +154,53 @@ def test_unknown_zone_and_missing_permission_group(creds: Path, monkeypatch: pyt
         ctm.migrate(creds, apply=False, cf=FakeCf())
 
 
-def test_confirm_revoked_deletes_backup_only_when_key_is_dead(creds: Path) -> None:
+def test_confirm_revoked_reports_but_keeps_the_backup(creds: Path) -> None:
     cf = FakeCf()
     ctm.migrate(creds, apply=True, cf=cf)
     backup = ctm._backup_path(creds)
     with pytest.raises(ctm.MigrationError, match="STILL WORKS"):
         ctm.confirm_revoked(creds, cf=cf)
-    assert backup.exists()
     cf.key_alive = False
-    assert "dead" in ctm.confirm_revoked(creds, cf=cf)
-    assert not backup.exists()
-    assert os.path.exists(creds)
+    assert "rejected" in ctm.confirm_revoked(creds, cf=cf)
+    assert backup.exists()
+
+
+def test_symlinked_credentials_are_resolved(creds: Path, tmp_path: Path) -> None:
+    link_dir = tmp_path / "worktree"
+    link_dir.mkdir()
+    link = link_dir / "cloudflare.ini"
+    link.symlink_to(creds)
+    ctm.migrate(link, apply=True, cf=FakeCf())
+    assert not link.is_symlink() or link.resolve() == creds.resolve()
+    assert link.is_symlink() and NEW_TOKEN in creds.read_text()
+    assert ctm._backup_path(creds).exists()
+
+
+def test_network_errors_become_migration_errors(creds: Path) -> None:
+    def down(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> NoReturn:
+        raise TimeoutError
+
+    with pytest.raises(ctm.MigrationError, match="nothing was changed"):
+        ctm.migrate(creds, apply=False, cf=down)
+
+    inner = FakeCf()
+
+    def drop_post(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        if method == "POST":
+            raise TimeoutError
+        return inner(method, url, headers, data, retries)
+
+    with pytest.raises(ctm.MigrationError, match="stray"):
+        ctm.migrate(creds, apply=True, cf=drop_post)
+    assert not ctm._backup_path(creds).exists()
+
+
+def test_partial_zone_inventory_is_rejected() -> None:
+    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        return {"result": [], "result_info": {"total_pages": ctm.MAX_ZONE_PAGES + 1}}
+
+    with pytest.raises(ctm.MigrationError, match="more than the"):
+        ctm._zones(cf, {})
 
 
 def test_confirm_revoked_does_not_call_a_5xx_dead(creds: Path) -> None:

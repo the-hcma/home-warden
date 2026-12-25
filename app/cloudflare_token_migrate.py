@@ -3,8 +3,9 @@
 Delete this module, its CLI, `scripts/cloudflare-token-migrate` and its tests once the global key is rolled and every
 host is on the token; `scripts/cloudflare-token-verify` (#317) stays.
 
-The global key (`X-Auth-Email` + `X-Auth-Key`) may create API tokens, so the migration needs no dashboard visit except
-rolling the key at the end, which Cloudflare has no API for:
+Cloudflare's docs show Bearer tokens on the token endpoints and do not say the global key (`X-Auth-Email` +
+`X-Auth-Key`) is accepted there. If it is, the migration needs no dashboard visit except rolling the key at the end
+(Cloudflare has no API for that); if it is not, `--bootstrap-token-file` supplies one token with `API Tokens Write`:
 
 1. Read `conf/cloudflare.ini` (it must hold the global key, alone).
 2. List the zones the key sees (or only `--zone`) and the permission groups `Zone Read` and `DNS Write`
@@ -14,7 +15,7 @@ rolling the key at the end, which Cloudflare has no API for:
    (mode 0600, never overwritten), the new one is written atomically with the old owner and mode 0600. If the new file
    cannot be written, the token just created is deleted again.
 4. `--confirm-revoked`, after the key was rolled in the dashboard: asks Cloudflare whether the old key (from the
-   backup) still authenticates, and deletes the backup once it is dead.
+   backup) is still accepted. It never deletes the backup: a 4xx is only a rejection, not proof of why.
 
 The token value is never printed or logged; only its id and name are.
 """
@@ -57,6 +58,7 @@ def confirm_revoked(credentials: Path, *, cf: Cf | None = None, timeout: float =
     """Ask Cloudflare whether the old global key (kept in the backup) still authenticates, and delete the backup once
     it does not. Returns a one-line report; raises MigrationError when the key still works or cannot be judged."""
     call = cf or _default_cf(timeout)
+    credentials = credentials.resolve()
     backup = _backup_path(credentials)
     if not backup.is_file():
         raise MigrationError(f"{backup} not found: nothing to confirm (was the migration applied here?)")
@@ -68,8 +70,10 @@ def confirm_revoked(credentials: Path, *, cf: Cf | None = None, timeout: float =
         call("GET", f"{CF_API_BASE}/user", headers)
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 401, 403):
-            backup.unlink()
-            return f"the old global key is dead (HTTP {exc.code}); deleted {backup}"
+            return (
+                f"the old global key was rejected (HTTP {exc.code}); that is expected once it is rolled. "
+                f"Delete {backup} when you are satisfied"
+            )
         raise MigrationError(f"could not tell whether the old key is dead: HTTP {exc.code}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise MigrationError(f"could not reach Cloudflare: {type(exc).__name__}") from exc
@@ -119,6 +123,9 @@ def migrate(
 ) -> list[str]:
     """Preview (or with `apply`, perform) the migration; returns the report lines. Raises MigrationError."""
     call = cf or _default_cf(timeout)
+    # Follow a symlink (a linked worktree's conf/cloudflare.ini points at the primary clone's file): the real file is
+    # the one the units read, and os.replace would otherwise swap the link itself.
+    credentials = credentials.resolve()
     try:
         kind = cloudflare_credential_kind(credentials)
         headers = parse_cloudflare_credentials(credentials)
@@ -139,6 +146,8 @@ def migrate(
         plan = create_plan(headers, call, only_zones or [], token_name, token_admin_headers=admin_headers)
     except urllib.error.HTTPError as exc:
         raise MigrationError(_refusal(exc.code, bootstrap_token_file is not None)) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise MigrationError(f"could not reach Cloudflare ({type(exc).__name__}); nothing was changed") from exc
     lines = [
         f"plan: create token {plan.token_name!r} with {' + '.join(PERMISSIONS)} on {len(plan.zones)} zone(s):",
         *[f"  zone {name}" for name in sorted(plan.zones)],
@@ -162,6 +171,11 @@ def migrate(
     except urllib.error.HTTPError as exc:
         raise MigrationError(
             f"Cloudflare refused to create the token: {_refusal(exc.code, bootstrap_token_file is not None)}"
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise MigrationError(
+            f"no answer to the token create ({type(exc).__name__}); Cloudflare may still have made it: "
+            f"check the dashboard (My Profile > API Tokens) for a stray {plan.token_name!r} token"
         ) from exc
     result = created.get("result") or {}
     token, token_id = result.get("value"), result.get("id")
@@ -279,6 +293,9 @@ def _zones(cf: Cf, headers: dict[str, str]) -> dict[str, str]:
         data = cf("GET", f"{CF_API_BASE}/zones?per_page=50&page={page}", headers)
         for zone in data.get("result") or []:
             zones[zone["name"]] = zone["id"]
-        if page >= int((data.get("result_info") or {}).get("total_pages") or 1):
+        total = int((data.get("result_info") or {}).get("total_pages") or 1)
+        if page >= total:
             break
+        if page == MAX_ZONE_PAGES:
+            raise MigrationError(f"{total} pages of zones is more than the {MAX_ZONE_PAGES} this tool reads")
     return zones
