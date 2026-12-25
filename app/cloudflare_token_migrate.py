@@ -73,7 +73,10 @@ def confirm_revoked(credentials: Path, *, cf: Cf | None = None, timeout: float =
     backup = _backup_path(credentials)
     if not backup.is_file():
         raise MigrationError(f"{backup} not found: nothing to confirm (was the migration applied here?)")
-    headers = parse_cloudflare_credentials(backup)
+    try:
+        headers = parse_cloudflare_credentials(backup)
+    except ValueError as exc:
+        raise MigrationError(f"{backup} is not a readable credentials file: {exc}") from exc
     if headers is None or "X-Auth-Key" not in headers:
         raise MigrationError(f"{backup} does not hold the global key")
     try:
@@ -298,7 +301,7 @@ def _verify_new_token(call: Cf, token: str, plan: Plan) -> str:
     try:
         status = (call("GET", f"{CF_API_BASE}/user/tokens/verify", headers).get("result") or {}).get("status")
         seen = _zone_names(call, headers)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, MigrationError, KeyError, TypeError, ValueError) as exc:
         return f"the new token failed verification ({type(exc).__name__})"
     if status != "active" or not set(plan.zones) <= seen:
         return "the new token is not active or does not see every zone"

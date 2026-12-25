@@ -318,3 +318,23 @@ def test_cli_exit_codes_and_option_mapping(
         seen["apply"] is True and seen["options"].only_zones == ("example.com",) and seen["options"].token_name == "t"
     )
     assert "boom" in capsys.readouterr().err
+
+
+def test_new_token_with_a_malformed_zone_listing_is_deleted(creds: Path) -> None:
+    inner = FakeCf()
+
+    def cf(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        if headers.get("Authorization") == f"Bearer {NEW_TOKEN}" and "/zones" in url:
+            return {"result": [{"id": "no-name"}]}
+        return inner(method, url, headers, data, retries)
+
+    with pytest.raises(ctm.MigrationError, match="deleted again"):
+        _migrate(creds, apply=True, cf=cf)
+    assert ("DELETE", "/user/tokens/tok-1") in inner.calls
+    assert OLD_KEY in creds.read_text()
+
+
+def test_confirm_revoked_reports_a_damaged_backup(creds: Path) -> None:
+    ctm._backup_path(creds).write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(ctm.MigrationError, match="not a readable credentials file"):
+        ctm.confirm_revoked(creds, cf=FakeCf())
