@@ -12,6 +12,7 @@ from typing import Any, NoReturn
 import pytest
 
 from app import cloudflare_token_migrate as ctm
+from app import cloudflare_token_migrate_cli as cli
 
 NEW_TOKEN = "fake-new-token-not-a-secret-0123456789"  # obvious fakes only
 OLD_KEY = "fake-global-key-not-a-secret-abcdef"
@@ -285,3 +286,35 @@ def test_backup_is_removed_when_the_new_file_cannot_be_written(creds: Path, monk
         _migrate(creds, apply=True, cf=FakeCf())
     assert not ctm._backup_path(creds).exists()
     assert OLD_KEY in creds.read_text()
+
+
+def test_cli_preview_skips_the_host_guard_but_apply_and_confirm_require_it(
+    creds: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    guarded: list[str] = []
+    monkeypatch.setattr(cli, "enforce_host_guard", lambda caller: guarded.append(caller) or False)
+    monkeypatch.setattr(cli, "migrate", lambda *a, **k: ["plan"])
+    assert cli.main(["--credentials", str(creds)]) == 0 and guarded == []
+    assert cli.main(["--credentials", str(creds), "--apply"]) == 2
+    assert cli.main(["--credentials", str(creds), "--confirm-revoked"]) == 2
+    assert guarded == ["cloudflare-token-migrate", "cloudflare-token-migrate"]
+    assert capsys.readouterr().out.strip() == "plan"
+
+
+def test_cli_exit_codes_and_option_mapping(
+    creds: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "enforce_host_guard", lambda caller: True)
+    seen: dict[str, Any] = {}
+
+    def fake(credentials: Path, *, apply: bool, options: ctm.MigrateOptions) -> list[str]:
+        seen.update(apply=apply, options=options)
+        raise ctm.MigrationError("boom")
+
+    monkeypatch.setattr(cli, "migrate", fake)
+    argv = ["--credentials", str(creds), "--apply", "--zone", "example.com", "--token-name", "t"]
+    assert cli.main(argv) == 1
+    assert (
+        seen["apply"] is True and seen["options"].only_zones == ("example.com",) and seen["options"].token_name == "t"
+    )
+    assert "boom" in capsys.readouterr().err
