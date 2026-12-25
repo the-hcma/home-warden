@@ -70,6 +70,8 @@ def upstream_problem(service: dict) -> str | None:
     if not isinstance(host, str) or not host:
         return "upstream.host must be a non-empty string"
     try:
+        if "%" in host:  # a scoped IPv6 address (`fe80::1%eth0`) is not a valid nginx upstream host
+            raise ValueError(host)
         ipaddress.ip_address(host)
     except ValueError:
         if not _HOSTNAME.fullmatch(host):

@@ -199,7 +199,9 @@ def test_the_renderer_refuses_public_paths_on_a_static_service(tmp_path: Path) -
         render_catalog({"services": [service]}, RenderContext(certs_live_dir=tmp_path))
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1/admin?", "h:1@x", "a b", "", "x/../y", "h#", "[::1]x", "[::1]", "::1]"])
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1/admin?", "h:1@x", "a b", "", "x/../y", "h#", "[::1]x", "[::1]", "::1]", "::1%]", "fe80::1%eth0"]
+)
 def test_an_upstream_host_that_could_redirect_proxy_pass_is_refused_by_validator_and_renderer(
     tmp_path: Path, host: str
 ) -> None:
