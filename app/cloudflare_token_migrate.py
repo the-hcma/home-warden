@@ -1,0 +1,226 @@
+"""TEMPORARY (home-warden#273): mint a scoped Cloudflare token with the global API key and swap `cloudflare.ini` over.
+
+Delete this module, its CLI, `scripts/cloudflare-token-migrate` and its tests once the global key is rolled and every
+host is on the token; `scripts/cloudflare-token-verify` (#317) stays.
+
+The global key (`X-Auth-Email` + `X-Auth-Key`) may create API tokens, so the migration needs no dashboard visit except
+rolling the key at the end, which Cloudflare has no API for:
+
+1. Read `conf/cloudflare.ini` (it must hold the global key, alone).
+2. List the zones the key sees (or only `--zone`) and the permission groups `Zone Read` and `DNS Write`
+   (the dashboard's Zone:Zone:Read and Zone:DNS:Edit).
+3. Preview that plan. With `--apply`, create the token (one POST, never retried: it is not idempotent), verify it is
+   active and can list the zones, and only then write the new file: the old file is kept as `<file>.global-key.bak`
+   (mode 0600, never overwritten), the new one is written atomically with the old owner and mode 0600. If the new file
+   cannot be written, the token just created is deleted again.
+4. `--confirm-revoked`, after the key was rolled in the dashboard: asks Cloudflare whether the old key (from the
+   backup) still authenticates, and deletes the backup once it is dead.
+
+The token value is never printed or logged; only its id and name are.
+"""
+
+from __future__ import annotations
+
+import os
+import urllib.error
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.catalog_checks import (
+    CF_API_BASE,
+    _cf_request,  # pyright: ignore[reportPrivateUsage]
+    cloudflare_credential_kind,
+    parse_cloudflare_credentials,
+)
+
+BACKUP_SUFFIX = ".global-key.bak"
+Cf = Callable[..., dict]
+DEFAULT_TOKEN_NAME = "home-warden-dns"
+MAX_ZONE_PAGES = 20
+PERMISSIONS = ("Zone Read", "DNS Write")
+ZONE_SCOPE = "com.cloudflare.api.account.zone"
+
+
+class MigrationError(Exception):
+    """A failure with a message that is safe to print (never contains a credential)."""
+
+
+@dataclass(frozen=True)
+class Plan:
+    permission_ids: dict[str, str]
+    token_name: str
+    zones: dict[str, str]  # name -> id
+
+
+def confirm_revoked(credentials: Path, *, cf: Cf | None = None, timeout: float = 5.0) -> str:
+    """Ask Cloudflare whether the old global key (kept in the backup) still authenticates, and delete the backup once
+    it does not. Returns a one-line report; raises MigrationError when the key still works or cannot be judged."""
+    call = cf or _default_cf(timeout)
+    backup = _backup_path(credentials)
+    if not backup.is_file():
+        raise MigrationError(f"{backup} not found: nothing to confirm (was the migration applied here?)")
+    headers = parse_cloudflare_credentials(backup)
+    if headers is None or "X-Auth-Key" not in headers:
+        raise MigrationError(f"{backup} does not hold the global key")
+    try:
+        # /user, not /user/tokens/verify: that endpoint takes a Bearer token only, so it would answer 4xx to a live key.
+        call("GET", f"{CF_API_BASE}/user", headers)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 401, 403):
+            backup.unlink()
+            return f"the old global key is dead (HTTP {exc.code}); deleted {backup}"
+        raise MigrationError(f"could not tell whether the old key is dead: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise MigrationError(f"could not reach Cloudflare: {type(exc).__name__}") from exc
+    raise MigrationError("the old global key STILL WORKS: roll it in the dashboard (My Profile > API Tokens)")
+
+
+def create_plan(headers: dict[str, str], cf: Cf, only_zones: list[str], token_name: str) -> Plan:
+    """Read-only: the zones and permission groups the token would be made from."""
+    zones: dict[str, str] = {}
+    for page in range(1, MAX_ZONE_PAGES + 1):
+        data = cf("GET", f"{CF_API_BASE}/zones?per_page=50&page={page}", headers)
+        for zone in data.get("result") or []:
+            zones[zone["name"]] = zone["id"]
+        if page >= int((data.get("result_info") or {}).get("total_pages") or 1):
+            break
+    if only_zones:
+        missing = sorted(set(only_zones) - set(zones))
+        if missing:
+            raise MigrationError(f"the global key sees no zone named {', '.join(missing)}")
+        zones = {name: zones[name] for name in only_zones}
+    if not zones:
+        raise MigrationError("the global key sees no zone")
+
+    groups = cf("GET", f"{CF_API_BASE}/user/tokens/permission_groups", headers).get("result") or []
+    permission_ids: dict[str, str] = {}
+    for wanted in PERMISSIONS:
+        matches = [g for g in groups if g.get("name") == wanted and ZONE_SCOPE in (g.get("scopes") or [])]
+        if len(matches) != 1:
+            raise MigrationError(f"expected exactly one zone permission group named {wanted!r}, found {len(matches)}")
+        permission_ids[wanted] = matches[0]["id"]
+    return Plan(permission_ids=permission_ids, token_name=token_name, zones=zones)
+
+
+def migrate(
+    credentials: Path,
+    *,
+    apply: bool,
+    cf: Cf | None = None,
+    only_zones: list[str] | None = None,
+    timeout: float = 5.0,
+    token_name: str = DEFAULT_TOKEN_NAME,
+) -> list[str]:
+    """Preview (or with `apply`, perform) the migration; returns the report lines. Raises MigrationError."""
+    call = cf or _default_cf(timeout)
+    try:
+        kind = cloudflare_credential_kind(credentials)
+        headers = parse_cloudflare_credentials(credentials)
+    except ValueError as exc:
+        raise MigrationError(str(exc)) from exc
+    if kind is None or headers is None:
+        raise MigrationError(f"{credentials} does not exist")
+    if kind == "token":
+        raise MigrationError(f"{credentials} already holds a scoped token alone: nothing to migrate")
+    if kind == "mixed":
+        raise MigrationError(f"{credentials} holds a token next to the global key: remove one by hand first")
+    backup = _backup_path(credentials)
+    if backup.exists():
+        raise MigrationError(f"{backup} already exists: refusing to overwrite it (run --confirm-revoked or move it)")
+
+    try:
+        plan = create_plan(headers, call, only_zones or [], token_name)
+    except urllib.error.HTTPError as exc:
+        raise MigrationError(f"Cloudflare refused the global key: HTTP {exc.code}") from exc
+    lines = [
+        f"plan: create token {plan.token_name!r} with {' + '.join(PERMISSIONS)} on {len(plan.zones)} zone(s):",
+        *[f"  zone {name}" for name in sorted(plan.zones)],
+        f"plan: keep the old file as {backup} (0600), write the token to {credentials}",
+    ]
+    if not apply:
+        return [*lines, "dry run: nothing was changed; re-run with --apply"]
+
+    body = {
+        "name": plan.token_name,
+        "policies": [
+            {
+                "effect": "allow",
+                "resources": {f"{ZONE_SCOPE}.{zone_id}": "*" for zone_id in plan.zones.values()},
+                "permission_groups": [{"id": plan.permission_ids[name]} for name in PERMISSIONS],
+            }
+        ],
+    }
+    try:
+        created = call("POST", f"{CF_API_BASE}/user/tokens", headers, data=body, retries=1)
+    except urllib.error.HTTPError as exc:
+        raise MigrationError(f"Cloudflare refused to create the token: HTTP {exc.code}") from exc
+    result = created.get("result") or {}
+    token, token_id = result.get("value"), result.get("id")
+    if not token or not token_id:
+        raise MigrationError("Cloudflare created no usable token; check the dashboard for a stray one")
+
+    def discard(reason: str) -> MigrationError:
+        try:
+            call("DELETE", f"{CF_API_BASE}/user/tokens/{token_id}", headers)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return MigrationError(
+                f"{reason}; the new token {token_id} could not be deleted: delete it in the dashboard"
+            )
+        return MigrationError(f"{reason}; the new token {token_id} was deleted again, nothing changed")
+
+    token_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    try:
+        status = (call("GET", f"{CF_API_BASE}/user/tokens/verify", token_headers).get("result") or {}).get("status")
+        seen = {z["name"] for z in call("GET", f"{CF_API_BASE}/zones?per_page=50", token_headers).get("result") or []}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise discard(f"the new token failed verification ({type(exc).__name__})") from exc
+    if status != "active" or not set(plan.zones) <= seen:
+        raise discard("the new token is not active or does not see every zone")
+
+    try:
+        _swap_files(credentials, backup, token)
+    except OSError as exc:
+        raise discard(f"could not write the credentials file ({exc.strerror})") from exc
+    return [
+        *lines,
+        f"created token {token_id} ({plan.token_name!r}) and verified it sees every zone",
+        f"wrote {credentials} (token only); the old global key is in {backup}",
+        "next: sudo scripts/cloudflare-token-verify --unit <each unit>; copy the new file to other hosts;",
+        "      then roll the global key in the dashboard and run --confirm-revoked",
+    ]
+
+
+def _backup_path(credentials: Path) -> Path:
+    return credentials.with_name(credentials.name + BACKUP_SUFFIX)
+
+
+def _default_cf(timeout: float) -> Cf:
+    def call(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3) -> dict:
+        return _cf_request(url, headers, timeout, retries, method=method, data=data)
+
+    return call
+
+
+def _swap_files(credentials: Path, backup: Path, token: str) -> None:
+    """Keep the old file as the backup, then replace the credentials file atomically (same owner, mode 0600)."""
+    stat = credentials.stat()
+    old = credentials.read_bytes()
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(old)
+    os.chown(backup, stat.st_uid, stat.st_gid)
+    temp = credentials.with_name(credentials.name + ".new")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(
+                "# Scoped Cloudflare API token (Zone:Zone:Read, Zone:DNS:Edit); see conf/cloudflare.ini.example\n"
+            )
+            handle.write(f"dns_cloudflare_api_token = {token}\n")
+        os.chown(temp, stat.st_uid, stat.st_gid)
+        os.replace(temp, credentials)
+    except OSError:
+        temp.unlink(missing_ok=True)
+        backup.unlink(missing_ok=True)
+        raise

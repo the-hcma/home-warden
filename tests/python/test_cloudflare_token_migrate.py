@@ -1,0 +1,175 @@
+"""TEMPORARY (home-warden#273): tests for cloudflare_token_migrate; delete with it. Cloudflare is stubbed."""
+
+from __future__ import annotations
+
+import io
+import os
+import stat
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from app import cloudflare_token_migrate as ctm
+
+NEW_TOKEN = "fake-new-token-not-a-secret-0123456789"  # obvious fakes only
+OLD_KEY = "fake-global-key-not-a-secret-abcdef"
+GROUPS = [
+    {"id": "g-read", "name": "Zone Read", "scopes": [ctm.ZONE_SCOPE]},
+    {"id": "g-dns", "name": "DNS Write", "scopes": [ctm.ZONE_SCOPE]},
+    {"id": "g-other", "name": "DNS Write", "scopes": ["com.cloudflare.api.account"]},
+]
+
+
+def _http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://example.invalid", code, "err", {}, io.BytesIO(b""))  # type: ignore[arg-type]
+
+
+class FakeCf:
+    def __init__(
+        self,
+        *,
+        token_status: str = "active",
+        token_zones: tuple[str, ...] = ("example.com", "example.org", "example.net"),
+    ) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.bodies: list[dict] = []
+        self.token_status = token_status
+        self.token_zones = token_zones
+        self.key_alive = True
+
+    def __call__(self, method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3):
+        self.calls.append((method, url.removeprefix(ctm.CF_API_BASE)))
+        bearer = headers.get("Authorization") == f"Bearer {NEW_TOKEN}"
+        if method == "POST":
+            assert retries == 1  # a create is never retried
+            assert data is not None
+            self.bodies.append(data)
+            return {"result": {"id": "tok-1", "value": NEW_TOKEN}}
+        if method == "DELETE":
+            return {"result": {"id": "tok-1"}}
+        if url.endswith("/user"):
+            if not self.key_alive:
+                raise _http_error(403)
+            return {"result": {}}
+        if url.endswith("/user/tokens/verify"):
+            return {"result": {"status": self.token_status}}
+        if url.endswith("/permission_groups"):
+            return {"result": GROUPS}
+        names = self.token_zones if bearer else ("example.com", "example.org", "example.net")
+        return {"result": [{"name": n, "id": f"id-{n}"} for n in names], "result_info": {"total_pages": 1}}
+
+
+@pytest.fixture
+def creds(tmp_path: Path) -> Path:
+    path = tmp_path / "cloudflare.ini"
+    path.write_text(f"dns_cloudflare_email = op@example.com\ndns_cloudflare_api_key = {OLD_KEY}\n")
+    path.chmod(0o600)
+    return path
+
+
+def test_dry_run_changes_nothing(creds: Path) -> None:
+    cf = FakeCf()
+    before = creds.read_text()
+    lines = ctm.migrate(creds, apply=False, cf=cf)
+    assert creds.read_text() == before
+    assert not ctm._backup_path(creds).exists()
+    assert all(method == "GET" for method, _ in cf.calls)
+    assert any("dry run" in line for line in lines) and any("zone example.net" in line for line in lines)
+
+
+def test_apply_swaps_file_and_keeps_backup(creds: Path) -> None:
+    cf = FakeCf()
+    lines = ctm.migrate(creds, apply=True, cf=cf, only_zones=["example.com", "example.org"])
+    body = cf.bodies[0]["policies"][0]
+    assert sorted(body["resources"]) == [f"{ctm.ZONE_SCOPE}.id-example.com", f"{ctm.ZONE_SCOPE}.id-example.org"]
+    assert [g["id"] for g in body["permission_groups"]] == ["g-read", "g-dns"]  # zone-scoped groups only
+    assert f"dns_cloudflare_api_token = {NEW_TOKEN}" in creds.read_text()
+    assert OLD_KEY not in creds.read_text()
+    backup = ctm._backup_path(creds)
+    assert OLD_KEY in backup.read_text()
+    assert stat.S_IMODE(creds.stat().st_mode) == 0o600 and stat.S_IMODE(backup.stat().st_mode) == 0o600
+    assert not any(NEW_TOKEN in line or OLD_KEY in line for line in lines)
+    assert ctm.cloudflare_credential_kind(creds) == "token"
+
+
+def test_unverified_token_is_deleted_and_file_untouched(creds: Path) -> None:
+    cf = FakeCf(token_status="disabled")
+    before = creds.read_text()
+    with pytest.raises(ctm.MigrationError, match="deleted again"):
+        ctm.migrate(creds, apply=True, cf=cf)
+    assert ("DELETE", "/user/tokens/tok-1") in cf.calls
+    assert creds.read_text() == before and not ctm._backup_path(creds).exists()
+
+
+def test_token_missing_a_zone_is_rejected(creds: Path) -> None:
+    cf = FakeCf(token_zones=("example.com",))
+    with pytest.raises(ctm.MigrationError, match="does not see every zone"):
+        ctm.migrate(creds, apply=True, cf=cf, only_zones=["example.com", "example.org"])
+    assert creds.read_text().count(OLD_KEY) == 1
+
+
+def test_write_failure_deletes_token(creds: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ctm, "_swap_files", boom)
+    cf = FakeCf()
+    with pytest.raises(ctm.MigrationError, match="could not write"):
+        ctm.migrate(creds, apply=True, cf=cf)
+    assert ("DELETE", "/user/tokens/tok-1") in cf.calls
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (f"dns_cloudflare_api_token = {NEW_TOKEN}\n", "already holds a scoped token"),
+        (
+            f"dns_cloudflare_api_token = {NEW_TOKEN}\n"
+            f"dns_cloudflare_email = a@example.com\ndns_cloudflare_api_key = {OLD_KEY}\n",
+            "next to the global key",
+        ),
+    ],
+)
+def test_refuses_files_that_are_not_global_key_only(creds: Path, content: str, message: str) -> None:
+    creds.write_text(content)
+    with pytest.raises(ctm.MigrationError, match=message):
+        ctm.migrate(creds, apply=True, cf=FakeCf())
+
+
+def test_never_overwrites_a_backup(creds: Path) -> None:
+    ctm._backup_path(creds).write_text("old")
+    with pytest.raises(ctm.MigrationError, match="refusing to overwrite"):
+        ctm.migrate(creds, apply=True, cf=FakeCf())
+
+
+def test_unknown_zone_and_missing_permission_group(creds: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ctm.MigrationError, match="no zone named nope.example"):
+        ctm.migrate(creds, apply=False, cf=FakeCf(), only_zones=["nope.example"])
+    monkeypatch.setattr(ctm, "PERMISSIONS", ("Zone Read", "No Such Group"))
+    with pytest.raises(ctm.MigrationError, match="exactly one zone permission group"):
+        ctm.migrate(creds, apply=False, cf=FakeCf())
+
+
+def test_confirm_revoked_deletes_backup_only_when_key_is_dead(creds: Path) -> None:
+    cf = FakeCf()
+    ctm.migrate(creds, apply=True, cf=cf)
+    backup = ctm._backup_path(creds)
+    with pytest.raises(ctm.MigrationError, match="STILL WORKS"):
+        ctm.confirm_revoked(creds, cf=cf)
+    assert backup.exists()
+    cf.key_alive = False
+    assert "dead" in ctm.confirm_revoked(creds, cf=cf)
+    assert not backup.exists()
+    assert os.path.exists(creds)
+
+
+def test_confirm_revoked_does_not_call_a_5xx_dead(creds: Path) -> None:
+    ctm._backup_path(creds).write_text(creds.read_text())
+
+    def flaky(method: str, url: str, headers: dict[str, str], data: dict | None = None, retries: int = 3):
+        raise _http_error(503)
+
+    with pytest.raises(ctm.MigrationError, match="could not tell"):
+        ctm.confirm_revoked(creds, cf=flaky)
+    assert ctm._backup_path(creds).exists()
