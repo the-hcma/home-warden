@@ -5,12 +5,13 @@ Usage (as root, because it runs transient system units as each unit's owner):
   sudo scripts/cloudflare-token-verify --unit home-warden-catalog-heal.service --dns-target 203.0.113.10
 
 Prints one `RESULT unit=... check=... subject=... status=ok|fail|not-proven detail=...` line per check.
-Exit: 0 every check is ok, 1 any check failed or is not proven, 2 usage error.
+Exit: 0 every check is ok, 1 any check failed or is not proven, 2 usage error or not run as root.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if os.geteuid() != 0:
+        print(
+            "cloudflare-token-verify: run as root (it starts transient system units as each unit's owner)",
+            file=sys.stderr,
+        )
+        return 2
     results = verify_units(
         args.unit,
         runner=_run,

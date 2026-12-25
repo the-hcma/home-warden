@@ -114,7 +114,7 @@ def test_all_proven(work: Path) -> None:
     assert f"--working-directory={work}" in run_call
     assert "--setenv=CONF_DIR=/var/conf" in run_call
     assert "CERT_RENEWER_RELINK_CONF=0" in run_call
-    assert run_call[-1] == "--dry-run"
+    assert run_call[-3:-1] == ["--dry-run", "--only"]
     assert not any(FAKE_TOKEN in part for call in runner.calls for part in call)
     assert all(FAKE_TOKEN not in r.format() for r in results)
 
@@ -133,7 +133,7 @@ def test_dry_run_failure_fails(work: Path) -> None:
     results = ctv.verify_unit(
         "home-warden-certbot.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"})
     )
-    assert _status(results, "dns-01", "home-warden-certbot.service") == ctv.STATUS_FAIL
+    assert _status(results, "dns-01", "www.example.com") == ctv.STATUS_FAIL
 
 
 def test_global_key_file_fails_without_running_anything(work: Path) -> None:
@@ -232,3 +232,34 @@ def test_heal_unit_reads_default_and_relative_catalog(work: Path, tmp_path: Path
         cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
     )
     assert _status(results, "dns-01", "app.example.com") == ctv.STATUS_OK
+
+
+def test_each_domain_gets_its_own_run_and_scratch(work: Path) -> None:
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    runs = [c for c in runner.calls if "/usr/bin/env" in c]
+    assert [c[-1] for c in runs] == ["www.example.com", "*.lab.example.org"]
+    assert len({next(a for a in c if a.startswith("SCRATCH_DIR=")) for c in runs}) == 2
+    assert "--no-ask-password" in runs[0]
+
+
+def test_required_env_pattern_matching_nothing_fails(work: Path) -> None:
+    unit = _unit_text(work).replace(f"EnvironmentFile=-{work}/unit.env", f"EnvironmentFile={work}/none-*.env")
+    results = ctv.verify_unit("u.service", runner=FakeRunner(unit, challenge_for=[]), cf_get=_cf_get({}))
+    assert [r.check for r in results] == ["env-file"] and results[0].status == ctv.STATUS_FAIL
+
+
+def test_continued_unit_lines_and_env_file_escapes(work: Path) -> None:
+    spec = ctv.parse_unit("u", "[Service]\nEnvironment=A=1 \\\n  B=2\n")
+    assert spec.environment == {"A": "1", "B": "2"}
+    assert ctv.parse_env_file("P=/etc/home\\ warden/x.ini\nQ='a\\b'\n") == {"P": "/etc/home warden/x.ini", "Q": "a\\b"}
+
+
+def test_home_defaults_to_the_accounts_home(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Entry:
+        pw_dir = "/home/owner"
+
+    monkeypatch.setattr(ctv.pwd, "getpwnam", lambda name: Entry())
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert "--setenv=HOME=/home/owner" in runner.calls[-1]

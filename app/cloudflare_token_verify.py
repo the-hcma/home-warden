@@ -147,6 +147,8 @@ def parse_env_file(text: str) -> dict[str, str]:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
             value = value[1:-1]
+        else:
+            value = re.sub(r"\\(.)", r"\1", value)  # unquoted: a backslash escapes the next character
         values[key.strip()] = value
     return values
 
@@ -155,7 +157,7 @@ def parse_unit(name: str, text: str) -> UnitSpec:
     """Read the settings a mirror needs out of `systemctl cat` output (the unit file and its drop-ins, in order; an
     empty assignment resets a list, as in systemd)."""
     spec = UnitSpec(name=name)
-    for raw in text.splitlines():
+    for raw in text.replace("\\\n", " ").splitlines():  # a line that ends in a backslash continues
         line = raw.strip()
         if not line or line[0] in "#;[" or "=" not in line:
             continue
@@ -230,6 +232,9 @@ def verify_unit(
         pattern = env_file.removeprefix("-")
         # systemd expands wildcards in EnvironmentFile= (sorted); a pattern that matches nothing is skipped.
         paths = [Path(m) for m in sorted(glob.glob(pattern))] if glob.has_magic(pattern) else [Path(pattern)]
+        if not paths and not optional:
+            add("env-file", pattern, STATUS_FAIL, "a required EnvironmentFile= pattern matches no file")
+            return results
         for path in paths:
             try:
                 env_values.update(parse_env_file(path.read_text(encoding="utf-8")))
@@ -238,6 +243,11 @@ def verify_unit(
                     add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror}")
                     return results
     env = effective_environment(spec, env_values)
+    if not env.get("HOME"):
+        try:
+            env["HOME"] = pwd.getpwnam(spec.user).pw_dir  # what systemd supplies for User= when HOME is not set
+        except KeyError:
+            pass
 
     working_dir = Path(spec.working_directory)
     credentials = Path(env.get("CLOUDFLARE_CREDENTIALS") or "conf/cloudflare.ini")
@@ -283,7 +293,14 @@ def verify_units(units: list[str], **kwargs) -> list[Result]:
 
 
 def _certbot_command(
-    spec: UnitSpec, env: dict[str, str], working_dir: Path, scratch: Path, domains_file: Path, uid: int, gid: int
+    spec: UnitSpec,
+    env: dict[str, str],
+    working_dir: Path,
+    scratch: Path,
+    domains_file: Path,
+    uid: int,
+    gid: int,
+    domain: str,
 ) -> list[str]:
     return [
         *_systemd_run_prefix(spec, env, working_dir, uid, gid),
@@ -294,6 +311,8 @@ def _certbot_command(
         "HOME_WARDEN_RELOAD=0",
         str(working_dir / "scripts" / "cert-renewer"),
         "--dry-run",
+        "--only",
+        domain,
     ]
 
 
@@ -315,6 +334,7 @@ def _systemd_run_prefix(spec: UnitSpec, env: dict[str, str], working_dir: Path, 
         "--wait",
         "--collect",
         "--pipe",
+        "--no-ask-password",
         f"--uid={uid}",
         f"--gid={gid}",
         f"--working-directory={working_dir}",
@@ -383,24 +403,27 @@ def _verify_certbot(
     except KeyError as exc:
         add("dns-01", unit, STATUS_FAIL, f"unknown account or group {exc}")
         return
-    scratch = Path(tempfile.mkdtemp(prefix="cloudflare-token-verify-"))
-    try:
-        os.chown(scratch, uid, gid)
-        domains_file = scratch / "certbot-domains"
-        domains_file.write_text("\n".join(domains) + "\n", encoding="utf-8")
-        os.chown(domains_file, uid, gid)
-        proc = runner(_certbot_command(spec, env, working_dir, scratch, domains_file, uid, gid), CERT_RENEWER_TIMEOUT_S)
-        if proc.returncode != 0:
-            add("dns-01", unit, STATUS_FAIL, f"cert-renewer --dry-run exited {proc.returncode}")
-            return
-        log_dir = scratch / "logs" / "certbot"
-        for domain in domains:
-            if challenge_logged(log_dir, domain):
+    # One run per domain, each with its own scratch directory: certbot rotates its log with --max-log-backups 14, so a
+    # single run over many domains would delete the first domains' challenge lines before they are read.
+    for domain in domains:
+        scratch = Path(tempfile.mkdtemp(prefix="cloudflare-token-verify-"))
+        try:
+            os.chown(scratch, uid, gid)
+            domains_file = scratch / "certbot-domains"
+            domains_file.write_text("\n".join(domains) + "\n", encoding="utf-8")
+            os.chown(domains_file, uid, gid)
+            command = _certbot_command(spec, env, working_dir, scratch, domains_file, uid, gid, domain)
+            proc = runner(command, CERT_RENEWER_TIMEOUT_S)
+            if proc.returncode != 0:
+                add("dns-01", domain, STATUS_FAIL, f"cert-renewer --dry-run exited {proc.returncode}")
+            elif challenge_logged(scratch / "logs" / "certbot", domain):
                 add("dns-01", domain, STATUS_OK, "a dns-01 challenge ran in this run")
             else:
                 add("dns-01", domain, STATUS_NOT_PROVEN, "clean exit but no dns-01 challenge line for this name")
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        except OSError as exc:
+            add("dns-01", domain, STATUS_FAIL, f"could not prepare the run: {exc.strerror}")
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _verify_dns_sync(
