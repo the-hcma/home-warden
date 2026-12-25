@@ -254,3 +254,24 @@ def test_challenge_log_symlinks_and_pipes_are_ignored(tmp_path: Path) -> None:
     assert not ctv.challenge_logged(logs, "a.example.com")
     (logs / "c.log").write_text("dns-01 challenge for a.example.com\n")
     assert ctv.challenge_logged(logs, "a.example.com")
+
+
+def test_unreadable_credentials_file_is_a_failed_check_and_conf_dir_defaults_to_home(work: Path) -> None:
+    ini = work / "conf" / "cloudflare.ini"
+    ini.chmod(0)
+    unit = _unit_text(work).replace(
+        'Environment="SCRATCH_DIR=/var/scratch" CONF_DIR=/var/conf', "Environment=HOME=/home/o"
+    )
+    runner = FakeRunner(unit, challenge_for=["www.example.com", "lab.example.org"])
+    try:
+        results = ctv.verify_unit(
+            "u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"})
+        )
+        if os.getuid() != 0:  # root reads a mode-0 file anyway
+            assert _status(results, "credentials", str(ini)) == ctv.STATUS_FAIL
+    finally:
+        ini.chmod(0o600)
+    runner = FakeRunner(unit, challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    run = next(c for c in runner.calls if "/usr/bin/env" in c)
+    assert any(a.startswith('--property=ReadWritePaths="-/home/o/conf/home-warden" "-') for a in run)

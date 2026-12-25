@@ -32,7 +32,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import stat
 import tempfile
 import uuid
 from collections.abc import Callable
@@ -47,6 +46,7 @@ from app.catalog_checks import (
     load_served_catalog,
     parse_cloudflare_credentials,
 )
+from app.cloudflare_token_logs import challenge_logged
 from app.cloudflare_token_run import (  # noqa: F401  (ENV_ALLOWED is part of this module's surface)
     ENV_ALLOWED,
     Account,
@@ -60,7 +60,6 @@ from app.cloudflare_token_unit import STATUS_FAIL, UnitSpec, load_environment, p
 
 CERT_RENEWER_TIMEOUT_S = 1800.0
 DNS_SYNC_TIMEOUT_S = 300.0
-MAX_LOG_BYTES = 16 * 1024 * 1024
 MAX_ZONE_PAGES = 20
 STATUS_NOT_PROVEN = "not-proven"
 STATUS_OK = "ok"
@@ -88,38 +87,6 @@ class VerifyOptions:
     dns_target: str = ""
     extra_domains: tuple[str, ...] = ()
     timeout: float = 5.0
-
-
-def challenge_logged(log_dir: Path, domain: str) -> bool:
-    """True when a certbot log under `log_dir` records a dns-01 challenge for `domain` (a wildcard is logged under its
-    base name)."""
-    base = domain.removeprefix("*.")
-    pattern = re.compile(rf"dns-01 challenge for {re.escape(base)}(?!\S)")
-    if not log_dir.is_dir():
-        return False
-    for path in sorted(log_dir.iterdir()):
-        text = _read_log(path)
-        if text is not None and pattern.search(text):
-            return True
-    return False
-
-
-def _read_log(path: Path) -> str | None:
-    """Up to MAX_LOG_BYTES of a regular file, never through a symlink and never blocking on a pipe or device (the
-    unit's account wrote these files, so it chooses what they are)."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            return handle.read(MAX_LOG_BYTES).decode("utf-8", errors="replace")
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
 
 
 def verify_unit(
@@ -214,7 +181,8 @@ def _certbot_command(
     domain: str,
     unit_name: str,
 ) -> list[str]:
-    conf_dir = Path(env.get("CONF_DIR") or working_dir / "conf")
+    home = env.get("HOME")
+    conf = env.get("CONF_DIR") or (str(Path(home) / "conf" / "home-warden") if home else "")  # cert-renewer's default
     return [
         *_systemd_run_prefix(
             spec,
@@ -224,7 +192,7 @@ def _certbot_command(
             gid,
             unit_name=unit_name,
             max_runtime=CERT_RENEWER_TIMEOUT_S,
-            read_write=(conf_dir, scratch),
+            read_write=(*((Path(conf),) if conf else ()), scratch),
         ),
         "/usr/bin/env",
         f"SCRATCH_DIR={scratch}",
@@ -281,8 +249,8 @@ def _token_headers(
         credentials = working_dir / credentials
     try:
         kind = cloudflare_credential_kind(credentials)
-    except ValueError as exc:
-        add("credentials", str(credentials), STATUS_FAIL, str(exc))
+    except (ValueError, OSError) as exc:  # the unit's own account may not be able to read the file
+        add("credentials", str(credentials), STATUS_FAIL, getattr(exc, "strerror", None) or str(exc))
         return None
     if kind != "token":
         detail = "file is missing" if kind is None else f"file holds {kind}, not a scoped token alone"
