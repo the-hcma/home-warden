@@ -258,11 +258,11 @@ def test_dns_sync_declared_mode_and_unknown_account(work: Path, monkeypatch: pyt
     assert _status(results, "dns-sync", "u.service") == ctv.STATUS_FAIL
 
 
-def test_env_file_that_is_not_utf8_is_reported_or_skipped(work: Path) -> None:
+def test_env_file_that_is_not_utf8_is_reported(work: Path) -> None:
     (work / "unit.env").write_bytes(b"\xff\xfe\x00bad")
     optional = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
     results = ctv.verify_unit("u.service", runner=optional, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
-    assert all(r.check != "env-file" for r in results)  # optional (-): skipped, as systemd would
+    assert _status(results, "env-file", str(work / "unit.env")) == ctv.STATUS_FAIL  # it exists, so it must parse
 
     required = _unit_text(work).replace(f"EnvironmentFile=-{work}/unit.env", f"EnvironmentFile={work}/unit.env")
     results = ctv.verify_unit("u.service", runner=FakeRunner(required, challenge_for=[]), cf_get=_cf_get({}))

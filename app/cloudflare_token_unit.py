@@ -49,10 +49,13 @@ def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
         for path in paths:
             try:
                 values.update(parse_env_file(path.read_text(encoding="utf-8")))
-            except (OSError, ValueError) as exc:  # ValueError: not valid UTF-8
-                if not optional:
-                    add("env-file", str(path), STATUS_FAIL, f"unreadable: {getattr(exc, 'strerror', None) or exc}")
+            except OSError as exc:
+                if not optional:  # an optional file that is not there is skipped
+                    add("env-file", str(path), STATUS_FAIL, f"unreadable: {exc.strerror or exc}")
                     return None
+            except ValueError as exc:  # the file exists but is not valid UTF-8 or uses syntax not mirrored here
+                add("env-file", str(path), STATUS_FAIL, f"cannot be read the way systemd does: {exc}")
+                return None
     env = effective_environment(spec, values)
     if "HOME" not in env:
         try:
@@ -77,7 +80,7 @@ def parse_env_file(text: str) -> dict[str, str]:
     double quotes the backslash goes only before a quote, backslash, backtick or `$`), an unquoted backslash escaping
     the next character, a line that ends in a backslash continuing."""
     values: dict[str, str] = {}
-    for line in logical_lines(text):
+    for line in logical_lines(text, keep_indent=True):
         if "=" not in line:
             continue
         key, _, value = line.partition("=")
@@ -101,15 +104,18 @@ def _unquote_path(value: str) -> str:
     return value
 
 
-def logical_lines(text: str, joiner: str = "") -> list[str]:
+def logical_lines(text: str, joiner: str = "", keep_indent: bool = False) -> list[str]:
     """The settings lines systemd sees: a comment line (`#` or `;`) is dropped even in the middle of a continued
-    setting and never continues, then a line that ends in a backslash is joined to the next with `joiner`."""
+    setting and never continues, then a line that ends in a backslash is joined to the next with `joiner`. With
+    `keep_indent` (environment files) the leading whitespace of a continuation line is part of the value."""
     lines: list[str] = []
     pending = ""
     for raw in text.splitlines():
         line = raw.strip()
         if line[:1] in ("#", ";"):
             continue
+        if keep_indent and pending:
+            line = raw.rstrip()
         if line.endswith("\\"):
             pending += line[:-1] + joiner
             continue

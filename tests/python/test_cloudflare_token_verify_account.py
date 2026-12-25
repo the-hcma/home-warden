@@ -19,9 +19,15 @@ from app.cloudflare_token_run import Account, as_account
 
 def test_numeric_user_and_group_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.undo()
+
+    def no_account(uid: int) -> pwd.struct_passwd:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", no_account)  # the synthetic ids must not depend on this host's accounts
     assert ctv._ids(ctu.UnitSpec("u", user="12345", group="23456")) == (12345, 23456, (23456,))  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(KeyError, match="needs Group="):
         ctv._ids(ctu.UnitSpec("u", user="4294967000"))  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.undo()
     uid = os.getuid()
     assert ctv._ids(ctu.UnitSpec("u", user=str(uid)))[0] == uid  # pyright: ignore[reportPrivateUsage]
 
@@ -64,7 +70,13 @@ def test_as_account_switches_groups_and_ids_and_restores_them(monkeypatch: pytes
 
 def test_credentials_path_is_read_as_the_account(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[str] = []
+    active: list[bool] = []
     real = ctv.as_account
+    real_headers = ctv._token_headers  # pyright: ignore[reportPrivateUsage]
+
+    def headers(*args: object, **kwargs: object) -> object:
+        active.append(seen.count("enter") > seen.count("exit"))  # inside an account scope when the file is read
+        return real_headers(*args, **kwargs)  # pyright: ignore[reportArgumentType]
 
     from contextlib import contextmanager
 
@@ -76,8 +88,10 @@ def test_credentials_path_is_read_as_the_account(work: Path, monkeypatch: pytest
         seen.append("exit")
 
     monkeypatch.setattr(ctv, "as_account", spy)
+    monkeypatch.setattr(ctv, "_token_headers", headers)
     runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
     ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert active == [True]  # the credentials file is read inside the account scope
     assert seen[:2] == ["enter", "exit"]  # the very first account-scoped read is the credentials file
     assert seen.count("enter") >= 3  # credentials, domains file, and the catalog check
 

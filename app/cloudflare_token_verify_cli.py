@@ -85,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
     results = verify_units(args.unit, runner=_run, options=options)
     for result in results:
         print(result.format())
+    if results and all(r.status == STATUS_OK for r in results):
+        print(
+            "note: all checks passed. That proves the token works for these probes, not that the unit is identical "
+            "(PrivateTmp and the rest of its sandbox, relinking and a credentials file changed later are not covered)."
+        )
     return 0 if results and all(r.status == STATUS_OK for r in results) else 1
 
 

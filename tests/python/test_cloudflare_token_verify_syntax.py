@@ -81,3 +81,17 @@ def test_comment_lines_neither_continue_nor_swallow_the_next_setting() -> None:
     assert spec.env_files == ["/x.env"]
     assert spec.environment == {"A": "1", "B": "2"}
     assert spec.user == "u"
+
+
+def test_env_file_continuation_keeps_its_indentation() -> None:
+    assert ctu.parse_env_file('A="/srv/cloudflare  \\\n  token.ini"\n') == {"A": "/srv/cloudflare    token.ini"}
+    assert ctu.parse_env_file("B=one \\\n  two\n") == {"B": "one   two"}
+
+
+def test_an_optional_env_file_that_cannot_be_parsed_fails_the_check(tmp_path: Path) -> None:
+    env = tmp_path / "unit.env"
+    env.write_text('A="first\nsecond"\nCLOUDFLARE_CREDENTIALS=/srv/other.ini\n')
+    spec = ctu.UnitSpec("u", env_files=[f"-{env}"])
+    seen: list[tuple[str, str, str, str]] = []
+    assert ctu.load_environment(spec, lambda *a: seen.append(a)) is None
+    assert seen and seen[0][2] == ctu.STATUS_FAIL
