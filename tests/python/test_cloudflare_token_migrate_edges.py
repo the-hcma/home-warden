@@ -239,3 +239,30 @@ def test_replies_of_the_wrong_shape_and_non_json_confirm(creds: Path) -> None:
 
     with pytest.raises(ctm.MigrationError, match="could not tell"):
         ctm.confirm_revoked(creds, cf=not_json)
+
+
+def test_a_bootstrap_file_that_is_not_utf8_is_a_migration_error(tmp_path: Path) -> None:
+    boot = tmp_path / "boot.token"
+    boot.write_bytes("fake-bootstrap-token".encode("utf-16"))
+    boot.chmod(0o600)
+    with pytest.raises(ctm.MigrationError, match="not a UTF-8 text file"):
+        ctm._bootstrap_headers(boot)
+
+
+def test_a_file_replaced_just_before_the_swap_is_kept_and_nothing_is_left_behind(
+    creds: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = creds.read_bytes()
+    temp = creds.with_name(creds.name + ".new")
+    real_chown = os.chown
+
+    def chown_then_operator_edits(path: object, uid: int, gid: int) -> None:
+        real_chown(path, uid, gid)  # type: ignore[arg-type]
+        if Path(str(path)) == temp:
+            creds.write_text("# the operator's newer file\n")
+
+    monkeypatch.setattr(os, "chown", chown_then_operator_edits)
+    with pytest.raises(ctm.FileChanged):
+        ctm._swap_files(creds, ctm._backup_path(creds), NEW_TOKEN, expected)
+    assert creds.read_text() == "# the operator's newer file\n"
+    assert not temp.exists() and not ctm._backup_path(creds).exists()

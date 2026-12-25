@@ -224,6 +224,8 @@ def _bootstrap_headers(path: Path) -> dict[str, str]:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise MigrationError(f"cannot read the bootstrap token file {path}: {exc.strerror}") from exc
+    except ValueError as exc:  # not UTF-8 (a UTF-16 file, say); the message would quote file content, so it is dropped
+        raise MigrationError(f"the bootstrap token file {path} is not a UTF-8 text file") from exc
     if mode & 0o077:
         raise MigrationError(f"{path} is readable by others: chmod 600 it")
     token = text.strip()
@@ -331,8 +333,10 @@ def _swap_files(credentials: Path, backup: Path, token: str, expected: bytes) ->
             )
             handle.write(f"dns_cloudflare_api_token = {token}\n")
         os.chown(temp, stat.st_uid, stat.st_gid)
+        if credentials.read_bytes() != expected:  # re-checked at the last moment: writing the two files took time
+            raise FileChanged(f"{credentials} changed while the migration ran; nothing was replaced, run it again")
         os.replace(temp, credentials)
-    except OSError:
+    except (OSError, FileChanged):
         try:
             if made_temp:  # never remove a file another run made
                 temp.unlink(missing_ok=True)
