@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Prove a scheduled unit really works with a scoped Cloudflare API token (#317, follow-up to #273).
+# Thin wrapper around the app.cloudflare_token_verify_cli console script; see its docstring.
+#
+# Usage (root, so it can run transient system units as each unit's owner):
+#   sudo ./scripts/cloudflare-token-verify --unit home-warden-certbot.service --unit home-warden-catalog-heal.service
+
+set -euo pipefail
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly repo_dir
+cd "${repo_dir}"
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "cloudflare-token-verify: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
+  exit 1
+fi
+
+exec uv run cloudflare-token-verify "$@"

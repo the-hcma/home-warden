@@ -1,0 +1,59 @@
+"""CLI for cloudflare_token_verify: `cloudflare-token-verify` (see pyproject.toml [project.scripts]).
+
+Usage (as root, because it runs transient system units as each unit's owner):
+  sudo scripts/cloudflare-token-verify --unit home-warden-certbot.service --unit home-warden-catalog-heal.service
+  sudo scripts/cloudflare-token-verify --unit home-warden-catalog-heal.service --dns-target 203.0.113.10
+
+Prints one `RESULT unit=... check=... subject=... status=ok|fail|not-proven detail=...` line per check.
+Exit: 0 every check is ok, 1 any check failed or is not proven, 2 usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+from app.catalog_health_settings import timeout_seconds
+from app.cloudflare_token_verify import STATUS_OK, verify_units
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Prove a systemd unit works with a scoped Cloudflare token (#317).")
+    parser.add_argument("--unit", action="append", required=True, help="Unit to check (repeatable)")
+    parser.add_argument("--extra-domain", action="append", default=[], help="Also require a dns-01 challenge for NAME")
+    parser.add_argument("--catalog", type=Path, default=None, help="services.json whose server_names are also checked")
+    parser.add_argument("--dns-target", default="", help="Also run dns-sync --dry-run --target IP in the unit's mode")
+    parser.add_argument("--dns-declared", default="", help="Also run dns-sync --dry-run --declared FILE")
+    parser.add_argument("--timeout", type=float, default=timeout_seconds(), help="Cloudflare request timeout (s)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    results = verify_units(
+        args.unit,
+        runner=_run,
+        extra_domains=args.extra_domain,
+        catalog_path=args.catalog,
+        dns_target=args.dns_target,
+        dns_declared=args.dns_declared,
+        timeout=args.timeout,
+    )
+    for result in results:
+        print(result.format())
+    return 0 if results and all(r.status == STATUS_OK for r in results) else 1
+
+
+def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", "timed out")
+    except OSError as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
