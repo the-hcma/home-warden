@@ -10,6 +10,7 @@ import pytest
 
 from app import cloudflare_token_unit as ctu
 from app import cloudflare_token_verify as ctv
+from app import cloudflare_token_verify_cli as cli
 
 FAKE_TOKEN = "fake-token-not-a-secret-0123456789abcdef"  # obvious fake, never a real credential
 
@@ -263,3 +264,28 @@ def test_home_defaults_to_the_accounts_home(work: Path, monkeypatch: pytest.Monk
     runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
     ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
     assert "--setenv=HOME=/home/owner" in runner.calls[-1]
+
+
+def _cli_results(statuses: list[str]) -> list[ctv.Result]:
+    return [ctv.Result("u", "c", f"s{i}", status) for i, status in enumerate(statuses)]
+
+
+@pytest.mark.parametrize(
+    ("statuses", "code"),
+    [(["ok", "ok"], 0), ([], 1), (["ok", "not-proven"], 1), (["ok", "fail"], 1)],
+)
+def test_cli_exits_zero_only_when_every_line_is_ok(
+    statuses: list[str], code: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(cli, "verify_units", lambda units, **kwargs: _cli_results(statuses))
+    assert cli.main(["--unit", "u.service"]) == code
+    assert capsys.readouterr().out.count("RESULT unit=u") == len(statuses)
+
+
+def test_cli_refuses_to_run_without_root(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    called: list[object] = []
+    monkeypatch.setattr(cli, "verify_units", lambda *a, **k: called.append(1) or [])
+    assert cli.main(["--unit", "u.service"]) == 2
+    assert not called and "run as root" in capsys.readouterr().err
