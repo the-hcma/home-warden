@@ -25,8 +25,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--unit", action="append", required=True, help="Unit to check (repeatable)")
     parser.add_argument("--extra-domain", action="append", default=[], help="Also require a dns-01 challenge for NAME")
     parser.add_argument("--catalog", type=Path, default=None, help="services.json whose server_names are also checked")
-    parser.add_argument("--dns-target", default="", help="Also run dns-sync --dry-run --target IP in the unit's mode")
-    parser.add_argument("--dns-declared", default="", help="Also run dns-sync --dry-run --declared FILE")
+    parser.add_argument(
+        "--dns-target", default="", help="Also run dns-sync --dry-run --target IP (as each --unit's account)"
+    )
+    parser.add_argument(
+        "--dns-declared", default="", help="Also run dns-sync --dry-run --declared FILE (as each --unit's account)"
+    )
     parser.add_argument("--timeout", type=float, default=timeout_seconds(), help="Cloudflare request timeout (s)")
     return parser
 
@@ -38,6 +42,9 @@ def main(argv: list[str] | None = None) -> int:
             "cloudflare-token-verify: run as root (it starts transient system units as each unit's owner)",
             file=sys.stderr,
         )
+        return 2
+    if args.dns_target and args.dns_declared:
+        print("cloudflare-token-verify: use --dns-target or --dns-declared, not both", file=sys.stderr)
         return 2
     options = VerifyOptions(
         catalog_path=args.catalog,

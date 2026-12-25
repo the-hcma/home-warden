@@ -20,7 +20,8 @@ What it does for a unit (read from `systemctl cat`, never sourced through a shel
   an env file reaches `ps`), with its own scratch directory, and requires a `dns-01 challenge for <domain>` line in
   certbot's log for each domain, because a clean exit alone can mean the challenge was skipped (a lineage with no
   renewal config is skipped, and a staging run may reuse a still-valid authorization);
-- optionally runs `dns-sync --dry-run` the same way, in the mode that unit uses (`--target` or `--declared`).
+- optionally runs `dns-sync --dry-run` the same way (the mode is the operator's: `--target` or `--declared`, not read
+  from the unit), bounded in time but without the certbot run's write limits.
 
 Never prints the token or any credentials file content. Every Cloudflare call has an explicit timeout; there are no
 retries beyond `_cf_request`'s bounded ones for reads. Needs root (systemd-run), like the units it mirrors.
@@ -28,13 +29,11 @@ retries beyond `_cf_request`'s bounded ones for reads. Needs root (systemd-run),
 
 from __future__ import annotations
 
-import grp
 import os
-import pwd
 import re
 import shutil
-import subprocess  # nosec B404 -- only the type of the injected runner is used here
 import tempfile
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,43 +46,21 @@ from app.catalog_checks import (
     load_served_catalog,
     parse_cloudflare_credentials,
 )
+from app.cloudflare_token_run import (  # noqa: F401  (ENV_ALLOWED is part of this module's surface)
+    ENV_ALLOWED,
+    Runner,
+    run_bounded,
+)
+from app.cloudflare_token_run import ids as _ids
+from app.cloudflare_token_run import systemd_run_prefix as _systemd_run_prefix
 from app.cloudflare_token_unit import STATUS_FAIL, UnitSpec, load_environment, parse_unit
 
 CERT_RENEWER_TIMEOUT_S = 1800.0
-STOP_TIMEOUT_S = 60.0
-TIMED_OUT = 124
 DNS_SYNC_TIMEOUT_S = 300.0
-ENV_ALLOWED = frozenset(
-    {
-        "CATALOG_HEALTH_MAX_RETRIES",
-        "CATALOG_HEALTH_TIMEOUT_SEC",
-        "CERTBOT",
-        "CERTBOT_CONFIG_DIR",
-        "CERTBOT_ELLIPTIC_CURVE",
-        "CERTBOT_EMAIL",
-        "CERTBOT_KEY_TYPE",
-        "CERTBOT_RSA_KEY_SIZE",
-        "CERTBOT_TIMEOUT_SEC",
-        "CLOUDFLARE_CREDENTIALS",
-        "CONF_DIR",
-        "DECLARED_DNS_FILE",
-        "DNS_CLOUDFLARE_PROPAGATION_SECONDS",
-        "DNS_SYNC_ANSWER_DELAY_S",
-        "DNS_SYNC_ANSWER_TRIES",
-        "DNS_SYNC_TARGET",
-        "HOME",
-        "PATH",
-        "SERVICES_JSON_PATH",
-        "SERVICE_GROUP",
-        "XDG_CONFIG_HOME",
-        "XDG_STATE_HOME",
-    }
-)
 MAX_ZONE_PAGES = 20
 STATUS_NOT_PROVEN = "not-proven"
 STATUS_OK = "ok"
 
-Runner = Callable[[list[str], float], "subprocess.CompletedProcess[str]"]
 CfGet = Callable[[str, dict[str, str]], dict[str, Any]]
 
 
@@ -219,74 +196,28 @@ def _describe(exc: Exception) -> str:
     return f"HTTP {code}" if code else type(exc).__name__
 
 
-def _ids(spec: UnitSpec) -> tuple[int, int]:
-    """The uid and gid the unit runs as; `User=` and `Group=` may be names or numbers. A number with no account entry
-    has no primary group to default to, so it needs an explicit `Group=` (KeyError otherwise)."""
-    entry: pwd.struct_passwd | None
-    if spec.user.isdecimal():
-        uid = int(spec.user)
-        try:
-            entry = pwd.getpwuid(uid)
-        except KeyError:
-            entry = None
-    else:
-        entry = pwd.getpwnam(spec.user)
-        uid = entry.pw_uid
-    if spec.group:
-        return uid, int(spec.group) if spec.group.isdecimal() else grp.getgrnam(spec.group).gr_gid
-    if entry is None:
-        raise KeyError(f"{spec.user} (a number with no account entry needs Group=)")
-    return uid, entry.pw_gid
-
-
 def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], None]) -> UnitSpec | None:
     cat = runner(["systemctl", "cat", unit], 30.0)
     if cat.returncode != 0:
         add("unit", unit, STATUS_FAIL, f"systemctl cat exited {cat.returncode}")
+        return None
+    reload_state = runner(["systemctl", "show", "--property=NeedDaemonReload", "--value", unit], 30.0)
+    if reload_state.returncode == 0 and reload_state.stdout.strip() == "yes":
+        add(
+            "unit",
+            unit,
+            STATUS_FAIL,
+            "unit files changed on disk since the last daemon-reload; the running manager differs",
+        )
+        return None
+    if "%" in cat.stdout.replace("%%", ""):
+        add("unit", unit, STATUS_FAIL, "the unit uses systemd specifiers (%x), which this check does not expand")
         return None
     spec = parse_unit(unit, cat.stdout)
     if not spec.user or not spec.working_directory:
         add("unit", unit, STATUS_FAIL, "the unit needs User= and WorkingDirectory= to be mirrored")
         return None
     return spec
-
-
-def _systemd_run_prefix(
-    spec: UnitSpec,
-    env: dict[str, str],
-    working_dir: Path,
-    uid: int,
-    gid: int,
-    *,
-    unit_name: str = "",
-    max_runtime: float = 0.0,
-    read_write: tuple[Path, ...] = (),
-) -> list[str]:
-    """`systemd-run` with the unit's identity and environment. `unit_name` and `max_runtime` bound a run so systemd
-    itself stops it at the deadline even when this client is killed; `read_write` applies the certbot unit's
-    `ProtectSystem=full` + `ReadWritePaths=` so the run cannot write where the scheduled one cannot."""
-    prefix = [
-        "systemd-run",
-        "--quiet",
-        "--wait",
-        "--collect",
-        "--pipe",
-        "--no-ask-password",
-        f"--uid={uid}",
-        f"--gid={gid}",
-        f"--working-directory={working_dir}",
-    ]
-    if unit_name:
-        prefix.append(f"--unit={unit_name}")
-    if max_runtime:
-        prefix.append(f"--property=RuntimeMaxSec={int(max_runtime)}")
-    if read_write:
-        prefix += ["--property=ProtectSystem=full", "--property=NoNewPrivileges=true"]
-        prefix.append("--property=ReadWritePaths=" + " ".join(str(path) for path in read_write))
-    for key in sorted(env):
-        if key in ENV_ALLOWED:
-            prefix.append(f"--setenv={key}={env[key]}")
-    return prefix
 
 
 def _token_headers(
@@ -388,6 +319,7 @@ def _verify_certbot(
     # single run over many domains would delete the first domains' challenge lines before they are read.
     for domain in domains:
         scratch = Path(tempfile.mkdtemp(prefix="cloudflare-token-verify-"))
+        keep_scratch = False
         try:
             # Prepare everything while the directory is still root-only (mkdtemp makes it 0700), hand the file over by
             # descriptor, and the directory last: nothing the unit's account can reach is ever followed by path.
@@ -396,10 +328,11 @@ def _verify_certbot(
             os.chown(scratch, uid, gid, follow_symlinks=False)
             unit_name = scratch.name
             command = _certbot_command(spec, env, working_dir, scratch, domains_file, uid, gid, domain, unit_name)
-            proc = runner(command, CERT_RENEWER_TIMEOUT_S)
-            if proc.returncode == TIMED_OUT:
-                # The client timed out, not necessarily the transient unit: stop it before the scratch is removed.
-                runner(["systemctl", "stop", f"{unit_name}.service"], STOP_TIMEOUT_S)
+            proc, stopped = run_bounded(runner, command, CERT_RENEWER_TIMEOUT_S, unit_name)
+            if not stopped:
+                keep_scratch = True
+                add("dns-01", domain, STATUS_FAIL, f"timed out and {unit_name} could not be stopped; kept {scratch}")
+                continue
             if proc.returncode != 0:
                 add("dns-01", domain, STATUS_FAIL, f"cert-renewer --dry-run exited {proc.returncode}")
             elif challenge_logged(scratch / "logs" / "certbot", domain):
@@ -409,7 +342,8 @@ def _verify_certbot(
         except OSError as exc:
             add("dns-01", domain, STATUS_FAIL, f"could not prepare the run: {exc.strerror}")
         finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+            if not keep_scratch:
+                shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _verify_dns_sync(
@@ -429,15 +363,18 @@ def _verify_dns_sync(
     mode = (
         ["--declared", opts.dns_declared, "--require-committed"] if opts.dns_declared else ["--target", opts.dns_target]
     )
+    unit_name = f"cloudflare-token-verify-dns-{uuid.uuid4().hex[:12]}"
     command = [
-        *_systemd_run_prefix(spec, env, working_dir, uid, gid),
+        *_systemd_run_prefix(spec, env, working_dir, uid, gid, unit_name=unit_name, max_runtime=DNS_SYNC_TIMEOUT_S),
         str(working_dir / "scripts" / "dns-sync"),
         "--dry-run",
         *mode,
     ]
-    proc = runner(command, DNS_SYNC_TIMEOUT_S)
+    proc, stopped = run_bounded(runner, command, DNS_SYNC_TIMEOUT_S, unit_name)
     subject = "declared" if opts.dns_declared else "target"
-    if proc.returncode == 0:
+    if not stopped:
+        add("dns-sync", subject, STATUS_FAIL, f"timed out and {unit_name} could not be stopped")
+    elif proc.returncode == 0:
         add("dns-sync", subject, STATUS_OK, "dns-sync --dry-run passed")
     else:
         add("dns-sync", subject, STATUS_FAIL, f"dns-sync --dry-run exited {proc.returncode}")

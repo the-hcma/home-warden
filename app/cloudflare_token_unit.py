@@ -56,15 +56,26 @@ def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
     env = effective_environment(spec, values)
     if not env.get("HOME"):
         try:
-            env["HOME"] = pwd.getpwnam(spec.user).pw_dir
-        except KeyError:
+            entry = pwd.getpwuid(int(spec.user)) if spec.user.isdecimal() else pwd.getpwnam(spec.user)
+            env["HOME"] = entry.pw_dir
+        except (KeyError, OverflowError):
             pass
     return env
 
 
+_DOUBLE_ESCAPE = re.compile(r"\\(.)")
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r"}
+
+
+def _double_escape(match: re.Match[str]) -> str:
+    """One C-style escape inside a double-quoted value; any other escaped character stands for itself."""
+    return _ESCAPES.get(match.group(1), match.group(1))
+
+
 def parse_env_file(text: str) -> dict[str, str]:
-    """A systemd EnvironmentFile: `KEY=value` lines, `#` and `;` comments, one matching pair of quotes stripped, an
-    unquoted backslash escaping the next character, a line that ends in a backslash continuing."""
+    """A systemd EnvironmentFile: `KEY=value` lines, `#` and `;` comments, one matching pair of quotes stripped (a
+    double-quoted value also decodes C-style escapes), an unquoted backslash escaping the next character, a line that
+    ends in a backslash continuing."""
     values: dict[str, str] = {}
     for raw in text.replace("\\\n", "").splitlines():
         line = raw.strip()
@@ -72,7 +83,9 @@ def parse_env_file(text: str) -> dict[str, str]:
             continue
         key, _, value = line.partition("=")
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = _DOUBLE_ESCAPE.sub(_double_escape, value[1:-1])
+        elif len(value) >= 2 and value[0] == value[-1] == "'":
             value = value[1:-1]
         else:
             value = re.sub(r"\\(.)", r"\1", value)

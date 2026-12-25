@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import pwd
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -145,7 +147,7 @@ def test_global_key_file_fails_without_running_anything(work: Path) -> None:
     runner = FakeRunner(_unit_text(work), challenge_for=[])
     results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({}))
     assert [r.status for r in results] == [ctv.STATUS_FAIL]
-    assert len(runner.calls) == 1  # only systemctl cat
+    assert all(call[0] == "systemctl" for call in runner.calls)  # reading the unit only, nothing started
 
 
 def test_env_file_can_point_at_another_credentials_file(work: Path) -> None:
@@ -378,6 +380,76 @@ def test_certbot_run_is_bounded_sandboxed_and_stopped_on_timeout(work: Path) -> 
     unit_name = next(a for a in run if a.startswith("--unit=")).split("=", 1)[1]
     assert "--property=RuntimeMaxSec=1800" in run
     assert "--property=ProtectSystem=full" in run
-    assert any(a.startswith("--property=ReadWritePaths=/var/conf ") for a in run)
+    assert any(a.startswith('--property=ReadWritePaths="-/var/conf" "-') for a in run)
     assert ["systemctl", "stop", f"{unit_name}.service"] in runner.calls
     assert _status(results, "dns-01", "www.example.com") == ctv.STATUS_FAIL
+
+
+def test_stale_daemon_reload_and_specifiers_fail_before_anything_runs(work: Path) -> None:
+    class Stale(FakeRunner):
+        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["systemctl", "show"]:
+                return subprocess.CompletedProcess(argv, 0, "yes\n", "")
+            return super().__call__(argv, timeout)
+
+    stale = Stale(_unit_text(work), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=stale, cf_get=_cf_get({}))
+    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
+    assert "daemon-reload" in results[0].detail
+
+    spec = FakeRunner(_unit_text(work, extra="Environment=X=%h/conf"), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=spec, cf_get=_cf_get({}))
+    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
+    assert "specifiers" in results[0].detail
+
+
+def test_unit_that_cannot_be_stopped_keeps_its_scratch(work: Path) -> None:
+    class Stuck(FakeRunner):
+        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            proc = super().__call__(argv, timeout)
+            if "/usr/bin/env" in argv:
+                return subprocess.CompletedProcess(argv, 124, "", "")
+            if argv[:2] == ["systemctl", "stop"]:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            return proc
+
+    runner = Stuck(_unit_text(work), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    failed = next(r for r in results if r.check == "dns-01" and r.subject == "www.example.com")
+    assert "could not be stopped" in failed.detail
+    kept = Path(failed.detail.rsplit("kept ", 1)[1])
+    assert kept.is_dir()
+    shutil.rmtree(kept)
+
+
+def test_dns_sync_run_is_bounded_and_stopped_on_timeout(work: Path) -> None:
+    class Timeout(FakeRunner):
+        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            proc = super().__call__(argv, timeout)
+            return subprocess.CompletedProcess(argv, 124, "", "") if any(a.endswith("dns-sync") for a in argv) else proc
+
+    runner = Timeout(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit(
+        "u.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(dns_target="203.0.113.10"),
+    )
+    run = next(c for c in runner.calls if any(a.endswith("dns-sync") for a in c))
+    name = next(a for a in run if a.startswith("--unit=")).split("=", 1)[1]
+    assert "--property=RuntimeMaxSec=300" in run
+    assert ["systemctl", "stop", f"{name}.service"] in runner.calls
+
+
+def test_numeric_home_and_double_quoted_escapes() -> None:
+    assert ctu.parse_env_file("A=\"/srv/\\$x\\ny\"\nB='lit\\eral'\n") == {"A": "/srv/$x\ny", "B": "lit\\eral"}
+    spec = ctu.UnitSpec("u", user=str(os.getuid()))
+    env = ctu.load_environment(spec, lambda *a: None)
+    assert env is not None and env.get("HOME") == pwd.getpwuid(os.getuid()).pw_dir
+
+
+def test_cli_refuses_both_dns_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import cloudflare_token_verify_cli as cli
+
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    assert cli.main(["--unit", "u.service", "--dns-target", "203.0.113.10", "--dns-declared", "/x.yml"]) == 2
