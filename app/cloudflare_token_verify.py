@@ -44,12 +44,14 @@ from app.catalog_checks import (
     CF_API_BASE,
     _cf_request,  # pyright: ignore[reportPrivateUsage]
     cloudflare_credential_kind,
-    load_catalog,
+    load_served_catalog,
     parse_cloudflare_credentials,
 )
 from app.cloudflare_token_unit import STATUS_FAIL, UnitSpec, load_environment, parse_unit
 
 CERT_RENEWER_TIMEOUT_S = 1800.0
+STOP_TIMEOUT_S = 60.0
+TIMED_OUT = 124
 DNS_SYNC_TIMEOUT_S = 300.0
 ENV_ALLOWED = frozenset(
     {
@@ -186,9 +188,20 @@ def _certbot_command(
     uid: int,
     gid: int,
     domain: str,
+    unit_name: str,
 ) -> list[str]:
+    conf_dir = Path(env.get("CONF_DIR") or working_dir / "conf")
     return [
-        *_systemd_run_prefix(spec, env, working_dir, uid, gid),
+        *_systemd_run_prefix(
+            spec,
+            env,
+            working_dir,
+            uid,
+            gid,
+            unit_name=unit_name,
+            max_runtime=CERT_RENEWER_TIMEOUT_S,
+            read_write=(conf_dir, scratch),
+        ),
         "/usr/bin/env",
         f"SCRATCH_DIR={scratch}",
         f"CERTBOT_DOMAINS_FILE={domains_file}",
@@ -207,9 +220,23 @@ def _describe(exc: Exception) -> str:
 
 
 def _ids(spec: UnitSpec) -> tuple[int, int]:
-    uid = pwd.getpwnam(spec.user).pw_uid
-    gid = grp.getgrnam(spec.group).gr_gid if spec.group else pwd.getpwnam(spec.user).pw_gid
-    return uid, gid
+    """The uid and gid the unit runs as; `User=` and `Group=` may be names or numbers. A number with no account entry
+    has no primary group to default to, so it needs an explicit `Group=` (KeyError otherwise)."""
+    entry: pwd.struct_passwd | None
+    if spec.user.isdecimal():
+        uid = int(spec.user)
+        try:
+            entry = pwd.getpwuid(uid)
+        except KeyError:
+            entry = None
+    else:
+        entry = pwd.getpwnam(spec.user)
+        uid = entry.pw_uid
+    if spec.group:
+        return uid, int(spec.group) if spec.group.isdecimal() else grp.getgrnam(spec.group).gr_gid
+    if entry is None:
+        raise KeyError(f"{spec.user} (a number with no account entry needs Group=)")
+    return uid, entry.pw_gid
 
 
 def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], None]) -> UnitSpec | None:
@@ -224,7 +251,20 @@ def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], No
     return spec
 
 
-def _systemd_run_prefix(spec: UnitSpec, env: dict[str, str], working_dir: Path, uid: int, gid: int) -> list[str]:
+def _systemd_run_prefix(
+    spec: UnitSpec,
+    env: dict[str, str],
+    working_dir: Path,
+    uid: int,
+    gid: int,
+    *,
+    unit_name: str = "",
+    max_runtime: float = 0.0,
+    read_write: tuple[Path, ...] = (),
+) -> list[str]:
+    """`systemd-run` with the unit's identity and environment. `unit_name` and `max_runtime` bound a run so systemd
+    itself stops it at the deadline even when this client is killed; `read_write` applies the certbot unit's
+    `ProtectSystem=full` + `ReadWritePaths=` so the run cannot write where the scheduled one cannot."""
     prefix = [
         "systemd-run",
         "--quiet",
@@ -236,6 +276,13 @@ def _systemd_run_prefix(spec: UnitSpec, env: dict[str, str], working_dir: Path, 
         f"--gid={gid}",
         f"--working-directory={working_dir}",
     ]
+    if unit_name:
+        prefix.append(f"--unit={unit_name}")
+    if max_runtime:
+        prefix.append(f"--property=RuntimeMaxSec={int(max_runtime)}")
+    if read_write:
+        prefix += ["--property=ProtectSystem=full", "--property=NoNewPrivileges=true"]
+        prefix.append("--property=ReadWritePaths=" + " ".join(str(path) for path in read_write))
     for key in sorted(env):
         if key in ENV_ALLOWED:
             prefix.append(f"--setenv={key}={env[key]}")
@@ -262,9 +309,15 @@ def _token_headers(
     return parse_cloudflare_credentials(credentials)
 
 
-def _catalog_names(catalog: Path, add: Callable[[str, str, str, str], None]) -> list[str]:
+def _catalog_names(catalog: Path, env: dict[str, str], add: Callable[[str, str, str, str], None]) -> list[str]:
+    """The names `catalog-heal` works on: the served catalog, which adds the web UI's `fqdn` from the unit's own
+    config.toml (its XDG_CONFIG_HOME, else its HOME), never the verifier's."""
+    xdg = env.get("XDG_CONFIG_HOME")
+    home = env.get("HOME")
+    base = Path(xdg) if xdg else Path(home) / ".config" if home else None
+    config = base / "home-warden" / "config.toml" if base is not None else Path("/nonexistent/config.toml")
     try:
-        services = load_catalog(catalog).get("services", [])
+        services = load_served_catalog(catalog, config).get("services", [])
     except (OSError, ValueError) as exc:
         add("domains", str(catalog), STATUS_FAIL, f"catalog unreadable: {exc}")
         return []
@@ -295,8 +348,8 @@ def _domains_file_names(env: dict[str, str], working_dir: Path, add: Callable[[s
         path = working_dir / path
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        add("domains", str(path), STATUS_FAIL, f"unreadable: {exc.strerror}")
+    except (OSError, UnicodeDecodeError) as exc:
+        add("domains", str(path), STATUS_FAIL, f"unreadable: {getattr(exc, 'strerror', None) or 'not valid UTF-8'}")
         return []
     stripped = (line.split("#", 1)[0].strip() for line in lines)
     return [line for line in stripped if line]
@@ -312,7 +365,7 @@ def _unit_domains(
     domains = _domains_file_names(env, working_dir, add)
     catalog = _catalog_to_read(spec, env, working_dir, opts)
     if catalog is not None:
-        domains.extend(_catalog_names(catalog, add))
+        domains.extend(_catalog_names(catalog, env, add))
     domains.extend(opts.extra_domains)
     return list(dict.fromkeys(domains))
 
@@ -336,12 +389,17 @@ def _verify_certbot(
     for domain in domains:
         scratch = Path(tempfile.mkdtemp(prefix="cloudflare-token-verify-"))
         try:
-            os.chown(scratch, uid, gid)
+            # Prepare everything while the directory is still root-only (mkdtemp makes it 0700), hand the file over by
+            # descriptor, and the directory last: nothing the unit's account can reach is ever followed by path.
             domains_file = scratch / "certbot-domains"
-            _write_new(domains_file, "\n".join(domains) + "\n")
-            os.chown(domains_file, uid, gid)
-            command = _certbot_command(spec, env, working_dir, scratch, domains_file, uid, gid, domain)
+            _write_new(domains_file, "\n".join(domains) + "\n", uid, gid)
+            os.chown(scratch, uid, gid, follow_symlinks=False)
+            unit_name = scratch.name
+            command = _certbot_command(spec, env, working_dir, scratch, domains_file, uid, gid, domain, unit_name)
             proc = runner(command, CERT_RENEWER_TIMEOUT_S)
+            if proc.returncode == TIMED_OUT:
+                # The client timed out, not necessarily the transient unit: stop it before the scratch is removed.
+                runner(["systemctl", "stop", f"{unit_name}.service"], STOP_TIMEOUT_S)
             if proc.returncode != 0:
                 add("dns-01", domain, STATUS_FAIL, f"cert-renewer --dry-run exited {proc.returncode}")
             elif challenge_logged(scratch / "logs" / "certbot", domain):
@@ -430,10 +488,12 @@ def _list_zones(headers: dict[str, str], get: CfGet) -> dict[str, str]:
     raise RuntimeError(f"more than {MAX_ZONE_PAGES} pages of zones")
 
 
-def _write_new(path: Path, text: str) -> None:
-    """Create `path` (mode 0600, never an existing file) with `text`."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _write_new(path: Path, text: str, uid: int, gid: int) -> None:
+    """Create `path` (mode 0600, never an existing file) with `text`, owned by `uid:gid` (set on the open descriptor,
+    so a path swapped in afterwards is never followed)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        os.fchown(handle.fileno(), uid, gid)
         handle.write(text)
 
 

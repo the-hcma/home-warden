@@ -331,3 +331,53 @@ def test_env_file_that_is_not_utf8_is_reported_or_skipped(work: Path) -> None:
     required = _unit_text(work).replace(f"EnvironmentFile=-{work}/unit.env", f"EnvironmentFile={work}/unit.env")
     results = ctv.verify_unit("u.service", runner=FakeRunner(required, challenge_for=[]), cf_get=_cf_get({}))
     assert [(r.check, r.status) for r in results] == [("env-file", ctv.STATUS_FAIL)]
+
+
+def test_numeric_user_and_group_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()
+    assert ctv._ids(ctu.UnitSpec("u", user="12345", group="23456")) == (12345, 23456)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(KeyError, match="needs Group="):
+        ctv._ids(ctu.UnitSpec("u", user="4294967000"))  # pyright: ignore[reportPrivateUsage]
+    uid = os.getuid()
+    assert ctv._ids(ctu.UnitSpec("u", user=str(uid)))[0] == uid  # pyright: ignore[reportPrivateUsage]
+
+
+def test_domains_file_that_is_not_utf8_is_a_failed_check(work: Path) -> None:
+    (work / "conf" / "certbot-domains").write_bytes(b"www.example.com\n\xff")
+    runner = FakeRunner(_unit_text(work), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert any(r.check == "domains" and r.status == ctv.STATUS_FAIL for r in results)
+
+
+def test_heal_unit_includes_the_web_ui_fqdn_from_the_units_config(work: Path, tmp_path: Path) -> None:
+    config = tmp_path / "home" / ".config" / "home-warden"
+    config.mkdir(parents=True)
+    (config / "services.json").write_text('{"services": []}')
+    (config / "config.toml").write_text('fqdn = "warden.example.com"\n')
+    unit = _unit_text(work, exec_start=str(work / "scripts/catalog-heal")).replace(
+        "Environment=PATH=", f"Environment=HOME={tmp_path / 'home'} PATH="
+    )
+    names = ["www.example.com", "lab.example.org", "warden.example.com"]
+    results = ctv.verify_unit(
+        "h.service",
+        runner=FakeRunner(unit, challenge_for=names),
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+    )
+    assert _status(results, "dns-01", "warden.example.com") == ctv.STATUS_OK
+
+
+def test_certbot_run_is_bounded_sandboxed_and_stopped_on_timeout(work: Path) -> None:
+    class Timeout(FakeRunner):
+        def __call__(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            proc = super().__call__(argv, timeout)
+            return subprocess.CompletedProcess(argv, 124, "", "") if "/usr/bin/env" in argv else proc
+
+    runner = Timeout(_unit_text(work), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    run = next(c for c in runner.calls if "/usr/bin/env" in c)
+    unit_name = next(a for a in run if a.startswith("--unit=")).split("=", 1)[1]
+    assert "--property=RuntimeMaxSec=1800" in run
+    assert "--property=ProtectSystem=full" in run
+    assert any(a.startswith("--property=ReadWritePaths=/var/conf ") for a in run)
+    assert ["systemctl", "stop", f"{unit_name}.service"] in runner.calls
+    assert _status(results, "dns-01", "www.example.com") == ctv.STATUS_FAIL
