@@ -53,17 +53,26 @@ def nested_prefix_problem(paths: list[str]) -> str | None:
 _HOSTNAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
 
 
-def upstream_host_problem(service: dict) -> str | None:
-    """Why `upstream.host` could not be a plain hostname or IP address, or None. A host such as `127.0.0.1/admin?` would
-    make `proxy_pass http://<host>:<port>` send a listed path somewhere else, so it is checked here, not trusted."""
-    host = (service.get("upstream") or {}).get("host")
+def upstream_problem(service: dict) -> str | None:
+    """Why `upstream` could not be a plain `scheme://host:port`, or None. `proxy_pass http://<host>:<port>` is built
+    from these fields with no path, so a host such as `127.0.0.1/admin?` or a port such as `8080/admin?` would send a
+    listed path somewhere else; the renderer reads a catalog that skipped the validator, so it checks them too."""
+    upstream = service.get("upstream")
+    if not isinstance(upstream, dict):
+        return "upstream must be an object"
+    if upstream.get("scheme", "http") not in ("http", "https"):
+        return "upstream.scheme must be http or https"
+    port = upstream.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return "upstream.port must be an integer from 1 to 65535"
+    host = upstream.get("host")
     if not isinstance(host, str) or not host:
         return "upstream.host must be a non-empty string"
     try:
-        ipaddress.ip_address(host.strip("[]"))
+        ipaddress.ip_address(host)
     except ValueError:
         if not _HOSTNAME.fullmatch(host):
-            return f"upstream.host {host!r} must be a hostname or an IP address"
+            return f"upstream.host {host!r} must be a hostname or an unbracketed IP address"
     return None
 
 
@@ -75,11 +84,11 @@ def _checked_paths(service: dict) -> list[str]:
         raise ValueError(f"public_paths is only valid for kind 'proxy' (service {name!r})")
     if not isinstance(paths, list) or not paths:
         raise ValueError(f"public_paths must be a non-empty list (service {name!r})")
-    if (service.get("upstream") or {}).get("path", "/") != "/":
+    upstream_issue = upstream_problem(service)
+    if upstream_issue is not None:
+        raise ValueError(f"public_paths needs a plain upstream: {upstream_issue} (service {name!r})")
+    if service["upstream"].get("path", "/") != "/":
         raise ValueError(f"public_paths needs upstream.path '/' (service {name!r})")
-    host_problem = upstream_host_problem(service)
-    if host_problem is not None:
-        raise ValueError(f"public_paths needs a plain upstream: {host_problem} (service {name!r})")
     for path in paths:
         problem = public_path_problem(path)
         if problem is not None:
