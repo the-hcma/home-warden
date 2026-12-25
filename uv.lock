@@ -474,7 +474,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.168.1" },
     { name = "filelock", specifier = ">=4.6.1" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
-    { name = "python-pam", specifier = ">=2.1.1" },
+    { name = "python-pam", specifier = ">=2.1.2" },
     { name = "pyyaml", specifier = ">=6.0.5" },
     { name = "six", specifier = ">=1.17.0" },
     { name = "tiny-pki", extras = ["cli"], specifier = "==2.0.0" },
@@ -918,11 +918,11 @@ wheels = [
 
 [[package]]
 name = "python-pam"
-version = "2.1.1"
+version = "2.1.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/86/82/6ec9742f7e9f5f647721baa867f965c43cc40bd6ed83c17a1c4713967065/python_pam-2.1.1.tar.gz", hash = "sha256:d5bf50bd619a7d93514149a34aa4e4f9f174c90b38ec9657054f6a2017f65bb5", size = 13232, upload-time = "2026-10-28T01:40:59.357Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/05/68/d7907e966f33eea983f779e1dca99ac32e896c24b444d0227db86c7bb947/python_pam-2.1.2.tar.gz", hash = "sha256:a5661ab65f48fcfd6123711e7abb9745d013ca4c4263e653894630bbf25dfa0b", size = 13231, upload-time = "2026-12-16T02:54:00.734Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6f/82/9df925abb0b6c8d7853c480d302d05f6c0a5cb6adccb95067ecae1436bb6/python_pam-2.1.1-py3-none-any.whl", hash = "sha256:4f85666ebb69ecdf4c2cdcc648e781d3ee0ec60f7048483e160e585a66ab914e", size = 13121, upload-time = "2026-10-28T01:40:58.297Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/4b/0284f4264d1362f5847c8b5d4ca2e52e8f0b9e27dce68490ca0912d6b89c/python_pam-2.1.2-py3-none-any.whl", hash = "sha256:21135fb52a39de10534243b3bb069e314ba5d8c7aab6832002bd60da2470d1f5", size = 13124, upload-time = "2026-12-16T02:53:59.64Z" },
 ]
 
 [[package]]
