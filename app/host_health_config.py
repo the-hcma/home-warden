@@ -29,7 +29,7 @@ from pathlib import Path
 from app.catalog_health_settings import infra_alert_to
 from app.home_warden_config import config_path
 from app.mail_identity import is_bare_from_address
-from app.smtp_config import SmtpConfigStorageError, _read_toml_dict, _read_toml_dict_strict, _update_config
+from app.smtp_config import SmtpConfigStorageError, _read_toml_dict_strict, _update_config
 
 HOST_HEALTH_TABLE = "host_health"
 LEVELS = ("warning", "high", "critical")
@@ -91,12 +91,12 @@ def validate(values: dict[str, float | int]) -> str | None:
         if group == "disk" and row[2] > MAX_PERCENT:
             return "disk: a percent used cannot be above 100"
     passes = values["network_passes"]
-    if isinstance(passes, bool) or int(passes) != passes or passes < 1:
+    if isinstance(passes, bool) or not math.isfinite(passes) or int(passes) != passes or passes < 1:
         return "network_passes must be a whole number of at least 1"
     return None
 
 
-def _merged(table: dict[str, object]) -> dict[str, float | int]:
+def _merged(table: dict[str, object], *, use_env: bool = True) -> dict[str, float | int]:
     """The defaults, the saved keys and then the environment, one flat key at a time."""
     values = flat_values(HostHealthSettings())
     for key in list(values):
@@ -105,7 +105,7 @@ def _merged(table: dict[str, object]) -> dict[str, float | int]:
             values[key] = saved
         elif key in table:
             values[key] = float("nan")  # a mistyped saved value is a problem, not a silent default
-        raw = os.environ.get(f"HOST_{key.upper()}", "").strip()
+        raw = os.environ.get(f"HOST_{key.upper()}", "").strip() if use_env else ""
         if raw:
             try:
                 values[key] = float(raw)
@@ -137,8 +137,8 @@ def _table_from(data: dict[str, object], *, strict: bool) -> dict[str, object]:
     return table
 
 
-def _saved_alert_to(table: dict[str, object], *, strict: bool) -> str | None:
-    env = os.environ.get("HOST_HEALTH_ALERT_TO", "").strip()
+def _saved_alert_to(table: dict[str, object], *, strict: bool, use_env: bool = True) -> str | None:
+    env = os.environ.get("HOST_HEALTH_ALERT_TO", "").strip() if use_env else ""
     if env:
         return env
     value = table.get("alert_to")
@@ -151,20 +151,24 @@ def _saved_alert_to(table: dict[str, object], *, strict: bool) -> str | None:
     return value.strip() or None
 
 
-def load_host_health_settings(path: Path | None = None, *, strict: bool = False) -> HostHealthSettings:
-    """The settings in force. The lenient read (the scheduled pass) takes an unreadable file or a nonsensical value as
-    the defaults and says why in `problem`; the strict read (Settings) raises instead."""
+def load_host_health_settings(
+    path: Path | None = None, *, strict: bool = False, use_env: bool = True
+) -> HostHealthSettings:
+    """The settings in force (`use_env=False`: only what is saved, for the Settings form).
+
+    The lenient read (the scheduled pass) takes an unreadable file or a nonsensical value as the defaults and says why
+    in `problem`; the strict read (Settings) raises instead."""
     try:
-        data = (
-            _read_toml_dict_strict(config_path(path), "so whether host health settings are saved is unknown")
-            if strict
-            else _read_toml_dict(config_path(path))
-        )
+        data = _read_toml_dict_strict(config_path(path), "so whether host health settings are saved is unknown")
     except SmtpConfigStorageError as exc:
-        raise HostHealthStorageError(str(exc)) from exc
+        if strict:
+            raise HostHealthStorageError(str(exc)) from exc
+        return HostHealthSettings(
+            problem=f"the saved host health settings cannot be read, the defaults are used: {exc}"
+        )
     table = _table_from(data, strict=strict)
-    alert_to = _saved_alert_to(table, strict=strict)
-    values = _merged(table)
+    alert_to = _saved_alert_to(table, strict=strict, use_env=use_env)
+    values = _merged(table, use_env=use_env)
     wrong = validate(values)
     if wrong is None:
         return _settings_from(values, alert_to)
@@ -205,4 +209,4 @@ def save_host_health_settings(
         _update_config(config_path(path), upsert)
     except SmtpConfigStorageError as exc:
         raise HostHealthStorageError(str(exc)) from exc
-    return load_host_health_settings(path, strict=True)
+    return load_host_health_settings(path, strict=True, use_env=False)

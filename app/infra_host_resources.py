@@ -30,6 +30,7 @@ mistaken for a recovery; `held_key_prefixes` keeps the state of every row an unr
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -292,7 +293,16 @@ def _load_state(path: Path) -> dict[str, Entry]:
         return {}
     state: dict[str, Entry] = {}
     for name, entry in interfaces.items():
-        if isinstance(entry, dict) and all(isinstance(entry.get(key), (int, float)) for key in ("at", "rx", "tx")):
+        numbers = (
+            all(
+                isinstance(entry.get(key), (int, float)) and math.isfinite(entry[key])
+                for key in ("at", "rx", "tx", "rate_rx", "rate_tx", "over", "limit", "valid")
+                if key in entry
+            )
+            if isinstance(entry, dict)
+            else False
+        )
+        if numbers and all(key in entry for key in ("at", "rx", "tx")):
             state[name] = {
                 key: float(entry[key]) if isinstance(entry.get(key), (int, float)) else 0.0
                 for key in ("at", "rx", "tx", "rate_rx", "rate_tx", "over", "limit", "valid")

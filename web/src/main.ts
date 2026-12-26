@@ -2619,7 +2619,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     const unmeasured = rows.filter((check) => check.status === "skip").length;
     const table = document.createElement("table");
     const headerRow = document.createElement("tr");
-    const unmeasuredNote = unmeasured > 0 ? ` (${unmeasured} not measured yet)` : "";
+    const unmeasuredNote = unmeasured > 0 ? ` (${String(unmeasured)} still being assessed, see the rows below)` : "";
 
     heading.textContent = "This host";
     if (failing > 0) {
@@ -2629,7 +2629,10 @@ function mountInfrastructureView(root: HTMLElement): () => void {
       headline.textContent = "Disk space, CPU load and network volume of this host have not been measured yet.";
     } else {
       headline.classList.add("message");
-      headline.textContent = `Disk space, CPU load and network volume of this host are within their limits${unmeasuredNote}.`;
+      headline.textContent =
+        unmeasured > 0
+          ? `No resource of this host is over its limit${unmeasuredNote}.`
+          : "Disk space, CPU load and network volume of this host are within their limits.";
     }
     section.append(heading, headline);
     styleTable(table);

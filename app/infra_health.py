@@ -253,9 +253,8 @@ def _alert_on_changes(
         # One mail per kind and recipient: the host resource alarms may go to an address of their own.
         by_recipient: dict[str | None, list[_Notice]] = {}
         for notice in pending[kind]:
-            by_recipient.setdefault(notice.to, []).append(notice)
-        for recipient_key, notices in by_recipient.items():
-            to = recipient_key or alert_to
+            by_recipient.setdefault(notice.to or alert_to, []).append(notice)
+        for to, notices in by_recipient.items():
             for start in range(0, len(notices), MAX_ROWS_PER_MAIL):
                 batch = notices[start : start + MAX_ROWS_PER_MAIL]
                 if deadline is not None and time.monotonic() > deadline:

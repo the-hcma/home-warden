@@ -50,7 +50,7 @@ class HostHealthSettingsOut(HostHealthSettingsIn):
 def get_host_health_settings() -> HostHealthSettingsOut:
     _require_host_guard("host-health-settings-get-api")
     try:
-        return _out(load_host_health_settings(strict=True))
+        return _out(load_host_health_settings(strict=True, use_env=False))
     except HostHealthStorageError as exc:
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
 
@@ -85,6 +85,9 @@ def _out(settings: HostHealthSettings) -> HostHealthSettingsOut:
     return HostHealthSettingsOut(
         **flat_values(settings),  # type: ignore[arg-type]  # the keys are the model's fields
         alert_to=settings.alert_to or "",
-        effective_alert_to=settings.alert_to or infra_alert_to() or "",
+        effective_alert_to=os.environ.get("HOST_HEALTH_ALERT_TO", "").strip()
+        or settings.alert_to
+        or infra_alert_to()
+        or "",
         environment_overrides=overrides or bool(os.environ.get("HOST_HEALTH_ALERT_TO", "").strip()),
     )

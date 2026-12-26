@@ -386,3 +386,12 @@ def test_a_limit_changed_between_two_close_passes_is_not_a_recovery(
     _net_limits(monkeypatch, 5000)
     # Ten seconds after the last pass: the old entry is kept, and it was made under the old limit.
     assert run(1_200_100, 1610.0)["network:eth0"].status == "skip"
+
+
+def test_a_state_entry_with_a_non_finite_number_is_dropped(tmp_path: Path) -> None:
+    from app.infra_host_resources import _load_state
+
+    path = tmp_path / "state.json"
+    entry = '{"at": 1, "rx": 1, "tx": 1, "rate_rx": 0, "rate_tx": 0, "over": 1e999, "limit": 1, "valid": 1}'
+    path.write_text('{"interfaces": {"eth0": ' + entry + "}}")
+    assert _load_state(path) == {}

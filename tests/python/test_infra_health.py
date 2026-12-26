@@ -859,3 +859,8 @@ def test_host_alarms_go_to_their_own_address_and_the_rest_to_the_pass_recipient(
     assert recipients == ["host-alarms@example.test", "ops@example.test"]
     fallback = _host_run(tmp_path / "again", _disk("critical"), 1000.0, host_to=None)
     assert [call.kwargs["alert_to"] for call in fallback.call_args_list] == ["ops@example.test"]
+
+
+def test_host_alarms_and_other_notices_to_the_same_address_share_a_mail(tmp_path: Path) -> None:
+    send = _host_run(tmp_path, _disk("critical"), 1000.0, host_to=None, extra=_results(("192.0.2.10", "fail")))
+    assert send.call_count == 1

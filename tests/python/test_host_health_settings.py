@@ -153,3 +153,30 @@ def test_the_routes_refuse_a_host_that_is_not_the_designated_one() -> None:
     client = _client()
     with patch("app.api.host_health_settings_routes.enforce_host_guard", return_value=False):
         assert client.get("/settings/host-health").status_code == 503
+
+
+def test_nan_or_infinite_passes_is_a_problem_not_a_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOST_NETWORK_PASSES", "nan")
+    settings = load_host_health_settings(tmp_path / "missing.toml")
+    assert "network_passes" in (settings.problem or "") and settings.network_passes == 3
+    monkeypatch.setenv("HOST_NETWORK_PASSES", "inf")
+    assert "network_passes" in (load_host_health_settings(tmp_path / "missing.toml").problem or "")
+
+
+def test_an_unreadable_saved_file_is_a_problem_in_the_lenient_read(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("this is = = not toml")
+    lenient = load_host_health_settings(path)
+    assert lenient.disk == DEFAULTS["disk"] and "cannot be read" in (lenient.problem or "")
+    with pytest.raises(HostHealthStorageError):
+        load_host_health_settings(path, strict=True)
+
+
+def test_the_form_shows_saved_values_not_the_environment_ones(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "config.toml"
+    save_host_health_settings(flat_values(HostHealthSettings()), "saved@example.test", path)
+    monkeypatch.setenv("HOST_DISK_WARNING", "85")
+    monkeypatch.setenv("HOST_HEALTH_ALERT_TO", "env@example.test")
+    saved = load_host_health_settings(path, strict=True, use_env=False)
+    assert saved.disk[0] == 90.0 and saved.alert_to == "saved@example.test"
+    assert load_host_health_settings(path).disk[0] == 85.0
