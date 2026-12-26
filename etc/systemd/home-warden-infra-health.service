@@ -36,6 +36,8 @@ EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-rpz-feeds.env
 # DYNAMIC_DNS_MAX_AGE_SEC / DYNAMIC_DNS_DRIFT_GRACE_SEC, shared with the web unit so both judge alike.
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns-watch.env
+# HOST_* limits of the host resource rows (#443), shared with the web unit so both judge alike.
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-host-resources.env
 ExecStart=@@REPO_DIR@@/scripts/infra-health-check --alert
 # Baseline hardening (home-warden#225). dig/NTP/SMTP probes + Python SMTP; not setgid sendmail.
 # ReadWritePaths covers SCRATCH_DIR when an operator places it under /etc (ProtectSystem=full).

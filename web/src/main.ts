@@ -2599,15 +2599,21 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     const heading = document.createElement("h3");
     const headline = document.createElement("p");
     const failing = rows.filter((check) => check.status === "fail").length;
+    const unmeasured = rows.filter((check) => check.status === "skip").length;
     const table = document.createElement("table");
     const headerRow = document.createElement("tr");
+    const unmeasuredNote = unmeasured > 0 ? ` (${unmeasured} not measured yet)` : "";
 
     heading.textContent = "This host";
-    headline.classList.add(failing === 0 ? "message" : "error-banner");
-    headline.textContent =
-      failing === 0
-        ? "Disk space, CPU load and network volume of this host are within their limits."
-        : `${failing} resource ${failing === 1 ? "check is" : "checks are"} over the limit on this host.`;
+    if (failing > 0) {
+      headline.classList.add("error-banner");
+      headline.textContent = `${failing} resource ${failing === 1 ? "check is" : "checks are"} over the limit on this host.`;
+    } else if (unmeasured === rows.length) {
+      headline.textContent = "Disk space, CPU load and network volume of this host have not been measured yet.";
+    } else {
+      headline.classList.add("message");
+      headline.textContent = `Disk space, CPU load and network volume of this host are within their limits${unmeasuredNote}.`;
+    }
     section.append(heading, headline);
     styleTable(table);
     for (const title of ["Resource", "Status", "Detail"]) {

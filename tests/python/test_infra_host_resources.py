@@ -270,3 +270,36 @@ def test_the_probe_opens_no_subprocess_or_socket(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(socket, "socket", refuse)
     proc = _proc(tmp_path, mounts="/dev/sda1 / ext4 rw 0 0\n", net=_dev_line("eth0", 1, 1))
     probe_host_resources(proc=proc, statvfs=_vfs(30, 20), now=1.0, record=True)
+
+
+def test_a_mount_hidden_by_an_ancestor_overmount_is_never_read(tmp_path: Path) -> None:
+    mounts = "/dev/sda1 / ext4 rw 0 0\n/dev/sdc1 /srv/data ext4 rw 0 0\nnas:/export /srv nfs4 rw 0 0\n"
+    seen: list[str] = []
+
+    def statvfs(path: str) -> FakeVfs:
+        seen.append(path)
+        return _vfs(30, 20)(path)
+
+    probe_host_resources(proc=_proc(tmp_path, mounts=mounts), statvfs=statvfs)
+    assert seen == ["/"]
+
+
+def test_a_mount_that_cannot_be_read_skips_both_its_disk_and_inode_rows(tmp_path: Path) -> None:
+    def statvfs(path: str) -> FakeVfs:
+        raise PermissionError(13, "Permission denied")
+
+    rows = _by_address(probe_host_resources(proc=_proc(tmp_path, mounts="/dev/sda1 / ext4 rw 0 0\n"), statvfs=statvfs))
+    assert rows["disk:/"].status == "skip" and rows["inodes:/"].status == "skip"
+
+
+def test_a_failed_save_leaves_no_temporary_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    scratch = tmp_path / "scratch"
+    monkeypatch.setenv("HOST_RESOURCES_STATE_FILE", str(scratch / "state.json"))
+    proc = _proc(tmp_path, net=_dev_line("eth0", 1, 1))
+    row = _by_address(probe_host_resources(proc=proc, now=1.0, record=True))["network:eth0"]
+    assert row.status == "skip" and "No space left" in row.detail
+    assert list(scratch.iterdir()) == []

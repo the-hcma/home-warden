@@ -135,20 +135,28 @@ def _mounts(proc: Path) -> list[tuple[str, str]] | None:
         text = (proc / "mounts").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    # The last line for a mount point is the filesystem a path there reaches: a network mount over a local one hides it.
-    top: dict[str, tuple[str, str]] = {}
+    # Each line is mounted over what came before it: a filesystem mounted at a path hides everything earlier at that
+    # path or below it (an NFS mount over /srv hides a local /srv and a local /srv/data).
+    stack: list[tuple[str, str, str]] = []
     for line in text.splitlines():
         fields = line.split()
-        if len(fields) >= 3:
-            top[_unescape(fields[1])] = (fields[0], fields[2])
+        if len(fields) < 3:
+            continue
+        mount = _unescape(fields[1])
+        stack = [entry for entry in stack if not _is_under(entry[1], mount)]
+        stack.append((fields[0], mount, fields[2]))
     seen: set[str] = set()
     mounts: list[tuple[str, str]] = []
-    for mount in sorted(top, key=lambda path: (len(path), path)):
-        device, fstype = top[mount]
+    for device, mount, fstype in sorted(stack, key=lambda entry: (len(entry[1]), entry[1])):
         if fstype in LOCAL_FILESYSTEMS and device not in seen:
             seen.add(device)
             mounts.append((device, mount))
     return mounts
+
+
+def _is_under(path: str, parent: str) -> bool:
+    """Whether `path` is `parent` or inside it."""
+    return path == parent or parent == "/" or path.startswith(parent.rstrip("/") + "/")
 
 
 def _unescape(path: str) -> str:
@@ -170,7 +178,8 @@ def _disk(proc: Path, statvfs: StatVfs) -> list[InfraResult]:
         try:
             stat = statvfs(mount)
         except OSError as error:
-            results.append(_row(f"disk:{mount}", "skip", f"cannot read {mount}: {error.strerror or error}"))
+            reason = f"cannot read {mount}: {error.strerror or error}"
+            results.extend(_row(f"{kind}:{mount}", "skip", reason) for kind in ("disk", "inodes"))
             continue
         total = stat.f_blocks * stat.f_frsize
         free = stat.f_bavail * stat.f_frsize
@@ -266,8 +275,18 @@ def _load_state(path: Path) -> dict[str, Entry]:
 def _save_state(path: Path, state: dict[str, Entry]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as handle:
-        json.dump({"interfaces": state}, handle)
-    os.replace(handle.name, path)
+        temporary = handle.name
+        try:
+            json.dump({"interfaces": state}, handle)
+        except (OSError, ValueError):
+            handle.close()
+            Path(temporary).unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, path)
+    except OSError:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 def _network(proc: Path, state_path: Path, now: float | None, record: bool) -> list[InfraResult]:
