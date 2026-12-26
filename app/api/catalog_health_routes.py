@@ -35,6 +35,7 @@ from app.cert_inventory import list_managed_certificates, read_certbot_domains
 from app.infra_agreement import check_agreement
 from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
+from app.infra_host_resources import probe_host_resources
 from app.infra_probes import probe_catalog
 from app.infra_remote import probe_remote
 from app.infra_rpz_freshness import probe_rpz_feeds
@@ -154,6 +155,7 @@ def get_infrastructure_health() -> dict:
             results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
             results.extend(probe_rpz_feeds())
             results.extend(probe_rpz_provision())
+            results.extend(probe_host_resources())
             results.extend(
                 probe_wardenette(home_dir=home_repo_dir(), now=time.time(), reports_dir=wardenette_reports_dir())
             )

@@ -23,6 +23,7 @@ from pathlib import Path
 from app.catalog_health_settings import wardenette_reports_dir
 from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
+from app.infra_host_resources import probe_host_resources
 from app.infra_probes import InfraResult, probe_catalog
 from app.infra_remote import held_key_prefixes as held_remote_prefixes
 from app.infra_remote import probe_remote
@@ -81,6 +82,7 @@ def run_infra_health(
         results.extend(probe_rpz_feeds(now=moment))
         results.extend(probe_rpz_provision())
         results.extend(probe_dynamic_dns(now=moment, record=alert))
+        results.extend(probe_host_resources(now=moment, record=alert))
         results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
         results.extend(
             probe_remote(home_dir=home_dir, timeout=timeout, budget=remote_pass_budget(time.monotonic() - started))

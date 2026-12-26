@@ -726,3 +726,31 @@ def test_the_rpz_provision_results_are_part_of_the_pass(tmp_path: Path) -> None:
         )
     assert provisioning.call_count == 1
     assert finding in results
+
+
+def test_a_full_disk_is_mailed_once_and_the_scheduled_pass_records_the_counters(tmp_path: Path) -> None:
+    home = make_home(tmp_path / "home")
+    full = [InfraResult("disk:/", "201.0 MB free of 30.0 GB (0.7%)", "host-resources", "fail")]
+    for alert, mails in ((True, 1), (False, 0)):
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=[]),
+            patch("app.infra_health.probe_wardenette", return_value=[]),
+            patch("app.infra_health.probe_host_resources", return_value=full) as probe,
+            patch("app.infra_health._send_alert") as send,
+        ):
+            run_infra_health(
+                home,
+                alert=alert,
+                alert_to="ops@example.test",
+                now=1000.0,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=tmp_path / f"state-{alert}.json",
+                timeout=1.0,
+            )
+        assert send.call_count == mails
+        assert probe.call_args.kwargs["record"] is alert
+        if mails:
+            assert "host-resources disk:/ is failing" in send.call_args.kwargs["subject"]

@@ -261,6 +261,9 @@ type DnsServiceEntry = {
 type DnsRecordsResponse = {
   services: DnsServiceEntry[];
 };
+// The role of the rows describing the machine home-warden runs on (app/infra_host_resources.py).
+const HOST_RESOURCES_ROLE = "host-resources";
+
 type InfraCheck = {
   address: string;
   detail: string;
@@ -2495,7 +2498,8 @@ function mountInfrastructureView(root: HTMLElement): () => void {
       controls,
       renderAgreementSection(),
       renderInfraSummary(state.data),
-      renderInfraTable(state.data.checks),
+      renderHostSection(state.data.checks),
+      renderInfraTable(state.data.checks.filter((check) => check.role !== HOST_RESOURCES_ROLE)),
     );
     root.replaceChildren(container);
   }
@@ -2578,6 +2582,57 @@ function mountInfrastructureView(root: HTMLElement): () => void {
       }
       section.append(list);
     }
+    return section;
+  }
+
+  // The machine home-warden runs on (#443): disk, inodes, CPU load and network volume, one row each.
+  function renderHostSection(checks: InfraCheck[]): HTMLElement {
+    const section = document.createElement("div");
+    const rows = checks
+      .filter((check) => check.role === HOST_RESOURCES_ROLE)
+      .sort((left, right) => left.address.localeCompare(right.address));
+
+    if (rows.length === 0) {
+      return section;
+    }
+
+    const heading = document.createElement("h3");
+    const headline = document.createElement("p");
+    const failing = rows.filter((check) => check.status === "fail").length;
+    const table = document.createElement("table");
+    const headerRow = document.createElement("tr");
+
+    heading.textContent = "This host";
+    headline.classList.add(failing === 0 ? "message" : "error-banner");
+    headline.textContent =
+      failing === 0
+        ? "Disk space, CPU load and network volume of this host are within their limits."
+        : `${failing} resource ${failing === 1 ? "check is" : "checks are"} over the limit on this host.`;
+    section.append(heading, headline);
+    styleTable(table);
+    for (const title of ["Resource", "Status", "Detail"]) {
+      const cell = document.createElement("th");
+      cell.textContent = title;
+      styleTableCell(cell, true);
+      headerRow.append(cell);
+    }
+    table.append(headerRow);
+    for (const check of rows) {
+      const row = document.createElement("tr");
+      const nameCell = document.createElement("td");
+      const statusCell = document.createElement("td");
+      const detailCell = document.createElement("td");
+
+      nameCell.textContent = check.address;
+      statusCell.append(buildStatusBadge(check.status));
+      detailCell.textContent = check.detail;
+      for (const cell of [nameCell, statusCell, detailCell]) {
+        styleTableCell(cell);
+      }
+      row.append(nameCell, statusCell, detailCell);
+      table.append(row);
+    }
+    section.append(table);
     return section;
   }
 
