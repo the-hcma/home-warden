@@ -1,27 +1,27 @@
-"""Resource health of the machine home-warden runs on (#443): disk, inodes, CPU load and network volume.
+"""Resource health of the machine home-warden runs on (#443, #445): disk, inodes, CPU load and network volume.
 
 Everything is read from the kernel (`os.statvfs`, `/proc/mounts`, `/proc/loadavg`, `/proc/net/dev`); nothing runs a
 subprocess or opens a socket. Each result has the role `host-resources` and a fixed address, so every check has its own
-alert state in `app.infra_health`:
+alert state in `app.infra_health`. A check over a limit fails at one of three levels, `warning`, `high` or `critical`
+(`app.host_health_config` has the defaults, the resend interval of each level and where they are saved), and its row
+carries the level and the interval at which the alarm repeats:
 
-- `disk:<mount>` fails when the free space is under `HOST_DISK_MIN_FREE_PERCENT` (default 10) and, when
-  `HOST_DISK_MIN_FREE_BYTES` is set above its default of 0, also when it is under that many bytes. A byte floor is off
-  by default because a small partition such as `/boot/efi` would sit under it for good. Only local filesystems of a
-  known type count, as the mount that is on top of each mount point, once per device. A network mount is never read,
-  nor is a local one below it: a dead server would hang `statvfs` on both, and a mount over a local one hides it. A
-  bind mount or a second mount of a device is the same space.
-- `inodes:<mount>` fails when under `HOST_INODE_MIN_FREE_PERCENT` (default 10) of the inodes are free. A filesystem
-  that reports no inode count (btrfs, for one) is left out.
-- `cpu` fails when the 15 minute load average per core is over `HOST_CPU_LOAD_PER_CORE` (default 1.5). The kernel
-  already averages it over 15 minutes, so a short burst never fails.
-- `network:<interface>` fails when the larger of the receive and transmit rate stays over
-  `HOST_NET_MAX_BYTES_PER_SEC` (default 25 MB/s) for `HOST_NET_SUSTAINED_PASSES` (default 3) consecutive scheduled
-  passes. Rates come from the counters of two passes, kept in `HOST_RESOURCES_STATE_FILE` (default
-  `$SCRATCH_DIR/host-resources.json`). Only the scheduled pass (`record=True`) writes it; a read-only look shows what
-  the last scheduled pass saw and is a skip when there is none. Loopback and container or VM bridges are left out.
-  A counter that went down (reboot, driver reload), an interface that appeared and a changed limit start over, and a
-  pass with no usable interval before it, or one over the limit that has not lasted long enough to fail, is a skip, so
-  an alert that is raised is never taken for a recovery while the traffic is still over the limit.
+- `disk:<mount>` and `inodes:<mount>` by the percent used (90, 95, 99 by default). Only local filesystems of a known
+  type count, as the mount that is on top of each mount point, once per device. A network mount is never read, nor is
+  a local one below it: a dead server would hang `statvfs` on both, and a mount over a local one hides it. A bind
+  mount or a second mount of a device is the same space. A filesystem that reports no inode count (btrfs, for one)
+  has no inode row.
+- `cpu` by the 15 minute load average per core (1.5, 3, 6). The kernel already averages it over 15 minutes, so a short
+  burst never alarms.
+- `network:<interface>` by the larger of the receive and transmit rate (25, 60, 100 MB/s), once it has held for
+  `network_passes` scheduled passes in a row. Rates come from the counters of two passes, kept in
+  `HOST_RESOURCES_STATE_FILE` (default `$SCRATCH_DIR/host-resources.json`). Only the scheduled pass (`record=True`)
+  writes it; a read-only look shows what the last scheduled pass saw and is a skip when there is none. Loopback and
+  container or VM bridges are left out. A counter that went down (reboot, driver reload), an interface that appeared
+  and a changed limit start over, and a pass with no usable interval before it, or one over the limit that has not
+  lasted long enough, is a skip, so an alert that is raised is never taken for a recovery while the traffic is still
+  over the limit.
+- `configuration` fails when the saved settings do not make sense; the defaults stay in force until they are fixed.
 
 A check that cannot run (no `/proc`, an unreadable file) is a `skip`, which keeps its alert state and is never
 mistaken for a recovery; `held_key_prefixes` keeps the state of every row an unreadable table would have produced.
@@ -30,26 +30,21 @@ mistaken for a recovery; `held_key_prefixes` keeps the state of every row an unr
 from __future__ import annotations
 
 import json
-import math
 import os
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from app.catalog_health_settings import scratch_dir
+from app.host_health_config import LEVELS, HostHealthSettings, load_host_health_settings
 from app.infra_probes import InfraResult
 
 ROLE_HOST_RESOURCES = "host-resources"
 
 BYTES_PER_UNIT = 1000
-DEFAULT_CPU_LOAD_PER_CORE = 1.5
-DEFAULT_DISK_MIN_FREE_BYTES = 0.0
-DEFAULT_DISK_MIN_FREE_PERCENT = 10.0
-DEFAULT_INODE_MIN_FREE_PERCENT = 10.0
-DEFAULT_NET_MAX_BYTES_PER_SEC = 25_000_000.0
-DEFAULT_NET_SUSTAINED_PASSES = 3
 # A rate needs a real interval: two passes closer than this say nothing about a rate (a manual run beside the timer).
 MIN_SAMPLE_SECONDS = 30.0
 # Local filesystems only: a network mount can hang `statvfs`, and a pseudo one has no space of its own.
@@ -66,6 +61,14 @@ IGNORED_INTERFACE_PREFIXES = ("br-", "cni", "docker", "lo", "podman", "veth", "v
 _HELD_BY_ADDRESS = {"disk": ("disk:", "inodes:"), "network": ("network:",)}
 
 Entry = dict[str, float]
+
+
+@dataclass(frozen=True)
+class HostResult(InfraResult):
+    """A row of this probe: the level it fails at and how often its alarm repeats (zero when it does not fail)."""
+
+    level: str = ""
+    resend_seconds: float = 0.0
 
 
 class VfsStat(Protocol):
@@ -105,9 +108,13 @@ def probe_host_resources(
 ) -> list[InfraResult]:
     """The rows for this host. `record` stores the network counters; the other checks need no state. `now` is for
     tests: a real run stamps the counters when it reads them."""
-    results = _disk(proc, statvfs)
-    results.append(_cpu(proc, os.cpu_count() or 1))
-    results.extend(_network(proc, host_resources_state_path(), now, record))
+    settings = load_host_health_settings()
+    results: list[InfraResult] = []
+    if settings.problem:
+        results.append(_row("configuration", "fail", settings.problem))
+    results.extend(_disk(proc, statvfs, settings))
+    results.append(_cpu(proc, os.cpu_count() or 1, settings))
+    results.extend(_network(proc, host_resources_state_path(), now, record, settings))
     return results
 
 
@@ -116,8 +123,18 @@ def _reason(error: OSError) -> str:
     return error.strerror or str(error) or type(error).__name__
 
 
-def _row(address: str, status: str, detail: str) -> InfraResult:
-    return InfraResult(address, detail, ROLE_HOST_RESOURCES, status)
+def _row(
+    address: str, status: str, detail: str, *, level: str = "", settings: HostHealthSettings | None = None
+) -> InfraResult:
+    """One result. A failing row names its level and how often its alarm repeats."""
+    resend = settings.resend_seconds(level) if level and settings else 0.0
+    return HostResult(address, detail, ROLE_HOST_RESOURCES, status, level=level, resend_seconds=resend)
+
+
+def _level(value: float, limits: tuple[float, float, float]) -> str:
+    """The highest level whose limit `value` has reached, or an empty string."""
+    reached = [name for name, limit in zip(LEVELS, limits, strict=True) if value >= limit]
+    return reached[-1] if reached else ""
 
 
 def _size(count: float) -> str:
@@ -127,16 +144,6 @@ def _size(count: float) -> str:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= BYTES_PER_UNIT
     return f"{value:.1f} TB"
-
-
-def _number(name: str, default: float, *, allow_zero: bool = False) -> float:
-    try:
-        value = float(os.environ.get(name, default))
-    except ValueError:
-        return default
-    if not math.isfinite(value):
-        return default
-    return value if value > 0 or (allow_zero and value == 0) else default
 
 
 def _mounts(proc: Path) -> list[tuple[str, str]] | None:
@@ -181,13 +188,10 @@ def _unescape(path: str) -> str:
     return path
 
 
-def _disk(proc: Path, statvfs: StatVfs) -> list[InfraResult]:
+def _disk(proc: Path, statvfs: StatVfs, settings: HostHealthSettings) -> list[InfraResult]:
     mounts = _mounts(proc)
     if mounts is None:
         return [_row("disk", "skip", f"cannot read {proc / 'mounts'}")]
-    min_percent = _number("HOST_DISK_MIN_FREE_PERCENT", DEFAULT_DISK_MIN_FREE_PERCENT)
-    min_bytes = _number("HOST_DISK_MIN_FREE_BYTES", DEFAULT_DISK_MIN_FREE_BYTES, allow_zero=True)
-    min_inodes = _number("HOST_INODE_MIN_FREE_PERCENT", DEFAULT_INODE_MIN_FREE_PERCENT)
     results: list[InfraResult] = []
     for _device, mount in mounts:
         try:
@@ -200,35 +204,44 @@ def _disk(proc: Path, statvfs: StatVfs) -> list[InfraResult]:
         free = stat.f_bavail * stat.f_frsize
         if total <= 0:
             continue
-        percent = 100.0 * free / total
-        ok = percent >= min_percent and free >= min_bytes
-        detail = f"{_size(free)} free of {_size(total)} ({percent:.1f}%)"
-        if not ok:
-            floor = f" and {_size(min_bytes)}" if min_bytes > 0 else ""
-            detail += f"; needs at least {min_percent:g}%{floor} free"
-        results.append(_row(f"disk:{mount}", "ok" if ok else "fail", detail))
+        used = 100.0 - 100.0 * free / total
+        results.append(
+            _leveled(f"disk:{mount}", used, settings.disk, f"{_size(free)} free of {_size(total)}", settings)
+        )
         if stat.f_files > 0:
-            inode_percent = 100.0 * stat.f_favail / stat.f_files
-            inode_ok = inode_percent >= min_inodes
-            inode_detail = f"{stat.f_favail} inodes free of {stat.f_files} ({inode_percent:.1f}%)"
-            if not inode_ok:
-                inode_detail += f"; needs at least {min_inodes:g}% free"
-            results.append(_row(f"inodes:{mount}", "ok" if inode_ok else "fail", inode_detail))
+            inodes_used = 100.0 - 100.0 * stat.f_favail / stat.f_files
+            detail = f"{stat.f_favail} inodes free of {stat.f_files}"
+            results.append(_leveled(f"inodes:{mount}", inodes_used, settings.disk, detail, settings))
     return results
 
 
-def _cpu(proc: Path, cores: int) -> InfraResult:
+def _leveled(address: str, used: float, limits: tuple[float, float, float], what: str, settings: HostHealthSettings):
+    """A percent-used row: ok under the first limit, else failing at the level reached."""
+    level = _level(used, limits)
+    if not level:
+        return _row(address, "ok", f"{used:.1f}% used, {what}")
+    return _row(
+        address,
+        "fail",
+        f"{level}: {used:.1f}% used, {what}; {level} at {limits[LEVELS.index(level)]:g}%",
+        level=level,
+        settings=settings,
+    )
+
+
+def _cpu(proc: Path, cores: int, settings: HostHealthSettings) -> InfraResult:
     try:
         fields = (proc / "loadavg").read_text(encoding="utf-8").split()
         load1, load5, load15 = float(fields[0]), float(fields[1]), float(fields[2])
     except (OSError, ValueError, IndexError):
         return _row("cpu", "skip", f"cannot read {proc / 'loadavg'}")
-    limit = _number("HOST_CPU_LOAD_PER_CORE", DEFAULT_CPU_LOAD_PER_CORE)
     per_core = load15 / max(cores, 1)
     detail = f"load {load1:.2f} {load5:.2f} {load15:.2f} (1, 5, 15 minutes) on {cores} cores, {per_core:.2f} per core"
-    if per_core > limit:
-        return _row("cpu", "fail", f"{detail}; the 15 minute load is over {limit:g} per core")
-    return _row("cpu", "ok", detail)
+    level = _level(per_core, settings.cpu)
+    if not level:
+        return _row("cpu", "ok", detail)
+    limit = settings.cpu[LEVELS.index(level)]
+    return _row("cpu", "fail", f"{level}: {detail}; {level} at {limit:g} per core", level=level, settings=settings)
 
 
 def _counters(proc: Path) -> dict[str, tuple[int, int]] | None:
@@ -304,13 +317,14 @@ def _save_state(path: Path, state: dict[str, Entry]) -> None:
         raise
 
 
-def _network(proc: Path, state_path: Path, now: float | None, record: bool) -> list[InfraResult]:
+def _network(
+    proc: Path, state_path: Path, now: float | None, record: bool, settings: HostHealthSettings
+) -> list[InfraResult]:
     counters = _counters(proc)
     if counters is None:
         return [_row("network", "skip", f"cannot read {proc / 'net' / 'dev'}")]
     moment = time.time() if now is None else now  # taken as the counters were read
-    limit = _number("HOST_NET_MAX_BYTES_PER_SEC", DEFAULT_NET_MAX_BYTES_PER_SEC)
-    passes = max(1, int(_number("HOST_NET_SUSTAINED_PASSES", DEFAULT_NET_SUSTAINED_PASSES)))
+    limit = settings.network[0]
     previous = _load_state(state_path)
     current: dict[str, Entry] = {}
     results: list[InfraResult] = []
@@ -324,7 +338,7 @@ def _network(proc: Path, state_path: Path, now: float | None, record: bool) -> l
         else:
             results.append(_row(f"network:{name}", "skip", "no sample yet: the scheduled pass has not seen it"))
             continue
-        results.append(_network_row(name, entry, limit, passes))
+        results.append(_network_row(name, entry, settings))
     if record:
         try:
             _save_state(state_path, current)
@@ -348,12 +362,13 @@ def _sample(before: Entry | None, moment: float, received: int, sent: int, limit
     rate_tx = (sent - before["tx"]) / seconds
     # A count made under another limit says nothing about this one.
     earlier = before["over"] if before["limit"] == limit else 0.0
-    over = earlier + 1 if max(rate_rx, rate_tx) > limit else 0.0
+    over = earlier + 1 if max(rate_rx, rate_tx) >= limit else 0.0
     return _entry(moment, received, sent, rate_rx=rate_rx, rate_tx=rate_tx, over=over, limit=limit)
 
 
-def _network_row(name: str, entry: Entry, limit: float, passes: int) -> InfraResult:
+def _network_row(name: str, entry: Entry, settings: HostHealthSettings) -> InfraResult:
     address = f"network:{name}"
+    limit, passes = settings.network[0], settings.network_passes
     if entry["valid"] < 1:
         return _row(address, "skip", "waiting for a second scheduled pass to measure a rate")
     detail = f"receiving {_size(entry['rate_rx'])}/s, sending {_size(entry['rate_tx'])}/s over the last pass"
@@ -367,5 +382,13 @@ def _network_row(name: str, entry: Entry, limit: float, passes: int) -> InfraRes
         # and not yet a failure, so the row is held.
         return _row(address, "skip", f"{detail}; over {_size(limit)}/s for {over} of {passes} passes")
     if over >= passes:
-        return _row(address, "fail", f"{detail}; over {_size(limit)}/s for {over} passes in a row (limit {passes})")
+        level = _level(max(entry["rate_rx"], entry["rate_tx"]), settings.network) or LEVELS[0]
+        reached = settings.network[LEVELS.index(level)]
+        return _row(
+            address,
+            "fail",
+            f"{level}: {detail}; {level} at {_size(reached)}/s, held for {over} passes in a row",
+            level=level,
+            settings=settings,
+        )
     return _row(address, "ok", detail)

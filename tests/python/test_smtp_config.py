@@ -294,12 +294,12 @@ def test_save_smtp_config_refuses_to_overwrite_malformed_file(tmp_path: Path) ->
 
 def test_save_smtp_config_refuses_to_write_unsupported_value_type(tmp_path: Path) -> None:
     # Regression: a config.toml that parses cleanly but holds a type this
-    # writer can't re-serialize (a float, an array, a date, ...) used to
+    # writer can't re-serialize (a date, a nested table, ...) used to
     # raise a bare TypeError out of save_smtp_config -- an untranslated
     # 500 at the route layer instead of the same 409-refuse-to-overwrite
     # contract every other unwritable-file case gets.
     path = tmp_path / "config.toml"
-    original = "alert_days = 1.5\n"  # a float -- valid TOML, unsupported by this writer
+    original = "since = 2026-01-01\n"  # a TOML date -- valid TOML, unsupported by this writer
     path.write_text(original)
 
     with pytest.raises(SmtpConfigStorageError):

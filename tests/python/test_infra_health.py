@@ -782,3 +782,80 @@ def test_an_unreadable_mount_table_keeps_the_alert_state_of_a_failing_disk(tmp_p
         # The failing disk is mailed once; a pass that could not read the table forgets nothing, so the disk that is
         # still full afterwards is not announced as a new failure.
         assert send.call_count == mails
+
+
+def _host_run(tmp_path: Path, rows, now: float, *, host_to: str | None = None, extra=()):
+    from app.host_health_config import HostHealthSettings
+
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    with (
+        patch("app.infra_health.probe_catalog", return_value=list(extra)),
+        patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+        patch("app.infra_health.probe_dynamic_dns", return_value=[]),
+        patch("app.infra_health.probe_wardenette", return_value=[]),
+        patch("app.infra_health.probe_host_resources", return_value=rows),
+        patch("app.infra_health.load_host_health_settings", return_value=HostHealthSettings(alert_to=host_to)),
+        patch("app.infra_health._send_alert") as send,
+    ):
+        run_infra_health(
+            home,
+            alert=True,
+            alert_to="ops@example.test",
+            now=now,
+            resend_seconds=_RESEND,
+            smtp_config=None,
+            state_path=state,
+            timeout=1.0,
+        )
+    return send
+
+
+def _disk(level: str):
+    from app.infra_host_resources import HostResult
+
+    seconds = {"warning": 86400.0, "high": 43200.0, "critical": 3600.0}.get(level, 0.0)
+    status = "fail" if level else "ok"
+    return [
+        HostResult(
+            "disk:/", f"{level or 'fine'}: 9x% used", "host-resources", status, level=level, resend_seconds=seconds
+        )
+    ]
+
+
+def test_a_warning_repeats_daily_a_high_twice_a_day_and_a_critical_every_hour(tmp_path: Path) -> None:
+    day, half, hour = 86400.0, 43200.0, 3600.0
+    for level, interval in (("warning", day), ("high", half), ("critical", hour)):
+        folder = tmp_path / level
+        assert _host_run(folder, _disk(level), 1000.0).call_count == 1
+        assert _host_run(folder, _disk(level), 1000.0 + interval - 1).call_count == 0
+        again = _host_run(folder, _disk(level), 1000.0 + interval)
+        assert again.call_count == 1
+        assert level in again.call_args.kwargs["subject"]
+
+
+def test_a_rise_in_level_mails_at_once_and_an_easing_off_is_quiet(tmp_path: Path) -> None:
+    assert _host_run(tmp_path, _disk("warning"), 1000.0).call_count == 1
+    rise = _host_run(tmp_path, _disk("critical"), 1100.0)
+    assert rise.call_count == 1
+    assert "got worse" in rise.call_args.kwargs["subject"] and "(critical)" in rise.call_args.kwargs["subject"]
+    # Back to a warning: still bad, not a recovery, and not due again before the warning interval.
+    assert _host_run(tmp_path, _disk("warning"), 1200.0).call_count == 0
+    assert _host_run(tmp_path, _disk("warning"), 1300.0).call_count == 0
+    # A new rise to the old level is a rise again.
+    assert _host_run(tmp_path, _disk("critical"), 1400.0).call_count == 1
+
+
+def test_only_a_return_to_ok_mails_a_recovery_and_it_clears_the_level(tmp_path: Path) -> None:
+    _host_run(tmp_path, _disk("high"), 1000.0)
+    recovered = _host_run(tmp_path, _disk(""), 1100.0)
+    assert recovered.call_count == 1 and "recovered" in recovered.call_args.kwargs["subject"]
+    assert _host_run(tmp_path, _disk("warning"), 1200.0).call_count == 1  # a new failure, not a repeat
+
+
+def test_host_alarms_go_to_their_own_address_and_the_rest_to_the_pass_recipient(tmp_path: Path) -> None:
+    other = _results(("192.0.2.10", "fail"))
+    send = _host_run(tmp_path, _disk("critical"), 1000.0, host_to="host-alarms@example.test", extra=other)
+    recipients = sorted(call.kwargs["alert_to"] for call in send.call_args_list)
+    assert recipients == ["host-alarms@example.test", "ops@example.test"]
+    fallback = _host_run(tmp_path / "again", _disk("critical"), 1000.0, host_to=None)
+    assert [call.kwargs["alert_to"] for call in fallback.call_args_list] == ["ops@example.test"]

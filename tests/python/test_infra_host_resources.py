@@ -31,7 +31,9 @@ class FakeVfs:
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in list(os.environ):
-        if name.startswith(("HOST_DISK_", "HOST_INODE_", "HOST_CPU_", "HOST_NET_", "HOST_RESOURCES_")):
+        if name.startswith(
+            ("HOST_DISK_", "HOST_CPU_", "HOST_NETWORK_", "HOST_RESEND_", "HOST_HEALTH_", "HOST_RESOURCES_")
+        ):
             monkeypatch.delenv(name)
     monkeypatch.setenv("HOST_RESOURCES_STATE_FILE", str(tmp_path / "state.json"))
 
@@ -60,13 +62,25 @@ def _by_address(results: list[InfraResult]) -> dict[str, InfraResult]:
     return {result.address: result for result in results}
 
 
-def test_disk_below_the_limit_fails_and_says_what_is_needed(tmp_path: Path) -> None:
+def test_disk_levels_by_the_percent_used(tmp_path: Path) -> None:
     proc = _proc(tmp_path, mounts="/dev/sda1 / ext4 rw 0 0\n")
-    rows = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(30, 0.2)))
-    assert rows["disk:/"].status == "fail"
-    assert rows["disk:/"].role == ROLE_HOST_RESOURCES
-    assert "200.0 MB free of 30.0 GB" in rows["disk:/"].detail
-    assert "needs at least 10% free" in rows["disk:/"].detail
+    expected = [(15, ""), (10, "warning"), (5, "high"), (0.2, "critical")]  # free of 100 GB
+    for free, level in expected:
+        row = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(100, free)))["disk:/"]
+        assert row.role == ROLE_HOST_RESOURCES
+        assert getattr(row, "level", "") == level
+        assert row.status == ("fail" if level else "ok")
+
+
+def test_a_failing_disk_says_its_level_and_when_the_alarm_repeats(tmp_path: Path) -> None:
+    proc = _proc(tmp_path, mounts="/dev/sda1 / ext4 rw 0 0\n")
+    row = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(30, 0.2)))["disk:/"]
+    assert row.detail.startswith("critical: 99.3% used, 200.0 MB free of 30.0 GB")
+    assert getattr(row, "resend_seconds", 0) == 3600.0
+    warning = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(100, 10)))["disk:/"]
+    high = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(100, 5)))["disk:/"]
+    assert getattr(warning, "resend_seconds", 0) == 86400.0
+    assert getattr(high, "resend_seconds", 0) == 43200.0
 
 
 def test_disk_with_room_is_ok(tmp_path: Path) -> None:
@@ -74,29 +88,38 @@ def test_disk_with_room_is_ok(tmp_path: Path) -> None:
     rows = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(30, 20)))
     assert rows["disk:/"].status == "ok"
     assert rows["inodes:/"].status == "ok"
+    assert getattr(rows["disk:/"], "resend_seconds", 0) == 0.0
 
 
 def test_a_small_partition_with_some_room_is_not_a_permanent_alarm(tmp_path: Path) -> None:
-    # An EFI system partition of 512 MB with 400 MB free must not sit under a byte floor for good.
+    # An EFI system partition of 512 MB with 400 MB free is 22% used, nowhere near a level.
     proc = _proc(tmp_path, mounts="/dev/sda1 /boot/efi vfat rw 0 0\n")
     rows = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(0.512, 0.4)))
     assert rows["disk:/boot/efi"].status == "ok"
 
 
-def test_a_byte_floor_is_off_until_it_is_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_thresholds_and_intervals_come_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOST_DISK_WARNING", "20")
+    monkeypatch.setenv("HOST_DISK_HIGH", "30")
+    monkeypatch.setenv("HOST_RESEND_WARNING", "50000")
     proc = _proc(tmp_path, mounts="/dev/sda1 / ext4 rw 0 0\n")
-    assert _by_address(probe_host_resources(proc=proc, statvfs=_vfs(1000, 120)))["disk:/"].status == "ok"
-    monkeypatch.setenv("HOST_DISK_MIN_FREE_BYTES", str(150 * GB))
-    row = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(1000, 120)))["disk:/"]
-    assert row.status == "fail"
-    assert "150.0 GB" in row.detail
+    row = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(30, 20)))["disk:/"]  # 33% used
+    assert getattr(row, "level", "") == "high"  # over 30 but under the critical 99
+    monkeypatch.setenv("HOST_DISK_HIGH", "50")
+    warning = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(30, 20)))["disk:/"]
+    assert getattr(warning, "level", "") == "warning"
+    assert getattr(warning, "resend_seconds", 0) == 50000.0
 
 
-def test_thresholds_come_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOST_DISK_MIN_FREE_PERCENT", "80")
+def test_nonsense_settings_are_a_configuration_row_and_the_defaults_stay_in_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOST_DISK_WARNING", "97")  # above the high limit of 95
     proc = _proc(tmp_path, mounts="/dev/sda1 / ext4 rw 0 0\n")
-    rows = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(30, 20)))
-    assert rows["disk:/"].status == "fail"
+    rows = _by_address(probe_host_resources(proc=proc, statvfs=_vfs(100, 8)))  # 92% used
+    assert rows["configuration"].status == "fail"
+    assert "must rise from warning to high to critical" in rows["configuration"].detail
+    assert getattr(rows["disk:/"], "level", "") == "warning"  # the default 90 still applies
 
 
 def test_inodes_are_checked_and_a_filesystem_without_a_count_is_left_out(tmp_path: Path) -> None:
@@ -109,6 +132,7 @@ def test_inodes_are_checked_and_a_filesystem_without_a_count_is_left_out(tmp_pat
 
     rows = _by_address(probe_host_resources(proc=proc, statvfs=statvfs))
     assert rows["inodes:/"].status == "fail"
+    assert getattr(rows["inodes:/"], "level", "") == "high"  # 98% used
     assert "inodes:/data" not in rows
     assert rows["disk:/data"].status == "ok"
 
@@ -153,14 +177,16 @@ def test_a_mount_that_cannot_be_read_is_a_skip_with_a_reason_even_without_strerr
     assert rows["disk:/"].detail == "cannot read /: OSError"
 
 
-def test_cpu_load_per_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    proc = _proc(tmp_path, loadavg="9.00 9.00 8.00 1/100 1")
+def test_cpu_load_per_core_levels(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "cpu_count", lambda: 4)
-    assert _by_address(probe_host_resources(proc=proc))["cpu"].status == "fail"
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
-    ok = _by_address(probe_host_resources(proc=proc))["cpu"]
-    assert ok.status == "ok"
-    assert "1.00 per core" in ok.detail
+    expected = [("4.00", ""), ("6.40", "warning"), ("14.00", "high"), ("30.00", "critical")]  # 1, 1.6, 3.5, 7.5 a core
+    for load, level in expected:
+        proc = _proc(tmp_path / load, loadavg=f"9.00 9.00 {load} 1/100 1")
+        row = _by_address(probe_host_resources(proc=proc))["cpu"]
+        assert getattr(row, "level", "") == level
+        assert row.status == ("fail" if level else "ok")
+        if level == "":
+            assert "1.00 per core" in row.detail
 
 
 def test_missing_proc_is_skips_not_failures_and_holds_the_alert_state(tmp_path: Path) -> None:
@@ -180,6 +206,14 @@ def test_a_readable_host_holds_nothing(tmp_path: Path) -> None:
     assert held_key_prefixes(probe_host_resources(proc=proc, statvfs=_vfs(30, 20))) == ()
 
 
+def _net_limits(monkeypatch: pytest.MonkeyPatch, warning: int, *, passes: int = 2) -> None:
+    # The high and critical limits sit well above the warning one, so these tests see the level they ask for.
+    monkeypatch.setenv("HOST_NETWORK_WARNING", str(warning))
+    monkeypatch.setenv("HOST_NETWORK_HIGH", str(warning * 1000))
+    monkeypatch.setenv("HOST_NETWORK_CRITICAL", str(warning * 2000))
+    monkeypatch.setenv("HOST_NETWORK_PASSES", str(passes))
+
+
 def _net_runner(proc: Path) -> Callable[..., dict[str, InfraResult]]:
     def run(received: int, now: float, record: bool = True, extra: str = "") -> dict[str, InfraResult]:
         (proc / "net" / "dev").write_text("h\nh\n" + _dev_line("eth0", received, 0) + _dev_line("lo", 9, 9) + extra)
@@ -189,8 +223,7 @@ def _net_runner(proc: Path) -> Callable[..., dict[str, InfraResult]]:
 
 
 def test_network_needs_sustained_volume_over_scheduled_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "1000")
-    monkeypatch.setenv("HOST_NET_SUSTAINED_PASSES", "2")
+    _net_limits(monkeypatch, 1000)
     run = _net_runner(_proc(tmp_path))
     extra = _dev_line("veth12", 5, 5) + _dev_line("docker0", 5, 5)
     first = run(0, 1000.0, extra=extra)
@@ -218,8 +251,7 @@ def test_a_read_only_look_shows_the_last_scheduled_pass_and_writes_nothing(tmp_p
 def test_a_counter_that_went_down_or_a_close_pass_does_not_make_a_rate_or_a_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "10")
-    monkeypatch.setenv("HOST_NET_SUSTAINED_PASSES", "1")
+    _net_limits(monkeypatch, 10, passes=1)
     run = _net_runner(_proc(tmp_path))
     run(1_000_000, 1000.0)
     assert run(2_000_000, 1100.0)["network:eth0"].status == "fail"
@@ -230,15 +262,14 @@ def test_a_counter_that_went_down_or_a_close_pass_does_not_make_a_rate_or_a_reco
 
 
 def test_a_changed_limit_starts_the_streak_over(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "1000")
-    monkeypatch.setenv("HOST_NET_SUSTAINED_PASSES", "2")
+    _net_limits(monkeypatch, 1000)
     run = _net_runner(_proc(tmp_path))
     run(0, 1000.0)
     run(600_000, 1300.0)
     assert run(1_200_000, 1600.0)["network:eth0"].status == "fail"
-    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "3000")
+    _net_limits(monkeypatch, 3000)
     assert run(1_800_000, 1900.0)["network:eth0"].status == "ok"  # 2000 B/s is under the new limit
-    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "1000")
+    _net_limits(monkeypatch, 1000)
     # One pass over under this limit is not a recovery of the failing alert, and not a new failure either.
     assert run(2_400_000, 2200.0)["network:eth0"].status == "skip"
 
@@ -347,12 +378,11 @@ def test_a_network_root_filesystem_leaves_nothing_to_read(tmp_path: Path) -> Non
 def test_a_limit_changed_between_two_close_passes_is_not_a_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "1000")
-    monkeypatch.setenv("HOST_NET_SUSTAINED_PASSES", "2")
+    _net_limits(monkeypatch, 1000)
     run = _net_runner(_proc(tmp_path))
     run(0, 1000.0)
     run(600_000, 1300.0)
     assert run(1_200_000, 1600.0)["network:eth0"].status == "fail"
-    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "5000")
+    _net_limits(monkeypatch, 5000)
     # Ten seconds after the last pass: the old entry is kept, and it was made under the old limit.
     assert run(1_200_100, 1610.0)["network:eth0"].status == "skip"
