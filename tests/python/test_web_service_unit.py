@@ -448,6 +448,15 @@ def test_unit_loads_the_rpz_feeds_env_file_so_freshness_matches_the_timer() -> N
     assert "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-infra-health.env" not in UNIT.read_text().splitlines()
 
 
+def test_unit_loads_the_host_resources_env_file_so_the_limits_match_the_timer() -> None:
+    # HOST_* limits of the host resource rows live in one file both units load (#443), so the page and the mail agree.
+    line = "EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-host-resources.env"
+    infra_unit = (REPO / "etc" / "systemd" / "home-warden-infra-health.service").read_text().splitlines()
+
+    assert line in infra_unit
+    assert line in UNIT.read_text().splitlines()
+
+
 def _bash_function(name: str) -> str:
     match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", LIB.read_text(), re.S | re.M)
     assert match, f"{name} not found in scripts/lib/web-ui-config"
