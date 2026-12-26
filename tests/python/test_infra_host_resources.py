@@ -196,11 +196,13 @@ def test_network_needs_sustained_volume_over_scheduled_passes(tmp_path: Path, mo
     first = run(0, 1000.0, extra=extra)
     assert {a for a in first if a.startswith("network:")} == {"network:eth0"}  # loopback and containers are left out
     assert first["network:eth0"].status == "skip"  # one pass has no rate yet
-    assert run(600_000, 1300.0)["network:eth0"].status == "ok"  # 2000 B/s, one pass over
+    building = run(600_000, 1300.0)["network:eth0"]  # 2000 B/s, one pass over: not yet a failure
+    assert building.status == "skip"
+    assert "1 of 2 passes" in building.detail
     row = run(1_200_000, 1600.0)["network:eth0"]  # a second one in a row
     assert row.status == "fail"
     assert "2 passes in a row" in row.detail
-    assert run(1_200_100, 1900.0)["network:eth0"].status == "ok"  # quiet again
+    assert run(1_200_100, 1900.0)["network:eth0"].status == "ok"  # quiet again: the only way an alert recovers
 
 
 def test_a_read_only_look_shows_the_last_scheduled_pass_and_writes_nothing(tmp_path: Path) -> None:
@@ -237,7 +239,8 @@ def test_a_changed_limit_starts_the_streak_over(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "3000")
     assert run(1_800_000, 1900.0)["network:eth0"].status == "ok"  # 2000 B/s is under the new limit
     monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "1000")
-    assert run(2_400_000, 2200.0)["network:eth0"].status == "ok"  # one pass over under this limit, not three
+    # One pass over under this limit is not a recovery of the failing alert, and not a new failure either.
+    assert run(2_400_000, 2200.0)["network:eth0"].status == "skip"
 
 
 def test_an_unreadable_state_file_starts_over(tmp_path: Path) -> None:
@@ -327,3 +330,15 @@ def test_a_local_mount_below_a_memory_or_overlay_mount_is_still_read(tmp_path: P
 
     probe_host_resources(proc=_proc(tmp_path, mounts=mounts), statvfs=statvfs)
     assert seen == ["/", "/mnt/usb"]
+
+
+def test_a_network_root_filesystem_leaves_nothing_to_read(tmp_path: Path) -> None:
+    mounts = "nas:/root / nfs4 rw 0 0\n/dev/sdc1 /data ext4 rw 0 0\n"
+    seen: list[str] = []
+
+    def statvfs(path: str) -> FakeVfs:
+        seen.append(path)
+        return _vfs(30, 20)(path)
+
+    probe_host_resources(proc=_proc(tmp_path, mounts=mounts), statvfs=statvfs)
+    assert seen == []

@@ -20,7 +20,8 @@ alert state in `app.infra_health`:
   `$SCRATCH_DIR/host-resources.json`). Only the scheduled pass (`record=True`) writes it; a read-only look shows what
   the last scheduled pass saw and is a skip when there is none. Loopback and container or VM bridges are left out.
   A counter that went down (reboot, driver reload), an interface that appeared and a changed limit start over, and a
-  pass with no usable interval before it is a skip, so a failing alert is never taken for a recovery.
+  pass with no usable interval before it, or one over the limit that has not lasted long enough to fail, is a skip, so
+  an alert that is raised is never taken for a recovery while the traffic is still over the limit.
 
 A check that cannot run (no `/proc`, an unreadable file) is a `skip`, which keeps its alert state and is never
 mistaken for a recovery; `held_key_prefixes` keeps the state of every row an unreadable table would have produced.
@@ -155,7 +156,7 @@ def _mounts(proc: Path) -> list[tuple[str, str]] | None:
     seen: set[str] = set()
     mounts: list[tuple[str, str]] = []
     for device, mount, fstype in sorted(stack, key=lambda entry: (len(entry[1]), entry[1])):
-        if any(_is_under(mount, parent) for parent in remote if parent != "/"):
+        if any(_is_under(mount, parent) for parent in remote):
             continue
         if fstype in LOCAL_FILESYSTEMS and device not in seen:
             seen.add(device)
@@ -352,6 +353,10 @@ def _network_row(name: str, entry: Entry, limit: float, passes: int) -> InfraRes
         return _row(address, "skip", "waiting for a second scheduled pass to measure a rate")
     detail = f"receiving {_size(entry['rate_rx'])}/s, sending {_size(entry['rate_tx'])}/s over the last pass"
     over = int(entry["over"]) if entry["limit"] == limit else 0
+    if 0 < over < passes:
+        # Building up to a failure, or just after a restart of the count: not a recovery for an alert that is raised,
+        # and not yet a failure, so the row is held.
+        return _row(address, "skip", f"{detail}; over {_size(limit)}/s for {over} of {passes} passes")
     if over >= passes:
         return _row(address, "fail", f"{detail}; over {_size(limit)}/s for {over} passes in a row (limit {passes})")
     return _row(address, "ok", detail)
