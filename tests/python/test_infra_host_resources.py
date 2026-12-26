@@ -150,7 +150,7 @@ def test_a_mount_that_cannot_be_read_is_a_skip_with_a_reason_even_without_strerr
 
     rows = _by_address(probe_host_resources(proc=_proc(tmp_path, mounts="/dev/sda1 / ext4 rw 0 0\n"), statvfs=statvfs))
     assert rows["disk:/"].status == "skip"
-    assert "None" not in rows["disk:/"].detail
+    assert rows["disk:/"].detail == "cannot read /: OSError"
 
 
 def test_cpu_load_per_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,7 +262,7 @@ def test_a_state_file_that_cannot_be_saved_is_a_skip_with_a_reason(
     proc = _proc(tmp_path, net=_dev_line("eth0", 1, 1))
     row = _by_address(probe_host_resources(proc=proc, now=1.0, record=True))["network:eth0"]
     assert row.status == "skip"
-    assert "None" not in row.detail
+    assert row.detail.endswith(": OSError")
 
 
 def test_the_probe_opens_no_subprocess_or_socket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -342,3 +342,17 @@ def test_a_network_root_filesystem_leaves_nothing_to_read(tmp_path: Path) -> Non
 
     probe_host_resources(proc=_proc(tmp_path, mounts=mounts), statvfs=statvfs)
     assert seen == []
+
+
+def test_a_limit_changed_between_two_close_passes_is_not_a_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "1000")
+    monkeypatch.setenv("HOST_NET_SUSTAINED_PASSES", "2")
+    run = _net_runner(_proc(tmp_path))
+    run(0, 1000.0)
+    run(600_000, 1300.0)
+    assert run(1_200_000, 1600.0)["network:eth0"].status == "fail"
+    monkeypatch.setenv("HOST_NET_MAX_BYTES_PER_SEC", "5000")
+    # Ten seconds after the last pass: the old entry is kept, and it was made under the old limit.
+    assert run(1_200_100, 1610.0)["network:eth0"].status == "skip"

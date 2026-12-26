@@ -111,6 +111,11 @@ def probe_host_resources(
     return results
 
 
+def _reason(error: OSError) -> str:
+    """Why a read failed, in words: the system's message, else the error's own text, else its type."""
+    return error.strerror or str(error) or type(error).__name__
+
+
 def _row(address: str, status: str, detail: str) -> InfraResult:
     return InfraResult(address, detail, ROLE_HOST_RESOURCES, status)
 
@@ -188,7 +193,7 @@ def _disk(proc: Path, statvfs: StatVfs) -> list[InfraResult]:
         try:
             stat = statvfs(mount)
         except OSError as error:
-            reason = f"cannot read {mount}: {error.strerror or error}"
+            reason = f"cannot read {mount}: {_reason(error)}"
             results.extend(_row(f"{kind}:{mount}", "skip", reason) for kind in ("disk", "inodes"))
             continue
         total = stat.f_blocks * stat.f_frsize
@@ -324,7 +329,7 @@ def _network(proc: Path, state_path: Path, now: float | None, record: bool) -> l
         try:
             _save_state(state_path, current)
         except OSError as error:
-            reason = error.strerror or str(error)
+            reason = _reason(error)
             return [_row(f"network:{name}", "skip", f"cannot save {state_path}: {reason}") for name in sorted(counters)]
     return results
 
@@ -352,7 +357,11 @@ def _network_row(name: str, entry: Entry, limit: float, passes: int) -> InfraRes
     if entry["valid"] < 1:
         return _row(address, "skip", "waiting for a second scheduled pass to measure a rate")
     detail = f"receiving {_size(entry['rate_rx'])}/s, sending {_size(entry['rate_tx'])}/s over the last pass"
-    over = int(entry["over"]) if entry["limit"] == limit else 0
+    if entry["limit"] != limit:
+        # The count was made under another limit (a pass too close to the last kept the old entry): nothing is judged
+        # until a scheduled pass measures under this one, and an alert that is raised stays as it is.
+        return _row(address, "skip", f"{detail}; the limit changed, waiting for the next scheduled pass")
+    over = int(entry["over"])
     if 0 < over < passes:
         # Building up to a failure, or just after a restart of the count: not a recovery for an alert that is raised,
         # and not yet a failure, so the row is held.
