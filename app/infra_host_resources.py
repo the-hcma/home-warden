@@ -7,9 +7,9 @@ alert state in `app.infra_health`:
 - `disk:<mount>` fails when the free space is under `HOST_DISK_MIN_FREE_PERCENT` (default 10) and, when
   `HOST_DISK_MIN_FREE_BYTES` is set above its default of 0, also when it is under that many bytes. A byte floor is off
   by default because a small partition such as `/boot/efi` would sit under it for good. Only local filesystems of a
-  known type count, as the mount that is on top of each mount point, once per device: a network mount is never read, nor
-  is a local one below it (a dead server would hang `statvfs` on both, and a mount over a local one hides it), and a bind mount or a second mount of a
-  device is the same space.
+  known type count, as the mount that is on top of each mount point, once per device. A network mount is never read,
+  nor is a local one below it: a dead server would hang `statvfs` on both, and a mount over a local one hides it. A
+  bind mount or a second mount of a device is the same space.
 - `inodes:<mount>` fails when under `HOST_INODE_MIN_FREE_PERCENT` (default 10) of the inodes are free. A filesystem
   that reports no inode count (btrfs, for one) is left out.
 - `cpu` fails when the 15 minute load average per core is over `HOST_CPU_LOAD_PER_CORE` (default 1.5). The kernel
