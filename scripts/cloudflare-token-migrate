@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# TEMPORARY (home-warden#273): replace the Cloudflare global API key with a scoped token. Delete after the migration;
+# scripts/cloudflare-token-verify (#317) stays. Thin wrapper around app.cloudflare_token_migrate_cli.
+#
+#   ./scripts/cloudflare-token-migrate                    # preview, changes nothing
+#   ./scripts/cloudflare-token-migrate --apply --zone example.com   # create the token, verify it, swap the file
+#   ./scripts/cloudflare-token-migrate --confirm-revoked  # after rolling the global key in the dashboard
+
+set -euo pipefail
+
+# No `cd`: a relative --credentials or --bootstrap-token-file must keep meaning the caller's directory, so uv is
+# pointed at this repository with --project instead.
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly repo_dir
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "cloudflare-token-migrate: install uv (https://docs.astral.sh/uv/) or run 'uv sync' in ${repo_dir}" >&2
+  exit 1
+fi
+
+exec uv run --project "${repo_dir}" cloudflare-token-migrate "$@"
