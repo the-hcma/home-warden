@@ -1,0 +1,269 @@
+"""cloudflare_token_verify: unit reading, proof and CLI behaviour (#317)."""
+# ruff: noqa: F401, F811  (the `work` pytest fixture is imported, and each test names it as a parameter)
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+from cloudflare_token_fakes import FAKE_TOKEN, FakeRunner, _cf_get, _status, _unit_text, work
+
+from app import cloudflare_token_unit as ctu
+from app import cloudflare_token_verify as ctv
+from app import cloudflare_token_verify_cli as cli
+from app.cloudflare_token_run import Account
+
+
+def test_parse_unit_reads_environment_and_resets() -> None:
+    text = '[Service]\nEnvironment=A=1 B=2\nEnvironment=\nEnvironment="C=x y"\nEnvironmentFile=-/e\nUser=u\n'
+    spec = ctu.parse_unit("u.service", text)
+    assert spec.environment == {"C": "x y"}
+    assert spec.env_files == ["-/e"]
+    assert spec.user == "u"
+
+
+def test_env_file_wins_and_is_not_shell_evaluated() -> None:
+    spec = ctu.UnitSpec("u", environment={"A": "unit", "B": "unit"})
+    values = ctu.parse_env_file("# c\nA='from file'\nB=$HOME;x\n")
+    assert ctu.effective_environment(spec, values) == {"A": "from file", "B": "$HOME;x"}
+
+
+def test_challenge_logged_needs_the_exact_name(tmp_path: Path) -> None:
+    (tmp_path / "a.log").write_text("dns-01 challenge for sub.example.com\n")
+    assert ctv.challenge_logged(tmp_path, "sub.example.com")
+    assert not ctv.challenge_logged(tmp_path, "example.com")
+    assert ctv.challenge_logged(tmp_path, "*.sub.example.com")
+    assert not ctv.challenge_logged(tmp_path / "missing", "sub.example.com")
+
+
+def test_all_proven(work: Path) -> None:
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    results = ctv.verify_unit(
+        "home-warden-certbot.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+    )
+    assert all(r.status == ctv.STATUS_OK for r in results), [r.format() for r in results]
+    assert _status(results, "dns-01", "www.example.com") == ctv.STATUS_OK
+    assert _status(results, "dns-read", "example.org") == ctv.STATUS_OK
+    run_call = runner.calls[-1]
+    assert "--uid=%d" % os.getuid() in run_call
+    assert f"--working-directory={work}" in run_call
+    assert "--setenv=CONF_DIR=/var/conf" in run_call
+    assert "CERT_RENEWER_RELINK_CONF=0" in run_call
+    assert run_call[-3:-1] == ["--dry-run", "--only"]
+    assert not any(FAKE_TOKEN in part for call in runner.calls for part in call)
+    assert all(FAKE_TOKEN not in r.format() for r in results)
+
+
+def test_clean_exit_without_challenge_line_is_not_proven(work: Path) -> None:
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com"])
+    results = ctv.verify_unit(
+        "home-warden-certbot.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"})
+    )
+    assert _status(results, "dns-01", "*.lab.example.org") == ctv.STATUS_NOT_PROVEN
+    assert _status(results, "dns-01", "www.example.com") == ctv.STATUS_OK
+
+
+def test_dry_run_failure_fails(work: Path) -> None:
+    runner = FakeRunner(_unit_text(work), challenge_for=[], exit_code=1)
+    results = ctv.verify_unit(
+        "home-warden-certbot.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"})
+    )
+    assert _status(results, "dns-01", "www.example.com") == ctv.STATUS_FAIL
+
+
+def test_global_key_file_fails_without_running_anything(work: Path) -> None:
+    (work / "conf" / "cloudflare.ini").write_text(
+        "dns_cloudflare_email = a@example.com\ndns_cloudflare_api_key = abc123\n"
+    )
+    runner = FakeRunner(_unit_text(work), challenge_for=[])
+    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({}))
+    assert [r.status for r in results] == [ctv.STATUS_FAIL]
+    assert all(call[0] == "systemctl" for call in runner.calls)  # reading the unit only, nothing started
+
+
+def test_env_file_can_point_at_another_credentials_file(work: Path) -> None:
+    other = work / "other.ini"
+    other.write_text(f"dns_cloudflare_api_token = {FAKE_TOKEN}\n")
+    (work / "unit.env").write_text(f"CLOUDFLARE_CREDENTIALS={other}\n")
+    (work / "conf" / "cloudflare.ini").write_text(
+        "dns_cloudflare_email = a@example.com\ndns_cloudflare_api_key = abc\n"
+    )
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert _status(results, "credentials", str(other)) == ctv.STATUS_OK
+
+
+def test_inactive_token_and_uncovered_domain(work: Path) -> None:
+    runner = FakeRunner(_unit_text(work), challenge_for=[])
+    inactive = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z"}, status="disabled"))
+    assert _status(inactive, "token", "u.service") == ctv.STATUS_FAIL
+
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    partial = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z"}))
+    assert _status(partial, "zone", "*.lab.example.org") == ctv.STATUS_FAIL
+
+
+def test_heal_unit_adds_catalog_names_and_dns_sync(work: Path, tmp_path: Path) -> None:
+    catalog = tmp_path / "services.json"
+    catalog.write_text('{"services": [{"name": "a", "kind": "proxy", "server_name": "app.example.com"}]}')
+    unit = _unit_text(work, exec_start=str(work / "scripts/catalog-heal") + " --apply-cert")
+    runner = FakeRunner(unit, challenge_for=["www.example.com", "lab.example.org", "app.example.com"])
+    results = ctv.verify_unit(
+        "heal.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(catalog_path=catalog, dns_target="203.0.113.10"),
+    )
+    assert _status(results, "dns-01", "app.example.com") == ctv.STATUS_OK
+    assert _status(results, "dns-sync", "target") == ctv.STATUS_OK
+    assert runner.calls[-1][-3:] == ["--dry-run", "--target", "203.0.113.10"]
+
+
+def test_result_line_is_single_line() -> None:
+    line = ctv.Result("u", "c", "s", "ok", "a\nb").format()
+    assert "\n" not in line and line.endswith("detail=a b")
+
+
+def test_secret_named_variables_never_reach_the_command_line(work: Path) -> None:
+    (work / "unit.env").write_text("CLOUDFLARE_API_TOKEN=fake-secret\nCERT_PASSWORD=fake-secret2\nHOME_SECRET=x\n")
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert not any("fake-secret" in part or "HOME_SECRET" in part for part in runner.calls[-1])
+
+
+def test_env_file_wildcards_and_continuations(work: Path) -> None:
+    other = work / "other.ini"
+    other.write_text(f"dns_cloudflare_api_token = {FAKE_TOKEN}\n")
+    (work / "conf" / "cloudflare.ini").write_text("dns_cloudflare_email = a@example.com\ndns_cloudflare_api_key = k\n")
+    (work / "a.env").write_text(f"CLOUDFLARE_CREDENTIALS={work}/oth\\\ner.ini\n")
+    unit = _unit_text(work).replace(f"EnvironmentFile=-{work}/unit.env", f"EnvironmentFile=-{work}/*.env")
+    runner = FakeRunner(unit, challenge_for=["www.example.com", "lab.example.org"])
+    results = ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert _status(results, "credentials", str(other)) == ctv.STATUS_OK
+
+
+def test_heal_unit_reads_default_and_relative_catalog(work: Path, tmp_path: Path) -> None:
+    default = tmp_path / "home" / ".config" / "home-warden" / "services.json"
+    default.parent.mkdir(parents=True)
+    default.write_text('{"services": [{"name": "a", "kind": "proxy", "server_name": "app.example.com"}]}')
+    heal = str(work / "scripts/catalog-heal")
+    unit = _unit_text(work, exec_start=heal).replace("Environment=PATH=", f"Environment=HOME={tmp_path / 'home'} PATH=")
+    names = ["www.example.com", "lab.example.org", "app.example.com"]
+    results = ctv.verify_unit(
+        "h.service",
+        runner=FakeRunner(unit, challenge_for=names),
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+    )
+    assert _status(results, "dns-01", "app.example.com") == ctv.STATUS_OK
+
+    (work / "conf" / "services.json").write_text(default.read_text())
+    relative = _unit_text(work, exec_start=heal).replace(
+        "Environment=PATH=", "Environment=SERVICES_JSON_PATH=conf/services.json PATH="
+    )
+    results = ctv.verify_unit(
+        "h.service",
+        runner=FakeRunner(relative, challenge_for=names),
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+    )
+    assert _status(results, "dns-01", "app.example.com") == ctv.STATUS_OK
+
+
+def test_each_domain_gets_its_own_run_and_scratch(work: Path) -> None:
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    runs = [c for c in runner.calls if "/usr/bin/env" in c]
+    assert [c[-1] for c in runs] == ["www.example.com", "*.lab.example.org"]
+    assert len({next(a for a in c if a.startswith("SCRATCH_DIR=")) for c in runs}) == 2
+    assert "--no-ask-password" in runs[0]
+
+
+def test_required_env_pattern_matching_nothing_fails(work: Path) -> None:
+    unit = _unit_text(work).replace(f"EnvironmentFile=-{work}/unit.env", f"EnvironmentFile={work}/none-*.env")
+    results = ctv.verify_unit("u.service", runner=FakeRunner(unit, challenge_for=[]), cf_get=_cf_get({}))
+    assert [r.check for r in results] == ["env-file"] and results[0].status == ctv.STATUS_FAIL
+
+
+def test_continued_unit_lines_and_env_file_escapes(work: Path) -> None:
+    spec = ctu.parse_unit("u", "[Service]\nEnvironment=A=1 \\\n  B=2\n")
+    assert spec.environment == {"A": "1", "B": "2"}
+    assert ctu.parse_env_file("P=/etc/home\\ warden/x.ini\nQ='a\\b'\n") == {"P": "/etc/home warden/x.ini", "Q": "a\\b"}
+
+
+def test_home_defaults_to_the_accounts_home(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Entry:
+        pw_dir = "/home/owner"
+
+    monkeypatch.setattr(ctu.pwd, "getpwnam", lambda name: Entry())
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit("u.service", runner=runner, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert "--setenv=HOME=/home/owner" in runner.calls[-1]
+
+
+def _cli_results(statuses: list[str]) -> list[ctv.Result]:
+    return [ctv.Result("u", "c", f"s{i}", status) for i, status in enumerate(statuses)]
+
+
+@pytest.mark.parametrize(
+    ("statuses", "code"),
+    [(["ok", "ok"], 0), ([], 1), (["ok", "not-proven"], 1), (["ok", "fail"], 1)],
+)
+def test_cli_exits_zero_only_when_every_line_is_ok(
+    statuses: list[str], code: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(cli, "verify_units", lambda units, **kwargs: _cli_results(statuses))
+    assert cli.main(["--unit", "u.service"]) == code
+    assert capsys.readouterr().out.count("RESULT unit=u") == len(statuses)
+
+
+def test_cli_refuses_to_run_without_root(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    called: list[object] = []
+    monkeypatch.setattr(cli, "verify_units", lambda *a, **k: called.append(1) or [])
+    assert cli.main(["--unit", "u.service"]) == 2
+    assert not called and "run as root" in capsys.readouterr().err
+
+
+def test_spaces_around_equals_are_allowed() -> None:
+    spec = ctu.parse_unit("u", "[Service]\nUser = owner\nWorkingDirectory = /srv/x\nEnvironment = A=1\n")
+    assert (spec.user, spec.working_directory, spec.environment) == ("owner", "/srv/x", {"A": "1"})
+
+
+def test_dns_sync_declared_mode_and_unknown_account(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    results = ctv.verify_unit(
+        "u.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(dns_declared="/srv/dns/external.yml"),
+    )
+    assert _status(results, "dns-sync", "declared") == ctv.STATUS_OK
+    assert runner.calls[-1][-4:] == ["--dry-run", "--declared", "/srv/dns/external.yml", "--require-committed"]
+
+    def unknown(spec: ctu.UnitSpec) -> Account:
+        raise KeyError("owner")
+
+    monkeypatch.setattr(ctv, "_ids", unknown)
+    runner = FakeRunner(_unit_text(work), challenge_for=[])
+    results = ctv.verify_unit(
+        "u.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(dns_target="203.0.113.10"),
+    )
+    assert _status(results, "dns-01", "u.service") == ctv.STATUS_FAIL
+    assert _status(results, "dns-sync", "u.service") == ctv.STATUS_FAIL
+
+
+def test_env_file_that_is_not_utf8_is_reported(work: Path) -> None:
+    (work / "unit.env").write_bytes(b"\xff\xfe\x00bad")
+    optional = FakeRunner(_unit_text(work), challenge_for=["www.example.com", "lab.example.org"])
+    results = ctv.verify_unit("u.service", runner=optional, cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}))
+    assert _status(results, "env-file", str(work / "unit.env")) == ctv.STATUS_FAIL  # it exists, so it must parse
+
+    required = _unit_text(work).replace(f"EnvironmentFile=-{work}/unit.env", f"EnvironmentFile={work}/unit.env")
+    results = ctv.verify_unit("u.service", runner=FakeRunner(required, challenge_for=[]), cf_get=_cf_get({}))
+    assert [(r.check, r.status) for r in results] == [("env-file", ctv.STATUS_FAIL)]
