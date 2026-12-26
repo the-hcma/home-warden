@@ -4,10 +4,12 @@ Everything is read from the kernel (`os.statvfs`, `/proc/mounts`, `/proc/loadavg
 subprocess or opens a socket. Each result has the role `host-resources` and a fixed address, so every check has its own
 alert state in `app.infra_health`:
 
-- `disk:<mount>` fails when the free space is under `HOST_DISK_MIN_FREE_PERCENT` (default 10) or
-  `HOST_DISK_MIN_FREE_BYTES` (default 1 GB). Only local filesystems of a known type count, once per device: network
-  mounts are never read (a dead one would hang `statvfs`), and a bind mount or a second mount of a device is the same
-  space.
+- `disk:<mount>` fails when the free space is under `HOST_DISK_MIN_FREE_PERCENT` (default 10) and, when
+  `HOST_DISK_MIN_FREE_BYTES` is set above its default of 0, also when it is under that many bytes. A byte floor is off
+  by default because a small partition such as `/boot/efi` would sit under it for good. Only local filesystems of a
+  known type count, as the mount that is on top of each mount point, once per device: a network mount is never read (a
+  dead one would hang `statvfs`, and one mounted over a local one hides it), and a bind mount or a second mount of a
+  device is the same space.
 - `inodes:<mount>` fails when under `HOST_INODE_MIN_FREE_PERCENT` (default 10) of the inodes are free. A filesystem
   that reports no inode count (btrfs, for one) is left out.
 - `cpu` fails when the 15 minute load average per core is over `HOST_CPU_LOAD_PER_CORE` (default 1.5). The kernel
@@ -17,10 +19,11 @@ alert state in `app.infra_health`:
   passes. Rates come from the counters of two passes, kept in `HOST_RESOURCES_STATE_FILE` (default
   `$SCRATCH_DIR/host-resources.json`). Only the scheduled pass (`record=True`) writes it; a read-only look shows what
   the last scheduled pass saw and is a skip when there is none. Loopback and container or VM bridges are left out.
-  A counter that went down (reboot, driver reload) or an interface that appeared starts over.
+  A counter that went down (reboot, driver reload), an interface that appeared and a changed limit start over, and a
+  pass with no usable interval before it is a skip, so a failing alert is never taken for a recovery.
 
 A check that cannot run (no `/proc`, an unreadable file) is a `skip`, which keeps its alert state and is never
-mistaken for a recovery.
+mistaken for a recovery; `held_key_prefixes` keeps the state of every row an unreadable table would have produced.
 """
 
 from __future__ import annotations
@@ -32,14 +35,16 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Protocol
 
 from app.catalog_health_settings import scratch_dir
 from app.infra_probes import InfraResult
 
 ROLE_HOST_RESOURCES = "host-resources"
 
+BYTES_PER_UNIT = 1000
 DEFAULT_CPU_LOAD_PER_CORE = 1.5
-DEFAULT_DISK_MIN_FREE_BYTES = 1_000_000_000
+DEFAULT_DISK_MIN_FREE_BYTES = 0.0
 DEFAULT_DISK_MIN_FREE_PERCENT = 10.0
 DEFAULT_INODE_MIN_FREE_PERCENT = 10.0
 DEFAULT_NET_MAX_BYTES_PER_SEC = 25_000_000.0
@@ -51,27 +56,52 @@ LOCAL_FILESYSTEMS = frozenset(
     {"btrfs", "exfat", "ext2", "ext3", "ext4", "f2fs", "jfs", "ntfs", "reiserfs", "vfat", "xfs", "zfs"}
 )
 IGNORED_INTERFACE_PREFIXES = ("br-", "cni", "docker", "lo", "podman", "veth", "virbr", "vnet")
+# Which alert-state key prefixes an unreadable table stands for.
+_HELD_BY_ADDRESS = {"disk": ("disk:", "inodes:"), "network": ("network:",)}
 
-StatVfs = Callable[[str], os.statvfs_result]
+Entry = dict[str, float]
+
+
+class VfsStat(Protocol):
+    """What `os.statvfs` returns, as far as this module reads it."""
+
+    @property
+    def f_blocks(self) -> int: ...
+    @property
+    def f_bavail(self) -> int: ...
+    @property
+    def f_frsize(self) -> int: ...
+    @property
+    def f_files(self) -> int: ...
+    @property
+    def f_favail(self) -> int: ...
+
+
+StatVfs = Callable[[str], VfsStat]
 
 
 def host_resources_state_path() -> Path:
     return Path(os.environ.get("HOST_RESOURCES_STATE_FILE", str(scratch_dir() / "host-resources.json")))
 
 
+def held_key_prefixes(results: list[InfraResult]) -> tuple[str, ...]:
+    """Alert-state key prefixes to keep when a table could not be read: the rows it would have produced are missing
+    from the run, and a missing row would drop the state of a failing disk or interface."""
+    prefixes: list[str] = []
+    for result in results:
+        if result.role == ROLE_HOST_RESOURCES and result.status == "skip":
+            prefixes.extend(f"{ROLE_HOST_RESOURCES}:{prefix}" for prefix in _HELD_BY_ADDRESS.get(result.address, ()))
+    return tuple(prefixes)
+
+
 def probe_host_resources(
-    *,
-    now: float | None = None,
-    record: bool = False,
-    proc: Path = Path("/proc"),
-    statvfs: StatVfs = os.statvfs,
-    state_path: Path | None = None,
-    cpu_count: int | None = None,
+    *, now: float | None = None, record: bool = False, proc: Path = Path("/proc"), statvfs: StatVfs = os.statvfs
 ) -> list[InfraResult]:
-    """The rows for this host. `record` stores the network counters; the other checks need no state."""
+    """The rows for this host. `record` stores the network counters; the other checks need no state. `now` is for
+    tests: a real run stamps the counters when it reads them."""
     results = _disk(proc, statvfs)
-    results.append(_cpu(proc, cpu_count if cpu_count is not None else os.cpu_count() or 1))
-    results.extend(_network(proc, state_path or host_resources_state_path(), now, record))
+    results.append(_cpu(proc, os.cpu_count() or 1))
+    results.extend(_network(proc, host_resources_state_path(), now, record))
     return results
 
 
@@ -81,36 +111,44 @@ def _row(address: str, status: str, detail: str) -> InfraResult:
 
 def _size(count: float) -> str:
     value = float(count)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if abs(value) < 1000 or unit == "TB":
+    for unit in ("B", "KB", "MB", "GB"):
+        if abs(value) < BYTES_PER_UNIT:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1000
-    return f"{value:.1f} TB"  # unreachable; keeps the type checker content
+        value /= BYTES_PER_UNIT
+    return f"{value:.1f} TB"
 
 
-def _number(name: str, default: float) -> float:
+def _number(name: str, default: float, *, allow_zero: bool = False) -> float:
     try:
         value = float(os.environ.get(name, default))
     except ValueError:
         return default
-    return value if math.isfinite(value) and value > 0 else default
+    if not math.isfinite(value):
+        return default
+    return value if value > 0 or (allow_zero and value == 0) else default
 
 
 def _mounts(proc: Path) -> list[tuple[str, str]] | None:
-    """(device, mount point) of each local filesystem, once per device, or None when the table cannot be read."""
+    """(device, mount point) of each local filesystem that is on top of its mount point, once per device, or None
+    when the table cannot be read."""
     try:
         text = (proc / "mounts").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    seen: set[str] = set()
-    mounts: list[tuple[str, str]] = []
+    # The last line for a mount point is the filesystem a path there reaches: a network mount over a local one hides it.
+    top: dict[str, tuple[str, str]] = {}
     for line in text.splitlines():
         fields = line.split()
-        if len(fields) < 3 or fields[2] not in LOCAL_FILESYSTEMS or fields[0] in seen:
-            continue
-        seen.add(fields[0])
-        mounts.append((fields[0], _unescape(fields[1])))
-    return sorted(mounts, key=lambda item: (len(item[1]), item[1]))
+        if len(fields) >= 3:
+            top[_unescape(fields[1])] = (fields[0], fields[2])
+    seen: set[str] = set()
+    mounts: list[tuple[str, str]] = []
+    for mount in sorted(top, key=lambda path: (len(path), path)):
+        device, fstype = top[mount]
+        if fstype in LOCAL_FILESYSTEMS and device not in seen:
+            seen.add(device)
+            mounts.append((device, mount))
+    return mounts
 
 
 def _unescape(path: str) -> str:
@@ -125,7 +163,7 @@ def _disk(proc: Path, statvfs: StatVfs) -> list[InfraResult]:
     if mounts is None:
         return [_row("disk", "skip", f"cannot read {proc / 'mounts'}")]
     min_percent = _number("HOST_DISK_MIN_FREE_PERCENT", DEFAULT_DISK_MIN_FREE_PERCENT)
-    min_bytes = _number("HOST_DISK_MIN_FREE_BYTES", DEFAULT_DISK_MIN_FREE_BYTES)
+    min_bytes = _number("HOST_DISK_MIN_FREE_BYTES", DEFAULT_DISK_MIN_FREE_BYTES, allow_zero=True)
     min_inodes = _number("HOST_INODE_MIN_FREE_PERCENT", DEFAULT_INODE_MIN_FREE_PERCENT)
     results: list[InfraResult] = []
     for _device, mount in mounts:
@@ -142,7 +180,8 @@ def _disk(proc: Path, statvfs: StatVfs) -> list[InfraResult]:
         ok = percent >= min_percent and free >= min_bytes
         detail = f"{_size(free)} free of {_size(total)} ({percent:.1f}%)"
         if not ok:
-            detail += f"; needs at least {min_percent:g}% and {_size(min_bytes)} free"
+            floor = f" and {_size(min_bytes)}" if min_bytes > 0 else ""
+            detail += f"; needs at least {min_percent:g}%{floor} free"
         results.append(_row(f"disk:{mount}", "ok" if ok else "fail", detail))
         if stat.f_files > 0:
             inode_percent = 100.0 * stat.f_favail / stat.f_files
@@ -188,7 +227,25 @@ def _counters(proc: Path) -> dict[str, tuple[int, int]] | None:
     return counters
 
 
-def _load_state(path: Path) -> dict[str, dict[str, float]]:
+def _entry(
+    at: float, received: float, sent: float, *, rate_rx: float, rate_tx: float, over: float, limit: float
+) -> Entry:
+    """One interface as stored: the counters at `at`, the rates since the pass before (both zero with `valid` 0 when
+    there was no usable interval), the passes in a row over `limit`, and the limit that count was made under."""
+    valid = 1.0 if rate_rx >= 0 and rate_tx >= 0 else 0.0
+    return {
+        "at": at,
+        "rx": received,
+        "tx": sent,
+        "rate_rx": max(rate_rx, 0.0),
+        "rate_tx": max(rate_tx, 0.0),
+        "over": over,
+        "limit": limit,
+        "valid": valid,
+    }
+
+
+def _load_state(path: Path) -> dict[str, Entry]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -196,14 +253,17 @@ def _load_state(path: Path) -> dict[str, dict[str, float]]:
     interfaces = data.get("interfaces") if isinstance(data, dict) else None
     if not isinstance(interfaces, dict):
         return {}
-    state: dict[str, dict[str, float]] = {}
+    state: dict[str, Entry] = {}
     for name, entry in interfaces.items():
         if isinstance(entry, dict) and all(isinstance(entry.get(key), (int, float)) for key in ("at", "rx", "tx")):
-            state[name] = {key: float(entry.get(key, 0)) for key in ("at", "rx", "tx", "rate_rx", "rate_tx", "over")}
+            state[name] = {
+                key: float(entry[key]) if isinstance(entry.get(key), (int, float)) else 0.0
+                for key in ("at", "rx", "tx", "rate_rx", "rate_tx", "over", "limit", "valid")
+            }
     return state
 
 
-def _save_state(path: Path, state: dict[str, dict[str, float]]) -> None:
+def _save_state(path: Path, state: dict[str, Entry]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as handle:
         json.dump({"interfaces": state}, handle)
@@ -214,20 +274,20 @@ def _network(proc: Path, state_path: Path, now: float | None, record: bool) -> l
     counters = _counters(proc)
     if counters is None:
         return [_row("network", "skip", f"cannot read {proc / 'net' / 'dev'}")]
-    moment = time.time() if now is None else now
+    moment = time.time() if now is None else now  # taken as the counters were read
     limit = _number("HOST_NET_MAX_BYTES_PER_SEC", DEFAULT_NET_MAX_BYTES_PER_SEC)
     passes = max(1, int(_number("HOST_NET_SUSTAINED_PASSES", DEFAULT_NET_SUSTAINED_PASSES)))
     previous = _load_state(state_path)
-    current: dict[str, dict[str, float]] = {}
+    current: dict[str, Entry] = {}
     results: list[InfraResult] = []
     for name in sorted(counters):
         received, sent = counters[name]
-        entry = dict(previous.get(name, {}))
-        before = previous.get(name)
         if record:
-            entry = _sample(before, moment, received, sent, limit)
+            entry = _sample(previous.get(name), moment, received, sent, limit)
             current[name] = entry
-        elif before is None:
+        elif name in previous:
+            entry = previous[name]
+        else:
             results.append(_row(f"network:{name}", "skip", "no sample yet: the scheduled pass has not seen it"))
             continue
         results.append(_network_row(name, entry, limit, passes))
@@ -235,35 +295,35 @@ def _network(proc: Path, state_path: Path, now: float | None, record: bool) -> l
         try:
             _save_state(state_path, current)
         except OSError as error:
-            return [_row(f"network:{name}", "skip", f"cannot save {state_path}: {error.strerror}") for name in counters]
+            reason = error.strerror or str(error)
+            return [_row(f"network:{name}", "skip", f"cannot save {state_path}: {reason}") for name in sorted(counters)]
     return results
 
 
-def _sample(before: dict[str, float] | None, moment: float, received: int, sent: int, limit: float) -> dict[str, float]:
-    """The stored entry for one interface after this pass: the counters, the rate since the last pass and how many
-    consecutive passes the rate was over the limit."""
-    entry = {"at": moment, "rx": float(received), "tx": float(sent), "rate_rx": 0.0, "rate_tx": 0.0, "over": 0.0}
+def _sample(before: Entry | None, moment: float, received: int, sent: int, limit: float) -> Entry:
+    """The entry stored for one interface after this pass."""
+    start = _entry(moment, received, sent, rate_rx=-1.0, rate_tx=-1.0, over=0.0, limit=limit)
     if before is None:
-        return entry
+        return start
     seconds = moment - before["at"]
     if seconds < MIN_SAMPLE_SECONDS:
-        # Too close to the last pass to say anything: keep the earlier sample and its verdict.
-        return {**before}
+        return dict(before)  # too close to the last pass to say anything about a rate: keep it and its verdict
     if received < before["rx"] or sent < before["tx"]:
-        return entry  # a counter that went down: start over
-    entry["rate_rx"] = (received - before["rx"]) / seconds
-    entry["rate_tx"] = (sent - before["tx"]) / seconds
-    over = max(entry["rate_rx"], entry["rate_tx"]) > limit
-    entry["over"] = before.get("over", 0.0) + 1 if over else 0.0
-    return entry
+        return start  # a counter that went down: start over
+    rate_rx = (received - before["rx"]) / seconds
+    rate_tx = (sent - before["tx"]) / seconds
+    # A count made under another limit says nothing about this one.
+    earlier = before["over"] if before["limit"] == limit else 0.0
+    over = earlier + 1 if max(rate_rx, rate_tx) > limit else 0.0
+    return _entry(moment, received, sent, rate_rx=rate_rx, rate_tx=rate_tx, over=over, limit=limit)
 
 
-def _network_row(name: str, entry: dict[str, float], limit: float, passes: int) -> InfraResult:
-    rx, tx = entry.get("rate_rx", 0.0), entry.get("rate_tx", 0.0)
-    over = int(entry.get("over", 0.0))
-    detail = f"receiving {_size(rx)}/s, sending {_size(tx)}/s over the last pass"
+def _network_row(name: str, entry: Entry, limit: float, passes: int) -> InfraResult:
+    address = f"network:{name}"
+    if entry["valid"] < 1:
+        return _row(address, "skip", "waiting for a second scheduled pass to measure a rate")
+    detail = f"receiving {_size(entry['rate_rx'])}/s, sending {_size(entry['rate_tx'])}/s over the last pass"
+    over = int(entry["over"]) if entry["limit"] == limit else 0
     if over >= passes:
-        return _row(
-            f"network:{name}", "fail", f"{detail}; over {_size(limit)}/s for {over} passes in a row (limit {passes})"
-        )
-    return _row(f"network:{name}", "ok", detail)
+        return _row(address, "fail", f"{detail}; over {_size(limit)}/s for {over} passes in a row (limit {passes})")
+    return _row(address, "ok", detail)

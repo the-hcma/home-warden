@@ -754,3 +754,31 @@ def test_a_full_disk_is_mailed_once_and_the_scheduled_pass_records_the_counters(
         assert probe.call_args.kwargs["record"] is alert
         if mails:
             assert "host-resources disk:/ is failing" in send.call_args.kwargs["subject"]
+
+
+def test_an_unreadable_mount_table_keeps_the_alert_state_of_a_failing_disk(tmp_path: Path) -> None:
+    home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
+    full = [InfraResult("disk:/", "201.0 MB free of 30.0 GB (0.7%)", "host-resources", "fail")]
+    unreadable = [InfraResult("disk", "cannot read /proc/mounts", "host-resources", "skip")]
+    for rows, mails in ((full, 1), (unreadable, 0), (full, 0)):
+        with (
+            patch("app.infra_health.probe_catalog", return_value=[]),
+            patch("app.infra_health.probe_rpz_feeds", return_value=[]),
+            patch("app.infra_health.probe_dynamic_dns", return_value=[]),
+            patch("app.infra_health.probe_wardenette", return_value=[]),
+            patch("app.infra_health.probe_host_resources", return_value=rows),
+            patch("app.infra_health._send_alert") as send,
+        ):
+            run_infra_health(
+                home,
+                alert=True,
+                alert_to="ops@example.test",
+                now=1000.0,
+                resend_seconds=_RESEND,
+                smtp_config=None,
+                state_path=state,
+                timeout=1.0,
+            )
+        # The failing disk is mailed once; a pass that could not read the table forgets nothing, so the disk that is
+        # still full afterwards is not announced as a new failure.
+        assert send.call_count == mails

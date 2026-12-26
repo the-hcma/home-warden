@@ -472,3 +472,24 @@ def test_the_infrastructure_page_includes_the_rpz_provision_results(tmp_path) ->
     assert {"address": "rpz-directory", "detail": finding.detail, "role": "rpz-provision", "status": "fail"} in body[
         "checks"
     ]
+
+
+def test_the_infrastructure_page_includes_the_host_resource_rows_and_does_not_record(tmp_path) -> None:
+    from app.infra_probes import InfraResult
+    from tests.python.infra_fixtures import make_home
+
+    client = make_client()
+    row = InfraResult("disk:/", "201.0 MB free of 30.0 GB (0.7%)", "host-resources", "fail")
+    with (
+        patch("app.api.catalog_health_routes.enforce_host_guard", return_value=True),
+        patch("app.api.catalog_health_routes.home_repo_dir", return_value=make_home(tmp_path)),
+        patch("app.api.catalog_health_routes.probe_catalog", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_rpz_feeds", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_dynamic_dns", return_value=[]),
+        patch("app.api.catalog_health_routes.probe_host_resources", return_value=[row]) as probe,
+    ):
+        body = client.get("/health/infrastructure").json()
+    assert body["healthy"] is False
+    assert {"address": "disk:/", "detail": row.detail, "role": "host-resources", "status": "fail"} in body["checks"]
+    # The page only looks: the counters are written by the scheduled pass alone.
+    assert not probe.call_args.kwargs.get("record")
