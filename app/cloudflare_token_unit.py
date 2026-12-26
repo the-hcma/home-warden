@@ -57,6 +57,9 @@ def load_environment(spec: UnitSpec, add: Add) -> dict[str, str] | None:
     for env_file in spec.env_files:
         optional = env_file.startswith("-")
         pattern = env_file.removeprefix("-")
+        if not pattern.startswith("/"):  # systemd ignores a path that is not absolute (a quoted one included)
+            add("env-file", env_file, STATUS_FAIL, "EnvironmentFile= is not an absolute path: systemd ignores it")
+            return None
         # systemd expands wildcards in EnvironmentFile= (sorted); a pattern that matches nothing is skipped.
         paths = [Path(m) for m in sorted(glob.glob(pattern))] if glob.has_magic(pattern) else [Path(pattern)]
         if not paths and not optional:
@@ -106,11 +109,10 @@ def parse_env_file(text: str) -> dict[str, str]:
     return values
 
 
-def _unquote_path(value: str) -> str:
-    """An `EnvironmentFile=` path may be quoted (`"-/srv/x.env"`); the optional `-` sits inside the quotes."""
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        return value[1:-1]
-    return value
+def _continues(line: str, env_file: bool) -> bool:
+    """A line continues only on an unescaped trailing backslash: an odd run of them (`\\\\` is an escaped one)."""
+    run = len(line) - len(line.rstrip("\\"))
+    return run % 2 == 1 if env_file else line.endswith("\\")
 
 
 def logical_lines(text: str, joiner: str = "", keep_indent: bool = False) -> list[str]:
@@ -125,7 +127,7 @@ def logical_lines(text: str, joiner: str = "", keep_indent: bool = False) -> lis
             continue
         if keep_indent and pending:
             line = raw.rstrip()
-        if line.endswith("\\"):
+        if _continues(line, keep_indent):
             pending += line[:-1] + joiner
             continue
         line = pending + line
@@ -159,7 +161,7 @@ def _apply(spec: UnitSpec, key: str, value: str) -> None:
     elif key == "Environment":
         _apply_environment(spec, value)
     elif key == "EnvironmentFile":
-        _apply_list(spec.env_files, _unquote_path(value))
+        _apply_list(spec.env_files, value)
     elif key == "ExecStart":
         _apply_list(spec.exec_start, value)
 

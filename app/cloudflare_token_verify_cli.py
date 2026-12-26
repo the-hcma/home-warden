@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     options = VerifyOptions(
         catalog_path=args.catalog,
-        dns_declared=args.dns_declared,
+        dns_declared=os.path.abspath(args.dns_declared) if args.dns_declared else "",  # dns-sync changes directory
         dns_target=args.dns_target,
         dns_only=tuple(args.dns_only),
         extra_domains=tuple(args.extra_domain),

@@ -38,6 +38,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from app.catalog_checks import (
     CF_API_BASE,
@@ -77,7 +78,10 @@ class Result:
 
     def format(self) -> str:
         detail = " ".join(self.detail.split())
-        return f"RESULT unit={self.unit} check={self.check} subject={self.subject} status={self.status} detail={detail}"
+        # unit and subject can be paths: whitespace, control characters and `%` are percent-encoded (reverse with
+        # urllib.parse.unquote) so one result is always one line of space-separated fields
+        unit, subject = (quote(field, safe="/:@+=,._~-") for field in (self.unit, self.subject))
+        return f"RESULT unit={unit} check={self.check} subject={subject} status={self.status} detail={detail}"
 
 
 @dataclass(frozen=True)
@@ -224,8 +228,11 @@ def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], No
         add("unit", unit, STATUS_FAIL, f"whether the running manager matches the unit files {why} (NeedDaemonReload)")
         return None
     text = "\n".join(logical_lines(cat.stdout, joiner=" "))
-    if "%" in text.replace("%%", ""):
-        add("unit", unit, STATUS_FAIL, "the unit uses systemd specifiers (%x), which this check does not expand")
+    if "%" in text:
+        add("unit", unit, STATUS_FAIL, "the unit uses systemd specifiers (%x, %%), which this check does not expand")
+        return None
+    if re.search(r"^Environment\s*=.*\\", text, re.M):
+        add("unit", unit, STATUS_FAIL, "Environment= uses a backslash escape, which this check does not decode")
         return None
     if re.search(r"^(UnsetEnvironment|PassEnvironment)\s*=", text, re.M):
         add("unit", unit, STATUS_FAIL, "UnsetEnvironment=/PassEnvironment= change the environment in ways not mirrored")
@@ -234,8 +241,8 @@ def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], No
     if not spec.user or not spec.working_directory:
         add("unit", unit, STATUS_FAIL, "the unit needs User= and WorkingDirectory= to be mirrored")
         return None
-    if any("--cloudflare-credentials" in line for line in spec.exec_start):
-        add("unit", unit, STATUS_FAIL, "ExecStart= passes --cloudflare-credentials, which this check does not mirror")
+    if any(_overrides_inputs(line) for line in spec.exec_start):
+        add("unit", unit, STATUS_FAIL, "ExecStart= overrides the credentials, catalog or domains file: not mirrored")
         return None
     if spec.working_directory.startswith("~"):
         add("unit", unit, STATUS_FAIL, "WorkingDirectory=~ is not resolved by this check; name the directory")
@@ -243,11 +250,29 @@ def _read_unit(unit: str, runner: Runner, add: Callable[[str, str, str, str], No
     return spec
 
 
+_INPUT_OPTIONS = ("--cloudflare-credentials", "--services-json", "--certbot-domains-file")
+_INPUT_VARIABLES = ("CLOUDFLARE_CREDENTIALS=", "SERVICES_JSON_PATH=", "CERTBOT_DOMAINS_FILE=")
+
+
+def _overrides_inputs(line: str) -> bool:
+    """An ExecStart= line that moves the credentials, catalog or domains file: one of those options, in full or as an
+    unambiguous argparse abbreviation, or a command-local variable (`env NAME=...`)."""
+    tokens = line.split()
+    options = [t.split("=", 1)[0] for t in tokens if t.startswith("--") and len(t) > 2]
+    return any(o.startswith(t) for t in options for o in _INPUT_OPTIONS) or any(
+        t.startswith(v) for t in tokens for v in _INPUT_VARIABLES
+    )
+
+
 def _token_headers(
     env: dict[str, str], working_dir: Path, add: Callable[[str, str, str, str], None]
 ) -> dict[str, str] | None:
     """The auth headers of the credentials file the unit would use, only when it holds a scoped token alone."""
-    credentials = Path(env.get("CLOUDFLARE_CREDENTIALS") or "conf/cloudflare.ini")
+    raw = env.get("CLOUDFLARE_CREDENTIALS") or "conf/cloudflare.ini"
+    if raw.endswith("/"):  # cert-renewer's regular-file test refuses it; Path would drop the slash
+        add("credentials", raw, STATUS_FAIL, "names a directory (trailing slash), which cert-renewer refuses")
+        return None
+    credentials = Path(raw)
     if not credentials.is_absolute():
         credentials = working_dir / credentials
     try:
@@ -303,7 +328,11 @@ def _domains_file_names(
     """The names `cert-renewer` reads from its domains file: a line is skipped only when it starts with `#` (a
     trailing comment stays part of the name, as it does for the script), the rest is trimmed. The path comes from
     the unit's own environment, so the file is read with the account's rights, not root's."""
-    path = Path(env.get("CERTBOT_DOMAINS_FILE") or "conf/certbot-domains")
+    raw = env.get("CERTBOT_DOMAINS_FILE") or "conf/certbot-domains"
+    if raw.endswith("/"):  # cert-renewer's regular-file test refuses it; Path would drop the slash
+        add("domains", raw, STATUS_FAIL, "names a directory (trailing slash), which cert-renewer refuses")
+        return []
+    path = Path(raw)
     if not path.is_absolute():
         path = working_dir / path
     try:
@@ -396,7 +425,9 @@ def _verify_dns_sync(
     )
     # dns-sync needs uv, which a per-user install keeps in the owner's ~/.local/bin; the unit's own PATH may not list it
     home = env.get("HOME")
-    run_env = {**env, "PATH": f"{home}/.local/bin:{env['PATH']}" if home and env.get("PATH") else env.get("PATH", "")}
+    run_env = dict(env)
+    if home and env.get("PATH"):  # an unset PATH stays unset (systemd's default), never an empty one
+        run_env["PATH"] = f"{home}/.local/bin:{env['PATH']}"
     unit_name = f"cloudflare-token-verify-dns-{uuid.uuid4().hex[:12]}"
     command = [
         *_systemd_run_prefix(spec, run_env, working_dir, uid, gid, unit_name=unit_name, max_runtime=DNS_SYNC_TIMEOUT_S),

@@ -161,7 +161,10 @@ def test_catalog_option_adds_to_the_units_own_catalog_and_a_missing_default_is_r
 
 def test_quoted_environment_file_path_and_unclosed_quote() -> None:
     spec = ctu.parse_unit("u", '[Service]\nEnvironmentFile="-/srv/unit.env"\nEnvironmentFile=/srv/b.env\n')
-    assert spec.env_files == ["-/srv/unit.env", "/srv/b.env"]
+    assert spec.env_files == ['"-/srv/unit.env"', "/srv/b.env"]  # kept raw: systemd does not unquote the path
+    seen: list[tuple[str, ...]] = []
+    assert ctu.load_environment(spec, lambda *a: seen.append(a)) is None
+    assert seen and "not an absolute path" in seen[0][3]
     with pytest.raises(ValueError, match="does not close"):
         ctu.parse_env_file('A="first\\nCLOUDFLARE_CREDENTIALS=/x"\\n')
 
@@ -197,3 +200,60 @@ def test_cli_rejects_a_bad_timeout(timeout: str, monkeypatch: pytest.MonkeyPatch
 def test_cli_dns_only_needs_dns_target(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
     assert cli.main(["--unit", "u.service", "--dns-only", "x.example.com"]) == 2
+
+
+def test_escaped_trailing_backslash_does_not_continue_an_env_line() -> None:
+    assert ctu.parse_env_file("A=/srv/a\\\\\nB=/srv/b\n") == {"A": "/srv/a\\", "B": "/srv/b"}
+    assert ctu.parse_env_file("A=/srv/a\\\nb\n") == {"A": "/srv/ab"}
+
+
+@pytest.mark.parametrize(
+    "exec_start",
+    [
+        "{w}/scripts/catalog-heal --services-json /srv/other.json",
+        "{w}/scripts/catalog-heal --certbot-domains-file /srv/d",
+        "{w}/scripts/catalog-heal --cloudflare-cred /srv/c.ini",
+        "/usr/bin/env CLOUDFLARE_CREDENTIALS=/srv/c.ini {w}/scripts/catalog-heal",
+    ],
+)
+def test_other_input_overrides_in_execstart_are_refused(work: Path, exec_start: str) -> None:
+    unit = _unit_text(work, exec_start=exec_start.format(w=work))
+    results = ctv.verify_unit("h.service", runner=FakeRunner(unit, challenge_for=[]), cf_get=_cf_get({}))
+    assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)]
+
+
+def test_percent_escapes_and_environment_backslashes_are_refused(work: Path) -> None:
+    for extra in ("Environment=X=%%\n", "Environment=CLOUDFLARE_CREDENTIALS=/srv/old\\x2eini\n"):
+        unit = _unit_text(work) + extra
+        results = ctv.verify_unit("h.service", runner=FakeRunner(unit, challenge_for=[]), cf_get=_cf_get({}))
+        assert [(r.check, r.status) for r in results] == [("unit", ctv.STATUS_FAIL)], extra
+
+
+def test_trailing_slash_paths_and_result_lines_with_spaces(work: Path) -> None:
+    unit = _unit_text(work).replace("Environment=PATH=", "Environment=CLOUDFLARE_CREDENTIALS=/srv/dir/ PATH=")
+    results = ctv.verify_unit("u.service", runner=FakeRunner(unit, challenge_for=[]), cf_get=_cf_get({}))
+    assert any(r.check == "credentials" and r.status == ctv.STATUS_FAIL for r in results)
+    line = ctv.Result("u.service", "domains", "/srv/a b\nc%d", ctv.STATUS_FAIL, "x").format()
+    assert "\n" not in line and "subject=/srv/a%20b%0Ac%25d " in line
+
+
+def test_an_unset_path_stays_unset_for_dns_sync(work: Path) -> None:
+    unit = _unit_text(work).replace("PATH=/usr/bin:/bin", "").replace("Environment=HOME=/h", "Environment=HOME=/h")
+    runner = FakeRunner(unit, challenge_for=["www.example.com", "lab.example.org"])
+    ctv.verify_unit(
+        "u.service",
+        runner=runner,
+        cf_get=_cf_get({"example.com": "z1", "example.org": "z2"}),
+        options=ctv.VerifyOptions(dns_target="203.0.113.10"),
+    )
+    run = next((c for c in runner.calls if any(a.endswith("dns-sync") for a in c)), [])
+    assert not any(a.startswith("--setenv=PATH=") for a in run)
+
+
+def test_cli_makes_a_relative_dns_declared_absolute(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.chdir(tmp_path)
+    seen: list[ctv.VerifyOptions] = []
+    monkeypatch.setattr(cli, "verify_units", lambda units, runner, options: seen.append(options) or [])
+    cli.main(["--unit", "u.service", "--dns-declared", "dns/external.yml"])
+    assert seen[0].dns_declared == str(tmp_path / "dns" / "external.yml")
