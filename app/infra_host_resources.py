@@ -55,6 +55,11 @@ MIN_SAMPLE_SECONDS = 30.0
 LOCAL_FILESYSTEMS = frozenset(
     {"btrfs", "exfat", "ext2", "ext3", "ext4", "f2fs", "jfs", "ntfs", "reiserfs", "vfat", "xfs", "zfs"}
 )
+# Filesystems served by another machine (a name that starts with one of these), which a dead server can hang.
+NETWORK_FILESYSTEM_PREFIXES = (
+    "9p", "afs", "autofs", "beegfs", "ceph", "cifs", "davfs", "fuse.rclone", "fuse.s3fs", "fuse.sshfs", "gluster",
+    "lustre", "ncpfs", "nfs", "orangefs", "smb",
+)  # fmt: skip
 IGNORED_INTERFACE_PREFIXES = ("br-", "cni", "docker", "lo", "podman", "veth", "virbr", "vnet")
 # Which alert-state key prefixes an unreadable table stands for.
 _HELD_BY_ADDRESS = {"disk": ("disk:", "inodes:"), "network": ("network:",)}
@@ -146,7 +151,7 @@ def _mounts(proc: Path) -> list[tuple[str, str]] | None:
         stack = [entry for entry in stack if not _is_under(entry[1], mount)]
         stack.append((fields[0], mount, fields[2]))
     # A path below a network mount is reached through it, so a dead server would hang a local mount inside it too.
-    remote = [mount for _device, mount, fstype in stack if fstype not in LOCAL_FILESYSTEMS]
+    remote = [mount for _device, mount, fstype in stack if fstype.startswith(NETWORK_FILESYSTEM_PREFIXES)]
     seen: set[str] = set()
     mounts: list[tuple[str, str]] = []
     for device, mount, fstype in sorted(stack, key=lambda entry: (len(entry[1]), entry[1])):

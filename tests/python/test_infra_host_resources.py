@@ -315,3 +315,15 @@ def test_a_local_mount_below_a_network_mount_is_never_read(tmp_path: Path) -> No
 
     probe_host_resources(proc=_proc(tmp_path, mounts=mounts), statvfs=statvfs)
     assert seen == ["/"]
+
+
+def test_a_local_mount_below_a_memory_or_overlay_mount_is_still_read(tmp_path: Path) -> None:
+    mounts = "/dev/sda1 / ext4 rw 0 0\ntmpfs /mnt tmpfs rw 0 0\n/dev/sdc1 /mnt/usb ext4 rw 0 0\n"
+    seen: list[str] = []
+
+    def statvfs(path: str) -> FakeVfs:
+        seen.append(path)
+        return _vfs(30, 20)(path)
+
+    probe_host_resources(proc=_proc(tmp_path, mounts=mounts), statvfs=statvfs)
+    assert seen == ["/", "/mnt/usb"]
