@@ -7,8 +7,8 @@ alert state in `app.infra_health`:
 - `disk:<mount>` fails when the free space is under `HOST_DISK_MIN_FREE_PERCENT` (default 10) and, when
   `HOST_DISK_MIN_FREE_BYTES` is set above its default of 0, also when it is under that many bytes. A byte floor is off
   by default because a small partition such as `/boot/efi` would sit under it for good. Only local filesystems of a
-  known type count, as the mount that is on top of each mount point, once per device: a network mount is never read (a
-  dead one would hang `statvfs`, and one mounted over a local one hides it), and a bind mount or a second mount of a
+  known type count, as the mount that is on top of each mount point, once per device: a network mount is never read, nor
+  is a local one below it (a dead server would hang `statvfs` on both, and a mount over a local one hides it), and a bind mount or a second mount of a
   device is the same space.
 - `inodes:<mount>` fails when under `HOST_INODE_MIN_FREE_PERCENT` (default 10) of the inodes are free. A filesystem
   that reports no inode count (btrfs, for one) is left out.
@@ -145,9 +145,13 @@ def _mounts(proc: Path) -> list[tuple[str, str]] | None:
         mount = _unescape(fields[1])
         stack = [entry for entry in stack if not _is_under(entry[1], mount)]
         stack.append((fields[0], mount, fields[2]))
+    # A path below a network mount is reached through it, so a dead server would hang a local mount inside it too.
+    remote = [mount for _device, mount, fstype in stack if fstype not in LOCAL_FILESYSTEMS]
     seen: set[str] = set()
     mounts: list[tuple[str, str]] = []
     for device, mount, fstype in sorted(stack, key=lambda entry: (len(entry[1]), entry[1])):
+        if any(_is_under(mount, parent) for parent in remote if parent != "/"):
+            continue
         if fstype in LOCAL_FILESYSTEMS and device not in seen:
             seen.add(device)
             mounts.append((device, mount))

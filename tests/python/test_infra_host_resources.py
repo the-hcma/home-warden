@@ -303,3 +303,15 @@ def test_a_failed_save_leaves_no_temporary_file(tmp_path: Path, monkeypatch: pyt
     row = _by_address(probe_host_resources(proc=proc, now=1.0, record=True))["network:eth0"]
     assert row.status == "skip" and "No space left" in row.detail
     assert list(scratch.iterdir()) == []
+
+
+def test_a_local_mount_below_a_network_mount_is_never_read(tmp_path: Path) -> None:
+    mounts = "/dev/sda1 / ext4 rw 0 0\nnas:/export /srv nfs4 rw 0 0\n/dev/sdc1 /srv/local ext4 rw 0 0\n"
+    seen: list[str] = []
+
+    def statvfs(path: str) -> FakeVfs:
+        seen.append(path)
+        return _vfs(30, 20)(path)
+
+    probe_host_resources(proc=_proc(tmp_path, mounts=mounts), statvfs=statvfs)
+    assert seen == ["/"]
