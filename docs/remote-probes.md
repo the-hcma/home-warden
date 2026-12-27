@@ -34,6 +34,24 @@ The scheduled pass mails the recipient saved on Settings (`[infra_health] alert_
 
 Probes run up to eight at a time. Every connection a probe opens has the probe's timeout (an http probe opens one per redirect hop, two per hop with a `digest_file` login), but a host name is looked up by the system resolver, which has no limit of its own here. The whole pass has a budget (for the scheduled pass at most 10 minutes and at most what is left of 25 minutes after the other probes, and nothing at all (the probes are skipped, keeping their recorded state) once the allowance is gone, since the scheduled unit stops at 30 minutes (a host that raises `TimeoutStartSec` sets `INFRA_HEALTH_RUN_TIMEOUT_SECONDS` to the same number of seconds, and the pass keeps back 5 minutes of it for alerting); 40 seconds for the web page, which gives up at 55): a probe still running when it ends is reported as a failure and its thread is abandoned, and a probe that never started (the budget ran out first, or no thread was free) is a skip that keeps its recorded state; each pass starts from a different probe so the same ones are not always left for last (it is a daemon thread, so it never holds the process open). At most 64 probe threads are alive across passes, so a hung resolver cannot pile threads up over repeated page loads; probes that cannot get a thread are skipped (they keep their recorded alert state), and when none of them could be started the `probes.yml` row fails, so the check does not read as healthy.
 
+## Pairing a ping with a TCP probe
+
+A `ping` probe alone cannot tell a host that is down from one that answers echoes while traffic to a service on it is broken (a tunnel that is up but misrouted, an address another machine now holds). When a `ping` and a `tcp` probe in the same list name the same `host` (compared as written, ignoring case), each failing one adds what the probes of the other kind saw. The row reports the two observations side by side and what they may point to, and does not claim they reached the same machine:
+
+- neither the ping nor the TCP probe got an answer: the host, or the path to it, may be down;
+- ping was answered but the TCP connection was refused: the service may be stopped, or another machine may have the address;
+- ping was answered but the TCP probe got no response within the timeout: traffic may be broken or filtered (a timeout does not say in which direction);
+- ping got no reply while a TCP probe got one (accepted or refused): ICMP may be filtered.
+
+```yaml
+  - {id: ping:site, kind: ping, host: site.example.com}
+  - {id: tcp:site-ssh, kind: tcp, host: site.example.com, port: 22}
+```
+
+Each failing row is read by its own result against the probes of the other kind only (a ping row against the TCP probes, a TCP row against the pings), and the row lists up to three of those probes (then "and N more"), so a host with many probes does not make an alert mail grow with them. Only what a probe saw on the wire counts. A probe that failed on the probing machine (no ICMP socket, a name that does not resolve, an unrelated socket error), a configuration error, a probe stopped by the pass budget, a probe that crashed and a skip are neither explained nor listed nor used to explain another row, so no line is added. Two probes naming the same host are taken to ask about the same machine, which a name with several addresses, or a resolver search suffix, does not guarantee; that is why the text says what each probe saw and what it may mean.
+
+Nothing is declared for this: there is no new setting, and a list without such a pair is read as before. Only the detail text of a row that already fails changes. Statuses, the alert addresses and the passing rows are the same, and a skipped probe is not counted as an observation.
+
 ## A probe with a login
 
 A device that answers its status page only behind HTTP basic or digest authentication (a phone adapter, say) is probed with `auth`, `basic_file` for basic and `digest_file` for digest (exactly one of them):

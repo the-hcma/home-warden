@@ -61,6 +61,15 @@ from app.infra_remote_auth import (
     read_login,
     validate_auth,
 )
+from app.infra_remote_context import (
+    ANSWERED,
+    LOCAL,
+    REFUSED,
+    SILENT,
+    Observed,
+    add_sibling_context,
+    targets_by_probe,
+)
 from app.infra_remote_digest import DigestError, answer_any, parse_challenges
 
 CHECK_PROBES = "probes-valid"
@@ -180,7 +189,7 @@ def probe_ping(*, id: str, host: str, timeout: float) -> InfraResult:
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
     except socket.gaierror as exc:
-        return InfraResult(id, f"{host} does not resolve ({exc.strerror or exc})", ROLE_REMOTE, "fail")
+        return Observed(id, f"{host} does not resolve ({exc.strerror or exc})", ROLE_REMOTE, "fail", LOCAL)
     infos.sort(key=lambda info: info[0] != socket.AF_INET)
     family, address = infos[0][0], infos[0][4][0]
     v6 = family == socket.AF_INET6
@@ -209,15 +218,25 @@ def probe_ping(*, id: str, host: str, timeout: float) -> InfraResult:
                 if kind == (129 if v6 else 0) and seq == sequence:
                     break
     except TimeoutError:
-        return InfraResult(id, f"{host} ({address}) did not answer an echo within {timeout:g}s", ROLE_REMOTE, "fail")
+        return Observed(
+            id, f"{host} ({address}) did not answer an echo within {timeout:g}s", ROLE_REMOTE, "fail", SILENT
+        )
     except PermissionError:
-        return InfraResult(
-            id, "this host may not open an unprivileged ICMP socket (net.ipv4.ping_group_range)", ROLE_REMOTE, "fail"
+        return Observed(
+            id,
+            "this host may not open an unprivileged ICMP socket (net.ipv4.ping_group_range)",
+            ROLE_REMOTE,
+            "fail",
+            LOCAL,
         )
     except OSError as exc:
-        return InfraResult(id, f"{host} ({address}): {exc.strerror or type(exc).__name__}", ROLE_REMOTE, "fail")
-    return InfraResult(
-        id, f"{host} ({address}) answered in {(time.monotonic() - started) * 1000:.1f} ms", ROLE_REMOTE, "ok"
+        return Observed(id, f"{host} ({address}): {exc.strerror or type(exc).__name__}", ROLE_REMOTE, "fail", LOCAL)
+    return Observed(
+        id,
+        f"{host} ({address}) answered in {(time.monotonic() - started) * 1000:.1f} ms",
+        ROLE_REMOTE,
+        "ok",
+        ANSWERED,
     )
 
 
@@ -298,21 +317,46 @@ def probe_remote(
             results.append(InfraResult(name, f"probe error: {type(finished[name]).__name__}", ROLE_REMOTE, "fail"))
         else:
             results.append(finished[name])  # type: ignore[arg-type]
-    return results
+    return add_sibling_context(results, targets_by_probe(entries))
 
 
 def probe_tcp(*, id: str, host: str, port: int, timeout: float) -> InfraResult:
+    """Connect to each address the name resolves to, as `socket.create_connection` does, but keep every failure: a
+    refusal on one address is a reply even when the next address times out, and only a probe that got none from any
+    address counts as silent (#450)."""
     started = time.monotonic()
     try:
-        with socket.create_connection((host, port), timeout=timeout):
-            pass
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        return InfraResult(id, f"{host} does not resolve ({exc.strerror or exc})", ROLE_REMOTE, "fail")
+        return Observed(id, f"{host} does not resolve ({exc.strerror or exc})", ROLE_REMOTE, "fail", LOCAL)
     except OSError as exc:
-        return InfraResult(id, f"{host}:{port}: {exc.strerror or type(exc).__name__}", ROLE_REMOTE, "fail")
-    return InfraResult(
-        id, f"{host}:{port} accepted a connection in {(time.monotonic() - started) * 1000:.0f} ms", ROLE_REMOTE, "ok"
-    )
+        return Observed(id, f"{host}:{port}: {exc.strerror or type(exc).__name__}", ROLE_REMOTE, "fail", LOCAL)
+    errors: list[OSError] = []
+    for family, kind, proto, _canon, sockaddr in dict.fromkeys(infos):
+        try:
+            # The family, protocol and whole sockaddr are kept (a link-local IPv6 address needs its scope id).
+            with socket.socket(family, kind, proto) as sock:
+                sock.settimeout(timeout)
+                sock.connect(sockaddr)
+        except OSError as exc:
+            errors.append(exc)
+            continue
+        return Observed(
+            id,
+            f"{host}:{port} accepted a connection in {(time.monotonic() - started) * 1000:.0f} ms",
+            ROLE_REMOTE,
+            "ok",
+            ANSWERED,
+        )
+    refused = [exc for exc in errors if isinstance(exc, ConnectionRefusedError)]
+    chosen = refused[0] if refused else errors[-1] if errors else OSError("no address")
+    if refused:
+        outcome = REFUSED
+    elif errors and all(isinstance(exc, TimeoutError) for exc in errors):
+        outcome = SILENT
+    else:
+        outcome = LOCAL
+    return Observed(id, f"{host}:{port}: {chosen.strerror or type(chosen).__name__}", ROLE_REMOTE, "fail", outcome)
 
 
 def probe_udp(*, id: str, host: str, port: int, payload: bytes, expect_reply: bool, timeout: float) -> InfraResult:
