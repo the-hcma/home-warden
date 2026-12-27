@@ -395,3 +395,47 @@ def test_a_state_entry_with_a_non_finite_number_is_dropped(tmp_path: Path) -> No
     entry = '{"at": 1, "rx": 1, "tx": 1, "rate_rx": 0, "rate_tx": 0, "over": 1e999, "limit": 1, "valid": 1}'
     path.write_text('{"interfaces": {"eth0": ' + entry + "}}")
     assert _load_state(path) == {}
+
+
+def test_a_read_only_loop_image_is_not_a_disk_alarm_but_a_read_only_real_disk_is(tmp_path: Path) -> None:
+    mounts = (
+        "/dev/sda1 / ext4 ro 0 0\n/dev/loop3 /snap/core squashfs ro 0 0\n"
+        "/dev/loop4 /img ext4 ro,relatime 0 0\n/dev/loop5 /w ext4 rw 0 0\n"
+    )
+    rows = _by_address(probe_host_resources(proc=_proc(tmp_path, mounts=mounts), statvfs=_vfs(100, 1)))
+    assert "disk:/img" not in rows and "disk:/snap/core" not in rows
+    assert "disk:/w" in rows and "disk:/" in rows
+
+
+def test_a_failed_state_write_leaves_no_temporary_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json as json_module
+
+    from app.infra_host_resources import _save_state
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(json_module, "dump", full)
+    with pytest.raises(OSError):
+        _save_state(tmp_path / "state.json", {})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_one_critical_spike_does_not_escalate_but_sustained_critical_traffic_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOST_NETWORK_WARNING", "100")
+    monkeypatch.setenv("HOST_NETWORK_HIGH", "1000")
+    monkeypatch.setenv("HOST_NETWORK_CRITICAL", "2000")
+    monkeypatch.setenv("HOST_NETWORK_PASSES", "3")
+    run = _net_runner(_proc(tmp_path))
+    total, now, levels = 0, 1000.0, []
+    for rate in (0, 150, 150, 150, 2500, 2500, 2500):  # bytes a second over each 100 second pass
+        total += rate * 100
+        now += 100.0
+        row = run(total, now)["network:eth0"]
+        levels.append(getattr(row, "level", ""))
+    assert levels[3] == "warning"  # three passes over the warning limit
+    assert levels[4] == "warning"  # one pass at the critical rate is not three
+    assert levels[5] == "warning"
+    assert levels[6] == "critical"  # the third pass in a row at the critical rate

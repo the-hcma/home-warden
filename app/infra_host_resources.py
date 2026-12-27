@@ -168,21 +168,23 @@ def _mounts(proc: Path) -> list[tuple[str, str]] | None:
         return None
     # Each line is mounted over what came before it: a filesystem mounted at a path hides everything earlier at that
     # path or below it (an NFS mount over /srv hides a local /srv and a local /srv/data).
-    stack: list[tuple[str, str, str]] = []
+    stack: list[tuple[str, str, str, str]] = []
     for line in text.splitlines():
         fields = line.split()
         if len(fields) < 3:
             continue
         mount = _unescape(fields[1])
         stack = [entry for entry in stack if not _is_under(entry[1], mount)]
-        stack.append((fields[0], mount, fields[2]))
+        stack.append((fields[0], mount, fields[2], fields[3] if len(fields) > 3 else ""))
     # A path below a network mount is reached through it, so a dead server would hang a local mount inside it too.
-    remote = [mount for _device, mount, fstype in stack if fstype.startswith(NETWORK_FILESYSTEM_PREFIXES)]
+    remote = [mount for _device, mount, fstype, _options in stack if fstype.startswith(NETWORK_FILESYSTEM_PREFIXES)]
     seen: set[str] = set()
     mounts: list[tuple[str, str]] = []
-    for device, mount, fstype in sorted(stack, key=lambda entry: (len(entry[1]), entry[1])):
+    for device, mount, fstype, options in sorted(stack, key=lambda entry: (len(entry[1]), entry[1])):
         if any(_is_under(mount, parent) for parent in remote):
             continue
+        if device.startswith("/dev/loop") and "ro" in options.split(","):
+            continue  # a read-only image (snap, ISO) has no capacity to free; a real disk remounted ro counts
         if fstype in LOCAL_FILESYSTEMS and device not in seen:
             seen.add(device)
             mounts.append((device, mount))
@@ -277,11 +279,30 @@ def _counters(proc: Path) -> dict[str, tuple[int, int]] | None:
     return counters
 
 
+NetLimits = tuple[float, float, float]
+STATE_KEYS = (
+    "at",
+    "rx",
+    "tx",
+    "rate_rx",
+    "rate_tx",
+    "over",
+    "over_high",
+    "over_critical",
+    "limit",
+    "limit_high",
+    "limit_critical",
+    "valid",
+)
+
+
 def _entry(
-    at: float, received: float, sent: float, *, rate_rx: float, rate_tx: float, over: float, limit: float
+    at: float, received: float, sent: float, *, rates: tuple[float, float], overs: NetLimits, limits: NetLimits
 ) -> Entry:
-    """One interface as stored: the counters at `at`, the rates since the pass before (both zero with `valid` 0 when
-    there was no usable interval), the passes in a row over `limit`, and the limit that count was made under."""
+    """One interface as stored: the counters at `at`, the rates since the pass before (both negative when there was no
+    usable interval, stored as zero with `valid` 0), the passes in a row at or over each of the three limits, and the
+    limits those counts were made under."""
+    rate_rx, rate_tx = rates
     valid = 1.0 if rate_rx >= 0 and rate_tx >= 0 else 0.0
     return {
         "at": at,
@@ -289,8 +310,12 @@ def _entry(
         "tx": sent,
         "rate_rx": max(rate_rx, 0.0),
         "rate_tx": max(rate_tx, 0.0),
-        "over": over,
-        "limit": limit,
+        "over": overs[0],
+        "over_high": overs[1],
+        "over_critical": overs[2],
+        "limit": limits[0],
+        "limit_high": limits[1],
+        "limit_critical": limits[2],
         "valid": valid,
     }
 
@@ -308,7 +333,7 @@ def _load_state(path: Path) -> dict[str, Entry]:
         numbers = (
             all(
                 isinstance(entry.get(key), (int, float)) and math.isfinite(entry[key])
-                for key in ("at", "rx", "tx", "rate_rx", "rate_tx", "over", "limit", "valid")
+                for key in STATE_KEYS
                 if key in entry
             )
             if isinstance(entry, dict)
@@ -316,8 +341,7 @@ def _load_state(path: Path) -> dict[str, Entry]:
         )
         if numbers and all(key in entry for key in ("at", "rx", "tx")):
             state[name] = {
-                key: float(entry[key]) if isinstance(entry.get(key), (int, float)) else 0.0
-                for key in ("at", "rx", "tx", "rate_rx", "rate_tx", "over", "limit", "valid")
+                key: float(entry[key]) if isinstance(entry.get(key), (int, float)) else 0.0 for key in STATE_KEYS
             }
     return state
 
@@ -326,15 +350,13 @@ def _save_state(path: Path, state: dict[str, Entry]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as handle:
         temporary = handle.name
-        try:
-            json.dump({"interfaces": state}, handle)
-        except (OSError, ValueError):
-            handle.close()
-            Path(temporary).unlink(missing_ok=True)
-            raise
+    # The file exists from here on, so writing, flushing (a full filesystem fails here, on close) and replacing all
+    # clean it up on any failure.
     try:
+        with open(temporary, "w", encoding="utf-8") as out:
+            json.dump({"interfaces": state}, out)
         os.replace(temporary, path)
-    except OSError:
+    except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
 
@@ -346,14 +368,13 @@ def _network(
     if counters is None:
         return [_row("network", "skip", f"cannot read {proc / 'net' / 'dev'}")]
     moment = time.time() if now is None else now  # taken as the counters were read
-    limit = settings.network[0]
     previous = _load_state(state_path)
     current: dict[str, Entry] = {}
     results: list[InfraResult] = []
     for name in sorted(counters):
         received, sent = counters[name]
         if record:
-            entry = _sample(previous.get(name), moment, received, sent, limit)
+            entry = _sample(previous.get(name), moment, received, sent, settings.network)
             current[name] = entry
         elif name in previous:
             entry = previous[name]
@@ -370,9 +391,9 @@ def _network(
     return results
 
 
-def _sample(before: Entry | None, moment: float, received: int, sent: int, limit: float) -> Entry:
+def _sample(before: Entry | None, moment: float, received: int, sent: int, limits: NetLimits) -> Entry:
     """The entry stored for one interface after this pass."""
-    start = _entry(moment, received, sent, rate_rx=-1.0, rate_tx=-1.0, over=0.0, limit=limit)
+    start = _entry(moment, received, sent, rates=(-1.0, -1.0), overs=(0.0, 0.0, 0.0), limits=limits)
     if before is None:
         return start
     seconds = moment - before["at"]
@@ -382,10 +403,15 @@ def _sample(before: Entry | None, moment: float, received: int, sent: int, limit
         return start  # a counter that went down: start over
     rate_rx = (received - before["rx"]) / seconds
     rate_tx = (sent - before["tx"]) / seconds
-    # A count made under another limit says nothing about this one.
-    earlier = before["over"] if before["limit"] == limit else 0.0
-    over = earlier + 1 if max(rate_rx, rate_tx) >= limit else 0.0
-    return _entry(moment, received, sent, rate_rx=rate_rx, rate_tx=rate_tx, over=over, limit=limit)
+    rate = max(rate_rx, rate_tx)
+    # Each limit has its own streak, and a count made under another value of that limit says nothing about this one.
+    overs = tuple(
+        (before.get(count, 0.0) if before.get(key, 0.0) == limit else 0.0) + 1 if rate >= limit else 0.0
+        for count, key, limit in zip(
+            ("over", "over_high", "over_critical"), ("limit", "limit_high", "limit_critical"), limits
+        )
+    )
+    return _entry(moment, received, sent, rates=(rate_rx, rate_tx), overs=overs, limits=limits)  # type: ignore[arg-type]
 
 
 def _network_row(name: str, entry: Entry, settings: HostHealthSettings) -> InfraResult:
@@ -404,13 +430,16 @@ def _network_row(name: str, entry: Entry, settings: HostHealthSettings) -> Infra
         # and not yet a failure, so the row is held.
         return _row(address, "skip", f"{detail}; over {_size(limit)}/s for {over} of {passes} passes")
     if over >= passes:
-        level = _level(max(entry["rate_rx"], entry["rate_tx"]), settings.network) or LEVELS[0]
+        # The highest level whose own streak has held for the required passes, so one spike never escalates.
+        streaks = (entry["over"], entry.get("over_high", 0.0), entry.get("over_critical", 0.0))
+        held = [name for name, count in zip(LEVELS, streaks) if count >= passes]
+        level = held[-1]
         reached = settings.network[LEVELS.index(level)]
         return _row(
             address,
             "fail",
-            f"{level}: {detail}; {level} at {_size(reached)}/s; at or over the warning limit of "
-            f"{_size(limit)}/s for {over} passes in a row",
+            f"{level}: {detail}; at or over {_size(reached)}/s ({level}) for {int(streaks[LEVELS.index(level)])} "
+            f"passes in a row",
             level=level,
             settings=settings,
         )
