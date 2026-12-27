@@ -24,6 +24,7 @@ from app.catalog_health_settings import (
     cloudflare_credentials_path,
     enforce_host_guard,
     home_repo_dir,
+    infra_state_path,
     local_pdns_port,
     max_retries,
     served_nginx_conf,
@@ -35,6 +36,8 @@ from app.cert_inventory import list_managed_certificates, read_certbot_domains
 from app.infra_agreement import check_agreement
 from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
+from app.infra_health import next_alarm_epochs
+from app.infra_host_resources import probe_host_resources
 from app.infra_probes import probe_catalog
 from app.infra_remote import probe_remote
 from app.infra_rpz_freshness import probe_rpz_feeds
@@ -154,6 +157,7 @@ def get_infrastructure_health() -> dict:
             results = probe_catalog(catalog, timeout=timeout_seconds(), workers=INFRA_PROBE_WORKERS)
             results.extend(probe_rpz_feeds())
             results.extend(probe_rpz_provision())
+            results.extend(probe_host_resources())
             results.extend(
                 probe_wardenette(home_dir=home_repo_dir(), now=time.time(), reports_dir=wardenette_reports_dir())
             )
@@ -162,6 +166,10 @@ def get_infrastructure_health() -> dict:
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     checks = [asdict(r) for r in results]
+    due = next_alarm_epochs(results, infra_state_path())
+    for check in checks:
+        if check["role"] == "host-resources" and check["address"] in due:
+            check["next_alarm_epoch"] = due[check["address"]]
     return {
         "checks": checks,
         "healthy": not catalog.problems and not any(r.status == "fail" for r in results),

@@ -322,7 +322,9 @@ path_is_immutable() {
   local -r path="$1"
 
   [[ -e "${path}" || -L "${path}" ]] || return 1
-  flags="$(lsattr -d -- "${path}" 2>/dev/null | awk 'NR == 1 { print $1; exit }')"
+  # awk reads to the end (no early exit): quitting after the first record would close the pipe while lsattr is still
+  # writing the rest of a name that holds a newline, and lsattr's SIGPIPE would fail the pipeline under pipefail.
+  flags="$(lsattr -d -- "${path}" 2>/dev/null | awk 'NR == 1 { print $1 }')"
   [[ "${flags}" == *i* ]]
 }
 

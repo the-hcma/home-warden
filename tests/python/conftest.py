@@ -37,6 +37,16 @@ def _isolated_wardenette_reports(monkeypatch: pytest.MonkeyPatch, tmp_path_facto
 
 
 @pytest.fixture(autouse=True)
+def _no_host_resource_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The host resource rows (#443) describe the machine the tests run on, which differs from one machine to the next
+    # (a laptop has no /proc, a CI runner has a full disk now and then): the tests that count rows or check an exit code
+    # would depend on the host. Tests of the probe itself import it from app.infra_host_resources, which is not patched,
+    # and a test that needs the rows in a report patches the name again.
+    monkeypatch.setattr("app.infra_health.probe_host_resources_with", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr("app.api.catalog_health_routes.probe_host_resources", lambda **_kwargs: [])
+
+
+@pytest.fixture(autouse=True)
 def _no_host_rpz_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     # The rpz-provision probe (thehcma/home-warden#376) turns itself on when RPZ_FETCH_USER is set and then reads the
     # host's accounts and runs rec_control, and the fetchers read their retry and state settings from the same kind of

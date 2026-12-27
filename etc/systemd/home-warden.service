@@ -31,6 +31,8 @@ EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-certbot.env
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-rpz-feeds.env
 # DYNAMIC_DNS_MAX_AGE_SEC / DYNAMIC_DNS_DRIFT_GRACE_SEC, shared with infra-health so the page and the mail agree.
 EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-dynamic-dns-watch.env
+# HOST_* limits of the host resource rows (#443), shared with infra-health so the page and the mail agree.
+EnvironmentFile=-@@HOME_DIR@@/.config/home-warden-host-resources.env
 ExecStart="@@REPO_DIR@@/scripts/catalog-health-server"
 Restart=on-failure
 RestartSec=5

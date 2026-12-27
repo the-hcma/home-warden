@@ -16,6 +16,7 @@ Cloudflare API token.
 from __future__ import annotations
 
 import fcntl
+import math
 import os
 import tempfile
 import time
@@ -323,6 +324,11 @@ def _toml_scalar(value: object) -> str:
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        # Host health limits (#445) are fractions such as 1.5; `repr` is TOML's own float form for a finite number.
+        if not math.isfinite(value):
+            raise TypeError("a TOML float must be finite")
+        return repr(value)
     if isinstance(value, str):
         return _toml_string(value)
     if isinstance(value, list):

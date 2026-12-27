@@ -16,13 +16,16 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.catalog_health_settings import wardenette_reports_dir
+from app.host_health_config import load_host_health_settings
 from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
+from app.infra_host_resources import ROLE_HOST_RESOURCES, probe_host_resources_with
+from app.infra_host_resources import held_key_prefixes as held_host_prefixes
 from app.infra_probes import InfraResult, probe_catalog
 from app.infra_remote import held_key_prefixes as held_remote_prefixes
 from app.infra_remote import probe_remote
@@ -45,6 +48,7 @@ MAX_ROWS_PER_MAIL = 50
 NO_ALERT_RECIPIENT = "no alert recipient configured"
 REMOTE_PASS_BUDGET_SECONDS = 600.0
 ROLE_CATALOG = "catalog"
+LEVEL_RANK = {"": 0, "warning": 1, "high": 2, "critical": 3}
 RUN_TIMEOUT_ENV = "INFRA_HEALTH_RUN_TIMEOUT_SECONDS"
 RUN_TIMEOUT_SECONDS = 1800.0
 START_RESERVE_SECONDS = 300.0
@@ -81,6 +85,8 @@ def run_infra_health(
         results.extend(probe_rpz_feeds(now=moment))
         results.extend(probe_rpz_provision())
         results.extend(probe_dynamic_dns(now=moment, record=alert))
+        host_settings = load_host_health_settings()
+        results.extend(probe_host_resources_with(host_settings, record=alert))
         results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
         results.extend(
             probe_remote(home_dir=home_dir, timeout=timeout, budget=remote_pass_budget(time.monotonic() - started))
@@ -91,6 +97,7 @@ def run_infra_health(
                 results,
                 state,
                 alert_to=alert_to,
+                host_alert_to=host_settings.alert_to or alert_to,
                 deadline=started + run_timeout_seconds() - ALERT_RESERVE_SECONDS,
                 now=moment,
                 resend_seconds=resend_seconds,
@@ -114,12 +121,13 @@ def run_timeout_seconds() -> float:
 # The subject of a mail that carries several rows, by kind of notice.
 _BATCH_SUBJECTS = {
     "failing": "home-warden infrastructure: {count} checks are failing",
+    "escalated": "home-warden infrastructure: {count} checks got worse",
     "recovered": "home-warden infrastructure: {count} checks recovered",
     "resend": "home-warden infrastructure: {count} checks are still failing",
     "resolved": "home-warden infrastructure: {count} problems reading the served config are resolved",
 }
 # The kinds of notice, in the order they are sent.
-_NOTICE_KINDS = ("failing", "recovered", "resolved", "resend")
+_NOTICE_KINDS = ("failing", "escalated", "recovered", "resolved", "resend")
 
 
 @dataclass(frozen=True)
@@ -129,11 +137,14 @@ class _Notice:
     apply: Callable[[], None]
     detail: str
     label: str
+    # Where this notice goes when it is not the pass's own recipient (the host resource alarms have their own address).
+    to: str | None = None
 
 
 # The subject of a mail that carries one row, by kind of notice.
 _SINGLE_SUBJECTS = {
     "failing": "home-warden infrastructure: {label} is failing",
+    "escalated": "home-warden infrastructure: {label} got worse",
     "recovered": "home-warden infrastructure: {label} recovered",
     "resend": "home-warden infrastructure: {label} is failing",
     "resolved": "home-warden infrastructure: a problem reading the served config is resolved",
@@ -146,6 +157,7 @@ def _alert_on_changes(
     *,
     alert_to: str | None,
     deadline: float | None = None,
+    host_alert_to: str | None = None,
     now: float,
     resend_seconds: float,
     save: Callable[[], None] | None = None,
@@ -164,7 +176,10 @@ def _alert_on_changes(
     def is_transition(result: InfraResult) -> bool:
         if result.status == "skip":
             return False
-        return (result.status == "fail") != (state.get(_key(result), {}).get("last_status") == "bad")
+        entry = state.get(_key(result), {})
+        if (result.status == "fail") != (entry.get("last_status") == "bad"):
+            return True
+        return result.status == "fail" and _rank(result) > LEVEL_RANK.get(str(entry.get("last_level", "")), 0)
 
     seen: set[str] = set()
     stamp = format_timestamp(now)
@@ -183,17 +198,37 @@ def _alert_on_changes(
         is_bad = result.status == "fail"
         entry["detail"] = result.detail
         label = f"{result.role} {result.address}".strip()
+        recipient = host_alert_to if result.role == ROLE_HOST_RESOURCES else None
         # The recorded status moves only once the mail went out (or could only be logged, which is as far as an
         # unconfigured relay or recipient goes): a send that failed leaves the state as it was, so the next run tries
         # the same notice again instead of staying quiet for the resend interval.
         if is_bad:
-            if was_bad and now - entry.get("last_alert_epoch", 0.0) < resend_seconds:
+            rank, earlier = _rank(result), LEVEL_RANK.get(str(entry.get("last_level", "")), 0)
+            interval = float(getattr(result, "resend_seconds", 0.0) or 0.0) or resend_seconds
+            escalated = was_bad and rank > earlier
+            if was_bad and rank < earlier:
+                # Eased off but still bad: remembered, not mailed, and the next reminder is due one interval of the
+                # new level from now, whatever the old deadline was.
+                entry["last_level"] = str(getattr(result, "level", ""))
+                entry["last_alert_epoch"] = now
                 continue
-            pending["resend" if was_bad else "failing"].append(
-                _Notice(label=label, detail=result.detail, apply=_mark_failing(entry, now))
+            if was_bad and not escalated and now - entry.get("last_alert_epoch", 0.0) < interval:
+                continue
+            if rank:
+                label = f"{label} ({getattr(result, 'level', '')})"
+            kind = "escalated" if escalated else "resend" if was_bad else "failing"
+            pending[kind].append(
+                _Notice(
+                    label=label,
+                    detail=result.detail,
+                    apply=_mark_failing(entry, now, str(getattr(result, "level", ""))),
+                    to=recipient,
+                )
             )
         elif was_bad:
-            pending["recovered"].append(_Notice(label=label, detail=result.detail, apply=_mark_good(entry)))
+            pending["recovered"].append(
+                _Notice(label=label, detail=result.detail, apply=_mark_good(entry), to=recipient)
+            )
         else:
             entry["last_status"] = "good"
     # A service that is no longer declared is dropped, so a later return is a new failure. A catalog problem that is
@@ -202,7 +237,7 @@ def _alert_on_changes(
     # While the catalog is incomplete a service or a problem may be missing only because its file could not be read, so
     # what the state holds is kept: the recovery or the still-failing notice then comes out right once the file reads.
     incomplete = any(result.role == ROLE_CATALOG for result in results)
-    held = held_key_prefixes(results) + held_remote_prefixes(results)
+    held = held_key_prefixes(results) + held_remote_prefixes(results) + held_host_prefixes(results)
     for key in [k for k in state if k not in seen]:
         entry = state[key]
         if incomplete or key.startswith(held):
@@ -220,19 +255,23 @@ def _alert_on_changes(
         del state[key]
     deferred = 0
     for kind in _NOTICE_KINDS:
-        notices = pending[kind]
-        for start in range(0, len(notices), MAX_ROWS_PER_MAIL):
-            batch = notices[start : start + MAX_ROWS_PER_MAIL]
-            if deadline is not None and time.monotonic() > deadline:
-                deferred += len(batch)
-                continue
-            subject, body = _compose_batch(kind, batch, stamp)
-            if not _send_alert(subject=subject, body=body, smtp_config=smtp_config, alert_to=alert_to, trigger=kind):
-                continue
-            for notice in batch:
-                notice.apply()
-            if save is not None:
-                save()
+        # One mail per kind and recipient: the host resource alarms may go to an address of their own.
+        by_recipient: dict[str | None, list[_Notice]] = {}
+        for notice in pending[kind]:
+            by_recipient.setdefault(notice.to or alert_to, []).append(notice)
+        for to, notices in by_recipient.items():
+            for start in range(0, len(notices), MAX_ROWS_PER_MAIL):
+                batch = notices[start : start + MAX_ROWS_PER_MAIL]
+                if deadline is not None and time.monotonic() > deadline:
+                    deferred += len(batch)
+                    continue
+                subject, body = _compose_batch(kind, batch, stamp)
+                if not _send_alert(subject=subject, body=body, smtp_config=smtp_config, alert_to=to, trigger=kind):
+                    continue
+                for notice in batch:
+                    notice.apply()
+                if save is not None:
+                    save()
     if deferred:
         print(
             f"infra-health-check: {deferred} notice(s) not sent before the run's time limit; the next run sends them",
@@ -280,10 +319,16 @@ def _load_state(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _mark_failing(entry: dict, now: float) -> Callable[[], None]:
+def _rank(result: InfraResult) -> int:
+    """How serious a failing row says it is (0 for a row that has no levels)."""
+    return LEVEL_RANK.get(str(getattr(result, "level", "")), 0)
+
+
+def _mark_failing(entry: dict, now: float, level: str = "") -> Callable[[], None]:
     def apply() -> None:
         entry["last_alert_epoch"] = now
         entry["last_status"] = "bad"
+        entry["last_level"] = level
 
     return apply
 
@@ -291,6 +336,7 @@ def _mark_failing(entry: dict, now: float) -> Callable[[], None]:
 def _mark_good(entry: dict) -> Callable[[], None]:
     def apply() -> None:
         entry["last_status"] = "good"
+        entry["last_level"] = ""
 
     return apply
 
@@ -355,3 +401,22 @@ def _state_lock(path: Path):
         yield
     finally:
         os.close(fd)
+
+
+def next_alarm_epochs(results: Sequence[InfraResult], state_path: Path) -> dict[str, float]:
+    """For each failing host resource row that has already been mailed, the epoch its next reminder is due (read-only,
+    from the saved alert state; a state that cannot be read shows none). A row with no entry has not been mailed, so
+    it alarms at the next scheduled pass and has no time here."""
+    try:
+        state = _load_state(state_path)
+    except OSError:
+        return {}
+    due: dict[str, float] = {}
+    for result in results:
+        interval = float(getattr(result, "resend_seconds", 0.0) or 0.0)
+        entry = state.get(_key(result))
+        if result.role != ROLE_HOST_RESOURCES or result.status != "fail" or not interval or not isinstance(entry, dict):
+            continue
+        if entry.get("last_status") == "bad":
+            due[result.address] = float(entry.get("last_alert_epoch", 0.0)) + interval
+    return due

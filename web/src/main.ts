@@ -90,6 +90,13 @@ type ApplyResponse = {
   service?: ServiceEntry;
   stream?: StreamEntry;
 };
+type HostHealthSettingsOut = Record<string, boolean | number | string> & {
+  alert_to: string;
+  effective_alert_to: string;
+  environment_overrides: boolean;
+  network_passes: number;
+  problem?: string;
+};
 type InfraHealthSettingsOut = {
   alert_to: string;
   effective_alert_to: string;
@@ -261,9 +268,15 @@ type DnsServiceEntry = {
 type DnsRecordsResponse = {
   services: DnsServiceEntry[];
 };
+// The role of the rows describing the machine home-warden runs on (app/infra_host_resources.py).
+const HOST_RESOURCES_ROLE = "host-resources";
+
 type InfraCheck = {
   address: string;
   detail: string;
+  level?: string;
+  next_alarm_epoch?: number;
+  resend_seconds?: number;
   role: string;
   status: "fail" | "ok" | "skip";
 };
@@ -803,6 +816,16 @@ const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a
 // Settings and last-check reads are local; a stall longer than this releases the card instead of hanging.
 const DYNAMIC_DNS_TIMEOUT_MS = 15_000;
 const INFRA_HEALTH_SETTINGS_TIMEOUT_MS = 15_000;
+const HOST_HEALTH_SETTINGS_TIMEOUT_MS = 15_000;
+const MS_PER_SECOND = 1_000;
+const HOST_HEALTH_LEVELS = ["warning", "high", "critical"] as const;
+// What each group of limits is called, and how many of its stored units make one shown unit.
+const HOST_HEALTH_GROUPS = [
+  { group: "disk", label: "Disk and inodes used (%)", scale: 1 },
+  { group: "cpu", label: "CPU load per core (15 minutes)", scale: 1 },
+  { group: "network", label: "Network rate (MB/s)", scale: 1_000_000 },
+  { group: "resend", label: "Repeat the alarm every (hours)", scale: 3600 },
+] as const;
 // The server probes the services concurrently, so with nothing answering (the case this page exists to show) it takes
 // about the longest service's addresses x CATALOG_HEALTH_TIMEOUT_SEC (5 s by default). nginx cuts a proxied request
 // off at 60 s unless proxy_read_timeout says otherwise, so this stays just under it: the browser then reports a timeout
@@ -2495,7 +2518,8 @@ function mountInfrastructureView(root: HTMLElement): () => void {
       controls,
       renderAgreementSection(),
       renderInfraSummary(state.data),
-      renderInfraTable(state.data.checks),
+      renderHostSection(state.data.checks),
+      renderInfraTable(state.data.checks.filter((check) => check.role !== HOST_RESOURCES_ROLE)),
     );
     root.replaceChildren(container);
   }
@@ -2579,6 +2603,86 @@ function mountInfrastructureView(root: HTMLElement): () => void {
       section.append(list);
     }
     return section;
+  }
+
+  // The machine home-warden runs on (#443): disk, inodes, CPU load and network volume, one row each.
+  function renderHostSection(checks: InfraCheck[]): HTMLElement {
+    const section = document.createElement("div");
+    const rows = checks
+      .filter((check) => check.role === HOST_RESOURCES_ROLE)
+      .sort((left, right) => left.address.localeCompare(right.address));
+
+    if (rows.length === 0) {
+      return section;
+    }
+
+    const heading = document.createElement("h3");
+    const headline = document.createElement("p");
+    const failing = rows.filter((check) => check.status === "fail").length;
+    const unmeasured = rows.filter((check) => check.status === "skip").length;
+    const table = document.createElement("table");
+    const headerRow = document.createElement("tr");
+    const unmeasuredNote = unmeasured > 0 ? ` (${String(unmeasured)} still being assessed, see the rows below)` : "";
+
+    heading.textContent = "This host";
+    if (failing > 0) {
+      headline.classList.add("error-banner");
+      headline.textContent = `${failing} resource ${failing === 1 ? "check is" : "checks are"} over the limit on this host.`;
+    } else if (unmeasured === rows.length) {
+      headline.textContent = "Disk space, CPU load and network volume of this host have not been measured yet.";
+    } else {
+      headline.classList.add("message");
+      headline.textContent =
+        unmeasured > 0
+          ? `No resource of this host is over its limit${unmeasuredNote}.`
+          : "Disk space, CPU load and network volume of this host are within their limits.";
+    }
+    section.append(heading, headline);
+    styleTable(table);
+    for (const title of ["Resource", "Status", "Level", "Alarm repeats", "Detail"]) {
+      const cell = document.createElement("th");
+      cell.textContent = title;
+      styleTableCell(cell, true);
+      headerRow.append(cell);
+    }
+    table.append(headerRow);
+    for (const check of rows) {
+      const row = document.createElement("tr");
+      const nameCell = document.createElement("td");
+      const statusCell = document.createElement("td");
+      const detailCell = document.createElement("td");
+
+      const levelCell = document.createElement("td");
+      const repeatCell = document.createElement("td");
+
+      nameCell.textContent = check.address;
+      statusCell.append(buildStatusBadge(check.status));
+      levelCell.textContent = check.level ?? "";
+      repeatCell.textContent = formatRepeat(check.resend_seconds, check.next_alarm_epoch);
+      detailCell.textContent = check.detail;
+      for (const cell of [nameCell, statusCell, levelCell, repeatCell, detailCell]) {
+        styleTableCell(cell);
+      }
+      row.append(nameCell, statusCell, levelCell, repeatCell, detailCell);
+      table.append(row);
+    }
+    section.append(table);
+    return section;
+  }
+
+  function formatRepeat(seconds: number | undefined, nextEpoch: number | undefined): string {
+    if (seconds === undefined || seconds <= 0) {
+      return "";
+    }
+    const every =
+      seconds % 3600 === 0 ? `every ${String(seconds / 3600)} h` : `every ${String(Math.round(seconds / 60))} min`;
+    if (nextEpoch === undefined) {
+      return `${every}; first mail at the next scheduled check`;
+    }
+    if (nextEpoch * MS_PER_SECOND <= Date.now()) {
+      return `${every}; next due at the next scheduled check`;
+    }
+    return `${every}; next ${formatTimestamp(new Date(nextEpoch * MS_PER_SECOND))}`;
   }
 
   function renderInfraTable(checks: InfraCheck[]): HTMLElement {
@@ -3633,6 +3737,146 @@ function mountInfraHealthAlertCard(isDisposed: () => boolean): HTMLElement {
   }
 }
 
+function hostHealthLead(environmentOverrides: boolean): string {
+  const overrides = environmentOverrides
+    ? " A HOST_* variable of the web service overrides some of what is saved here, so the values in force may differ."
+    : "";
+  return (
+    "A resource over its warning limit is mailed once, and again at the interval of its level (daily at a warning, " +
+    "twice a day when high, hourly when critical). A rise to a higher level is mailed at once. " +
+    "With no address below, the alarms go to the infrastructure alert recipient." +
+    overrides
+  );
+}
+
+function mountHostHealthCard(isDisposed: () => boolean): HTMLElement {
+  const card = document.createElement("section");
+  const heading = document.createElement("h2");
+  const lead = document.createElement("p");
+  const status = document.createElement("p");
+  const form = document.createElement("form");
+  const saveButton = document.createElement("button");
+  const inputs = new Map<string, { input: HTMLInputElement; scale: number }>();
+  let request = 0;
+  let ready = false;
+
+  styleSection(card);
+  heading.textContent = "Host resource alarms";
+  lead.classList.add("message");
+  lead.textContent = hostHealthLead(false);
+  form.noValidate = true;
+  saveButton.type = "submit";
+  saveButton.textContent = "Save host resource alarms";
+  const recipientInput = appendTextInput(form, "Alarm recipient (empty: the infrastructure recipient)", "", () => {}, "email");
+  for (const { group, label, scale } of HOST_HEALTH_GROUPS) {
+    for (const level of HOST_HEALTH_LEVELS) {
+      const input = appendTextInput(form, `${label}, ${level}`, "", () => {}, "number");
+      input.step = "any";
+      inputs.set(`${group}_${level}`, { input, scale });
+    }
+  }
+  const passes = appendTextInput(form, "Scheduled passes a network rate must hold", "", () => {}, "number");
+  form.append(saveButton);
+  const setEditable = (on: boolean): void => {
+    saveButton.disabled = !on;
+    recipientInput.disabled = !on;
+    passes.disabled = !on;
+    for (const { input } of inputs.values()) {
+      input.disabled = !on;
+    }
+  };
+  setEditable(false);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void save();
+  });
+  status.textContent = "Loading host resource alarm settings…";
+  card.append(heading, lead, status, form);
+  void load();
+  return card;
+
+  function show(settings: HostHealthSettingsOut, message: string): void {
+    recipientInput.value = settings.alert_to;
+    passes.value = String(settings.network_passes);
+    for (const [key, { input, scale }] of inputs) {
+      const value = settings[key];
+      input.value = typeof value === "number" ? String(value / scale) : "";
+    }
+    lead.textContent = hostHealthLead(settings.environment_overrides);
+    status.classList.remove("error-banner");
+    status.classList.add("message");
+    if (typeof settings.problem === "string" && settings.problem !== "") {
+      status.classList.remove("message");
+      status.classList.add("error-banner");
+      status.textContent = `${message} These settings are not in force: ${settings.problem}`;
+      return;
+    }
+    status.textContent =
+      settings.effective_alert_to === ""
+        ? `${message} No recipient is configured, so an alarm is logged and not mailed.`
+        : `${message} Alarms are mailed to ${settings.effective_alert_to}.`;
+  }
+
+  async function load(): Promise<void> {
+    const current = ++request;
+    try {
+      const settings = await fetchJson<HostHealthSettingsOut>("/settings/host-health", {
+        method: "GET",
+        signal: AbortSignal.timeout(HOST_HEALTH_SETTINGS_TIMEOUT_MS),
+      });
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      ready = true;
+      show(settings, "Saved settings loaded.");
+      setEditable(true);
+    } catch (error: unknown) {
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      status.classList.add("error-banner");
+      status.textContent = error instanceof Error ? error.message : "Failed to load the host resource alarm settings";
+    }
+  }
+
+  async function save(): Promise<void> {
+    if (!ready) {
+      return;
+    }
+    const current = ++request;
+    const body: Record<string, number | string> = {
+      alert_to: recipientInput.value.trim(),
+      network_passes: Number(passes.value),
+    };
+    for (const [key, { input, scale }] of inputs) {
+      body[key] = Number(input.value) * scale;
+    }
+    setEditable(false);
+    try {
+      const saved = await fetchJson<HostHealthSettingsOut>("/settings/host-health", {
+        body: JSON.stringify(body),
+        headers: { "Content-Type": "application/json" },
+        method: "PUT",
+        signal: AbortSignal.timeout(HOST_HEALTH_SETTINGS_TIMEOUT_MS),
+      });
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      show(saved, "Saved. The next scheduled check uses these limits.");
+    } catch (error: unknown) {
+      if (isDisposed() || current !== request) {
+        return;
+      }
+      status.classList.add("error-banner");
+      status.textContent = error instanceof Error ? error.message : "Failed to save the host resource alarm settings";
+    } finally {
+      if (!isDisposed() && current === request) {
+        setEditable(ready);
+      }
+    }
+  }
+}
+
 function mountSettingsPanel(root: HTMLElement): () => void {
   // Inputs are built ONCE and never torn down/rebuilt on a keystroke --
   // only their .value is ever set imperatively (on initial load, on save,
@@ -3717,7 +3961,12 @@ function mountSettingsPanel(root: HTMLElement): () => void {
   styleSection(card);
   currentHost.classList.add("message");
   card.append(heading, lead, currentHost, statusHost, form, testHeading, testForm, saveHint, actions);
-  root.replaceChildren(card, mountInfraHealthAlertCard(() => disposed), mountDynamicDnsCard(() => disposed));
+  root.replaceChildren(
+    card,
+    mountInfraHealthAlertCard(() => disposed),
+    mountHostHealthCard(() => disposed),
+    mountDynamicDnsCard(() => disposed),
+  );
 
   updateButtons();
   updateStatus();
