@@ -1884,7 +1884,7 @@ def test_sudoers_grants_exactly_the_no_argument_deploy_helper() -> None:
     assert 'exec "${reload_script}"' in preview_helper
     assert "nginx -t -c" not in preview_helper
     assert "@@RELOAD_SCRIPT@@" in preview_helper
-    assert "awk 'NR == 1 { print $1; exit }'" in helper
+    assert "awk 'NR == 1 { print $1 }'" in helper  # no early exit: it would SIGPIPE lsattr under pipefail
     assert 'snap_link="${reload_snapshot}${path}"' in nginx_reload
     assert nginx_reload.index("snapshot_reload_config") < nginx_reload.index(
         'if ! hw_deploy_nginx_reload_config_ok "${validate_conf}" "${scratch_dir}"; then'
