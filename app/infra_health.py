@@ -16,7 +16,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -401,3 +401,22 @@ def _state_lock(path: Path):
         yield
     finally:
         os.close(fd)
+
+
+def next_alarm_epochs(results: Sequence[InfraResult], state_path: Path) -> dict[str, float]:
+    """For each failing host resource row that has already been mailed, the epoch its next reminder is due (read-only,
+    from the saved alert state; a state that cannot be read shows none). A row with no entry has not been mailed, so
+    it alarms at the next scheduled pass and has no time here."""
+    try:
+        state = _load_state(state_path)
+    except OSError:
+        return {}
+    due: dict[str, float] = {}
+    for result in results:
+        interval = float(getattr(result, "resend_seconds", 0.0) or 0.0)
+        entry = state.get(_key(result))
+        if result.role != ROLE_HOST_RESOURCES or result.status != "fail" or not interval or not isinstance(entry, dict):
+            continue
+        if entry.get("last_status") == "bad":
+            due[result.address] = float(entry.get("last_alert_epoch", 0.0)) + interval
+    return due

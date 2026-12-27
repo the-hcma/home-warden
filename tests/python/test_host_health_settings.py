@@ -191,3 +191,13 @@ def test_a_malformed_table_or_recipient_is_a_problem_in_the_lenient_read(tmp_pat
     assert "bare mailbox" in (load_host_health_settings(mailbox).problem or "")
     with pytest.raises(HostHealthStorageError):
         load_host_health_settings(mailbox, strict=True)
+
+
+def test_a_valid_environment_recipient_survives_a_malformed_saved_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('host_health = "bad"\n')
+    monkeypatch.setenv("HOST_HEALTH_ALERT_TO", "env@example.test")
+    settings = load_host_health_settings(path)
+    assert settings.alert_to == "env@example.test" and "must be a table" in (settings.problem or "")

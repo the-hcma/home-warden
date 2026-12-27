@@ -894,3 +894,18 @@ def test_fixing_the_settings_recovers_the_configuration_alarm(tmp_path: Path) ->
     assert _host_run(tmp_path, bad, 1000.0).call_count == 1
     recovered = _host_run(tmp_path, good, 1100.0)
     assert recovered.call_count == 1 and "recovered" in recovered.call_args.kwargs["subject"]
+
+
+def test_next_alarm_is_the_last_mail_plus_the_interval_of_the_level(tmp_path: Path) -> None:
+    from app.infra_health import next_alarm_epochs
+
+    rows = _disk("critical")
+    _host_run(tmp_path, rows, 1000.0)
+    state = tmp_path / "state.json"
+    assert next_alarm_epochs(rows, state) == {"disk:/": 1000.0 + 3600.0}
+    # An eased-off row is due one interval of its new level after it eased off.
+    warning = _disk("warning")
+    _host_run(tmp_path, warning, 2000.0)
+    assert next_alarm_epochs(warning, state) == {"disk:/": 2000.0 + 86400.0}
+    assert next_alarm_epochs(_disk(""), state) == {}
+    assert next_alarm_epochs(rows, tmp_path / "missing.json") == {}

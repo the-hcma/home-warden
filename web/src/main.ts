@@ -275,6 +275,7 @@ type InfraCheck = {
   address: string;
   detail: string;
   level?: string;
+  next_alarm_epoch?: number;
   resend_seconds?: number;
   role: string;
   status: "fail" | "ok" | "skip";
@@ -816,6 +817,7 @@ const HOSTNAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a
 const DYNAMIC_DNS_TIMEOUT_MS = 15_000;
 const INFRA_HEALTH_SETTINGS_TIMEOUT_MS = 15_000;
 const HOST_HEALTH_SETTINGS_TIMEOUT_MS = 15_000;
+const MS_PER_SECOND = 1_000;
 const HOST_HEALTH_LEVELS = ["warning", "high", "critical"] as const;
 // What each group of limits is called, and how many of its stored units make one shown unit.
 const HOST_HEALTH_GROUPS = [
@@ -2656,7 +2658,7 @@ function mountInfrastructureView(root: HTMLElement): () => void {
       nameCell.textContent = check.address;
       statusCell.append(buildStatusBadge(check.status));
       levelCell.textContent = check.level ?? "";
-      repeatCell.textContent = formatRepeat(check.resend_seconds);
+      repeatCell.textContent = formatRepeat(check.resend_seconds, check.next_alarm_epoch);
       detailCell.textContent = check.detail;
       for (const cell of [nameCell, statusCell, levelCell, repeatCell, detailCell]) {
         styleTableCell(cell);
@@ -2668,11 +2670,19 @@ function mountInfrastructureView(root: HTMLElement): () => void {
     return section;
   }
 
-  function formatRepeat(seconds: number | undefined): string {
+  function formatRepeat(seconds: number | undefined, nextEpoch: number | undefined): string {
     if (seconds === undefined || seconds <= 0) {
       return "";
     }
-    return seconds % 3600 === 0 ? `every ${String(seconds / 3600)} h` : `every ${String(Math.round(seconds / 60))} min`;
+    const every =
+      seconds % 3600 === 0 ? `every ${String(seconds / 3600)} h` : `every ${String(Math.round(seconds / 60))} min`;
+    if (nextEpoch === undefined) {
+      return `${every}; first mail at the next scheduled check`;
+    }
+    if (nextEpoch * MS_PER_SECOND <= Date.now()) {
+      return `${every}; next due at the next scheduled check`;
+    }
+    return `${every}; next ${formatTimestamp(new Date(nextEpoch * MS_PER_SECOND))}`;
   }
 
   function renderInfraTable(checks: InfraCheck[]): HTMLElement {

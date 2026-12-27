@@ -439,3 +439,24 @@ def test_one_critical_spike_does_not_escalate_but_sustained_critical_traffic_doe
     assert levels[4] == "warning"  # one pass at the critical rate is not three
     assert levels[5] == "warning"
     assert levels[6] == "critical"  # the third pass in a row at the critical rate
+
+
+def test_a_streak_counted_under_another_high_or_critical_limit_is_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOST_NETWORK_WARNING", "100")
+    monkeypatch.setenv("HOST_NETWORK_HIGH", "1000")
+    monkeypatch.setenv("HOST_NETWORK_CRITICAL", "2000")
+    monkeypatch.setenv("HOST_NETWORK_PASSES", "3")
+    run = _net_runner(_proc(tmp_path))
+    total, now = 0, 1000.0
+    for rate in (0, 2500, 2500, 2500):
+        total += rate * 100
+        now += 100.0
+        row = run(total, now)["network:eth0"]
+    assert getattr(row, "level", "") == "critical"
+    monkeypatch.setenv("HOST_NETWORK_HIGH", "3000")
+    monkeypatch.setenv("HOST_NETWORK_CRITICAL", "4000")
+    looked_at = run(total, now, record=False)["network:eth0"]  # a read-only look at the saved entry
+    assert getattr(looked_at, "level", "") == "warning"
+    assert "4" not in looked_at.detail.split("at or over")[1].split("/s")[0]

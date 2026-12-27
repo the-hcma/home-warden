@@ -431,7 +431,12 @@ def _network_row(name: str, entry: Entry, settings: HostHealthSettings) -> Infra
         return _row(address, "skip", f"{detail}; over {_size(limit)}/s for {over} of {passes} passes")
     if over >= passes:
         # The highest level whose own streak has held for the required passes, so one spike never escalates.
-        streaks = (entry["over"], entry.get("over_high", 0.0), entry.get("over_critical", 0.0))
+        # A streak counted under another value of its limit says nothing about the current one.
+        streaks = (
+            entry["over"],
+            entry.get("over_high", 0.0) if entry.get("limit_high") == settings.network[1] else 0.0,
+            entry.get("over_critical", 0.0) if entry.get("limit_critical") == settings.network[2] else 0.0,
+        )
         held = [name for name, count in zip(LEVELS, streaks) if count >= passes]
         level = held[-1]
         reached = settings.network[LEVELS.index(level)]

@@ -168,7 +168,9 @@ def load_host_health_settings(
     except HostHealthStorageError as exc:
         if strict:
             raise
-        return HostHealthSettings(problem=f"the saved host health settings are not used: {exc}")
+        # A valid environment recipient is kept, so the alarm about the broken file still reaches someone.
+        env = os.environ.get("HOST_HEALTH_ALERT_TO", "").strip() if use_env else ""
+        return HostHealthSettings(alert_to=env or None, problem=f"the saved host health settings are not used: {exc}")
     values = _merged(table, use_env=use_env)
     wrong = validate(values)
     if wrong is None:
