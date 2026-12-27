@@ -23,7 +23,8 @@ from app.infra_remote_context import (
 
 ENTRIES: list[object] = [
     {"id": "ping:site", "kind": "ping", "host": "Site.example.com"},
-    {"id": "tcp:ssh", "kind": "tcp", "host": "site.example.com.", "port": 22},
+    {"id": "tcp:ssh", "kind": "tcp", "host": "site.example.com", "port": 22},
+    {"id": "tcp:dotted", "kind": "tcp", "host": "site.example.com.", "port": 80},
     {"id": "tcp:web", "kind": "tcp", "host": "site.example.com", "port": 443},
     {"id": "ping:site2", "kind": "ping", "host": "site.example.com"},
     {"id": "ping:other", "kind": "ping", "host": "other.example.com"},
@@ -47,6 +48,7 @@ def test_only_ping_and_tcp_entries_with_a_host_are_paired_and_the_host_is_normal
     found = targets_by_probe(ENTRIES)
     assert found["ping:site"] == ("ping", "site.example.com")
     assert found["tcp:ssh"] == ("tcp", "site.example.com")
+    assert found["tcp:dotted"] == ("tcp", "site.example.com.")  # a dotted name is a different name to the resolver
     assert "udp:site" not in found and "bad" not in found  # an unhashable kind is ignored, not an error
 
 
@@ -59,19 +61,19 @@ def test_both_silent_reads_as_down() -> None:
 
 def test_ping_answering_and_a_refused_port_reads_as_stopped_or_another_owner() -> None:
     out = _run(ping__site=ANSWERED, tcp__ssh=REFUSED)
-    assert "refuses the port" in out["tcp:ssh"].detail
+    assert "TCP connection was refused" in out["tcp:ssh"].detail
     assert out["ping:site"].detail == "ping:site answered"  # a passing row is untouched
 
 
 def test_ping_answering_and_a_silent_port_reads_as_broken_inbound_traffic() -> None:
-    assert "traffic towards the service is broken" in _run(ping__site=ANSWERED, tcp__ssh=SILENT)["tcp:ssh"].detail
+    assert "traffic may be broken or filtered" in _run(ping__site=ANSWERED, tcp__ssh=SILENT)["tcp:ssh"].detail
 
 
 def test_a_refusal_is_a_reply_so_a_silent_ping_is_not_called_down() -> None:
     out = _run(ping__site=SILENT, tcp__ssh=REFUSED)
     assert "may be down" not in out["ping:site"].detail + out["tcp:ssh"].detail
     assert "ICMP may be filtered" in out["ping:site"].detail
-    assert "the refusal is a reply" in out["tcp:ssh"].detail
+    assert "TCP connection was refused while ping got no reply" in out["tcp:ssh"].detail
 
 
 def test_each_failing_row_is_read_by_its_own_outcome_when_a_host_has_several_probes() -> None:
@@ -82,11 +84,11 @@ def test_each_failing_row_is_read_by_its_own_outcome_when_a_host_has_several_pro
     assert "tcp:ssh" not in out["tcp:web"].detail  # only the other kind is listed
     # a refusal keeps its context when another port answers
     out = _run(ping__site=SILENT, tcp__ssh=REFUSED, tcp__web=ANSWERED)
-    assert "the refusal is a reply" in out["tcp:ssh"].detail
+    assert "TCP connection was refused while ping got no reply" in out["tcp:ssh"].detail
     # two ports with different failures: each is read on its own result
     out = _run(ping__site=ANSWERED, tcp__ssh=REFUSED, tcp__web=SILENT)
-    assert "refuses the port" in out["tcp:ssh"].detail and "refuses" not in out["tcp:web"].detail
-    assert "traffic towards the service is broken" in out["tcp:web"].detail
+    assert "was refused" in out["tcp:ssh"].detail and "was refused" not in out["tcp:web"].detail
+    assert "traffic may be broken or filtered" in out["tcp:web"].detail
 
 
 def test_a_second_ping_does_not_stand_in_for_a_tcp_probe() -> None:
@@ -120,22 +122,68 @@ def test_status_and_order_never_change() -> None:
     assert [(r.address, r.status) for r in out] == [(r.address, r.status) for r in results]
 
 
+class _Stream:
+    """A TCP socket whose `connect` raises the next scripted error, or succeeds on a non-exception."""
+
+    script: list[object] = []
+    connected: list[object] = []
+
+    def __init__(self, *_args) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        return None
+
+    def settimeout(self, _value) -> None:
+        return None
+
+    def connect(self, sockaddr) -> None:
+        self.connected.append(sockaddr)
+        step = self.script.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+
+
+def _tcp(*steps: object, addresses: tuple[object, ...] = (("192.0.2.1", 1),)) -> InfraResult:
+    family = socket.AF_INET6 if len(addresses[0]) == 4 else socket.AF_INET  # type: ignore[arg-type]
+    infos = [(family, socket.SOCK_STREAM, 6, "", address) for address in addresses]
+    _Stream.script = list(steps)
+    _Stream.connected = []
+    with (
+        patch("app.infra_remote.socket.getaddrinfo", return_value=infos),
+        patch("app.infra_remote.socket.socket", _Stream),
+    ):
+        return probe_tcp(id="t", host="h", port=1, timeout=1)
+
+
 def test_probe_tcp_records_refusal_and_silence_from_the_error_not_from_text() -> None:
-    with patch("app.infra_remote.socket.create_connection", side_effect=ConnectionRefusedError(111, "x")):
-        refused = probe_tcp(id="t", host="h", port=1, timeout=1)
-    with patch("app.infra_remote.socket.create_connection", side_effect=TimeoutError):
-        silent = probe_tcp(id="t", host="h", port=1, timeout=1)
-    with patch("app.infra_remote.socket.create_connection", side_effect=OSError(113, "No route to host")):
-        other = probe_tcp(id="t", host="h", port=1, timeout=1)
-    with patch("app.infra_remote.socket.create_connection", side_effect=socket.gaierror(-2, "nope")):
-        unresolved = probe_tcp(id="t", host="h", port=1, timeout=1)
+    refused = _tcp(ConnectionRefusedError(111, "x"))
+    silent = _tcp(TimeoutError())
+    other = _tcp(OSError(113, "No route to host"))
     assert [r.detail for r in (refused, silent)] == ["h:1: x", "h:1: TimeoutError"]  # the text is what it was before
-    assert [getattr(r, "outcome", None) for r in (refused, silent, other, unresolved)] == [
-        REFUSED,
-        SILENT,
-        LOCAL,
-        LOCAL,
-    ]
+    assert [getattr(r, "outcome", None) for r in (refused, silent, other)] == [REFUSED, SILENT, LOCAL]
+    with patch("app.infra_remote.socket.getaddrinfo", side_effect=socket.gaierror(-2, "nope")):
+        assert probe_tcp(id="t", host="h", port=1, timeout=1).outcome == LOCAL  # type: ignore[attr-defined]
+
+
+def test_probe_tcp_connects_to_the_whole_sockaddr_so_a_scoped_ipv6_address_keeps_its_interface() -> None:
+    scoped = ("fe80::1", 1, 0, 3)
+    result = _tcp(None, addresses=(scoped,))
+    assert result.status == "ok" and _Stream.connected == [scoped]
+
+
+def test_probe_tcp_keeps_a_refusal_when_a_later_address_times_out() -> None:
+    two = (("192.0.2.1", 1), ("192.0.2.2", 1))
+    mixed = _tcp(ConnectionRefusedError(111, "refused"), TimeoutError(), addresses=two)
+    assert mixed.outcome == REFUSED and "refused" in mixed.detail  # type: ignore[attr-defined]
+    both_silent = _tcp(TimeoutError(), TimeoutError(), addresses=two)
+    assert both_silent.outcome == SILENT  # type: ignore[attr-defined]
+    assert _tcp(TimeoutError(), OSError(101, "unreachable"), addresses=two).outcome == LOCAL  # type: ignore[attr-defined]
+    ok = _tcp(TimeoutError(), None, addresses=two)
+    assert ok.status == "ok" and ok.outcome == ANSWERED  # type: ignore[attr-defined]
 
 
 def test_probe_remote_adds_the_context_to_a_list_that_shares_a_host(tmp_path: Path) -> None:
@@ -153,7 +201,7 @@ def test_probe_remote_adds_the_context_to_a_list_that_shares_a_host(tmp_path: Pa
         patch("app.infra_remote.probe_tcp", return_value=_obs("tcp:site-ssh", SILENT)),
     ):
         results = {r.address: r for r in probe_remote(home_dir=tmp_path, timeout=1, host="probe-host")}
-    assert "traffic towards the service is broken" in results["tcp:site-ssh"].detail
+    assert "traffic may be broken or filtered" in results["tcp:site-ssh"].detail
     assert "traffic" not in results["tcp:no-port"].detail  # a configuration error is not a probe result
     assert results["bad"].status == "fail"  # the malformed entry still reports instead of raising
 
@@ -228,3 +276,15 @@ def test_the_outcome_never_reaches_the_results_a_consumer_sees(tmp_path: Path) -
         results = probe_remote(home_dir=tmp_path, timeout=1, host="probe-host")
     assert {type(r) for r in results} == {InfraResult}
     assert all(set(asdict(r)) == {"address", "detail", "role", "status"} for r in results)
+
+
+def test_a_row_names_at_most_three_peers_and_the_ones_behind_the_reading_come_first() -> None:
+    entries: list[object] = [{"id": "ping:a", "kind": "ping", "host": "h.example.com"}]
+    entries += [{"id": f"tcp:{n}", "kind": "tcp", "host": "h.example.com", "port": n} for n in range(1, 8)]
+    # the first four are silent and the fifth answered: the answer must still be named
+    results: list[InfraResult] = [_obs("ping:a", SILENT)]
+    results += [_obs(f"tcp:{n}", SILENT if n < 5 else ANSWERED) for n in range(1, 8)]
+    detail = add_sibling_context(results, targets_by_probe(entries))[0].detail
+    assert "tcp:5 ok" in detail and "tcp:6 ok" in detail and "tcp:7 ok" in detail
+    assert "and 4 more" in detail and "tcp:1 " not in detail
+    assert "a TCP probe of this host got a reply" in detail

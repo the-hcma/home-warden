@@ -2,7 +2,8 @@
 
 A `ping` probe alone cannot tell a host that is down from one that answers echoes while traffic to a service on it is
 broken (a tunnel that is up but misrouted, an address another machine now holds). When a `ping` and a `tcp` probe name
-the same host, a failing one gets a line saying what the others saw and which case that points to.
+the same host (compared as written, ignoring case), a failing one gets a line saying what the others saw and which
+case that may be.
 
 The reading uses only what each probe itself observed (`Observed.outcome`, set by the probe, never parsed from text).
 A row that never got an answer (a configuration error, a probe stopped by the pass budget, a probe that crashed, a
@@ -25,6 +26,7 @@ SILENT = "silent"  # nothing came back within the timeout
 LOCAL = "local"  # failed on the probing machine, or for a reason that says nothing about the target
 
 _KINDS = frozenset({"ping", "tcp"})
+MAX_LISTED = 3  # peers named in one row, so a host with many probes cannot make an alert mail grow with them
 
 
 @dataclass(frozen=True)
@@ -42,7 +44,7 @@ def targets_by_probe(entries: list[object]) -> dict[str, tuple[str, str]]:
             continue
         probe_id, kind, host = entry.get("id"), entry.get("kind"), entry.get("host")
         if isinstance(probe_id, str) and isinstance(kind, str) and kind in _KINDS and isinstance(host, str) and host:
-            found.setdefault(probe_id, (kind, host.lower().rstrip(".")))
+            found.setdefault(probe_id, (kind, host.lower()))
     return found
 
 
@@ -65,7 +67,11 @@ def add_sibling_context(results: list[InfraResult], targets: dict[str, tuple[str
         if reading is None:
             out.append(_plain(result))
             continue
-        seen = ", ".join(f"{peer.address} {_word(peer)}" for peer in peers)
+        # The probes that drive the reading come first (a reply before silence), so the cut never hides them.
+        listed = sorted(peers, key=lambda peer: peer.outcome == SILENT)
+        seen = ", ".join(f"{peer.address} {_word(peer)}" for peer in listed[:MAX_LISTED])
+        if len(peers) > MAX_LISTED:
+            seen += f" and {len(peers) - MAX_LISTED} more"
         out.append(InfraResult(result.address, f"{result.detail}; same host: {seen}; {reading}", result.role, "fail"))
     return out
 
@@ -88,16 +94,17 @@ def _reading(result: Observed, kind: str, peers: list[Observed]) -> str | None:
     silent = all(p.outcome == SILENT for p in peers)
     if kind == "ping":  # no echo came back
         if replied:
-            return "a TCP probe of this host got a reply, so it is up and ping is not answered (ICMP may be filtered)"
-        return "neither ping nor TCP gets an answer: the host, or the path to it, may be down" if silent else None
+            return "a TCP probe of this host got a reply while ping got none (ICMP may be filtered)"
+        return "neither ping nor TCP got an answer: the host, or the path to it, may be down" if silent else None
     if result.outcome == REFUSED:
         if answered:
-            return "it answers ping but refuses the port: the service is stopped, or another machine has the address"
-        return (
-            "the refusal is a reply, so the host is up and ping is not answered (ICMP may be filtered)"
-            if silent
-            else None
-        )
+            return (
+                "ping was answered but the TCP connection was refused: "
+                "the service may be stopped, or another machine may hold the address"
+            )
+        return "the TCP connection was refused while ping got no reply (ICMP may be filtered)" if silent else None
     if answered:  # a silent port
-        return "it answers ping but the port gets no answer: traffic towards the service is broken or filtered"
-    return "neither ping nor this port gets an answer: the host, or the path to it, may be down" if silent else None
+        return (
+            "ping was answered but the TCP probe got no response within the timeout: traffic may be broken or filtered"
+        )
+    return "neither ping nor this port got an answer: the host, or the path to it, may be down" if silent else None

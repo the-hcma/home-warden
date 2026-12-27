@@ -36,19 +36,19 @@ Probes run up to eight at a time. Every connection a probe opens has the probe's
 
 ## Pairing a ping with a TCP probe
 
-A `ping` probe alone cannot tell a host that is down from one that answers echoes while traffic to a service on it is broken (a tunnel that is up but misrouted, an address another machine now holds). When a `ping` and a `tcp` probe in the same list name the same `host` (compared without case and without a trailing dot), each one that fails says what the others of that host saw, and which case that points to:
+A `ping` probe alone cannot tell a host that is down from one that answers echoes while traffic to a service on it is broken (a tunnel that is up but misrouted, an address another machine now holds). When a `ping` and a `tcp` probe in the same list name the same `host` (compared as written, ignoring case), each failing one adds what the probes of the other kind saw. The row reports the two observations side by side and what they may point to, and does not claim they reached the same machine:
 
-- neither the ping nor the TCP probe of the host gets an answer: the host, or the path to it, may be down;
-- a TCP connection is refused and ping answers: the service is stopped, or another machine has the address;
-- a TCP connection gets no answer within the timeout and ping answers: traffic towards the service is broken or filtered;
-- ping gets no echo and a TCP probe of the host gets a reply (accepted or refused): the host is up and ping is not answered, which ICMP filtering is one possible reason for. The same goes for a refused port when ping is silent.
-
-Each failing row is read by its own result against the probes of the other kind only (a ping row against the TCP probes, a TCP row against the pings), and the row lists those probes. Only what a probe saw on the wire counts. A probe that failed on the probing machine (no ICMP socket, a name that does not resolve, an unrelated socket error), a configuration error, a probe stopped by the pass budget, a probe that crashed and a skip are neither explained nor listed nor used to explain another row, so no line is added. Two probes naming the same host are taken to ask about the same machine, which a name with several addresses does not guarantee.
+- neither the ping nor the TCP probe got an answer: the host, or the path to it, may be down;
+- ping was answered but the TCP connection was refused: the service may be stopped, or another machine may have the address;
+- ping was answered but the TCP probe got no response within the timeout: traffic may be broken or filtered (a timeout does not say in which direction);
+- ping got no reply while a TCP probe got one (accepted or refused): ICMP may be filtered.
 
 ```yaml
   - {id: ping:site, kind: ping, host: site.example.com}
   - {id: tcp:site-ssh, kind: tcp, host: site.example.com, port: 22}
 ```
+
+Each failing row is read by its own result against the probes of the other kind only (a ping row against the TCP probes, a TCP row against the pings), and the row lists up to three of those probes (then "and N more"), so a host with many probes does not make an alert mail grow with them. Only what a probe saw on the wire counts. A probe that failed on the probing machine (no ICMP socket, a name that does not resolve, an unrelated socket error), a configuration error, a probe stopped by the pass budget, a probe that crashed and a skip are neither explained nor listed nor used to explain another row, so no line is added. Two probes naming the same host are taken to ask about the same machine, which a name with several addresses, or a resolver search suffix, does not guarantee; that is why the text says what each probe saw and what it may mean.
 
 Nothing is declared for this: there is no new setting, and a list without such a pair is read as before. Only the detail text of a row that already fails changes. Statuses, the alert addresses and the passing rows are the same, and a skipped probe is not counted as an observation.
 
