@@ -664,7 +664,20 @@ def test_outage_impact_matches_how_far_the_run_got(tmp_path: Path) -> None:
     early = _outage_mail_body(config, FetchResult(False, "FETCH_FAILED", "x"))
     assert "was not replaced" in early and "marks it stale" in early
     reload = _outage_mail_body(config, FetchResult(False, "RELOAD_FAILED", "x"))
-    assert "is on disk" in reload and "was not replaced" not in reload and "last fully successful run" in reload
+    assert (
+        "is on disk" in reload
+        and "unconfirmed" in reload
+        and "was not replaced" not in reload
+        and "last fully successful run" in reload
+    )
     state = _outage_mail_body(config, FetchResult(False, "STATE_FAILED", "x"))
     assert "is in place" in state and "was not replaced" not in state
     assert f"df --human-readable {tmp_path / 'elsewhere'}" in state
+
+
+def test_outage_mail_diagnostic_download_follows_redirects_and_uses_a_unique_file(tmp_path: Path) -> None:
+    body = _outage_mail_body(
+        _config_for_mail(tmp_path, url="https://feed.example.test/a"), FetchResult(False, "VALIDATE_FAILED", "x")
+    )
+    assert "mktemp" in body and "--location" in body and "--fail" in body and "/tmp/feed.rpz" not in body
+    assert "--max-time 60" in body and "--connect-timeout 5" in body

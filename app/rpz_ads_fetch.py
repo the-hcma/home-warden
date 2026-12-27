@@ -592,8 +592,11 @@ _OUTAGE_ADVICE: dict[str, tuple[str, str, tuple[tuple[bool, str], ...]]] = {
         "so the live file was not replaced.",
         _NOT_REPLACED_IMPACT,
         (
-            (False, "Fetch it by hand: curl --max-time 60 --connect-timeout 5 --output /tmp/feed.rpz {url}"),
-            (False, "Then compare sizes: wc --bytes /tmp/feed.rpz {path}"),
+            (
+                False,
+                "Fetch it by hand and compare sizes: f=$(mktemp) && curl --fail --location --max-time 60 "
+                '--connect-timeout 5 --output "$f" {url} && wc --bytes "$f" {path}; rm -f "$f"',
+            ),
             (
                 False,
                 "Upstream sometimes publishes a bad file and fixes it within hours: the next run recovers on its own.",
@@ -619,10 +622,11 @@ _OUTAGE_ADVICE: dict[str, tuple[str, str, tuple[tuple[bool, str], ...]]] = {
         ),
     ),
     "RELOAD_FAILED": (
-        "The new feed is installed, but the recursor could not be told to load it, so it is still answering "
-        "from the previous list.",
-        "the new {label} file is on disk, but the recursor keeps answering from the list it loaded before until it is "
-        "told to reload (a recursor restart or the next successful run does that). The infrastructure health check "
+        "The new feed is installed, but the recursor could not be told to load it, so whether it is in use is "
+        "unconfirmed.",
+        "the new {label} file is on disk, but loading it is unconfirmed. If the recursor is running it keeps using "
+        "the list it loaded before (none, on a first install), and if it is down nothing is answering at all. A "
+        "recursor restart or the next successful run loads the new file. The infrastructure health check "
         "judges the feed's age from the last fully successful run when one is recorded, and then marks the feed "
         "stale once that is older than RPZ_FEED_MAX_AGE_SEC (36 hours by default); with no record it uses the new "
         "file's date and looks fresh, so do not rely on it to flag this.",
@@ -648,7 +652,7 @@ _OUTAGE_ADVICE: dict[str, tuple[str, str, tuple[tuple[bool, str], ...]]] = {
         (
             (
                 False,
-                "Check that the fetcher can write the state file: ls -l {state_file} {state_directory}",
+                "Check that the fetcher can write the state file: ls -ld {state_file} {state_directory}",
             ),
             (False, "Check free space: df --human-readable {state_directory}"),
             (True, "Fix the owner or mode of the state file or its directory."),
