@@ -192,7 +192,7 @@ def test_cpu_load_per_core_levels(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 def test_missing_proc_is_skips_not_failures_and_holds_the_alert_state(tmp_path: Path) -> None:
     results = probe_host_resources(proc=tmp_path / "nope")
     rows = _by_address(results)
-    assert {row.status for row in rows.values()} == {"skip"}
+    assert {row.status for address, row in rows.items() if address != "configuration"} == {"skip"}
     assert {"disk", "cpu", "network"} <= set(rows)
     assert set(held_key_prefixes(results)) == {
         "host-resources:disk:",

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
+from collections.abc import Sequence
 from email.utils import parseaddr
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -737,7 +738,7 @@ def test_a_full_disk_is_mailed_once_and_the_scheduled_pass_records_the_counters(
             patch("app.infra_health.probe_rpz_feeds", return_value=[]),
             patch("app.infra_health.probe_dynamic_dns", return_value=[]),
             patch("app.infra_health.probe_wardenette", return_value=[]),
-            patch("app.infra_health.probe_host_resources", return_value=full) as probe,
+            patch("app.infra_health.probe_host_resources_with", return_value=full) as probe,
             patch("app.infra_health._send_alert") as send,
         ):
             run_infra_health(
@@ -766,7 +767,7 @@ def test_an_unreadable_mount_table_keeps_the_alert_state_of_a_failing_disk(tmp_p
             patch("app.infra_health.probe_rpz_feeds", return_value=[]),
             patch("app.infra_health.probe_dynamic_dns", return_value=[]),
             patch("app.infra_health.probe_wardenette", return_value=[]),
-            patch("app.infra_health.probe_host_resources", return_value=rows),
+            patch("app.infra_health.probe_host_resources_with", return_value=rows),
             patch("app.infra_health._send_alert") as send,
         ):
             run_infra_health(
@@ -784,7 +785,14 @@ def test_an_unreadable_mount_table_keeps_the_alert_state_of_a_failing_disk(tmp_p
         assert send.call_count == mails
 
 
-def _host_run(tmp_path: Path, rows, now: float, *, host_to: str | None = None, extra=()):
+def _host_run(
+    tmp_path: Path,
+    rows: Sequence[InfraResult],
+    now: float,
+    *,
+    host_to: str | None = None,
+    extra: Sequence[InfraResult] = (),
+) -> MagicMock:
     from app.host_health_config import HostHealthSettings
 
     home, state = make_home(tmp_path / "home"), tmp_path / "state.json"
@@ -793,7 +801,7 @@ def _host_run(tmp_path: Path, rows, now: float, *, host_to: str | None = None, e
         patch("app.infra_health.probe_rpz_feeds", return_value=[]),
         patch("app.infra_health.probe_dynamic_dns", return_value=[]),
         patch("app.infra_health.probe_wardenette", return_value=[]),
-        patch("app.infra_health.probe_host_resources", return_value=rows),
+        patch("app.infra_health.probe_host_resources_with", return_value=rows),
         patch("app.infra_health.load_host_health_settings", return_value=HostHealthSettings(alert_to=host_to)),
         patch("app.infra_health._send_alert") as send,
     ):
@@ -810,7 +818,7 @@ def _host_run(tmp_path: Path, rows, now: float, *, host_to: str | None = None, e
     return send
 
 
-def _disk(level: str):
+def _disk(level: str) -> list[InfraResult]:
     from app.infra_host_resources import HostResult
 
     seconds = {"warning": 86400.0, "high": 43200.0, "critical": 3600.0}.get(level, 0.0)
@@ -864,3 +872,25 @@ def test_host_alarms_go_to_their_own_address_and_the_rest_to_the_pass_recipient(
 def test_host_alarms_and_other_notices_to_the_same_address_share_a_mail(tmp_path: Path) -> None:
     send = _host_run(tmp_path, _disk("critical"), 1000.0, host_to=None, extra=_results(("192.0.2.10", "fail")))
     assert send.call_count == 1
+
+
+def test_a_drop_in_level_stays_quiet_even_when_a_reminder_is_due(tmp_path: Path) -> None:
+    from app.infra_host_resources import HostResult
+
+    same = [
+        HostResult("disk:/", "x", "host-resources", "fail", level=level, resend_seconds=3600.0)
+        for level in ("critical", "warning")
+    ]
+    assert _host_run(tmp_path, [same[0]], 1000.0).call_count == 1
+    assert _host_run(tmp_path, [same[1]], 4700.0).call_count == 0  # eased off: quiet, next reminder an hour on
+    assert _host_run(tmp_path, [same[1]], 8300.0).call_count == 1
+
+
+def test_fixing_the_settings_recovers_the_configuration_alarm(tmp_path: Path) -> None:
+    from app.infra_host_resources import HostResult
+
+    bad = [HostResult("configuration", "bad", "host-resources", "fail", level="", resend_seconds=0.0)]
+    good = [HostResult("configuration", "ok", "host-resources", "ok")]
+    assert _host_run(tmp_path, bad, 1000.0).call_count == 1
+    recovered = _host_run(tmp_path, good, 1100.0)
+    assert recovered.call_count == 1 and "recovered" in recovered.call_args.kwargs["subject"]

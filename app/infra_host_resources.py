@@ -109,10 +109,22 @@ def probe_host_resources(
 ) -> list[InfraResult]:
     """The rows for this host. `record` stores the network counters; the other checks need no state. `now` is for
     tests: a real run stamps the counters when it reads them."""
-    settings = load_host_health_settings()
+    return _probe(load_host_health_settings(), now, record, proc, statvfs)
+
+
+def probe_host_resources_with(settings: HostHealthSettings, *, record: bool) -> list[InfraResult]:
+    """The same rows under settings the caller already loaded, so one pass judges and mails by one set of them."""
+    return _probe(settings, None, record, Path("/proc"), os.statvfs)
+
+
+def _probe(
+    settings: HostHealthSettings, now: float | None, record: bool, proc: Path, statvfs: StatVfs
+) -> list[InfraResult]:
     results: list[InfraResult] = []
     if settings.problem:
         results.append(_row("configuration", "fail", settings.problem))
+    else:
+        results.append(_row("configuration", "ok", "the host resource settings are valid"))
     results.extend(_disk(proc, statvfs, settings))
     results.append(_cpu(proc, os.cpu_count() or 1, settings))
     results.extend(_network(proc, host_resources_state_path(), now, record, settings))
@@ -397,7 +409,8 @@ def _network_row(name: str, entry: Entry, settings: HostHealthSettings) -> Infra
         return _row(
             address,
             "fail",
-            f"{level}: {detail}; {level} at {_size(reached)}/s, held for {over} passes in a row",
+            f"{level}: {detail}; {level} at {_size(reached)}/s; at or over the warning limit of "
+            f"{_size(limit)}/s for {over} passes in a row",
             level=level,
             settings=settings,
         )

@@ -126,18 +126,16 @@ def _settings_from(values: dict[str, float | int], alert_to: str | None) -> Host
     )
 
 
-def _table_from(data: dict[str, object], *, strict: bool) -> dict[str, object]:
+def _table_from(data: dict[str, object]) -> dict[str, object]:
     table = data.get(HOST_HEALTH_TABLE)
     if table is None:
         return {}
     if not isinstance(table, dict):
-        if strict:
-            raise HostHealthStorageError("[host_health] must be a table")
-        return {}
+        raise HostHealthStorageError("[host_health] must be a table")
     return table
 
 
-def _saved_alert_to(table: dict[str, object], *, strict: bool, use_env: bool = True) -> str | None:
+def _saved_alert_to(table: dict[str, object], *, use_env: bool = True) -> str | None:
     env = os.environ.get("HOST_HEALTH_ALERT_TO", "").strip() if use_env else ""
     if env:
         return env
@@ -145,9 +143,7 @@ def _saved_alert_to(table: dict[str, object], *, strict: bool, use_env: bool = T
     if value is None:
         return None
     if not isinstance(value, str) or (value.strip() and not is_bare_from_address(value.strip())):
-        if strict:
-            raise HostHealthStorageError("[host_health] alert_to must be a bare mailbox")
-        return None
+        raise HostHealthStorageError("[host_health] alert_to must be a bare mailbox")
     return value.strip() or None
 
 
@@ -166,8 +162,13 @@ def load_host_health_settings(
         return HostHealthSettings(
             problem=f"the saved host health settings cannot be read, the defaults are used: {exc}"
         )
-    table = _table_from(data, strict=strict)
-    alert_to = _saved_alert_to(table, strict=strict, use_env=use_env)
+    try:
+        table = _table_from(data)
+        alert_to = _saved_alert_to(table, use_env=use_env)
+    except HostHealthStorageError as exc:
+        if strict:
+            raise
+        return HostHealthSettings(problem=f"the saved host health settings are not used: {exc}")
     values = _merged(table, use_env=use_env)
     wrong = validate(values)
     if wrong is None:

@@ -180,3 +180,14 @@ def test_the_form_shows_saved_values_not_the_environment_ones(tmp_path: Path, mo
     saved = load_host_health_settings(path, strict=True, use_env=False)
     assert saved.disk[0] == 90.0 and saved.alert_to == "saved@example.test"
     assert load_host_health_settings(path).disk[0] == 85.0
+
+
+def test_a_malformed_table_or_recipient_is_a_problem_in_the_lenient_read(tmp_path: Path) -> None:
+    table = tmp_path / "a.toml"
+    table.write_text('host_health = "bad"\n')
+    assert "must be a table" in (load_host_health_settings(table).problem or "")
+    mailbox = tmp_path / "b.toml"
+    mailbox.write_text('[host_health]\nalert_to = "Not A <Mailbox>"\n')
+    assert "bare mailbox" in (load_host_health_settings(mailbox).problem or "")
+    with pytest.raises(HostHealthStorageError):
+        load_host_health_settings(mailbox, strict=True)

@@ -24,7 +24,7 @@ from app.catalog_health_settings import wardenette_reports_dir
 from app.host_health_config import load_host_health_settings
 from app.infra_catalog import read_infra_catalog
 from app.infra_dynamic_dns import probe_dynamic_dns
-from app.infra_host_resources import ROLE_HOST_RESOURCES, probe_host_resources
+from app.infra_host_resources import ROLE_HOST_RESOURCES, probe_host_resources_with
 from app.infra_host_resources import held_key_prefixes as held_host_prefixes
 from app.infra_probes import InfraResult, probe_catalog
 from app.infra_remote import held_key_prefixes as held_remote_prefixes
@@ -85,7 +85,8 @@ def run_infra_health(
         results.extend(probe_rpz_feeds(now=moment))
         results.extend(probe_rpz_provision())
         results.extend(probe_dynamic_dns(now=moment, record=alert))
-        results.extend(probe_host_resources(record=alert))
+        host_settings = load_host_health_settings()
+        results.extend(probe_host_resources_with(host_settings, record=alert))
         results.extend(probe_wardenette(home_dir=home_dir, now=moment, reports_dir=wardenette_reports_dir()))
         results.extend(
             probe_remote(home_dir=home_dir, timeout=timeout, budget=remote_pass_budget(time.monotonic() - started))
@@ -96,7 +97,7 @@ def run_infra_health(
                 results,
                 state,
                 alert_to=alert_to,
-                host_alert_to=load_host_health_settings().alert_to or alert_to,
+                host_alert_to=host_settings.alert_to or alert_to,
                 deadline=started + run_timeout_seconds() - ALERT_RESERVE_SECONDS,
                 now=moment,
                 resend_seconds=resend_seconds,
@@ -205,9 +206,13 @@ def _alert_on_changes(
             rank, earlier = _rank(result), LEVEL_RANK.get(str(entry.get("last_level", "")), 0)
             interval = float(getattr(result, "resend_seconds", 0.0) or 0.0) or resend_seconds
             escalated = was_bad and rank > earlier
+            if was_bad and rank < earlier:
+                # Eased off but still bad: remembered, not mailed, and the next reminder is due one interval of the
+                # new level from now, whatever the old deadline was.
+                entry["last_level"] = str(getattr(result, "level", ""))
+                entry["last_alert_epoch"] = now
+                continue
             if was_bad and not escalated and now - entry.get("last_alert_epoch", 0.0) < interval:
-                if rank < earlier:
-                    entry["last_level"] = str(getattr(result, "level", ""))  # eased off: remembered, nothing to mail
                 continue
             if rank:
                 label = f"{label} ({getattr(result, 'level', '')})"

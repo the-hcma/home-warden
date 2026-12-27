@@ -42,7 +42,7 @@ def _no_host_resource_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     # (a laptop has no /proc, a CI runner has a full disk now and then): the tests that count rows or check an exit code
     # would depend on the host. Tests of the probe itself import it from app.infra_host_resources, which is not patched,
     # and a test that needs the rows in a report patches the name again.
-    monkeypatch.setattr("app.infra_health.probe_host_resources", lambda **_kwargs: [])
+    monkeypatch.setattr("app.infra_health.probe_host_resources_with", lambda *_args, **_kwargs: [])
     monkeypatch.setattr("app.api.catalog_health_routes.probe_host_resources", lambda **_kwargs: [])
 
 

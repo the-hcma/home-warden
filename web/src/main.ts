@@ -95,6 +95,7 @@ type HostHealthSettingsOut = Record<string, boolean | number | string> & {
   effective_alert_to: string;
   environment_overrides: boolean;
   network_passes: number;
+  problem?: string;
 };
 type InfraHealthSettingsOut = {
   alert_to: string;
@@ -3794,6 +3795,12 @@ function mountHostHealthCard(isDisposed: () => boolean): HTMLElement {
     lead.textContent = hostHealthLead(settings.environment_overrides);
     status.classList.remove("error-banner");
     status.classList.add("message");
+    if (typeof settings.problem === "string" && settings.problem !== "") {
+      status.classList.remove("message");
+      status.classList.add("error-banner");
+      status.textContent = `${message} These settings are not in force: ${settings.problem}`;
+      return;
+    }
     status.textContent =
       settings.effective_alert_to === ""
         ? `${message} No recipient is configured, so an alarm is logged and not mailed.`

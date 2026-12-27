@@ -44,6 +44,8 @@ class HostHealthSettingsOut(HostHealthSettingsIn):
     effective_alert_to: str
     # True when a HOST_* variable of the web unit overrides what is saved, so the form may not show what is in force.
     environment_overrides: bool
+    # Why what is in force is not what was saved (an environment variable made the limits nonsense), or empty.
+    problem: str = ""
 
 
 @router.get("/host-health", response_model=HostHealthSettingsOut)
@@ -89,5 +91,6 @@ def _out(settings: HostHealthSettings) -> HostHealthSettingsOut:
         or settings.alert_to
         or infra_alert_to()
         or "",
+        problem=load_host_health_settings().problem or "",
         environment_overrides=overrides or bool(os.environ.get("HOST_HEALTH_ALERT_TO", "").strip()),
     )
