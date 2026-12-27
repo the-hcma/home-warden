@@ -14,6 +14,8 @@ import pytest
 
 from app.rpz_ads_fetch import (
     FetchConfig,
+    FetchResult,
+    _outage_mail_body,
     _reject_incomplete_body,
     _send_mail,
     build_arg_parser,
@@ -568,3 +570,114 @@ def test_transient_http_408_and_429_are_retried(tmp_path: Path, monkeypatch: pyt
     result = run_fetch(_config(tmp_path, retries=3), fetch=flaky)
     assert result.ok and calls["n"] == 3
     assert sleeps == [1, 2]
+
+
+def _config_for_mail(tmp_path: Path, **overrides: object) -> FetchConfig:
+    base = _config(tmp_path)
+    return replace(base, **overrides)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("FETCH_FAILED", "curl --max-time 20 --connect-timeout 5 --head https://feed.example.test/ads.rpz"),
+        ("VALIDATE_FAILED", "RPZ_ADS_MIN_RATIO"),
+        ("INSTALL_FAILED", "df --human-readable"),
+        ("RELOAD_FAILED", "rec_control reload-lua-config"),
+        ("STATE_FAILED", "state.json"),
+    ],
+)
+def test_outage_mail_says_what_happened_and_what_to_do(tmp_path: Path, code: str, expected: str) -> None:
+    config = _config_for_mail(
+        tmp_path, url="https://feed.example.test/ads.rpz", reload_cmd=("rec_control", "reload-lua-config")
+    )
+    body = _outage_mail_body(config, FetchResult(False, code, "detail text"))
+    assert body.startswith(f"{code}: detail text\n")
+    assert "What happened:" in body and "Impact:" in body
+    assert expected in body
+    assert "Needs an administrator" in body and "Read-only checks" in body
+    assert "journalctl --unit=rpz-ads-fetch.service" in body
+    assert "sudo systemctl start rpz-ads-fetch.service" in body
+    assert "{" not in body and "}" not in body
+
+
+def test_outage_mail_names_the_threat_feed_unit_and_setting(tmp_path: Path) -> None:
+    config = _config_for_mail(
+        tmp_path,
+        feed_label="threat",
+        unit_name="rpz-tif-fetch",
+        env_prefix="RPZ_TIF",
+        url="https://feed.example.test/t",
+    )
+    body = _outage_mail_body(config, FetchResult(False, "VALIDATE_FAILED", "too small"))
+    assert "RPZ_TIF_MIN_RATIO" in body
+    assert "sudo systemctl start rpz-tif-fetch.service" in body
+    assert "live threat file was not replaced" in body
+    assert "rpz-ads-fetch" not in body
+
+
+def test_outage_mail_for_an_unknown_code_still_gives_the_generic_steps(tmp_path: Path) -> None:
+    body = _outage_mail_body(_config_for_mail(tmp_path), FetchResult(False, "SOMETHING_NEW", "odd"))
+    assert body.startswith("SOMETHING_NEW: odd\n")
+    assert "does not recognise" in body
+    assert "journalctl --unit=rpz-ads-fetch.service" in body
+
+
+def test_outage_subject_carries_the_code(tmp_path: Path) -> None:
+    config = _config_for_mail(tmp_path)
+    mails: list[tuple[str, str]] = []
+
+    def boom(url: str, timeout: float) -> bytes:
+        raise OSError("down")
+
+    run_fetch(config, fetch=boom, mail=lambda subject, body: mails.append((subject, body)) or True)
+    assert mails and mails[0][0] == "home-warden: ads RPZ fetch failing (FETCH_FAILED)"
+
+
+def test_each_feed_config_names_its_own_unit_and_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import rpz_tif_fetch
+
+    monkeypatch.setenv("RPZ_ADS_PATH", str(tmp_path / "ads.rpz"))
+    monkeypatch.setenv("RPZ_TIF_PATH", str(tmp_path / "tif.rpz"))
+    ads = config_from_env(build_arg_parser().parse_args([]))
+    tif = rpz_tif_fetch.config_from_env(rpz_tif_fetch.build_arg_parser().parse_args([]))
+    assert (ads.unit_name, ads.env_prefix) == ("rpz-ads-fetch", "RPZ_ADS")
+    assert (tif.unit_name, tif.env_prefix) == ("rpz-tif-fetch", "RPZ_TIF")
+
+
+def test_outage_mail_quotes_values_and_names_the_reload_command(tmp_path: Path) -> None:
+    config = _config_for_mail(
+        tmp_path,
+        url="https://feed.example.test/a b.rpz",
+        reload_cmd=("rec_control", "--socket-dir=/run/x y", "reload-lua-config"),
+    )
+    reload_body = _outage_mail_body(config, FetchResult(False, "RELOAD_FAILED", "x"))
+    assert "rec_control '--socket-dir=/run/x y' reload-lua-config" in reload_body
+    fetch_body = _outage_mail_body(config, FetchResult(False, "FETCH_FAILED", "x"))
+    assert "'https://feed.example.test/a b.rpz'" in fetch_body
+
+
+def test_outage_impact_matches_how_far_the_run_got(tmp_path: Path) -> None:
+    config = _config_for_mail(
+        tmp_path, state_file=tmp_path / "elsewhere" / "state.json", reload_cmd=("rec_control", "reload-lua-config")
+    )
+    early = _outage_mail_body(config, FetchResult(False, "FETCH_FAILED", "x"))
+    assert "was not replaced" in early and "marks it stale" in early
+    reload = _outage_mail_body(config, FetchResult(False, "RELOAD_FAILED", "x"))
+    assert (
+        "is on disk" in reload
+        and "unconfirmed" in reload
+        and "was not replaced" not in reload
+        and "last fully successful run" in reload
+    )
+    state = _outage_mail_body(config, FetchResult(False, "STATE_FAILED", "x"))
+    assert "is in place" in state and "was not replaced" not in state
+    assert f"df --human-readable {tmp_path / 'elsewhere'}" in state
+
+
+def test_outage_mail_diagnostic_download_follows_redirects_and_uses_a_unique_file(tmp_path: Path) -> None:
+    body = _outage_mail_body(
+        _config_for_mail(tmp_path, url="https://feed.example.test/a"), FetchResult(False, "VALIDATE_FAILED", "x")
+    )
+    assert "mktemp" in body and "--location" in body and "--fail" in body and "/tmp/feed.rpz" not in body
+    assert "--max-time 60" in body and "--connect-timeout 5" in body

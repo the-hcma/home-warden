@@ -92,6 +92,8 @@ class FetchConfig:
     alert_to: str
     state_file: Path
     feed_label: str = "ads"
+    unit_name: str = "rpz-ads-fetch"
+    env_prefix: str = "RPZ_ADS"
     user_agent: str = "home-warden-rpz-ads-fetch/1"
     tmp_prefix: str = ".ads-rpz-"
     reload_retries: int = DEFAULT_RELOAD_RETRIES
@@ -137,6 +139,7 @@ def config_from_env_prefix(
     feed_label: str,
     user_agent: str,
     tmp_prefix: str,
+    unit_name: str = "rpz-ads-fetch",
 ) -> FetchConfig:
     """Build a FetchConfig from `RPZ_<PREFIX>_*` env vars (ads and threat feeds share this shape)."""
     path_raw = args.path or os.environ.get(f"{env_prefix}_PATH")
@@ -181,6 +184,8 @@ def config_from_env_prefix(
         alert_to=alert_to,
         state_file=state_file,
         feed_label=feed_label,
+        unit_name=unit_name,
+        env_prefix=env_prefix,
         user_agent=user_agent,
         tmp_prefix=tmp_prefix,
         reload_retries=reload_retries,
@@ -559,6 +564,149 @@ def _send_mail(config: FetchConfig, subject: str, body: str) -> bool:
         return False
 
 
+_NOT_REPLACED_IMPACT = (
+    "the live {label} file was not replaced. Whatever list the recursor already has loaded stays in effect (on the "
+    "very first fetch there is none yet, so nothing is blocked from this feed). The list ages: the infrastructure "
+    "health check marks it stale once it is older than RPZ_FEED_MAX_AGE_SEC (36 hours by default)."
+)
+
+# Per failure code: (what happened, impact, steps). Impact and steps depend on how far the run got. A step is
+# (needs_admin, text): True when it needs root or sudo on the host or changes the host's settings, False for a
+# read-only check.
+_OUTAGE_ADVICE: dict[str, tuple[str, str, tuple[tuple[bool, str], ...]]] = {
+    "FETCH_FAILED": (
+        "The feed could not be downloaded, so nothing was changed.",
+        _NOT_REPLACED_IMPACT,
+        (
+            (False, "Check that the feed URL still answers: curl --max-time 20 --connect-timeout 5 --head {url}"),
+            (
+                False,
+                "A 4xx status usually means the feed moved. A timeout or connection error is usually this host's "
+                "network or DNS, or the feed host being down: then there is nothing to fix here, wait for it.",
+            ),
+            (True, "If the feed was renamed, set {env_prefix}_URL in the unit's env file and start the unit again."),
+        ),
+    ),
+    "VALIDATE_FAILED": (
+        "The download arrived but was rejected (empty, truncated, malformed, or much smaller than the live file), "
+        "so the live file was not replaced.",
+        _NOT_REPLACED_IMPACT,
+        (
+            (
+                False,
+                "Fetch it by hand and compare sizes: f=$(mktemp) && curl --fail --location --max-time 60 "
+                '--connect-timeout 5 --output "$f" {url} && wc --bytes "$f" {path}; rm -f "$f"',
+            ),
+            (
+                False,
+                "Upstream sometimes publishes a bad file and fixes it within hours: the next run recovers on its own.",
+            ),
+            (True, "Only if the feed really shrank on purpose: lower {env_prefix}_MIN_RATIO in the unit's env file."),
+        ),
+    ),
+    "INSTALL_FAILED": (
+        "The feed was downloaded and valid but could not be written, so the live file was not replaced.",
+        _NOT_REPLACED_IMPACT,
+        (
+            (False, "Check free space and inodes: df --human-readable {directory}; df --inodes {directory}"),
+            (
+                False,
+                "Check the directory's owner and mode: ls -ld {directory} (it should belong to the fetcher's account).",
+            ),
+            (
+                True,
+                "Check the setup for this feed's directory: sudo rpz-provision --check --rpz-dir {directory} (add "
+                "--user NAME when the fetcher account is not rpz-fetch). Repair what it flags with --provision and "
+                "the same options.",
+            ),
+        ),
+    ),
+    "RELOAD_FAILED": (
+        "The new feed is installed, but the recursor could not be told to load it, so whether it is in use is "
+        "unconfirmed.",
+        "the new {label} file is on disk, but loading it is unconfirmed. If the recursor is running it keeps using "
+        "the list it loaded before (none, on a first install), and if it is down nothing is answering at all. A "
+        "recursor restart or the next successful run loads the new file. The infrastructure health check "
+        "judges the feed's age from the last fully successful run when one is recorded, and then marks the feed "
+        "stale once that is older than RPZ_FEED_MAX_AGE_SEC (36 hours by default); with no record it uses the new "
+        "file's date and looks fresh, so do not rely on it to flag this.",
+        (
+            (False, "Is the recursor up? systemctl status pdns-recursor"),
+            (
+                True,
+                "Run the reload command the fetcher used, as the account the unit runs as "
+                "(see User= in: systemctl cat {unit}.service): {reload}",
+            ),
+            (
+                True,
+                "Run the provisioning check: sudo rpz-provision --check --rpz-dir {directory} (add --user NAME "
+                "when the fetcher account is not rpz-fetch)",
+            ),
+        ),
+    ),
+    "STATE_FAILED": (
+        "The new feed is installed (and reloaded, when a reload command is set), but the fetcher could not record "
+        "the success, so the health check may report the feed as stale.",
+        "the new {label} list is in place (and loaded, when a reload command is set). Only the record of the success "
+        "is missing, so the infrastructure health check may judge the feed's age from the wrong time.",
+        (
+            (
+                False,
+                "Check that the fetcher can write the state file: ls -ld {state_file} {state_directory}",
+            ),
+            (False, "Check free space: df --human-readable {state_directory}"),
+            (True, "Fix the owner or mode of the state file or its directory."),
+        ),
+    ),
+}
+
+
+def _outage_mail_body(config: FetchConfig, result: FetchResult) -> str:
+    """Outage mail text: what failed, what still works, and what to do, not only the error code."""
+    what, impact, steps = _OUTAGE_ADVICE.get(
+        result.code,
+        ("The fetch failed for a reason this message does not recognise.", "not known for this failure code.", ()),
+    )
+    fields = {
+        "url": shlex.quote(config.url),
+        "path": shlex.quote(str(config.path)),
+        "directory": shlex.quote(str(config.path.parent)),
+        "state_file": shlex.quote(str(config.state_file)),
+        "state_directory": shlex.quote(str(config.state_file.parent)),
+        "label": config.feed_label,
+        "reload": shlex.join(config.reload_cmd) if config.reload_cmd else "(no reload command is set)",
+        "unit": config.unit_name,
+        "env_prefix": config.env_prefix,
+    }
+    anyone = [step.format(**fields) for needs_admin, step in steps if not needs_admin]
+    anyone.append(
+        f"Read what the unit logged: journalctl --unit={config.unit_name}.service --since='-1 day' --no-pager"
+    )
+    admin = [step.format(**fields) for needs_admin, step in steps if needs_admin]
+    admin.append(f"Try again now: sudo systemctl start {config.unit_name}.service")
+    lines = [
+        f"{result.code}: {result.detail}",
+        f"url={config.url}",
+        f"path={config.path}",
+        "",
+        f"What happened: {what}",
+        "",
+        f"Impact: {impact.format(**fields)}",
+        "",
+        "Read-only checks (journalctl needs the adm or systemd-journal group, or root):",
+    ]
+    lines += [f"  - {step}" for step in anyone]
+    lines += ["", "Needs an administrator (root or sudo on this host):"]
+    lines += [f"  - {step}" for step in admin]
+    lines += [
+        "",
+        "You get one mail per outage. The next run that succeeds clears it, and a later failure mails again. "
+        "The timer keeps retrying on its own schedule.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def _outage_mail_marker(config: FetchConfig) -> Path:
     """Sidecar beside the live feed when the configured state path cannot record mailed=true."""
     return config.path.parent / f".{config.path.name}.outage-mailed"
@@ -574,8 +722,8 @@ def _handle_outage(config: FetchConfig, result: FetchResult, mail_fn: Callable[[
     # state_file; the sidecar next to the live path covers once-per-outage in that case.
     if marker.is_file():
         return
-    subject = f"home-warden: {config.feed_label} RPZ fetch failing"
-    body = f"{result.code}: {result.detail}\nurl={config.url}\npath={config.path}\n"
+    subject = f"home-warden: {config.feed_label} RPZ fetch failing ({result.code})"
+    body = _outage_mail_body(config, result)
     mailed = mail_fn(subject, body)
     payload: dict = {"outage": True, "mailed": mailed, "code": result.code}
     if "last_ok_epoch" in state:

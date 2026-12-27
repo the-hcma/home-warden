@@ -49,6 +49,7 @@ def config_from_env(args: argparse.Namespace) -> FetchConfig:
         default_state_name=".tif-fetch-state.json",
         path_required="RPZ_TIF_PATH or --path is required",
         feed_label="threat",
+        unit_name="rpz-tif-fetch",
         user_agent="home-warden-rpz-tif-fetch/1",
         tmp_prefix=".tif-rpz-",
     )
