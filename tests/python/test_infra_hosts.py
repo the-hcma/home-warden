@@ -752,6 +752,146 @@ def test_a_vpn_network_with_no_dhcp_route_or_the_wrong_gateway_fails(tmp_path: P
     assert status == "fail" and "not a fixed-address of the VPN host" in detail
 
 
+SPARE_DHCP = DHCP4 + "host spare {\nfixed-address 192.0.2.40;\n}\n"
+SPARE_ROUTE = "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 40;"
+SITE_ROUTE = "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 32;"
+
+
+def test_a_host_that_keeps_its_vpn_config_under_hosts_is_a_vpn_host(tmp_path: Path) -> None:
+    """The primary may move to a host whose configs live in hosts/<host>/openvpn/, with the old host as the backup."""
+    home = _home(tmp_path)
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", VPN)
+    _write(home, "hosts/spare/openvpn/krb5-verify.conf", "[libdefaults]\nverify_ap_req_nofail = true\n")
+    (home / "dhcp" / "dhcpd.conf").write_text(SPARE_DHCP.replace(SITE_ROUTE, SPARE_ROUTE))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_either_host_that_serves_a_vpn_network_is_an_accepted_route(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", VPN)
+    (home / "dhcp" / "dhcpd.conf").write_text(SPARE_DHCP)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_route_through_a_host_that_does_not_serve_the_network_still_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", VPN)
+    (home / "dhcp" / "dhcpd.conf").write_text(
+        SPARE_DHCP.replace(SITE_ROUTE, "option rfc3442-classless-static-routes 24, 198, 51, 100, 192, 0, 2, 99;")
+    )
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "not a fixed-address of the VPN host" in detail
+
+
+def test_a_second_host_without_a_dhcp_address_is_reported_by_name(tmp_path: Path) -> None:
+    home = _home(tmp_path / "none")
+    (home / "openvpn-clients-servers" / "server-at-site" / "a-server.conf").unlink()
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", VPN)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "no fixed-address for spare" in detail
+
+
+def test_a_hosts_openvpn_directory_only_counts_for_server_configs(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/spare/openvpn/client-vpn.conf", "client\nremote vpn.example.test 1194\n")
+    _write(home, "hosts/spare/openvpn/notes.conf", "server 198.51.101.0 255.255.255.0\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_vpn_network_served_only_from_a_hosts_directory_is_routed_through_that_host(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "openvpn-clients-servers" / "server-at-site" / "a-server.conf").unlink()
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", VPN)
+    (home / "dhcp" / "dhcpd.conf").write_text(SPARE_DHCP.replace(SITE_ROUTE, SPARE_ROUTE))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    (home / "dhcp" / "dhcpd.conf").write_text(SPARE_DHCP)  # the old route, via a host that no longer serves it
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "not a fixed-address of the VPN host" in detail
+
+
+def test_the_other_vpn_checks_read_a_server_config_under_hosts_too(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", VPN.replace('example.test"', 'other.test"'))
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "search list" in detail and "hosts/spare/openvpn/server-vpn-server.conf" in detail
+    home = _home(tmp_path / "network")
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", "server 198.51.101.0 255.255.255.0\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.101.0/24" in detail and "hosts/spare/openvpn/server-vpn-server.conf" in detail
+
+
+def test_a_hidden_host_directory_is_not_a_vpn_host(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/.hidden/openvpn/server-vpn-server.conf", "server 198.51.101.0 255.255.255.0\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_dangling_or_unlistable_hosts_openvpn_path_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "hosts" / "spare").mkdir(parents=True, exist_ok=True)
+    (home / "hosts" / "spare" / "openvpn").symlink_to("missing-dir")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/spare/openvpn cannot be listed" in detail
+    home = _home(tmp_path / "file")
+    _write(home, "hosts/spare/openvpn", "not a directory")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/spare/openvpn cannot be listed" in detail
+
+
+def test_a_dangling_host_directory_fails_but_a_notes_file_in_hosts_does_not(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "hosts" / "gone").symlink_to("missing-dir")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/gone cannot be listed" in detail
+    home = _home(tmp_path / "notes")
+    _write(home, "hosts/spare.md", "# notes\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_hosts_openvpn_server_config_that_cannot_be_read_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "hosts" / "spare" / "openvpn").mkdir(parents=True)
+    (home / "hosts" / "spare" / "openvpn" / "server-gone.conf").symlink_to("missing.conf")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/spare/openvpn/server-gone.conf cannot be read" in detail
+    home = _home(tmp_path / "dir")
+    (home / "hosts" / "spare" / "openvpn" / "server-dir.conf").mkdir(parents=True)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/spare/openvpn/server-dir.conf cannot be read" in detail
+
+
+def test_an_unreadable_hosts_directory_or_openvpn_directory_fails(tmp_path: Path) -> None:
+    import os
+
+    import pytest
+
+    home = _home(tmp_path)
+    locked = home / "hosts" / "spare" / "openvpn"
+    locked.mkdir(parents=True)
+    (locked / "server-vpn-server.conf").write_text(VPN)
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.X_OK):
+            pytest.skip("this account can search a mode 000 directory (running as root?)")
+        status, detail = _results(home)[CHECK_VPN_NETWORKS]
+        assert status == "fail" and "hosts/spare/openvpn cannot be listed" in detail
+    finally:
+        locked.chmod(0o700)
+    hosts = home / "hosts"
+    hosts.chmod(0)
+    try:
+        status, detail = _results(home)[CHECK_VPN_NETWORKS]
+        assert status == "fail" and "hosts cannot be listed" in detail
+    finally:
+        hosts.chmod(0o700)
+
+
 def test_a_commented_nginx_allow_does_not_cover_a_vpn_network(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _write(
