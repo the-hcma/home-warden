@@ -824,6 +824,63 @@ def test_the_other_vpn_checks_read_a_server_config_under_hosts_too(tmp_path: Pat
     assert status == "fail" and "198.51.101.0/24" in detail and "hosts/spare/openvpn/server-vpn-server.conf" in detail
 
 
+def test_a_hidden_host_directory_is_not_a_vpn_host(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/.hidden/openvpn/server-vpn-server.conf", "server 198.51.101.0 255.255.255.0\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
+def test_a_dangling_or_unlistable_hosts_openvpn_path_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "hosts" / "spare").mkdir(parents=True, exist_ok=True)
+    (home / "hosts" / "spare" / "openvpn").symlink_to("missing-dir")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/spare/openvpn cannot be listed" in detail
+    home = _home(tmp_path / "file")
+    _write(home, "hosts/spare/openvpn", "not a directory")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/spare/openvpn cannot be listed" in detail
+
+
+def test_a_hosts_openvpn_server_config_that_cannot_be_read_fails(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "hosts" / "spare" / "openvpn").mkdir(parents=True)
+    (home / "hosts" / "spare" / "openvpn" / "server-gone.conf").symlink_to("missing.conf")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/spare/openvpn/server-gone.conf cannot be read" in detail
+    home = _home(tmp_path / "dir")
+    (home / "hosts" / "spare" / "openvpn" / "server-dir.conf").mkdir(parents=True)
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/spare/openvpn/server-dir.conf cannot be read" in detail
+
+
+def test_an_unreadable_hosts_directory_or_openvpn_directory_fails(tmp_path: Path) -> None:
+    import os
+
+    import pytest
+
+    home = _home(tmp_path)
+    locked = home / "hosts" / "spare" / "openvpn"
+    locked.mkdir(parents=True)
+    (locked / "server-vpn-server.conf").write_text(VPN)
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.X_OK):
+            pytest.skip("this account can search a mode 000 directory (running as root?)")
+        status, detail = _results(home)[CHECK_VPN_NETWORKS]
+        assert status == "fail" and "hosts/spare/openvpn cannot be listed" in detail
+    finally:
+        locked.chmod(0o700)
+    hosts = home / "hosts"
+    hosts.chmod(0)
+    try:
+        status, detail = _results(home)[CHECK_VPN_NETWORKS]
+        assert status == "fail" and "hosts cannot be listed" in detail
+    finally:
+        hosts.chmod(0o700)
+
+
 def test_a_commented_nginx_allow_does_not_cover_a_vpn_network(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _write(

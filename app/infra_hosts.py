@@ -1670,20 +1670,33 @@ def _vpn_route_problem(
 
 
 def _vpn_host_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
-    """OpenVPN `server*.conf` files in `hosts/<host>/openvpn/`, for a host that keeps its configs with its notes."""
+    """OpenVPN `server*.conf` files in `hosts/<host>/openvpn/`, for a host that keeps its configs with its notes.
+
+    A directory that cannot be listed is recorded in `problems`, as for `openvpn-clients-servers`. A missing `hosts/`
+    or `hosts/<host>/openvpn/` is not a problem: the `server-at-<host>` layout may be all there is.
+    """
     hosts = home_dir / "hosts"
-    found: list[Path] = []
+    state = _path_state(hosts)
+    if state == "missing" and not hosts.is_symlink():
+        return []
+    if state != "dir":
+        problems.append("hosts cannot be listed")
+        return []
     try:
         entries = sorted(hosts.iterdir())
     except OSError:
-        return found  # no hosts/ directory is not a problem; the server-at-<host> layout may be all there is
+        problems.append("hosts cannot be listed")
+        return []
+    found: list[Path] = []
     for host_dir in entries:
+        if host_dir.name.startswith("."):
+            continue
         directory = host_dir / "openvpn"
         state = _path_state(directory)
-        if state == "unreadable":
-            problems.append(f"{_relative(directory, home_dir)} cannot be listed")
+        if state == "missing" and not directory.is_symlink():
             continue
         if state != "dir":
+            problems.append(f"{_relative(directory, home_dir)} cannot be listed")
             continue
         try:
             children = sorted(directory.iterdir())
@@ -1696,9 +1709,9 @@ def _vpn_host_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
             child_state = _path_state(child)
             if child_state == "unreadable":
                 problems.append(f"{_relative(child, home_dir)} cannot be examined")
-            elif child_state == "file":
+            elif child_state == "file" or (child_state == "missing" and child.is_symlink()):
                 found.append(child)
-            elif child_state != "missing" or child.is_symlink():
+            elif child_state != "missing":
                 problems.append(f"{_relative(child, home_dir)} cannot be read")
     return found
 
