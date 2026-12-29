@@ -801,6 +801,29 @@ def test_a_hosts_openvpn_directory_only_counts_for_server_configs(tmp_path: Path
     assert status == "ok", detail
 
 
+def test_a_vpn_network_served_only_from_a_hosts_directory_is_routed_through_that_host(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "openvpn-clients-servers" / "server-at-site" / "a-server.conf").unlink()
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", VPN)
+    (home / "dhcp" / "dhcpd.conf").write_text(SPARE_DHCP.replace(SITE_ROUTE, SPARE_ROUTE))
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+    (home / "dhcp" / "dhcpd.conf").write_text(SPARE_DHCP)  # the old route, via a host that no longer serves it
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "not a fixed-address of the VPN host" in detail
+
+
+def test_the_other_vpn_checks_read_a_server_config_under_hosts_too(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", VPN.replace('example.test"', 'other.test"'))
+    status, detail = _results(home)[CHECK_VPN]
+    assert status == "fail" and "search list" in detail and "hosts/spare/openvpn/server-vpn-server.conf" in detail
+    home = _home(tmp_path / "network")
+    _write(home, "hosts/spare/openvpn/server-vpn-server.conf", "server 198.51.101.0 255.255.255.0\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "198.51.101.0/24" in detail and "hosts/spare/openvpn/server-vpn-server.conf" in detail
+
+
 def test_a_commented_nginx_allow_does_not_cover_a_vpn_network(tmp_path: Path) -> None:
     home = _home(tmp_path)
     _write(

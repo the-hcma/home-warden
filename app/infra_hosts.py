@@ -1556,7 +1556,7 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         gateways = set().union(*(_vpn_gateways(h, addresses) for h in serving))
         if not gateways:
             problems.append(
-                f"dhcp/dhcpd.conf has no fixed-address for {', '.join(serving)}, the host that serves {network}"
+                f"dhcp/dhcpd.conf has no fixed-address for {', '.join(serving)}, the host(s) that serve {network}"
             )
             continue
         for scope, routes, subnet in scopes:
