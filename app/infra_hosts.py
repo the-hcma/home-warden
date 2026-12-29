@@ -1691,6 +1691,12 @@ def _vpn_host_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
     for host_dir in entries:
         if host_dir.name.startswith("."):
             continue
+        host_state = _path_state(host_dir)
+        if host_state == "unreadable" or (host_state == "missing" and host_dir.is_symlink()):
+            problems.append(f"{_relative(host_dir, home_dir)} cannot be listed")
+            continue
+        if host_state != "dir":
+            continue  # a file in hosts/ (a notes page) is not a host directory
         directory = host_dir / "openvpn"
         state = _path_state(directory)
         if state == "missing" and not directory.is_symlink():

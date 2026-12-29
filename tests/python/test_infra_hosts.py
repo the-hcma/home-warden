@@ -843,6 +843,17 @@ def test_a_dangling_or_unlistable_hosts_openvpn_path_fails(tmp_path: Path) -> No
     assert status == "fail" and "hosts/spare/openvpn cannot be listed" in detail
 
 
+def test_a_dangling_host_directory_fails_but_a_notes_file_in_hosts_does_not(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "hosts" / "gone").symlink_to("missing-dir")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "fail" and "hosts/gone cannot be listed" in detail
+    home = _home(tmp_path / "notes")
+    _write(home, "hosts/spare.md", "# notes\n")
+    status, detail = _results(home)[CHECK_VPN_NETWORKS]
+    assert status == "ok", detail
+
+
 def test_a_hosts_openvpn_server_config_that_cannot_be_read_fails(tmp_path: Path) -> None:
     home = _home(tmp_path)
     (home / "hosts" / "spare" / "openvpn").mkdir(parents=True)
