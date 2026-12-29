@@ -22,7 +22,7 @@ Run as the service user on tron. Nothing here needs sudo.
 
 A pulled change to the scope, the mail settings or a job's arguments reaches the next run without a reinstall: every run starts with `scripts/clu-config render` (`ExecStartPre=`), which rewrites the `podman --env-file` atomically. A configuration that fails validation stops that run and leaves the last good file in place.
 
-What is written into the unit at install time does not follow a pull, so run `scripts/setup-clu-podman --config FILE` again after changing any of these: the instance, the set of jobs, a schedule, the state directory, or a secret reference (which credential file is loaded).
+What is written into the unit at install time does not follow a pull, so run `scripts/setup-clu-podman --config FILE` again after changing any of these: the instance, the set of jobs, a schedule, the state directory, or a secret reference (which credential file is loaded). Schedules and the `timezone` they are read in (a job's `OnCalendar=` is local time in that zone) live in the served configuration, so changing either is a configuration pull plus this reinstall. A job with no explicit `schedule` runs on the installer's built-in schedule, which the `timezone` does not move, so give each job a `schedule` when you set a `timezone`.
 
 Two cases are not a plain reinstall:
 
@@ -31,9 +31,9 @@ Two cases are not a plain reinstall:
 
 ## After a repository-helpers merge
 
-The units run the published image, so tron runs the new code only after the image build for that commit has finished, about 8 to 10 minutes after the merge. A run before that still uses the previous image. Check the revision before judging a run: the image's `version` line and the report footer name the commit it was built from (`CLU_VCS_REF`), and `unknown` means it was not built from a checkout.
+The units run the published image, so tron runs the new code only after the image build for that commit has finished, about 8 to 10 minutes after the merge. Tron also pulls the image only when a unit next starts it, not at publish time. A run before that still uses the previous image. Check the revision before judging a run: the image's `version` line and the report footer name the commit it was built from (`CLU_VCS_REF`), and `unknown` means the source revision was not available to the build.
 
-`start-development --refresh` is safe on tron since repository-helpers#1109: the clu units survive it, and the bare-metal lint timer stays off.
+`start-development --refresh` is safe on tron since repository-helpers#1109: the clu units survive it, and the bare-metal lint timer stays off. This holds once the repository-helpers checkout is at or past commit `54368f3`; an older checkout can remove the clu units on a refresh.
 
 ## Moving a job from its bare-metal timer
 
