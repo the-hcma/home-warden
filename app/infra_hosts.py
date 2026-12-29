@@ -27,8 +27,8 @@ a host is adding a directory.
   are applied after the enclosing block has been read, so a parent `deny` written after a child still restricts that
   child, and a child with no access rules of its own inherits the parent's finished list. A Unix-socket `allow` or
   `deny` replaces the inherited list even when it is the only rule in the block. Each routed IPv4 VPN network is also
-  a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of the host named by
-  `server-at-<host>/` that lies on that subnet. A bridge client pool is on the bridged LAN, so it needs no such
+  a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of a host that serves the network, named by
+  `server-at-<host>/` or by `hosts/<host>/openvpn/` (a primary and a backup may both serve it), that lies on that subnet. A bridge client pool is on the bridged LAN, so it needs no such
   route, and the classless-route declaration is checked only when a routed IPv4 network exists. The recursor
   check in `vpn-pushes-dhcp-settings` uses that same client pool. The name must already be bound, at global
   scope, to option code 121 as an array of 8-bit integers; dhcpd 4.4.3 accepts that declaration with or without
@@ -1466,10 +1466,15 @@ def _recursor_allow_from(path: Path) -> list[ipaddress.IPv4Network | ipaddress.I
 
 
 def _vpn_host(path: Path) -> str | None:
-    """The host named by `openvpn-clients-servers/server-at-<host>/`, or None when the directory does not say."""
+    """The host that serves a config: `openvpn-clients-servers/server-at-<host>/` or `hosts/<host>/openvpn/`.
+
+    None when the directory does not say.
+    """
     parent = path.parent.name
     if parent.startswith("server-at-") and parent != "server-at-":
         return parent.removeprefix("server-at-")
+    if parent == "openvpn" and path.parent.parent.parent.name == "hosts" and path.parent.parent.name:
+        return path.parent.parent.name
     return None
 
 
@@ -1516,6 +1521,11 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
                 problems.append(route_problem)
             else:
                 addresses = _resolved_fixed_addresses(addresses, _zones_for_fixed_addresses(home_dir))
+    hosts_by_network: dict[ipaddress.IPv4Network | ipaddress.IPv6Network, set[str]] = {}
+    for path, network, _routed in servers:
+        served_by = _vpn_host(path)
+        if served_by is not None:
+            hosts_by_network.setdefault(network, set()).add(served_by)
     for path, network, routed in servers:
         name = _relative(path, home_dir)
         for where, rules in nginx_lists:
@@ -1533,12 +1543,19 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
         if not routed or not isinstance(network, ipaddress.IPv4Network) or dhcp is None or not scopes:
             continue
         host = _vpn_host(path)
-        gateways = _vpn_gateways(host, addresses) if host else set()
         if host is None:
-            problems.append(f"{name} is not under server-at-<host>/, so its DHCP route gateway cannot be checked")
+            problems.append(
+                f"{name} is not under server-at-<host>/ or hosts/<host>/openvpn/, "
+                "so its DHCP route gateway cannot be checked"
+            )
             continue
+        # A network may be served by more than one host (a primary and a backup): DHCP may route it to any of them.
+        serving = sorted(hosts_by_network[network])
+        gateways = set().union(*(_vpn_gateways(h, addresses) for h in serving))
         if not gateways:
-            problems.append(f"dhcp/dhcpd.conf has no fixed-address for {host}, the host that serves {network}")
+            problems.append(
+                f"dhcp/dhcpd.conf has no fixed-address for {', '.join(serving)}, the host that serves {network}"
+            )
             continue
         for scope, routes, subnet in scopes:
             if routes is None:
@@ -1549,7 +1566,8 @@ def _vpn_networks_agree(home_dir: Path) -> AgreementResult:
             )
             if not usable:
                 problems.append(
-                    f"dhcp/dhcpd.conf {scope} has no fixed-address of {host} on that subnet for VPN network {network}"
+                    f"dhcp/dhcpd.conf {scope} has no fixed-address of {', '.join(serving)} on that subnet "
+                    f"for VPN network {network}"
                 )
                 continue
             wrong = _vpn_route_problem(network, routes, usable)
@@ -1649,11 +1667,51 @@ def _vpn_route_problem(
     return None
 
 
+def _vpn_host_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
+    """OpenVPN `server*.conf` files in `hosts/<host>/openvpn/`, for a host that keeps its configs with its notes."""
+    hosts = home_dir / "hosts"
+    found: list[Path] = []
+    try:
+        entries = sorted(hosts.iterdir())
+    except OSError:
+        return found  # no hosts/ directory is not a problem; the server-at-<host> layout may be all there is
+    for host_dir in entries:
+        directory = host_dir / "openvpn"
+        state = _path_state(directory)
+        if state == "unreadable":
+            problems.append(f"{_relative(directory, home_dir)} cannot be listed")
+            continue
+        if state != "dir":
+            continue
+        try:
+            children = sorted(directory.iterdir())
+        except OSError:
+            problems.append(f"{_relative(directory, home_dir)} cannot be listed")
+            continue
+        for child in children:
+            if child.name.startswith(".") or not (child.name.startswith("server") and child.name.endswith(".conf")):
+                continue
+            child_state = _path_state(child)
+            if child_state == "unreadable":
+                problems.append(f"{_relative(child, home_dir)} cannot be examined")
+            elif child_state == "file":
+                found.append(child)
+            elif child_state != "missing" or child.is_symlink():
+                problems.append(f"{_relative(child, home_dir)} cannot be read")
+    return found
+
+
 def _vpn_server_files(home_dir: Path, problems: list[str]) -> list[Path]:
-    """OpenVPN `*.conf` files one directory below `openvpn-clients-servers`.
+    """OpenVPN server `*.conf` files: one directory below `openvpn-clients-servers`, and `hosts/<host>/openvpn/`.
 
     A directory that cannot be listed is recorded in `problems`.
     """
+    found_in_hosts = _vpn_host_server_files(home_dir, problems)
+    return _vpn_clients_servers_files(home_dir, problems) + found_in_hosts
+
+
+def _vpn_clients_servers_files(home_dir: Path, problems: list[str]) -> list[Path]:
+    """OpenVPN `*.conf` files one directory below `openvpn-clients-servers`."""
     root = home_dir / "openvpn-clients-servers"
     try:
         entries = sorted(root.iterdir())
