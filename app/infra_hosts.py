@@ -27,8 +27,10 @@ a host is adding a directory.
   are applied after the enclosing block has been read, so a parent `deny` written after a child still restricts that
   child, and a child with no access rules of its own inherits the parent's finished list. A Unix-socket `allow` or
   `deny` replaces the inherited list even when it is the only rule in the block. Each routed IPv4 VPN network is also
-  a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of a host that serves the network, named by
-  `server-at-<host>/` or by `hosts/<host>/openvpn/` (a primary and a backup may both serve it), that lies on that subnet. A bridge client pool is on the bridged LAN, so it needs no such
+  a DHCP classless static route (option 121) in every subnet, via a `fixed-address` of a host that serves the
+  network and lies on that subnet. A host serves a network when its config is under `server-at-<host>/` or
+  `hosts/<host>/openvpn/`; a primary and a backup may both serve it. A bridge client pool is on the bridged LAN, so it
+  needs no such
   route, and the classless-route declaration is checked only when a routed IPv4 network exists. The recursor
   check in `vpn-pushes-dhcp-settings` uses that same client pool. The name must already be bound, at global
   scope, to option code 121 as an array of 8-bit integers; dhcpd 4.4.3 accepts that declaration with or without
