@@ -31,7 +31,7 @@ Two cases are not a plain reinstall:
 
 ## After a repository-helpers merge
 
-The units run the published image, so tron runs the new code only after the image build for that commit has finished, about 8 to 10 minutes after the merge. Tron also pulls the image only when a unit next starts it, not at publish time. A run before that still uses the previous image. Check the revision before judging a run: the image's `version` line and the report footer name the commit it was built from (`CLU_VCS_REF`), and `unknown` means it was not built from a checkout.
+The units run the published image, so tron runs the new code only after the image build for that commit has finished, about 8 to 10 minutes after the merge. Tron also pulls the image only when a unit next starts it, not at publish time. A run before that still uses the previous image. Check the revision before judging a run: the image's `version` line and the report footer name the commit it was built from (`CLU_VCS_REF`), and `unknown` means the source revision was not available to the build.
 
 `start-development --refresh` is safe on tron since repository-helpers#1109: the clu units survive it, and the bare-metal lint timer stays off. This holds once the repository-helpers checkout is at or past commit `54368f3`; an older checkout can remove the `setup-service` units on a refresh.
 
