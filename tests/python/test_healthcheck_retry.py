@@ -22,7 +22,14 @@ step="${{step:-fail}}"
 case "$step" in
   ok) printf 200 ;;
   503) printf 503 ;;
-  503stall) echo "curl: (28) Operation timed out" >&2; printf 503; exit 28 ;;
+  503stall)
+    echo "12:00:00.001000 * Connected to app.example.com (127.0.0.1) port 443" >&2
+    echo "12:00:00.900000 * Operation timed out after 5002 milliseconds with 0 bytes received" >&2
+    echo "curl: (28) Operation timed out" >&2; printf 503; exit 28 ;;
+  55long)
+    for i in $(seq 24); do echo "12:00:00.0$i * filler line $i: $(printf 'x%.0s' $(seq 70))" >&2; done
+    echo "12:00:00.999000 * Send failure: Broken pipe" >&2
+    echo "curl: (55) Send failure: Broken pipe" >&2; printf 000; exit 55 ;;
   200stall) echo "curl: (28) Operation timed out" >&2; printf 200; exit 28 ;;
   *)
     echo "12:00:00.001000 * Connected to app.example.com (127.0.0.1) port 443" >&2
@@ -110,7 +117,44 @@ def test_the_mail_carries_the_trace_of_every_failed_attempt_and_the_message_stay
     # The per-attempt curl message is the error line only, never the trace.
     assert "attempt 1: curl exit 55: curl: (55) Send failure: Broken pipe;" in run.mail
     assert "last_evidence=" in run.state
-    assert "Connection trace of each failed attempt" in run.state
+    assert "last_traces=" in run.state
+
+
+def test_the_trace_limit_keeps_the_end_where_the_connection_broke(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55long", "ok"])
+
+    note = next(line for line in run.log.splitlines() if "HEALTHCHECK_ATTEMPT_FAILED" in line)
+    trace = note.split("trace: ", 1)[1]
+    assert len(trace) <= 900
+    assert trace.endswith("12:00:00.999000 Send failure: Broken pipe|")
+
+
+def test_an_unaccepted_status_that_curl_did_not_finish_still_records_its_trace(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["503stall", "ok"])
+
+    assert run.curl_calls == 1
+    assert run.mail is not None
+    note = next(line for line in run.log.splitlines() if "HEALTHCHECK_ATTEMPT_FAILED" in line)
+    assert "attempt=1 curl_exit=28" in note
+    assert "Operation timed out after 5002 milliseconds" in note
+    assert "Connection trace of each failed attempt (curl -v):" in run.mail
+    assert "attempt 1 trace: 12:00:00.001000 Connected to app.example.com" in run.mail
+
+
+def test_the_traces_do_not_displace_the_journal_lines_in_the_state_file(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55long", "55long", "55long"])
+
+    evidence = next(line for line in run.state.splitlines() if line.startswith("# last_evidence="))
+    assert "journal line 20" in evidence
+    assert "Connection trace" not in evidence
+    traces = next(line for line in run.state.splitlines() if line.startswith("# last_traces="))
+    # The allowance keeps the end (the last attempt, where it broke), not the start.
+    assert "attempt 3 trace: " in traces
+    assert traces.rstrip("|").endswith("12:00:00.999000 Send failure: Broken pipe")
+    assert len(traces) <= len("# last_traces=") + 2500
+    assert run.mail is not None
+    assert "journal line 20" in run.mail
+    assert "attempt 3 trace: " in run.mail
 
 
 def test_a_probe_that_passes_first_time_leaves_no_blip_note(tmp_path: Path) -> None:
@@ -214,10 +258,11 @@ def test_an_unaccepted_status_that_curl_did_not_finish_fails_at_once(tmp_path: P
 
 
 def test_the_default_budget_stops_retries_that_each_time_out(tmp_path: Path) -> None:
-    run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_TIMEOUT_SEC": "15", "HEALTHCHECK_RETRY_DELAY_SEC": "3"})
+    run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_TIMEOUT_SEC": "14", "HEALTHCHECK_RETRY_DELAY_SEC": "3"})
 
-    # The first pause (3 to 4) plus a 16 second allowance fits in 20 (the stub curl takes no time).
-    # The next pause (6 to 7) no longer does.
+    # The first pause (3 to 4) plus a 15 second allowance fits in 20 with a second to spare for a slow machine (the
+    # stub curl takes no time, but a second boundary crossed while the script runs counts as elapsed time).
+    # The next pause (6 to 7) plus the same allowance no longer fits.
     assert run.curl_calls == 2
     assert run.mail is not None
     assert "retry budget of 20s reached" in run.mail
