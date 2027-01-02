@@ -23,11 +23,11 @@
 # curl is missing, or HTTPS does not answer with an accepted status.
 #
 # A connection-level curl failure (exit 7, 28, 35, 52, 55 or 56: refused, timed out, TLS handshake dropped, empty reply,
-# send failure, reset) is probed again up to HEALTHCHECK_ATTEMPTS times, HEALTHCHECK_RETRY_DELAY_SEC apart, because nginx can drop
-# one handshake while a worker exits or a reload runs. Only when every attempt fails is the host unhealthy. An HTTP
-# status that is not accepted, a failed unit and a missing socket fail at once. A probe that failed and then passed
-# prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to the journal under systemd, or to healthcheck.log
-# otherwise, and a tagged logger copy, without mail. The retries are capped:
+# send failure, reset) is probed again up to HEALTHCHECK_ATTEMPTS times, HEALTHCHECK_RETRY_DELAY_SEC apart, because
+# nginx can drop one handshake while a worker exits or a reload runs. Only when every attempt fails is the host
+# unhealthy. An HTTP status that is not accepted, a failed unit and a missing socket fail at once. A probe that
+# failed and then passed prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to the journal under systemd, or
+# to healthcheck.log otherwise, and a tagged logger copy, without mail. The retries are capped:
 # at most 5 attempts, a base pause of at most 10 seconds, and no new attempt that could end past
 # HEALTHCHECK_BUDGET_SEC (default 20, at most 90, which keeps a full outage inside the unit's TimeoutStartSec of
 # 2 minutes so the mail still goes out). With the defaults a refused or reset connection is confirmed in 9 to 13
@@ -267,11 +267,13 @@ curl_error_text() {
 }
 
 # The tail of the -v connection trace (connect, TLS handshake steps, where it broke), one line of at most 900 bytes
-# (its end is kept), for the journal and the mail: a reset that a retry then hides is otherwise gone without saying which handshake step it hit.
+# (its end is kept), for the journal and the mail: a reset that a retry then hides is otherwise gone without saying
+# which handshake step it hit.
 curl_trace_tail() {
   # The limit keeps the end: the last lines say where the connection broke, the first ones are the routine start.
   # Lines that name a proxy (curl echoes HTTPS_PROXY / ALL_PROXY values, which can carry user:password) are dropped.
-  grep -E '^([0-9:.]+ )?\* ' "$1" | grep -viE 'proxy' | tail -n 25 | sed 's/ \* / /; s/^\* //' | tr '\n' '|' | tail -c 900 || true
+  grep -E '^([0-9:.]+ )?\* ' "$1" | grep -viE 'proxy' | tail -n 25 | sed 's/ \* / /; s/^\* //' \
+    | tr '\n' '|' | tail -c 900 || true
 }
 
 # What the failed attempts' traces said, for collect_evidence.
@@ -643,7 +645,8 @@ if ((should_alert)); then
   if [[ "${prev_status}" != "fail" ]]; then
     pre_alert=0
   fi
-  write_state "fail" "${pre_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}" "${attempt_traces}"
+  write_state "fail" "${pre_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" \
+    "${state_evidence}" "${attempt_traces}"
   if send_mail "${subject_prefix} UNHEALTHY" \
     "home-warden on ${host_short} failed its health check at $(fmt_time "${now_epoch}").
 
@@ -661,11 +664,13 @@ Check: systemctl status ${service_name} ${socket_name}
 
 You get a mail when this changes, and another every ${resend_sec}s while it keeps failing.
 "; then
-    write_state "fail" "${now_epoch}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}" "${attempt_traces}"
+    write_state "fail" "${now_epoch}" "${detail}" "${first_fail}" "${first_fail_detail}" \
+    "${state_evidence}" "${attempt_traces}"
   else
     log_out "WARN: the UNHEALTHY mail could not be sent; it will be tried again on the next check"
   fi
 else
-  write_state "fail" "${last_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" "${state_evidence}" "${attempt_traces}"
+  write_state "fail" "${last_alert}" "${detail}" "${first_fail}" "${first_fail_detail}" \
+    "${state_evidence}" "${attempt_traces}"
 fi
 exit 0
