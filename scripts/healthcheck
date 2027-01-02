@@ -337,7 +337,7 @@ probe() {
   while :; do
     rc=0
     code="$(
-      curl -sS -v --trace-time --connect-timeout "${connect_timeout_sec}" --max-time "${timeout_sec}" \
+      curl -q -sS -v --trace-time --connect-timeout "${connect_timeout_sec}" --max-time "${timeout_sec}" \
         --resolve "${probe_host}:443:127.0.0.1" \
         -o /dev/null -w '%{http_code}' \
         "${url}" 2>"${err}"

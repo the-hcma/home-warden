@@ -13,6 +13,8 @@ REPO = Path(__file__).resolve().parents[2]
 HEALTHCHECK = REPO / "scripts" / "healthcheck"
 
 _CURL = """#!/usr/bin/env bash
+# -q first: a service user's .curlrc (--user, --header, cookies) must never load, since -v echoes its options.
+[ "$1" = "-q" ] || {{ echo "curl: the first option must be -q, got: $1" >&2; printf 000; exit 2; }}
 counter="{dir}/curl-calls"
 n=$(( $(cat "$counter" 2>/dev/null || echo 0) + 1 ))
 echo "$n" >"$counter"
