@@ -1,7 +1,8 @@
 """scripts/healthcheck confirms a connection-level failure before it alerts, and says what nginx was doing (#373).
 
 Runs the real script with stub curl, systemctl, journalctl and sendmail on PATH. The stub curl plays a script, one
-entry per call: `ok` answers HTTP 200, `35` fails with curl exit 35 (broken pipe), `22` is a non-retryable exit.
+entry per call: `ok` answers HTTP 200, `35` and `55` fail with that curl exit (a reset connection, with the `-v` trace
+curl prints first), `22` is a non-retryable exit.
 """
 
 import os
@@ -23,7 +24,12 @@ case "$step" in
   503) printf 503 ;;
   503stall) echo "curl: (28) Operation timed out" >&2; printf 503; exit 28 ;;
   200stall) echo "curl: (28) Operation timed out" >&2; printf 200; exit 28 ;;
-  *) echo "curl: ($step) Send failure: Broken pipe" >&2; printf 000; exit "$step" ;;
+  *)
+    echo "12:00:00.001000 * Connected to app.example.com (127.0.0.1) port 443" >&2
+    echo "12:00:00.002000 * TLSv1.3 (OUT), TLS handshake, Client hello (1):" >&2
+    echo "12:00:00.004000 * Send failure: Broken pipe" >&2
+    echo "12:00:00.004100 > GET / HTTP/1.1" >&2
+    echo "curl: ($step) Send failure: Broken pipe" >&2; printf 000; exit "$step" ;;
 esac
 """
 
@@ -41,12 +47,14 @@ _MAIL_PATH_TOOLS = (
     "cut",
     "date",
     "dirname",
+    "grep",
     "hostname",
     "mkdir",
     "mktemp",
     "mv",
     "rm",
     "sed",
+    "tail",
     "tr",
 )
 
@@ -72,12 +80,46 @@ def test_a_single_dropped_handshake_is_a_blip_not_an_alert(tmp_path: Path) -> No
     ]
 
 
+def test_a_send_failure_broken_pipe_is_retried_like_the_other_resets(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55", "ok"])
+
+    assert run.curl_calls == 2
+    assert run.mail is None
+    assert "NOTE: HEALTHCHECK_BLIP attempts=2 code=55" in run.log
+
+
+def test_a_failed_attempt_logs_where_the_connection_broke_even_when_the_retry_passes(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55", "ok"])
+
+    assert run.mail is None
+    note = next(line for line in run.log.splitlines() if "HEALTHCHECK_ATTEMPT_FAILED" in line)
+    assert "attempt=1 curl_exit=55" in note
+    assert "12:00:00.002000 TLSv1.3 (OUT), TLS handshake, Client hello (1):" in note
+    assert "12:00:00.004000 Send failure: Broken pipe" in note
+    # Request and response header lines of the trace are not part of the handshake story.
+    assert "GET / HTTP/1.1" not in note
+
+
+def test_the_mail_carries_the_trace_of_every_failed_attempt_and_the_message_stays_clean(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55", "55", "55"])
+
+    assert run.mail is not None
+    assert "Connection trace of each failed attempt (curl -v):" in run.mail
+    assert "attempt 1 trace: 12:00:00.001000 Connected to app.example.com" in run.mail
+    assert "attempt 3 trace: " in run.mail
+    # The per-attempt curl message is the error line only, never the trace.
+    assert "attempt 1: curl exit 55: curl: (55) Send failure: Broken pipe;" in run.mail
+    assert "last_evidence=" in run.state
+    assert "Connection trace of each failed attempt" in run.state
+
+
 def test_a_probe_that_passes_first_time_leaves_no_blip_note(tmp_path: Path) -> None:
     run = _run(tmp_path, ["ok"])
 
     assert run.curl_calls == 1
     assert run.mail is None
     assert "HEALTHCHECK_BLIP" not in run.log
+    assert "HEALTHCHECK_ATTEMPT_FAILED" not in run.log
 
 
 def test_every_attempt_failing_sends_one_mail_with_the_evidence(tmp_path: Path) -> None:

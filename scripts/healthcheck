@@ -22,8 +22,8 @@
 # that first connection. Unhealthy means: the socket is not listening, the service failed or is restarting,
 # curl is missing, or HTTPS does not answer with an accepted status.
 #
-# A connection-level curl failure (exit 7, 28, 35, 52 or 56: refused, timed out, TLS handshake dropped, empty reply,
-# reset) is probed again up to HEALTHCHECK_ATTEMPTS times, HEALTHCHECK_RETRY_DELAY_SEC apart, because nginx can drop
+# A connection-level curl failure (exit 7, 28, 35, 52, 55 or 56: refused, timed out, TLS handshake dropped, empty reply,
+# send failure, reset) is probed again up to HEALTHCHECK_ATTEMPTS times, HEALTHCHECK_RETRY_DELAY_SEC apart, because nginx can drop
 # one handshake while a worker exits or a reload runs. Only when every attempt fails is the host unhealthy. An HTTP
 # status that is not accepted, a failed unit and a missing socket fail at once. A probe that failed and then passed
 # prints one `NOTE: HEALTHCHECK_BLIP attempts=N code=C` line to the journal under systemd, or to healthcheck.log
@@ -33,7 +33,9 @@
 # 2 minutes so the mail still goes out). With the defaults a refused or reset connection is confirmed in 9 to 13
 # seconds, and probes that each time out stop after two attempts, at about 13 to 15 seconds.
 # The UNHEALTHY mail carries every attempt's curl exit code and message, the nginx unit state and the last 20 lines
-# of its journal.
+# of its journal. Every failed attempt also logs `NOTE: HEALTHCHECK_ATTEMPT_FAILED` with the tail of curl's -v
+# connection trace (which handshake step broke, with times), so a reset that a retry hid can still be read, and the
+# mail repeats those traces.
 #
 # Exit: always 0 when run from the timer (email is the alarm). Use --check-only
 # to exit 1 on unhealthy for manual / CI probing (no mail, no state writes).
@@ -250,13 +252,28 @@ blip_attempts=0
 blip_code=""
 
 # curl exit codes that mean the connection broke, not that the server answered: 7 couldn't connect, 28 timed out,
-# 35 TLS handshake failed, 52 empty reply, 56 receive failure.
+# 35 TLS handshake failed, 52 empty reply, 55 send failure (the peer reset the connection before the request went
+# out: "Broken pipe"), 56 receive failure.
 retryable_curl_exit() {
   case "$1" in
-    7 | 28 | 35 | 52 | 56) return 0 ;;
+    7 | 28 | 35 | 52 | 55 | 56) return 0 ;;
   esac
   return 1
 }
+
+# The lines curl itself prints for an error ("curl: (55) Send failure: Broken pipe"), without the -v trace.
+curl_error_text() {
+  grep -E '^curl: ' "$1" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/ $//' || true
+}
+
+# The tail of the -v connection trace (connect, TLS handshake steps, where it broke), one line, for the journal and the
+# mail: a reset that a retry then hides is otherwise gone without saying which handshake step it hit.
+curl_trace_tail() {
+  grep -E '^([0-9:.]+ )?\* ' "$1" | tail -n 25 | sed 's/ \* / /; s/^\* //' | tr '\n' '|' | cut -c1-1500 || true
+}
+
+# What the failed attempts' traces said, for collect_evidence.
+attempt_traces=""
 
 probe() {
   # Sets nameref: ok (0/1), detail (string); idle_start=1 when the socket was up and the service idle
@@ -300,15 +317,16 @@ probe() {
   fi
 
   local url="https://${probe_host}${url_path}"
-  local code err rc attempt=1 trail="" first_rc="" msg backoff pause
+  local code err rc attempt=1 trail="" first_rc="" msg trace backoff pause
   err="$(mktemp)"
   local started=${SECONDS}
   blip_attempts=0
   blip_code=""
+  attempt_traces=""
   while :; do
     rc=0
     code="$(
-      curl -sS --connect-timeout "${connect_timeout_sec}" --max-time "${timeout_sec}" \
+      curl -sS -v --trace-time --connect-timeout "${connect_timeout_sec}" --max-time "${timeout_sec}" \
         --resolve "${probe_host}:443:127.0.0.1" \
         -o /dev/null -w '%{http_code}' \
         "${url}" 2>"${err}"
@@ -318,14 +336,18 @@ probe() {
     if [[ -n "${code}" && "${code}" != "000" ]] && { ((rc == 0)) || ! status_ok "${code}"; }; then
       if ((rc != 0)); then
         # The final answer is an unaccepted status that curl then failed to finish: keep its exit code and message.
-        msg="$(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g; s/ $//')"
+        msg="$(curl_error_text "${err}")"
         trail+="${trail:+; }attempt ${attempt}: HTTP ${code}, curl exit ${rc}: ${msg}"
       fi
       break
     fi
-    msg="$(tr '\n' ' ' <"${err}" | sed 's/[[:space:]]\+/ /g; s/ $//')"
+    msg="$(curl_error_text "${err}")"
     trail+="${trail:+; }attempt ${attempt}: curl exit ${rc}: ${msg}"
     first_rc="${first_rc:-${rc}}"
+    # Say where this attempt broke while the trace is still here; a retry that passes would otherwise hide it.
+    trace="$(curl_trace_tail "${err}")"
+    attempt_traces+="attempt ${attempt} trace: ${trace}"$'\n'
+    log_out "NOTE: HEALTHCHECK_ATTEMPT_FAILED attempt=${attempt} curl_exit=${rc} trace: ${trace}"
     if ((attempt >= attempts)) || ! retryable_curl_exit "${rc}"; then
       _ok=0
       _detail="HTTPS probe failed for ${url} via 127.0.0.1 after ${attempt} attempt(s): ${trail}"
@@ -377,6 +399,9 @@ collect_evidence() {
   show="$(systemctl show "${service_name}" --property=ActiveState,SubState,NRestarts,ActiveEnterTimestamp \
     --property=ExecMainStartTimestamp 2>&1 | tr '\n' ' ')" || true
   printf 'Unit state: %s\n' "${show:-unavailable}"
+  if [[ -n "${attempt_traces}" ]]; then
+    printf 'Connection trace of each failed attempt (curl -v):\n%s' "${attempt_traces}"
+  fi
   if command -v journalctl >/dev/null 2>&1; then
     printf 'Last 20 journal lines of %s:\n' "${service_name}"
     journalctl --unit "${service_name}" --lines 20 --no-pager 2>&1 || true
