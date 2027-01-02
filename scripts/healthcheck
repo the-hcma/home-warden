@@ -348,6 +348,9 @@ probe() {
         # The final answer is an unaccepted status that curl then failed to finish: keep its exit code and message.
         msg="$(curl_error_text "${err}")"
         trail+="${trail:+; }attempt ${attempt}: HTTP ${code}, curl exit ${rc}: ${msg}"
+      fi
+      # Any failed answer leaves its trace (an accepted one stays quiet); the probe still ends here, never retried.
+      if ((rc != 0)) || ! status_ok "${code}"; then
         record_failed_attempt "${attempt}" "${rc}" "${err}"
       fi
       break

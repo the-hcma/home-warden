@@ -130,6 +130,13 @@ def test_the_traces_do_not_displace_the_journal_lines_in_the_state_file(tmp_path
     assert "attempt 3 trace: " in run.mail
 
 
+def test_an_accepted_answer_leaves_no_attempt_note(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["ok"])
+
+    assert "HEALTHCHECK_ATTEMPT_FAILED" not in run.log
+    assert run.mail is None
+
+
 def test_a_probe_that_passes_first_time_leaves_no_blip_note(tmp_path: Path) -> None:
     run = _run(tmp_path, ["ok"])
 
@@ -173,6 +180,9 @@ def test_an_unaccepted_http_status_fails_at_once(tmp_path: Path) -> None:
     assert run.curl_calls == 1
     assert run.mail is not None
     assert "returned HTTP 503" in run.mail
+    # A completed 503 (curl exit 0) leaves its connection trace like any other failed attempt.
+    assert "HEALTHCHECK_ATTEMPT_FAILED attempt=1 curl_exit=0" in run.log
+    assert "Connection trace of each failed attempt (curl -v):" in run.mail
 
 
 def test_a_failed_attempt_is_kept_when_the_last_answer_is_an_unaccepted_status(tmp_path: Path) -> None:
