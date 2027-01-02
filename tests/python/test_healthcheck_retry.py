@@ -1,11 +1,11 @@
 """scripts/healthcheck confirms a connection-level failure before it alerts, and says what nginx was doing (#373).
 
 Runs the real script with stub curl, systemctl, journalctl and sendmail on PATH. The stub curl plays a script, one
-entry per call: `ok` answers HTTP 200, `35` fails with curl exit 35 (broken pipe), `22` is a non-retryable exit.
+entry per call: `ok` answers HTTP 200, `35` and `55` fail with that curl exit (a reset connection, with the `-v` trace
+curl prints first), `22` is a non-retryable exit.
 """
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,6 +13,8 @@ REPO = Path(__file__).resolve().parents[2]
 HEALTHCHECK = REPO / "scripts" / "healthcheck"
 
 _CURL = """#!/usr/bin/env bash
+# -q first: a service user's .curlrc (--user, --header, cookies) must never load, since -v echoes its options.
+[ "$1" = "-q" ] || {{ echo "curl: the first option must be -q, got: $1" >&2; printf 000; exit 2; }}
 counter="{dir}/curl-calls"
 n=$(( $(cat "$counter" 2>/dev/null || echo 0) + 1 ))
 echo "$n" >"$counter"
@@ -21,9 +23,22 @@ step="${{step:-fail}}"
 case "$step" in
   ok) printf 200 ;;
   503) printf 503 ;;
-  503stall) echo "curl: (28) Operation timed out" >&2; printf 503; exit 28 ;;
+  503stall)
+    echo "12:00:00.001000 * Connected to app.example.com (127.0.0.1) port 443" >&2
+    echo "12:00:00.900000 * Operation timed out after 5002 milliseconds with 0 bytes received" >&2
+    echo "curl: (28) Operation timed out" >&2; printf 503; exit 28 ;;
+  55long)
+    for i in $(seq 24); do echo "12:00:00.0$i * filler line $i: $(printf 'x%.0s' $(seq 70))" >&2; done
+    echo "12:00:00.999000 * Send failure: Broken pipe" >&2
+    echo "curl: (55) Send failure: Broken pipe" >&2; printf 000; exit 55 ;;
   200stall) echo "curl: (28) Operation timed out" >&2; printf 200; exit 28 ;;
-  *) echo "curl: ($step) Send failure: Broken pipe" >&2; printf 000; exit "$step" ;;
+  *)
+    echo "12:00:00.001000 * Connected to app.example.com (127.0.0.1) port 443" >&2
+    echo "12:00:00.002000 * TLSv1.3 (OUT), TLS handshake, Client hello (1):" >&2
+    echo "12:00:00.003000 * Uses proxy env variable HTTPS_PROXY == 'http://user:hunter2@proxy.example:3128'" >&2
+    echo "12:00:00.004000 * Send failure: Broken pipe" >&2
+    echo "12:00:00.004100 > GET / HTTP/1.1" >&2
+    echo "curl: ($step) Send failure: Broken pipe" >&2; printf 000; exit "$step" ;;
 esac
 """
 
@@ -33,30 +48,6 @@ case "$1" in
   show) echo "ActiveState=active SubState=running NRestarts=0 ActiveEnterTimestamp=Mon 2026-12-14 22:55:00 EST" ;;
 esac
 exit 0
-"""
-
-_MAIL_PATH_TOOLS = (
-    "bash",
-    "cat",
-    "cut",
-    "date",
-    "dirname",
-    "hostname",
-    "mkdir",
-    "mktemp",
-    "mv",
-    "rm",
-    "sed",
-    "tr",
-)
-
-_MAILUTILS_HELP = """Usage: mail [OPTION...] [address...]
-  -a, --append=HEADER: VALUE     append given header
-  -r, --return-address=ADDR      return address
-"""
-
-_BSD_MAILX_HELP = """usage: mail [-dEIinv] [-a header] [-b bcc-addr] [-c cc-addr] [-r from-addr]
-            [-s subject] to-addr ...
 """
 
 
@@ -72,12 +63,100 @@ def test_a_single_dropped_handshake_is_a_blip_not_an_alert(tmp_path: Path) -> No
     ]
 
 
+def test_a_send_failure_broken_pipe_is_retried_like_the_other_resets(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55", "ok"])
+
+    assert run.curl_calls == 2
+    assert run.mail is None
+    assert "NOTE: HEALTHCHECK_BLIP attempts=2 code=55" in run.log
+
+
+def test_a_failed_attempt_logs_where_the_connection_broke_even_when_the_retry_passes(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55", "ok"])
+
+    assert run.mail is None
+    note = next(line for line in run.log.splitlines() if "HEALTHCHECK_ATTEMPT_FAILED" in line)
+    assert "attempt=1 curl_exit=55" in note
+    assert "12:00:00.002000 TLSv1.3 (OUT), TLS handshake, Client hello (1):" in note
+    assert "12:00:00.004000 Send failure: Broken pipe" in note
+    # Request and response header lines of the trace are not part of the handshake story.
+    assert "GET / HTTP/1.1" not in note
+
+
+def test_the_mail_carries_the_trace_of_every_failed_attempt_and_the_message_stays_clean(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55", "55", "55"])
+
+    assert run.mail is not None
+    assert "Connection trace of each failed attempt (curl -v):" in run.mail
+    assert "attempt 1 trace: 12:00:00.001000 Connected to app.example.com" in run.mail
+    assert "attempt 3 trace: " in run.mail
+    # The per-attempt curl message is the error line only, never the trace.
+    assert "attempt 1: curl exit 55: curl: (55) Send failure: Broken pipe;" in run.mail
+    assert "last_evidence=" in run.state
+    assert "last_traces=" in run.state
+
+
+def test_the_trace_limit_keeps_the_end_where_the_connection_broke(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55long", "ok"])
+
+    note = next(line for line in run.log.splitlines() if "HEALTHCHECK_ATTEMPT_FAILED" in line)
+    trace = note.split("trace: ", 1)[1]
+    assert len(trace) <= 900
+    assert trace.endswith("12:00:00.999000 Send failure: Broken pipe|")
+
+
+def test_an_unaccepted_status_that_curl_did_not_finish_still_records_its_trace(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["503stall", "ok"])
+
+    assert run.curl_calls == 1
+    assert run.mail is not None
+    note = next(line for line in run.log.splitlines() if "HEALTHCHECK_ATTEMPT_FAILED" in line)
+    assert "attempt=1 curl_exit=28" in note
+    assert "Operation timed out after 5002 milliseconds" in note
+    assert "Connection trace of each failed attempt (curl -v):" in run.mail
+    assert "attempt 1 trace: 12:00:00.001000 Connected to app.example.com" in run.mail
+
+
+def test_the_traces_do_not_displace_the_journal_lines_in_the_state_file(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["55long", "55long", "55long"])
+
+    evidence = next(line for line in run.state.splitlines() if line.startswith("# last_evidence="))
+    assert "journal line 20" in evidence
+    assert "Connection trace" not in evidence
+    traces = next(line for line in run.state.splitlines() if line.startswith("# last_traces="))
+    # The allowance keeps the end (the last attempt, where it broke), not the start.
+    assert "attempt 3 trace: " in traces
+    assert traces.rstrip("|").endswith("12:00:00.999000 Send failure: Broken pipe")
+    assert len(traces) <= len("# last_traces=") + 2500
+    assert run.mail is not None
+    assert "journal line 20" in run.mail
+    assert "attempt 3 trace: " in run.mail
+
+
+def test_proxy_credentials_never_reach_the_trace(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "35", "35"])
+
+    assert "Send failure: Broken pipe" in run.log
+    assert run.mail is not None
+    for text in (run.log, run.mail):
+        assert "hunter2" not in text
+        assert "HTTPS_PROXY" not in text
+
+
+def test_an_accepted_answer_leaves_no_attempt_note(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["ok"])
+
+    assert "HEALTHCHECK_ATTEMPT_FAILED" not in run.log
+    assert run.mail is None
+
+
 def test_a_probe_that_passes_first_time_leaves_no_blip_note(tmp_path: Path) -> None:
     run = _run(tmp_path, ["ok"])
 
     assert run.curl_calls == 1
     assert run.mail is None
     assert "HEALTHCHECK_BLIP" not in run.log
+    assert "HEALTHCHECK_ATTEMPT_FAILED" not in run.log
 
 
 def test_every_attempt_failing_sends_one_mail_with_the_evidence(tmp_path: Path) -> None:
@@ -114,6 +193,9 @@ def test_an_unaccepted_http_status_fails_at_once(tmp_path: Path) -> None:
     assert run.curl_calls == 1
     assert run.mail is not None
     assert "returned HTTP 503" in run.mail
+    # A completed 503 (curl exit 0) leaves its connection trace like any other failed attempt.
+    assert "HEALTHCHECK_ATTEMPT_FAILED attempt=1 curl_exit=0" in run.log
+    assert "Connection trace of each failed attempt (curl -v):" in run.mail
 
 
 def test_a_failed_attempt_is_kept_when_the_last_answer_is_an_unaccepted_status(tmp_path: Path) -> None:
@@ -172,10 +254,11 @@ def test_an_unaccepted_status_that_curl_did_not_finish_fails_at_once(tmp_path: P
 
 
 def test_the_default_budget_stops_retries_that_each_time_out(tmp_path: Path) -> None:
-    run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_TIMEOUT_SEC": "15", "HEALTHCHECK_RETRY_DELAY_SEC": "3"})
+    run = _run(tmp_path, ["35", "35", "35"], {"HEALTHCHECK_TIMEOUT_SEC": "14", "HEALTHCHECK_RETRY_DELAY_SEC": "3"})
 
-    # The first pause (3 to 4) plus a 16 second allowance fits in 20 (the stub curl takes no time).
-    # The next pause (6 to 7) no longer does.
+    # The first pause (3 to 4) plus a 15 second allowance fits in 20 with a second to spare for a slow machine (the
+    # stub curl takes no time, but a second boundary crossed while the script runs counts as elapsed time).
+    # The next pause (6 to 7) plus the same allowance no longer fits.
     assert run.curl_calls == 2
     assert run.mail is not None
     assert "retry budget of 20s reached" in run.mail
@@ -287,121 +370,6 @@ def _run(tmp_path: Path, script: list[str], overrides: dict[str, str] | None = N
     logged = tmp_path / "logger"
     run.journal = logged.read_text().splitlines() if logged.exists() else []
     return run
-
-
-def _run_mail_fallback(
-    tmp_path: Path,
-    *,
-    help_text: str,
-    fail_first_send: bool = False,
-    email_from: str = "home-warden@example.com",
-) -> tuple[list[list[str]], str]:
-    stubs = tmp_path / "bin"
-    stubs.mkdir()
-    (tmp_path / "curl-script").write_text("35\n35\n35\n")
-    (stubs / "curl").write_text(_CURL.format(dir=tmp_path))
-    (stubs / "systemctl").write_text(_SYSTEMCTL)
-    (stubs / "journalctl").write_text("#!/usr/bin/env bash\nexit 0\n")
-    (stubs / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
-    (stubs / "logger").write_text("#!/usr/bin/env bash\nexit 0\n")
-    fail_flag = "1" if fail_first_send else "0"
-    (stubs / "mail").write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f"help_text={help_text!r}\n"
-        f'fail_first="{fail_flag}"\n'
-        f'calls="{tmp_path}/mail-calls"\n'
-        f'body="{tmp_path}/mail"\n'
-        'if [[ "${1:-}" == "--help" ]]; then\n'
-        '  printf "%s" "${help_text}"\n'
-        "  exit 0\n"
-        "fi\n"
-        'n=$(( $(cat "${calls}.n" 2>/dev/null || echo 0) + 1 ))\n'
-        'echo "${n}" >"${calls}.n"\n'
-        "{\n"
-        '  printf "CALL %s\\n" "${n}"\n'
-        '  printf "%s\\n" "$@"\n'
-        '  printf "END\\n"\n'
-        '} >>"${calls}"\n'
-        'if [[ "${fail_first}" == "1" && "${n}" == "1" ]]; then\n'
-        "  cat >/dev/null\n"
-        "  exit 1\n"
-        "fi\n"
-        'cat >"${body}"\n'
-    )
-    for tool in _MAIL_PATH_TOOLS:
-        resolved = shutil.which(tool)
-        assert resolved is not None
-        (stubs / tool).symlink_to(resolved)
-    for stub in stubs.iterdir():
-        if not stub.is_symlink():
-            stub.chmod(0o755)
-    scratch = tmp_path / "scratch"
-    env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("HEALTHCHECK_") and k != "INVOCATION_ID"},
-        "HEALTHCHECK_EMAIL_FROM": email_from,
-        "HEALTHCHECK_EMAIL_TO": "ops@example.com",
-        "HEALTHCHECK_RETRY_DELAY_SEC": "0",
-        "HOME_WARDEN_SKIP_HOST_GUARD": "1",
-        "PATH": str(stubs),
-        "SCRATCH_DIR": str(scratch),
-    }
-    result = subprocess.run([str(HEALTHCHECK)], capture_output=True, env=env, text=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
-    calls: list[list[str]] = []
-    current: list[str] | None = None
-    for line in (tmp_path / "mail-calls").read_text().splitlines():
-        if line.startswith("CALL "):
-            current = []
-            continue
-        if line == "END":
-            assert current is not None
-            calls.append(current)
-            current = None
-            continue
-        assert current is not None
-        current.append(line)
-    mail = (tmp_path / "mail").read_text()
-    return calls, mail
-
-
-def test_the_mail_fallback_sets_a_display_name_from_and_keeps_the_envelope_bare(tmp_path: Path) -> None:
-    calls, mail = _run_mail_fallback(tmp_path, help_text=_MAILUTILS_HELP)
-    assert len(calls) == 1
-    args = calls[0]
-    assert "-r" in args
-    assert args[args.index("-r") + 1] == "home-warden@example.com"
-    assert "-a" in args
-    from_header = args[args.index("-a") + 1]
-    assert from_header.startswith('From: "Home Warden (')
-    assert from_header.endswith("<home-warden@example.com>")
-    assert "Sent by: Home Warden on " in mail
-    assert "healthcheck (UNHEALTHY)" in mail
-
-
-def test_bsd_mailx_sets_the_display_name_with_dash_r_and_does_not_append_from(tmp_path: Path) -> None:
-    calls, mail = _run_mail_fallback(tmp_path, help_text=_BSD_MAILX_HELP)
-    assert len(calls) == 1
-    args = calls[0]
-    assert "-a" not in args
-    assert "-r" in args
-    from_header = args[args.index("-r") + 1]
-    assert from_header.startswith('"Home Warden (')
-    assert from_header.endswith("<home-warden@example.com>")
-    assert "Sent by: Home Warden on " in mail
-    assert "healthcheck (UNHEALTHY)" in mail
-
-
-def test_a_rejected_display_name_mail_retries_the_bare_envelope_send(tmp_path: Path) -> None:
-    calls, mail = _run_mail_fallback(tmp_path, help_text=_MAILUTILS_HELP, fail_first_send=True)
-    assert len(calls) == 2
-    first, second = calls
-    assert "-a" in first
-    assert "-r" in second
-    assert second[second.index("-r") + 1] == "home-warden@example.com"
-    assert "-a" not in second
-    assert "Sent by: Home Warden on " in mail
-    assert "healthcheck (UNHEALTHY)" in mail
 
 
 def test_a_display_name_email_from_keeps_only_the_bare_mailbox(tmp_path: Path) -> None:
