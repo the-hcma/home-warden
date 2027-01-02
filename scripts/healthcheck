@@ -270,7 +270,8 @@ curl_error_text() {
 # (its end is kept), for the journal and the mail: a reset that a retry then hides is otherwise gone without saying which handshake step it hit.
 curl_trace_tail() {
   # The limit keeps the end: the last lines say where the connection broke, the first ones are the routine start.
-  grep -E '^([0-9:.]+ )?\* ' "$1" | tail -n 25 | sed 's/ \* / /; s/^\* //' | tr '\n' '|' | tail -c 900 || true
+  # Lines that name a proxy (curl echoes HTTPS_PROXY / ALL_PROXY values, which can carry user:password) are dropped.
+  grep -E '^([0-9:.]+ )?\* ' "$1" | grep -viE 'proxy' | tail -n 25 | sed 's/ \* / /; s/^\* //' | tr '\n' '|' | tail -c 900 || true
 }
 
 # What the failed attempts' traces said, for collect_evidence.

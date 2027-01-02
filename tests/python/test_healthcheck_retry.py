@@ -33,6 +33,7 @@ case "$step" in
   *)
     echo "12:00:00.001000 * Connected to app.example.com (127.0.0.1) port 443" >&2
     echo "12:00:00.002000 * TLSv1.3 (OUT), TLS handshake, Client hello (1):" >&2
+    echo "12:00:00.003000 * Uses proxy env variable HTTPS_PROXY == 'http://user:hunter2@proxy.example:3128'" >&2
     echo "12:00:00.004000 * Send failure: Broken pipe" >&2
     echo "12:00:00.004100 > GET / HTTP/1.1" >&2
     echo "curl: ($step) Send failure: Broken pipe" >&2; printf 000; exit "$step" ;;
@@ -128,6 +129,16 @@ def test_the_traces_do_not_displace_the_journal_lines_in_the_state_file(tmp_path
     assert run.mail is not None
     assert "journal line 20" in run.mail
     assert "attempt 3 trace: " in run.mail
+
+
+def test_proxy_credentials_never_reach_the_trace(tmp_path: Path) -> None:
+    run = _run(tmp_path, ["35", "35", "35"])
+
+    assert "Send failure: Broken pipe" in run.log
+    assert run.mail is not None
+    for text in (run.log, run.mail):
+        assert "hunter2" not in text
+        assert "HTTPS_PROXY" not in text
 
 
 def test_an_accepted_answer_leaves_no_attempt_note(tmp_path: Path) -> None:
